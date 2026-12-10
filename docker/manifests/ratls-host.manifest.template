@@ -14,8 +14,9 @@
 # RATLS_HOST_PLUGIN and RATLS_HOST_PLUGINS_ALLOWED, protected by
 # this manifest. Rendered with gramine-manifest; defines:
 # db_addrs, registry_rpc, contract_addr, chain_id, google_ids,
-# apple_ids, plugin, plugin_trusted (trusted-file entries for the
-# business library's dependency libraries packaged next to it).
+# apple_ids, plugin, tcb_policy, collateral_url, plugin_trusted
+# (trusted-file entries for the business library's dependency
+# libraries packaged next to it).
 # When rendered with DIRECT=1 in the environment,
 # the software quote source variable is added (used only when no
 # SGX hardware is present).
@@ -32,6 +33,8 @@ loader.env.RATLS_HOST_DB_ADDRS = "{{ db_addrs }}"
 loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
 loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
 loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
+loader.env.RATLS_TCB_POLICY = '{{ tcb_policy }}'
+loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
 loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
 {% if env.get('DIRECT') == '1' %}

@@ -75,6 +75,8 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg DB_ADDRS="${DB_ADDRS:-ratls-db:4001}"
       --build-arg GOOGLE_IDS="${GOOGLE_IDS:-}"
       --build-arg APPLE_IDS="${APPLE_IDS:-}"
+      --build-arg TCB_POLICY="${TCB_POLICY:-}"
+      --build-arg COLLATERAL_URL="${COLLATERAL_URL:-}"
       --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
       --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}")
 

@@ -4,10 +4,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"os"
+	"strings"
 )
 
 // SoftNodeFile is the on-disk form of one node's software quote
@@ -22,6 +24,57 @@ type SoftNodeFile struct {
 	AttKeyPEM   string   `json:"attKeyPem"`
 	PCKChainPEM string   `json:"pckChainPem"`
 	RootPEM     string   `json:"rootPem"`
+	// Optional SoftSpec fields (see SoftSpec): they make the
+	// node's quotes hardware-shaped for collateral verification.
+	// All unset means a plain software quote, as before.
+	FMSPC         string   `json:"fmspc,omitempty"` // hex, six bytes
+	TCBComponents []int    `json:"tcbComponents,omitempty"`
+	PCESVN        int      `json:"pceSvn,omitempty"`
+	QEMRSigner    [32]byte `json:"qeMrSigner,omitempty"`
+	QEISVProdID   uint16   `json:"qeIsvProdId,omitempty"`
+	QEISVSVN      uint16   `json:"qeIsvSvn,omitempty"`
+	QEAttributes  [16]byte `json:"qeAttributes,omitempty"`
+	QEMiscSelect  uint32   `json:"qeMiscSelect,omitempty"`
+}
+
+// Spec reconstructs the SoftSpec stored in the file.
+func (f *SoftNodeFile) Spec() (SoftSpec, error) {
+	var spec SoftSpec
+	if f.FMSPC != "" {
+		b, err := hex.DecodeString(strings.TrimPrefix(f.FMSPC, "0x"))
+		if err != nil {
+			return spec, fmt.Errorf("fmspc: %w", err)
+		}
+		if len(b) != 6 {
+			return spec, fmt.Errorf("fmspc must be 6 bytes, got %d", len(b))
+		}
+		spec.FMSPC = b
+	}
+	if len(f.TCBComponents) == 16 {
+		copy(spec.TCBComponents[:], f.TCBComponents)
+	} else if len(f.TCBComponents) != 0 {
+		return spec, fmt.Errorf("tcbComponents must have 16 entries, got %d", len(f.TCBComponents))
+	}
+	spec.PCESVN = f.PCESVN
+	spec.QEMRSigner = f.QEMRSigner
+	spec.QEISVProdID = f.QEISVProdID
+	spec.QEISVSVN = f.QEISVSVN
+	spec.QEAttributes = f.QEAttributes
+	spec.QEMiscSelect = f.QEMiscSelect
+	return spec, nil
+}
+
+func specToFile(f *SoftNodeFile, spec SoftSpec) {
+	if len(spec.FMSPC) == 6 {
+		f.FMSPC = hex.EncodeToString(spec.FMSPC)
+		f.TCBComponents = append([]int{}, spec.TCBComponents[:]...)
+		f.PCESVN = spec.PCESVN
+	}
+	f.QEMRSigner = spec.QEMRSigner
+	f.QEISVProdID = spec.QEISVProdID
+	f.QEISVSVN = spec.QEISVSVN
+	f.QEAttributes = spec.QEAttributes
+	f.QEMiscSelect = spec.QEMiscSelect
 }
 
 func ecKeyToPEM(k *ecdsa.PrivateKey) (string, error) {
@@ -43,8 +96,14 @@ func ecKeyFromPEM(s string) (*ecdsa.PrivateKey, error) {
 // IssueNodeFile creates the SoftNodeFile for one node with the given
 // measurement under this authority.
 func (a *SoftAuthority) IssueNodeFile(mrenclave [32]byte) (*SoftNodeFile, error) {
+	return a.IssueNodeFileEx(mrenclave, SoftSpec{})
+}
+
+// IssueNodeFileEx is IssueNodeFile with a SoftSpec shaping the
+// node's quotes.
+func (a *SoftAuthority) IssueNodeFileEx(mrenclave [32]byte, spec SoftSpec) (*SoftNodeFile, error) {
 	sum := sha256.Sum256(a.RootCert.Raw)
-	src, err := a.IssueNode(mrenclave, sum)
+	src, err := a.IssueNodeEx(mrenclave, sum, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -56,14 +115,16 @@ func (a *SoftAuthority) IssueNodeFile(mrenclave [32]byte) (*SoftNodeFile, error)
 	if err != nil {
 		return nil, err
 	}
-	return &SoftNodeFile{
+	nf := &SoftNodeFile{
 		MRENCLAVE:   mrenclave,
 		MRSIGNER:    sum,
 		PCKKeyPEM:   pckPEM,
 		AttKeyPEM:   attPEM,
 		PCKChainPEM: string(src.pckChain),
 		RootPEM:     string(a.RootCertPEM),
-	}, nil
+	}
+	specToFile(nf, spec)
+	return nf, nil
 }
 
 // Source reconstructs the software quote source from the file.
@@ -76,12 +137,17 @@ func (f *SoftNodeFile) Source() (*SoftQuoteSource, error) {
 	if err != nil {
 		return nil, fmt.Errorf("attestation key: %w", err)
 	}
+	spec, err := f.Spec()
+	if err != nil {
+		return nil, err
+	}
 	return &SoftQuoteSource{
 		mrenclave: f.MRENCLAVE,
 		mrsigner:  f.MRSIGNER,
 		pckKey:    pckKey,
 		pckChain:  []byte(f.PCKChainPEM),
 		attKey:    attKey,
+		spec:      spec,
 	}, nil
 }
 

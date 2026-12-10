@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -41,6 +42,16 @@ type Params struct {
 	ContractAddr  string
 	ChainID       uint64
 	RefreshPeriod time.Duration
+	// TCBPolicyJSON is the bootstrap TCB policy for DCAP
+	// collateral verification (JSON, the ratls.TCBPolicy shape).
+	// Like the other bootstrap values it only stands until the
+	// contract has been read: the contract's policy entry replaces
+	// it, under the same resolution rules as every other
+	// configuration item.
+	TCBPolicyJSON string
+	// CollateralBaseURL is the base URL of the collateral service
+	// (Intel PCS). Empty means the default Intel endpoint.
+	CollateralBaseURL string
 }
 
 // Boot is the assembled RA-TLS state for one process.
@@ -49,6 +60,20 @@ type Boot struct {
 	Holder     *registry.Holder
 	Classifier *registry.NodeClassifier
 	Peers      *ratls.PeerTable
+
+	// httpVerifier is the verifier for the database HTTP listener:
+	// identical to Verifier except that it accepts client
+	// certificates carrying no configuration identity yet, so a
+	// framework host can read the cached configuration from the
+	// database before it has adopted it (see
+	// ratls.Verifier.AcceptMissingConfigID).
+	httpVerifier *ratls.Verifier
+	// configLoadVerifier verifies peers for the configuration
+	// cache connection only: quote chains are fully verified, but
+	// neither list membership nor configuration identity can be
+	// checked before the cached configuration has been read, by
+	// construction. It is never used for session or business data.
+	configLoadVerifier *ratls.Verifier
 
 	// Software reports whether quotes come from the software source
 	// (no SGX hardware was available). HardwareErr is the error the
@@ -123,6 +148,12 @@ func envFallback(p *Params) {
 				p.ChainID = n
 			}
 		}
+	}
+	if p.TCBPolicyJSON == "" {
+		p.TCBPolicyJSON = os.Getenv("RATLS_TCB_POLICY")
+	}
+	if p.CollateralBaseURL == "" {
+		p.CollateralBaseURL = os.Getenv("RATLS_COLLATERAL_URL")
 	}
 }
 
@@ -204,7 +235,36 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	b.identity.Store(id)
 	b.Software, b.HardwareErr = source.UsedSoftware()
 
-	b.Verifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID}
+	// DCAP collateral: the provider is the Intel PCS HTTP client.
+	// The policy getter follows the same rules as every other
+	// configuration item: the contract's policy when the follower
+	// has one, then the bootstrap value, then (signalled by
+	// returning false) the strict default in the verifier.
+	collateral := ratls.NewHTTPCollateralProvider(p.CollateralBaseURL)
+	var bootstrapPolicy *ratls.TCBPolicy
+	if p.TCBPolicyJSON != "" {
+		var bp ratls.TCBPolicy
+		if err := json.Unmarshal([]byte(p.TCBPolicyJSON), &bp); err != nil {
+			return nil, fmt.Errorf("parse bootstrap TCB policy: %w", err)
+		}
+		bootstrapPolicy = &bp
+	}
+	policyFn := func() (ratls.TCBPolicy, bool) {
+		if b.follower != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if pol, ok, err := b.follower.TCBPolicy(ctx); err == nil && ok {
+				return pol, true
+			}
+		}
+		if bootstrapPolicy != nil {
+			return *bootstrapPolicy, true
+		}
+		return ratls.TCBPolicy{}, false
+	}
+	b.Verifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn}
+	b.httpVerifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, AcceptMissingConfigID: true}
+	b.configLoadVerifier = &ratls.Verifier{Roots: roots, Collateral: collateral, Policy: policyFn}
 	b.Classifier = &registry.NodeClassifier{Own: id.Measurement, Holder: b.Holder}
 
 	period := p.RefreshPeriod
@@ -289,7 +349,19 @@ func (b *Boot) NodeClientConfig() *tls.Config {
 // HTTPServerConfig is the RA-TLS configuration for the database HTTP
 // listener: only clients in the contract whitelist may connect.
 func (b *Boot) HTTPServerConfig() *tls.Config {
-	return b.Verifier.ServerConfigDynamic(b.Identity, b.Holder.ClientPolicy())
+	return b.httpVerifier.ServerConfigDynamic(b.Identity, b.Holder.ClientPolicy())
+}
+
+// ConfigLoadConfig is the RA-TLS configuration for the connection
+// that reads and writes the cached configuration row in the
+// database (the registry.ConfigSink transport) before the
+// configuration has been adopted. Quote verification is complete;
+// list membership and configuration identity are not checked,
+// because both are exactly what the cached row provides. Callers
+// must use it for the configuration row only, never for session or
+// business data: those use DBClientConfig, which is strict.
+func (b *Boot) ConfigLoadConfig() *tls.Config {
+	return b.configLoadVerifier.ClientConfigDynamic(b.Identity, nil)
 }
 
 // DBClientConfig is the RA-TLS configuration for connecting to a

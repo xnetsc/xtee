@@ -29,6 +29,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dcontract_addr="${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}" \
     -Dchain_id="${CHAIN_ID:-31337}" \
     -Dgoogle_ids="${GOOGLE_IDS:-}" -Dapple_ids="${APPLE_IDS:-}" \
+    -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
     -Dplugin="$PLUGIN_FILE" \
     -Dplugin_deps="$PLUGIN_DEPS" -Dplugin_trusted="$PLUGIN_TRUSTED" \
     -Darch_libdir=/lib/x86_64-linux-gnu \

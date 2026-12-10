@@ -20,6 +20,24 @@ type Verifier struct {
 	// both sides must have resolved the same configuration from the
 	// contract (the highest trust anchor) before they may connect.
 	ExpectedConfigID func() ([32]byte, bool)
+	// AcceptMissingConfigID relaxes the configuration identity
+	// check in one direction only: a peer certificate carrying no
+	// configuration identity is accepted (the peer policy still
+	// applies), while a certificate carrying one must still match.
+	// Only the database HTTP listener uses this: a framework host
+	// that has not yet adopted the configuration cached in the
+	// database must be able to read that cache before it can carry
+	// the identity. Node-to-node listeners never set it, so a node
+	// that has not synced with the contract still cannot connect
+	// to updated nodes.
+	AcceptMissingConfigID bool
+	// Collateral, when set, supplies DCAP collateral (TCB info and
+	// QE identity) for hardware quotes. See checkCollateral.
+	Collateral CollateralProvider
+	// Policy, when set and returning true, supplies the TCB policy
+	// for collateral evaluation. When it is unset, or returns
+	// false, DefaultTCBPolicy applies.
+	Policy func() (TCBPolicy, bool)
 }
 
 // VerifyPeerCertificate is a tls.Config verification callback. It
@@ -73,7 +91,8 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	if !ok {
 		return zero, errors.New("ratls: certificate carries no quote")
 	}
-	if err := VerifyQuoteSignatureChain(quoteRaw, v.Roots); err != nil {
+	pckLeaf, err := verifyQuoteChain(quoteRaw, v.Roots)
+	if err != nil {
 		return zero, fmt.Errorf("ratls: quote verification failed: %w", err)
 	}
 	q, err := ParseQuote(quoteRaw)
@@ -87,13 +106,17 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	if q.ReportData != rd {
 		return zero, errors.New("ratls: quote report data does not bind certificate key")
 	}
+	if err := v.checkCollateral(q, pckLeaf); err != nil {
+		return zero, err
+	}
 	if v.ExpectedConfigID != nil {
 		if want, ok := v.ExpectedConfigID(); ok {
 			got, present := ExtractConfigID(leaf)
 			if !present {
-				return zero, errors.New("ratls: peer certificate carries no configuration identity")
-			}
-			if got != want {
+				if !v.AcceptMissingConfigID {
+					return zero, errors.New("ratls: peer certificate carries no configuration identity")
+				}
+			} else if got != want {
 				return zero, errors.New("ratls: peer configuration identity does not match this node's")
 			}
 		}

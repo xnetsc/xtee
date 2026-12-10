@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/binary"
 	"encoding/pem"
 	"fmt"
@@ -99,10 +100,59 @@ func (a *SoftAuthority) RootPool() *x509.CertPool {
 	return pool
 }
 
+// SoftSpec optionally makes a software quote hardware-shaped: the
+// PCK certificate carries SGX extensions (FMSPC, TCB component
+// SVNs, PCESVN) and the generated quote's QE report body carries
+// the given QE identity fields, so DCAP collateral verification
+// runs against software quotes exactly as it runs against hardware
+// quotes. The zero value produces the plain software quote used
+// before this existed: no SGX extensions, a zero QE report body.
+type SoftSpec struct {
+	// FMSPC is the platform family, six bytes. Nil means the PCK
+	// certificate carries no SGX extensions at all.
+	FMSPC         []byte
+	TCBComponents [16]int
+	PCESVN        int
+	// QE report body fields.
+	QEMRSigner   [32]byte
+	QEISVProdID  uint16
+	QEISVSVN     uint16
+	QEAttributes [16]byte
+	QEMiscSelect uint32
+}
+
+// sgxExtensionValue builds the DER value of the SGX extensions
+// extension (OID 1.2.840.113741.1.13.1) for a PCK certificate: a
+// sequence of (OID, value) entries holding the TCB sequence (an
+// octet string wrapping a sequence of seventeen integers) and the
+// FMSPC (an octet string of six bytes).
+func sgxExtensionValue(spec SoftSpec) ([]byte, error) {
+	type entry struct {
+		OID   asn1.ObjectIdentifier
+		Value []byte
+	}
+	tcbInts := make([]int, 0, 17)
+	tcbInts = append(tcbInts, spec.TCBComponents[:]...)
+	tcbInts = append(tcbInts, spec.PCESVN)
+	tcbSeq, err := asn1.Marshal(tcbInts)
+	if err != nil {
+		return nil, err
+	}
+	return asn1.Marshal([]entry{
+		{OID: oidSGXTCB, Value: tcbSeq},
+		{OID: oidSGXFMSPC, Value: spec.FMSPC},
+	})
+}
+
 // IssueNode creates a software quote source for one node with the given
 // measurement: a fresh PCK key and certificate (issued by the
 // intermediate) and a fresh attestation key.
 func (a *SoftAuthority) IssueNode(mrenclave, mrsigner [32]byte) (*SoftQuoteSource, error) {
+	return a.IssueNodeEx(mrenclave, mrsigner, SoftSpec{})
+}
+
+// IssueNodeEx is IssueNode with a SoftSpec shaping the quote.
+func (a *SoftAuthority) IssueNodeEx(mrenclave, mrsigner [32]byte, spec SoftSpec) (*SoftQuoteSource, error) {
 	pckKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -113,6 +163,13 @@ func (a *SoftAuthority) IssueNode(mrenclave, mrsigner [32]byte) (*SoftQuoteSourc
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	if len(spec.FMSPC) == 6 {
+		extValue, err := sgxExtensionValue(spec)
+		if err != nil {
+			return nil, fmt.Errorf("build SGX extensions: %w", err)
+		}
+		pckTmpl.ExtraExtensions = []pkix.Extension{{Id: oidSGXExtensions, Value: extValue}}
 	}
 	pckDER, err := x509.CreateCertificate(rand.Reader, pckTmpl, a.interCert, &pckKey.PublicKey, a.interKey)
 	if err != nil {
@@ -134,6 +191,7 @@ func (a *SoftAuthority) IssueNode(mrenclave, mrsigner [32]byte) (*SoftQuoteSourc
 		pckKey:    pckKey,
 		pckChain:  chainPEM,
 		attKey:    attKey,
+		spec:      spec,
 	}, nil
 }
 
@@ -145,6 +203,7 @@ type SoftQuoteSource struct {
 	pckKey    *ecdsa.PrivateKey
 	pckChain  []byte // PEM: PCK leaf + intermediate
 	attKey    *ecdsa.PrivateKey
+	spec      SoftSpec
 }
 
 // GetQuote builds and signs a quote binding reportData.
@@ -170,6 +229,11 @@ func (s *SoftQuoteSource) GetQuote(reportData [sgxReportDataSize]byte) ([]byte, 
 	// QE auth data: empty. QE report binds attestation key + auth data.
 	authData := []byte{}
 	qeReport := make([]byte, reportBodyLen)
+	binary.LittleEndian.PutUint32(qeReport[miscSelectOff:], s.spec.QEMiscSelect)
+	copy(qeReport[attributesOff:], s.spec.QEAttributes[:])
+	copy(qeReport[mrSignerOff:], s.spec.QEMRSigner[:])
+	binary.LittleEndian.PutUint16(qeReport[isvProdIDOff:], s.spec.QEISVProdID)
+	binary.LittleEndian.PutUint16(qeReport[isvSVNOff:], s.spec.QEISVSVN)
 	bind := sha256.Sum256(append(append([]byte{}, attPub...), authData...))
 	copy(qeReport[reportDataOff:], bind[:])
 

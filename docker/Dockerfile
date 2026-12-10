@@ -63,8 +63,11 @@ ARG CHAIN_ID=31337
 ARG NODE_ID=db1
 ARG HTTP_ADV=ratls-db:4001
 ARG RAFT_ADV=ratls-db:4002
+ARG TCB_POLICY=
+ARG COLLATERAL_URL=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
-    NODE_ID=$NODE_ID HTTP_ADV=$HTTP_ADV RAFT_ADV=$RAFT_ADV
+    NODE_ID=$NODE_ID HTTP_ADV=$HTTP_ADV RAFT_ADV=$RAFT_ADV \
+    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL
 WORKDIR /app
 COPY --from=go-build /out/rqlited /app/rqlited
 COPY docker/manifests/rqlited.manifest.template /app/rqlited.manifest.template
@@ -73,6 +76,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
  && gramine-manifest \
       -Dnode_id=$NODE_ID -Dhttp_adv=$HTTP_ADV -Draft_adv=$RAFT_ADV \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
+      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/rqlited.manifest.template /app/rqlited.manifest
 RUN --mount=type=secret,id=enclave_key \
@@ -93,11 +97,14 @@ ARG CHAIN_ID=31337
 ARG DB_ADDRS=ratls-db:4001
 ARG GOOGLE_IDS=
 ARG APPLE_IDS=
+ARG TCB_POLICY=
+ARG COLLATERAL_URL=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
-    DB_ADDRS=$DB_ADDRS GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN
+    DB_ADDRS=$DB_ADDRS GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
+    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL
 WORKDIR /app
 COPY --from=go-build /out/ratls-host /app/ratls-host
 COPY --from=go-build /out/business.so /app/business.so
@@ -134,6 +141,7 @@ RUN chmod +x /app/run.sh \
  && gramine-manifest \
       -Ddb_addrs=$DB_ADDRS -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
       -Dchain_id=$CHAIN_ID -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
+      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_trusted="$(cat /tmp/plugin_trusted.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/ratls-host.manifest.template /app/ratls-host.manifest
@@ -159,6 +167,8 @@ ARG RAFT_ADV=ratls-db:4002
 ARG DB_ADDRS=ratls-db:4001
 ARG GOOGLE_IDS=
 ARG APPLE_IDS=
+ARG TCB_POLICY=
+ARG COLLATERAL_URL=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
@@ -176,6 +186,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && gramine-manifest \
       -Dnode_id=$NODE_ID -Dhttp_adv=$HTTP_ADV -Draft_adv=$RAFT_ADV \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
+      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/rqlited.manifest.template rqlited.manifest \
  && gramine-sgx-sign --manifest rqlited.manifest --key /work/enclave-key.pem --output rqlited.manifest.sgx \
@@ -201,6 +212,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && gramine-manifest \
       -Ddb_addrs=$DB_ADDRS -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
       -Dchain_id=$CHAIN_ID -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
+      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_trusted="$(cat /tmp/plugin_trusted.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/ratls-host.manifest.template ratls-host.manifest \

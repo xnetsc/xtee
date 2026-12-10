@@ -282,6 +282,22 @@ default = "30s"
 default = ""
 
 [[flags]]
+name = "RATLSTCBPolicy"
+cli = "ratls-tcb-policy"
+section = "RA-TLS"
+type = "string"
+short_help = "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read"
+default = ""
+
+[[flags]]
+name = "RATLSCollateralURL"
+cli = "ratls-collateral-url"
+section = "RA-TLS"
+type = "string"
+short_help = "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)"
+default = ""
+
+[[flags]]
 name = "RaftAddr"
 cli = "raft-addr"
 section = "Clustering"

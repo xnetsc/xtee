@@ -88,6 +88,70 @@ func TestResolvedConfigIDBindsVersion(t *testing.T) {
 	}
 }
 
+func TestParseTCBPolicy(t *testing.T) {
+	// The contract value is the ratls.TCBPolicy JSON shape, written
+	// by setConfig under KeyTCBPolicy like every other entry.
+	raw := []byte(`{"allowedStatuses": ["UpToDate", "SWHardeningNeeded"], "qeAllowedStatuses": ["UpToDate", "ConfigurationNeeded"]}`)
+	p, err := ParseTCBPolicy(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Allows("UpToDate") || !p.Allows("SWHardeningNeeded") || p.Allows("OutOfDate") {
+		t.Fatalf("platform statuses = %+v", p)
+	}
+	if !p.AllowsQE("ConfigurationNeeded") || p.AllowsQE("OutOfDate") {
+		t.Fatalf("QE statuses = %+v", p)
+	}
+	// An empty policy object is valid JSON and allows nothing.
+	p, err = ParseTCBPolicy([]byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Allows("UpToDate") || p.AllowsQE("UpToDate") {
+		t.Fatal("empty policy allows a status")
+	}
+	// Malformed values are rejected, never silently defaulted.
+	for _, bad := range []string{
+		`{"allowedStatuses": "UpToDate"}`,
+		`{"allowedStatuses": [}`,
+		`not json`,
+		`{"qeAllowedStatuses": [1, 2]}`,
+	} {
+		if _, err := ParseTCBPolicy([]byte(bad)); err == nil {
+			t.Fatalf("malformed policy accepted: %s", bad)
+		}
+	}
+}
+
+func TestResolvedConfigListsRoundTrip(t *testing.T) {
+	// The persisted fallback state carries the measurement lists;
+	// the configuration identity must not depend on them.
+	base := ResolvedConfig{RPC: "http://127.0.0.1:8545", ChainID: 31337, Contract: common.HexToAddress("0x1000000000000000000000000000000000000001"), Version: 3}
+	withLists := base
+	withLists.DBMeasurements = []string{FormatMeasurement(m(1))}
+	withLists.ClientMeasurements = []string{FormatMeasurement(m(2))}
+	withLists.UpgradeTarget = FormatMeasurement(m(3))
+	withLists.HasUpgradeTarget = true
+	if base.ID() != withLists.ID() {
+		t.Fatal("configuration ID depends on the cached lists")
+	}
+	text, err := MarshalResolved(withLists)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := UnmarshalResolved(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := listCacheFrom(back)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c == nil || len(c.db) != 1 || c.db[0] != m(1) || len(c.clients) != 1 || c.clients[0] != m(2) || !c.hasUp || c.upgrade != m(3) {
+		t.Fatalf("list cache from persisted config = %+v", c)
+	}
+}
+
 func TestParseNodeListDomainNames(t *testing.T) {
 	// Node list entries carry domain names, not IPs: the names are
 	// pinned in the manifest and the contract, and only DNS answers

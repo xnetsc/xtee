@@ -10,7 +10,8 @@
 # All configuration is written here, in the manifest (argv below);
 # the process accepts no configuration from the host environment.
 # Rendered with gramine-manifest; defines: node_id, http_adv,
-# raft_adv, registry_rpc, contract_addr, chain_id. When rendered
+# raft_adv, registry_rpc, contract_addr, chain_id, tcb_policy,
+# collateral_url. When rendered
 # with DIRECT=1 in the environment, the software quote source flag
 # is added (used only when no SGX hardware is present) and, with
 # DATA_KEY_MODE=plain, /data is a plain mount for direct-mode runs.
@@ -29,6 +30,8 @@ loader.argv = [
   "-ratls-registry-rpc", "{{ registry_rpc }}",
   "-ratls-contract-addr", "{{ contract_addr }}",
   "-ratls-chain-id", "{{ chain_id }}",
+  "-ratls-tcb-policy", '{{ tcb_policy }}',
+  "-ratls-collateral-url", "{{ collateral_url }}",
 {% if env.get('DIRECT') == '1' %}
   "-ratls-soft-node-file", "/app/node.json",
 {% endif %}

@@ -35,6 +35,11 @@
 //	RATLS_REGISTRY_FILE          measurement lists JSON file
 //	RATLS_REGISTRY_RPC           registry contract JSON-RPC URL
 //	RATLS_CONTRACT_ADDR          registry contract address
+//	RATLS_TCB_POLICY             bootstrap TCB policy JSON for DCAP
+//	                             collateral verification; the contract
+//	                             value replaces it once read
+//	RATLS_COLLATERAL_URL         collateral service base URL (empty
+//	                             means the default Intel PCS endpoint)
 //	RATLS_EXTRA_ROOT_FILE        extra quote-verification root PEM
 //	RATLS_GOOGLE_CLIENT_IDS      accepted Google OAuth audiences
 //	RATLS_APPLE_CLIENT_IDS       accepted Apple OAuth audiences
@@ -72,6 +77,8 @@ type Config struct {
 	ContractAddr    string
 	ExtraRootFile   string
 	ChainID         uint64
+	TCBPolicy       string
+	CollateralURL   string
 	GoogleClientIDs []string
 	AppleClientIDs  []string
 	GoogleJWKSURL   string
@@ -107,6 +114,8 @@ func ConfigFromEnv() (*Config, error) {
 		RegistryRPC:    os.Getenv("RATLS_REGISTRY_RPC"),
 		ContractAddr:   os.Getenv("RATLS_CONTRACT_ADDR"),
 		ExtraRootFile:  os.Getenv("RATLS_EXTRA_ROOT_FILE"),
+		TCBPolicy:      os.Getenv("RATLS_TCB_POLICY"),
+		CollateralURL:  os.Getenv("RATLS_COLLATERAL_URL"),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -164,12 +173,14 @@ func ConfigFromEnv() (*Config, error) {
 func Run(ctx context.Context, cfg *Config) error {
 	startTime := time.Now()
 	boot, err := ratlsboot.Setup(ctx, ratlsboot.Params{
-		SoftNodeFile:  cfg.SoftNodeFile,
-		ExtraRootFile: cfg.ExtraRootFile,
-		RegistryFile:  cfg.RegistryFile,
-		RegistryRPC:   cfg.RegistryRPC,
-		ContractAddr:  cfg.ContractAddr,
-		ChainID:       cfg.ChainID,
+		SoftNodeFile:      cfg.SoftNodeFile,
+		ExtraRootFile:     cfg.ExtraRootFile,
+		RegistryFile:      cfg.RegistryFile,
+		RegistryRPC:       cfg.RegistryRPC,
+		ContractAddr:      cfg.ContractAddr,
+		ChainID:           cfg.ChainID,
+		TCBPolicyJSON:     cfg.TCBPolicy,
+		CollateralBaseURL: cfg.CollateralURL,
 	})
 	if err != nil {
 		return fmt.Errorf("RA-TLS setup: %w", err)
@@ -199,7 +210,19 @@ func Run(ctx context.Context, cfg *Config) error {
 			TLSClientConfig: boot.DBClientConfig(),
 		},
 	})
-	boot.SetConfigSink(ctx, newDBConfigSink(dbClient))
+	// The configuration sink has its own client: reading the cached
+	// configuration out of the database is what makes the strict
+	// client usable at all, so the sink connection runs under the
+	// configuration-load configuration (see
+	// ratlsboot.Boot.ConfigLoadConfig) and touches nothing but the
+	// configuration row.
+	sinkClient := appgw.NewHTTPDBClient(cfg.DBAddrs, &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: boot.ConfigLoadConfig(),
+		},
+	})
+	boot.SetConfigSink(ctx, newDBConfigSink(sinkClient))
 	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL}
 	// The database cluster may still be electing a leader when the
 	// host starts; retry schema creation for a while.

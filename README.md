@@ -94,6 +94,8 @@ The SGX start scripts require SGX hardware and refuse to start without it. The `
 | `HTTP_ADV`, `RAFT_ADV` | advertised addresses of the database service, bare `host:port` |
 | `DB_ADDRS` | database nodes the host connects to, bare `host:port`, comma separated; domains are allowed, name resolution happens at connect time |
 | `GOOGLE_IDS`, `APPLE_IDS` | accepted OAuth audiences, comma separated |
+| `TCB_POLICY` | bootstrap TCB policy for DCAP collateral verification, as JSON (`{"allowedStatuses":[...],"qeAllowedStatuses":[...]}`): which TCB statuses are acceptable for a platform and for its quoting enclave. Once the registry contract holds a policy entry it replaces this value, under the same rules as every other configuration item. Empty means no bootstrap policy: until the contract provides one, only `UpToDate` is accepted for both. |
+| `COLLATERAL_URL` | base URL of the collateral service (Intel PCS) that TCB info and QE identity documents are fetched from. Empty means the default Intel endpoint, `https://api.trustedservices.intel.com`. |
 | `PLUGIN_SHA256` | optional SHA-256 of the business library; when set, the build fails if the packaged library hashes differently, so the library cannot change between the writing of the configuration and the build. Empty means not pinned. Once packaged, the library is protected by the enclave measurement. |
 | `PLUGIN_DEPS` | dependency libraries of the business library that the enclave does not already provide, comma separated file names. The build copies exactly these next to the business library and the host loads them first, by full path; unlisted dependencies resolve at the enclave's own library paths. Example: the library depends on `a.so` and `b.so`, the enclave already provides `b.so`, so only `a.so` is listed. |
 
@@ -117,6 +119,7 @@ go build ./... && go vet ./... && go test ./...
 (cd contracts && npx hardhat test)     # registry contract, 14 tests
 bash scripts/e2e.sh                    # two database nodes over WSS, host, plugin, app client flow
 bash scripts/e2e-domain.sh             # same, with domain name node addresses throughout
+bash scripts/e2e-contract.sh           # contract mode against a local chain: deployment, fallback cache, migration, mismatch
 bash scripts/perf-db.sh                # database performance: writes, batched writes, linearizable reads
 bash scripts/perf-http.sh              # HTTP service performance: auth and application requests
 ```
@@ -126,5 +129,3 @@ The end to end and performance scripts run without SGX hardware, using the softw
 ## Current limitations
 
 - The SGX path (real quotes, gramine-sgx execution, encrypted storage sealing) is implemented but has not been run on SGX hardware in the development environment, because none is available there. It is verified by code inspection and by the identical direct mode code paths used in tests.
-- DCAP collateral checks (TCB info and QE identity) are not yet implemented in the quote verifier; the signature chain, measurement, and public key binding are verified.
-- Contract driven configuration following (migration, fallback cache, rollback rejection) is implemented and unit tested at the resolution level; the end to end tests run in file registry mode.

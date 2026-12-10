@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
 // Contract-held configuration keys. The contract is the highest
@@ -38,6 +39,15 @@ var (
 	// bootstrap, the contract once read, the database table only as
 	// a fallback cache.
 	KeyNodes = crypto.Keccak256Hash([]byte("ratls.config.nodes"))
+	// KeyTCBPolicy holds the TCB policy for DCAP collateral
+	// verification (UTF-8 JSON, the ratls.TCBPolicy shape). It is
+	// an ordinary configuration entry: it is written with setConfig
+	// like every other entry, and because setConfig increments the
+	// contract's configuration version, a policy change moves the
+	// resolved configuration identity (ResolvedConfig.ID) exactly
+	// like an RPC or node list change. There is no separate
+	// mechanism for it.
+	KeyTCBPolicy = crypto.Keccak256Hash([]byte("ratls.config.tcbPolicy"))
 )
 
 // NodeEntry is one entry of the contract's node list. Both fields
@@ -78,6 +88,37 @@ func ParseNodeList(b []byte) ([]NodeEntry, error) {
 	return nodes, nil
 }
 
+// ParseTCBPolicy parses a contract TCB policy value.
+func ParseTCBPolicy(b []byte) (ratls.TCBPolicy, error) {
+	var p ratls.TCBPolicy
+	if err := json.Unmarshal(b, &p); err != nil {
+		return ratls.TCBPolicy{}, fmt.Errorf("parse contract TCB policy: %w", err)
+	}
+	return p, nil
+}
+
+// TCBPolicy returns the TCB policy from the active contract's
+// configuration. The second result is false when the contract
+// carries no policy entry.
+func (f *FollowingRegistry) TCBPolicy(ctx context.Context) (ratls.TCBPolicy, bool, error) {
+	reg, err := f.ensure(ctx)
+	if err != nil {
+		return ratls.TCBPolicy{}, false, err
+	}
+	b, err := reg.GetConfig(ctx, KeyTCBPolicy)
+	if err != nil {
+		return ratls.TCBPolicy{}, false, err
+	}
+	if len(b) == 0 {
+		return ratls.TCBPolicy{}, false, nil
+	}
+	p, err := ParseTCBPolicy(b)
+	if err != nil {
+		return ratls.TCBPolicy{}, false, err
+	}
+	return p, true, nil
+}
+
 // ResolvedConfig is the configuration a reader has resolved from the
 // contract: where the active contract is, and how to reach its
 // chain. It is persisted to the local database service, so a
@@ -90,6 +131,111 @@ type ResolvedConfig struct {
 	// Version is the contract's configuration version at the time
 	// this configuration was resolved. Versions only ever increase.
 	Version uint64 `json:"version"`
+	// The measurement lists and upgrade target from the same
+	// contract read, persisted with the configuration so the
+	// database fallback cache holds everything a restarted reader
+	// needs to populate its peer policies while the contract is
+	// unreachable. They are not part of the configuration identity
+	// (see ID): the identity binds where the configuration came
+	// from and its version, and the lists are read from that same
+	// contract state.
+	DBMeasurements     []string `json:"dbMeasurements,omitempty"`
+	ClientMeasurements []string `json:"clientMeasurements,omitempty"`
+	UpgradeTarget      string   `json:"upgradeTarget,omitempty"`
+	HasUpgradeTarget   bool     `json:"hasUpgradeTarget,omitempty"`
+}
+
+// sameCoreAs reports whether two resolved configurations agree on
+// the fields that make up the configuration identity.
+func (c ResolvedConfig) sameCoreAs(o ResolvedConfig) bool {
+	return c.RPC == o.RPC && c.ChainID == o.ChainID && c.Contract == o.Contract && c.Version == o.Version
+}
+
+func hexMeasurements(ms [][32]byte) []string {
+	if len(ms) == 0 {
+		return nil
+	}
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		out[i] = FormatMeasurement(m)
+	}
+	return out
+}
+
+func parseHexMeasurements(ss []string) ([][32]byte, error) {
+	out := make([][32]byte, 0, len(ss))
+	for _, s := range ss {
+		m, err := ParseMeasurement(s)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// listCache is the last known copy of the measurement lists, from a
+// successful contract read or from the persisted fallback state.
+type listCache struct {
+	db      [][32]byte
+	clients [][32]byte
+	upgrade [32]byte
+	hasUp   bool
+}
+
+func (c *listCache) applyTo(cfg *ResolvedConfig) {
+	cfg.DBMeasurements = hexMeasurements(c.db)
+	cfg.ClientMeasurements = hexMeasurements(c.clients)
+	if c.hasUp {
+		cfg.UpgradeTarget = FormatMeasurement(c.upgrade)
+		cfg.HasUpgradeTarget = true
+	} else {
+		cfg.UpgradeTarget = ""
+		cfg.HasUpgradeTarget = false
+	}
+}
+
+func listCacheFrom(cfg *ResolvedConfig) (*listCache, error) {
+	if len(cfg.DBMeasurements) == 0 && len(cfg.ClientMeasurements) == 0 && !cfg.HasUpgradeTarget {
+		return nil, nil
+	}
+	db, err := parseHexMeasurements(cfg.DBMeasurements)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := parseHexMeasurements(cfg.ClientMeasurements)
+	if err != nil {
+		return nil, err
+	}
+	c := &listCache{db: db, clients: cl, hasUp: cfg.HasUpgradeTarget}
+	if cfg.HasUpgradeTarget {
+		m, err := ParseMeasurement(cfg.UpgradeTarget)
+		if err != nil {
+			return nil, err
+		}
+		c.upgrade = m
+	}
+	return c, nil
+}
+
+func (c *listCache) equal(o *listCache) bool {
+	if c == nil || o == nil {
+		return c == o
+	}
+	if len(c.db) != len(o.db) || len(c.clients) != len(o.clients) || c.hasUp != o.hasUp || c.upgrade != o.upgrade {
+		return false
+	}
+	for i := range c.db {
+		if c.db[i] != o.db[i] {
+			return false
+		}
+	}
+	for i := range c.clients {
+		if c.clients[i] != o.clients[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // ID is the configuration identity: two services may connect only
@@ -134,6 +280,13 @@ type FollowingRegistry struct {
 	// (or loaded from the sink). A resolution below it is a
 	// rollback and is never adopted.
 	maxVersion uint64
+	// cached holds the last known measurement lists, served when
+	// the contract cannot be read.
+	cached *listCache
+	// savedOK records whether the current resolved state has been
+	// persisted through the sink; a failed save is retried on the
+	// next resolution even when nothing changed.
+	savedOK bool
 }
 
 type configSinkHolder struct{ sink ConfigSink }
@@ -229,6 +382,10 @@ func (f *FollowingRegistry) adoptSavedLocked(ctx context.Context) bool {
 	cp := *saved
 	f.resolved = &cp
 	f.resolvedAt = time.Now()
+	f.savedOK = true // the sink already holds exactly this state
+	if c, err := listCacheFrom(saved); err == nil && c != nil {
+		f.cached = c
+	}
 	return true
 }
 
@@ -310,13 +467,33 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 				return err
 			}
 			f.maxVersion = version
-			changed := f.resolved == nil || *f.resolved != resolved
+			// Read the lists from the same contract state and
+			// persist them with the configuration, so the
+			// database fallback cache is complete. If the list
+			// reads fail, keep the last known lists.
+			listsChanged := false
+			dbList, errDB := final.DBMeasurements(ctx)
+			clList, errCl := final.ClientMeasurements(ctx)
+			up, hasUp, errUp := final.UpgradeTarget(ctx)
+			if errDB == nil && errCl == nil && errUp == nil {
+				fresh := &listCache{db: dbList, clients: clList, upgrade: up, hasUp: hasUp}
+				listsChanged = !fresh.equal(f.cached)
+				f.cached = fresh
+			}
+			if f.cached != nil {
+				f.cached.applyTo(&resolved)
+			}
+			changed := f.resolved == nil || !f.resolved.sameCoreAs(resolved) || listsChanged
 			f.active = final
 			f.resolved = &resolved
 			f.resolvedAt = time.Now()
-			if changed {
+			if changed || !f.savedOK {
 				if h := f.sink.Load(); h != nil {
-					_ = h.sink.Save(ctx, resolved)
+					if err := h.sink.Save(ctx, resolved); err == nil {
+						f.savedOK = true
+					}
+				} else {
+					f.savedOK = true // no sink: nothing to persist
 				}
 			}
 			return nil
@@ -326,31 +503,101 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 	return fmt.Errorf("contract migration did not settle within %d hops", maxMigrationHops)
 }
 
-// DBMeasurements implements Registry.
+// cachedLists returns the last known lists, if any. Callers must
+// hold f.mu, or accept the small race of reading a pointer that is
+// only ever replaced, never mutated.
+func (f *FollowingRegistry) cachedLists() *listCache {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cached
+}
+
+func (f *FollowingRegistry) storeCachedLists(c *listCache) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cached = c
+}
+
+// DBMeasurements implements Registry. When the contract cannot be
+// read, the last known list (from a successful read, or from the
+// persisted fallback state) is served instead.
 func (f *FollowingRegistry) DBMeasurements(ctx context.Context) ([][32]byte, error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {
+		if c := f.cachedLists(); c != nil {
+			return c.db, nil
+		}
 		return nil, err
 	}
-	return reg.DBMeasurements(ctx)
+	list, err := reg.DBMeasurements(ctx)
+	if err != nil {
+		if c := f.cachedLists(); c != nil {
+			return c.db, nil
+		}
+		return nil, err
+	}
+	if c := f.cachedLists(); c == nil {
+		f.storeCachedLists(&listCache{db: list})
+	} else {
+		nc := *c
+		nc.db = list
+		f.storeCachedLists(&nc)
+	}
+	return list, nil
 }
 
-// ClientMeasurements implements Registry.
+// ClientMeasurements implements Registry, with the same fallback
+// behaviour as DBMeasurements.
 func (f *FollowingRegistry) ClientMeasurements(ctx context.Context) ([][32]byte, error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {
+		if c := f.cachedLists(); c != nil {
+			return c.clients, nil
+		}
 		return nil, err
 	}
-	return reg.ClientMeasurements(ctx)
+	list, err := reg.ClientMeasurements(ctx)
+	if err != nil {
+		if c := f.cachedLists(); c != nil {
+			return c.clients, nil
+		}
+		return nil, err
+	}
+	if c := f.cachedLists(); c == nil {
+		f.storeCachedLists(&listCache{clients: list})
+	} else {
+		nc := *c
+		nc.clients = list
+		f.storeCachedLists(&nc)
+	}
+	return list, nil
 }
 
-// UpgradeTarget implements Registry.
+// UpgradeTarget implements Registry, with the same fallback
+// behaviour as DBMeasurements.
 func (f *FollowingRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {
+		if c := f.cachedLists(); c != nil {
+			return c.upgrade, c.hasUp, nil
+		}
 		return [32]byte{}, false, err
 	}
-	return reg.UpgradeTarget(ctx)
+	up, has, err := reg.UpgradeTarget(ctx)
+	if err != nil {
+		if c := f.cachedLists(); c != nil {
+			return c.upgrade, c.hasUp, nil
+		}
+		return [32]byte{}, false, err
+	}
+	if c := f.cachedLists(); c == nil {
+		f.storeCachedLists(&listCache{upgrade: up, hasUp: has})
+	} else {
+		nc := *c
+		nc.upgrade, nc.hasUp = up, has
+		f.storeCachedLists(&nc)
+	}
+	return up, has, nil
 }
 
 // MarshalResolved serialises a ResolvedConfig for storage.

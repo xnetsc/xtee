@@ -68,6 +68,10 @@ type Config struct {
 	RATLSChainID uint64
 	// How often to refresh the measurement lists
 	RATLSRefresh time.Duration
+	// Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read
+	RATLSTCBPolicy string
+	// Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)
+	RATLSCollateralURL string
 	// Raft communication bind address
 	RaftAddr string
 	// Advertised Raft communication address. If not set, same as Raft bind address
@@ -209,6 +213,8 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.StringVar(&config.RATLSExtraRootFile, "ratls-extra-root", "", "Additional root CA PEM file for quote chain verification")
 	fs.Uint64Var(&config.RATLSChainID, "ratls-chain-id", 0, "Expected chain ID of the measurement registry contract (0 means unset)")
 	fs.DurationVar(&config.RATLSRefresh, "ratls-refresh", mustParseDuration("30s"), "How often to refresh the measurement lists")
+	fs.StringVar(&config.RATLSTCBPolicy, "ratls-tcb-policy", "", "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read")
+	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)")
 	fs.StringVar(&config.RaftAddr, "raft-addr", "localhost:4002", "Raft communication bind address")
 	fs.StringVar(&config.RaftAdv, "raft-adv-addr", "", "Advertised Raft communication address. If not set, same as Raft bind address")
 	fs.IntVar(&config.NodeMaxRequestSize, "node-max-request-size", 1073741824, "Maximum size in bytes of internode request")

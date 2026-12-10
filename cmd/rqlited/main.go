@@ -106,13 +106,15 @@ func main() {
 
 	if cfg.RATLSEnable {
 		ratlsBoot, err = ratlsboot.Setup(mainCtx, ratlsboot.Params{
-			SoftNodeFile:  cfg.RATLSSoftNodeFile,
-			ExtraRootFile: cfg.RATLSExtraRootFile,
-			RegistryFile:  cfg.RATLSRegistryFile,
-			RegistryRPC:   cfg.RATLSRegistryRPC,
-			ContractAddr:  cfg.RATLSContractAddr,
-			ChainID:       cfg.RATLSChainID,
-			RefreshPeriod: cfg.RATLSRefresh,
+			SoftNodeFile:      cfg.RATLSSoftNodeFile,
+			ExtraRootFile:     cfg.RATLSExtraRootFile,
+			RegistryFile:      cfg.RATLSRegistryFile,
+			RegistryRPC:       cfg.RATLSRegistryRPC,
+			ContractAddr:      cfg.RATLSContractAddr,
+			ChainID:           cfg.RATLSChainID,
+			RefreshPeriod:     cfg.RATLSRefresh,
+			TCBPolicyJSON:     cfg.RATLSTCBPolicy,
+			CollateralBaseURL: cfg.RATLSCollateralURL,
 		})
 		if err != nil {
 			log.Fatalf("failed to set up RA-TLS: %s", err.Error())
