@@ -167,9 +167,11 @@ func hwSpec(svn int) SoftSpec {
 }
 
 type collateralFixture struct {
-	auth     *SoftAuthority
-	provider *fakeCollateralProvider
-	spec     SoftSpec
+	auth        *SoftAuthority
+	provider    *fakeCollateralProvider
+	spec        SoftSpec
+	signerKey   *ecdsa.PrivateKey
+	signerChain []byte
 }
 
 func newCollateralFixture(t *testing.T, spec SoftSpec) *collateralFixture {
@@ -187,7 +189,17 @@ func newCollateralFixture(t *testing.T, spec SoftSpec) *collateralFixture {
 		qeJSON:   signCollateral(t, signerKey, "enclaveIdentity", qeIdentityBody(spec)),
 		qeChain:  chain,
 	}
-	return &collateralFixture{auth: auth, provider: provider, spec: spec}
+	return &collateralFixture{auth: auth, provider: provider, spec: spec, signerKey: signerKey, signerChain: chain}
+}
+
+// verifier returns a verifier for the fixture: the anchor hook
+// accepts the fixture authority's root as the Intel anchor, and
+// the fixture's fake PCS is the collateral provider, so every
+// verification section runs on the software chain.
+func (f *collateralFixture) verifier() *Verifier {
+	v := softVerifier(f.auth)
+	v.Collateral = f.provider
+	return v
 }
 
 func (f *collateralFixture) identity(t *testing.T) *Identity {
@@ -223,7 +235,7 @@ func (f *collateralFixture) verify(t *testing.T, v *Verifier) error {
 
 func TestCollateralUpToDateAccepted(t *testing.T) {
 	fx := newCollateralFixture(t, hwSpec(16))
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	if err := fx.verify(t, v); err != nil {
 		t.Fatalf("up to date platform rejected: %v", err)
 	}
@@ -239,22 +251,19 @@ func TestCollateralLowerLevelNeedsPolicy(t *testing.T) {
 
 	// Default policy (nothing configured anywhere): strict,
 	// UpToDate only, so the platform is rejected.
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "SWHardeningNeeded") {
 		t.Fatalf("expected SWHardeningNeeded rejection under the default policy, got %v", err)
 	}
 
 	// A configured policy listing the status accepts it.
-	v = &Verifier{
-		Roots:      fx.auth.RootPool(),
-		Collateral: fx.provider,
-		Policy: func() (TCBPolicy, bool) {
-			return TCBPolicy{
-				AllowedStatuses:   []string{"UpToDate", "SWHardeningNeeded"},
-				QEAllowedStatuses: []string{"UpToDate"},
-			}, true
-		},
+	v = fx.verifier()
+	v.Policy = func() (TCBPolicy, bool) {
+		return TCBPolicy{
+			AllowedStatuses:   []string{"UpToDate", "SWHardeningNeeded"},
+			QEAllowedStatuses: []string{"UpToDate"},
+		}, true
 	}
 	if err := fx.verify(t, v); err != nil {
 		t.Fatalf("platform rejected despite policy allowing its status: %v", err)
@@ -262,11 +271,8 @@ func TestCollateralLowerLevelNeedsPolicy(t *testing.T) {
 
 	// A policy getter that reports no policy falls back to the
 	// strict default.
-	v = &Verifier{
-		Roots:      fx.auth.RootPool(),
-		Collateral: fx.provider,
-		Policy:     func() (TCBPolicy, bool) { return TCBPolicy{}, false },
-	}
+	v = fx.verifier()
+	v.Policy = func() (TCBPolicy, bool) { return TCBPolicy{}, false }
 	if err := fx.verify(t, v); err == nil {
 		t.Fatal("platform accepted with no effective policy")
 	}
@@ -283,7 +289,7 @@ func TestCollateralQEIdentityMismatchRejected(t *testing.T) {
 	bad.QEMRSigner = [32]byte{0x77}
 	fx.provider.qeJSON = signCollateral(t, signerKey, "enclaveIdentity", qeIdentityBody(bad))
 	fx.provider.qeChain = chain
-	v := &Verifier{Roots: auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "MRSIGNER") {
 		t.Fatalf("expected QE MRSIGNER mismatch rejection, got %v", err)
@@ -295,33 +301,137 @@ func TestCollateralTamperedSignatureRejected(t *testing.T) {
 	// Flip the platform status inside the signed region of the TCB
 	// info after signing: the signature no longer matches.
 	fx.provider.tcbJSON = []byte(strings.Replace(string(fx.provider.tcbJSON), `"UpToDate"`, `"UpToDatX"`, 1))
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("expected collateral signature rejection, got %v", err)
 	}
 }
 
-func TestCollateralSkippedForSoftwareQuote(t *testing.T) {
-	// A plain software quote carries no SGX extensions: collateral
-	// is not applicable, the provider is never consulted, and the
-	// quote verifies exactly as before.
+// extensionLessSource builds a quote source whose PCK
+// certificate carries no SGX extensions, the one PCK shape the
+// software authority itself never issues: every software quote
+// carries the full platform description.
+func extensionLessSource(t *testing.T, auth *SoftAuthority) *SoftQuoteSource {
+	t.Helper()
+	pckKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1234),
+		Subject:      pkix.Name{CommonName: "Soft SGX PCK"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, auth.interCert, &pckKey.PublicKey, auth.interKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: auth.interCert.Raw})...,
+	)
+	chain = append(chain, auth.RootCertPEM...)
+	attKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &SoftQuoteSource{
+		mrenclave: [32]byte{1},
+		mrsigner:  [32]byte{9},
+		pckKey:    pckKey,
+		pckChain:  chain,
+		attKey:    attKey,
+		spec:      defaultSoftSpec,
+	}
+}
+
+// TestCollateralMissingExtensionsRejected: with a collateral
+// provider configured, a PCK certificate without SGX extensions
+// cannot be evaluated, and that is a verification failure, not a
+// skip. Without a provider the same quote verifies: the gate is
+// the provider, and it applies to every quote alike.
+func TestCollateralMissingExtensionsRejected(t *testing.T) {
 	auth, err := NewSoftAuthority()
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider := &fakeCollateralProvider{}
-	id := testIdentity(t, auth, [32]byte{1})
+	src := extensionLessSource(t, auth)
+	id, err := GenerateIdentity(src, [32]byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	leaf, err := id.Leaf()
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := &Verifier{Roots: auth.RootPool(), Collateral: provider}
-	if _, err := v.VerifyLeaf(leaf); err != nil {
-		t.Fatalf("software quote rejected with a collateral provider set: %v", err)
+	v := softVerifier(auth)
+	v.Collateral = &fakeCollateralProvider{}
+	if _, err := v.VerifyLeaf(leaf); err == nil || !strings.Contains(err.Error(), "no SGX extensions") {
+		t.Fatalf("expected missing-extensions rejection with a provider configured, got %v", err)
 	}
-	if provider.tcbCalls != 0 || provider.qeIDCalls != 0 {
-		t.Fatal("collateral provider consulted for a software quote")
+	if _, err := softVerifier(auth).VerifyLeaf(leaf); err != nil {
+		t.Fatalf("extension-less quote rejected without a provider: %v", err)
+	}
+}
+
+// TestCollateralRunsForDefaultSoftwareQuote: a software quote
+// with the default platform profile carries the full platform
+// description, so with a provider configured the collateral
+// evaluation runs on it end to end (revocation, TCB info, QE
+// identity) and the up to date platform is accepted.
+func TestCollateralRunsForDefaultSoftwareQuote(t *testing.T) {
+	fx := newCollateralFixture(t, defaultSoftSpec)
+	if err := fx.verify(t, fx.verifier()); err != nil {
+		t.Fatalf("default software platform rejected: %v", err)
+	}
+	if fx.provider.tcbCalls == 0 || fx.provider.qeIDCalls == 0 {
+		t.Fatal("collateral provider was not consulted for the default software quote")
+	}
+}
+
+// tcbInfoBodyOutOfDate builds the signed content of a TCB Info
+// document whose top level sits above the default software
+// platform (component SVN 24) and whose level at the platform's
+// own SVN (16) is OutOfDate, so the default platform's status
+// under it is OutOfDate.
+func tcbInfoBodyOutOfDate(fmspc [6]byte) string {
+	return fmt.Sprintf(`{"id":"SGX","version":3,"issueDate":"2026-01-01T00:00:00Z","nextUpdate":"2026-02-01T00:00:00Z","fmspc":"%X","pceId":"0000","tcbType":0,"tcbLevels":[`+
+		`{"tcb":{"sgxtcbcomponents":[%s],"pcesvn":24},"tcbDate":"2026-01-01T00:00:00Z","tcbStatus":"UpToDate","advisoryIDs":[]},`+
+		`{"tcb":{"sgxtcbcomponents":[%s],"pcesvn":16},"tcbDate":"2025-06-01T00:00:00Z","tcbStatus":"OutOfDate","advisoryIDs":[]}]}`,
+		fmspc, repeatSVN(24, 16), repeatSVN(16, 16))
+}
+
+// TestCollateralOutOfDateHandshakeRefused: at handshake level on
+// default-profile software quotes, the control handshake passes
+// with the fixture's collateral, and when the fake PCS marks the
+// software platform OutOfDate the handshake is refused under the
+// default policy. The collateral section provably runs on the
+// test path: nothing about the software quote exempts it.
+func TestCollateralOutOfDateHandshakeRefused(t *testing.T) {
+	fx := newCollateralFixture(t, defaultSoftSpec)
+	id := fx.identity(t)
+	newVerifier := func() *Verifier { return fx.verifier() }
+
+	clientErr, serverErr := handshakeBoth(t,
+		newVerifier().ServerConfig(id, nil),
+		newVerifier().ClientConfig(id, nil))
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("control handshake on the default software platform failed: client %v, server %v", clientErr, serverErr)
+	}
+
+	var fmspc [6]byte
+	copy(fmspc[:], defaultSoftSpec.FMSPC)
+	fx.provider.tcbJSON = signCollateral(t, fx.signerKey, "tcbInfo", tcbInfoBodyOutOfDate(fmspc))
+	fx.provider.tcbChain = fx.signerChain
+
+	clientErr, _ = handshakeBoth(t,
+		newVerifier().ServerConfig(id, nil),
+		newVerifier().ClientConfig(id, nil))
+	if clientErr == nil || !strings.Contains(clientErr.Error(), "OutOfDate") {
+		t.Fatalf("client accepted a server whose platform the collateral marks OutOfDate: %v", clientErr)
 	}
 }
 
@@ -387,7 +497,7 @@ func TestCollateralMutualEnforcement(t *testing.T) {
 	good := fx.identityWithSpec(t, hwSpec(16))
 	below := fx.identityWithSpec(t, hwSpec(8))
 	newVerifier := func() *Verifier {
-		return &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+		return fx.verifier()
 	}
 
 	// Control: both platforms up to date, the handshake succeeds.
@@ -490,15 +600,12 @@ func TestPCKExtensionsRoundTrip(t *testing.T) {
 // allows every published status must reject it.
 func TestCollateralNoMatchingTCBLevelRejected(t *testing.T) {
 	fx := newCollateralFixture(t, hwSpec(4))
-	v := &Verifier{
-		Roots:      fx.auth.RootPool(),
-		Collateral: fx.provider,
-		Policy: func() (TCBPolicy, bool) {
-			return TCBPolicy{
-				AllowedStatuses:   []string{"UpToDate", "SWHardeningNeeded", "OutOfDate", "ConfigurationNeeded"},
-				QEAllowedStatuses: []string{"UpToDate", "OutOfDate"},
-			}, true
-		},
+	v := fx.verifier()
+	v.Policy = func() (TCBPolicy, bool) {
+		return TCBPolicy{
+			AllowedStatuses:   []string{"UpToDate", "SWHardeningNeeded", "OutOfDate", "ConfigurationNeeded"},
+			QEAllowedStatuses: []string{"UpToDate", "OutOfDate"},
+		}, true
 	}
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "no TCB level") {
@@ -518,7 +625,7 @@ func TestCollateralFutureIssueDateRejected(t *testing.T) {
 	body := strings.Replace(tcbInfoBody(fmspc), `"issueDate":"2026-01-01T00:00:00Z"`, `"issueDate":"2027-06-01T00:00:00Z"`, 1)
 	fx.provider.tcbJSON = signCollateral(t, signerKey, "tcbInfo", body)
 	fx.provider.tcbChain = chain
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "not yet valid") {
 		t.Fatalf("expected not-yet-valid rejection, got %v", err)
@@ -571,7 +678,7 @@ func TestCollateralRevokedPCKLeafRejected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+		v := fx.verifier()
 		_, err = v.VerifyLeaf(leaf)
 		return err
 	}
@@ -604,7 +711,7 @@ func TestCollateralRevokedPCKLeafRejected(t *testing.T) {
 func TestCollateralRevokedIntermediateRejected(t *testing.T) {
 	fx := newCollateralFixture(t, hwSpec(16))
 	fx.provider.rootCRL = makeCRL(t, fx.auth.RootCert, fx.auth.rootKey, fx.auth.interCert.SerialNumber)
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("expected root CA CRL revocation rejection, got %v", err)
@@ -684,7 +791,7 @@ func TestCollateralRevokedPCKLeafWhitespaceTailedCRL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	if _, err := v.VerifyLeaf(leaf); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("expected PCK revocation rejection, got %v", err)
 	}
@@ -698,7 +805,7 @@ func TestCollateralUnparseablePCKCRLRejected(t *testing.T) {
 	fx.provider.pckCRLs = map[string][]byte{
 		"platform": []byte("this is not a revocation list"),
 	}
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: fx.provider}
+	v := fx.verifier()
 	err := fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "PCK CRL") {
 		t.Fatalf("expected unparseable PCK CRL rejection, got %v", err)
@@ -727,7 +834,7 @@ func TestEnclaveAttributesEnforced(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		v := &Verifier{Roots: auth.RootPool()}
+		v := softVerifier(auth)
 		_, err = v.VerifyLeaf(leaf)
 		return err
 	}
@@ -793,7 +900,8 @@ func TestCollateralOverHTTP(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	provider := NewHTTPCollateralProvider(srv.URL)
-	v := &Verifier{Roots: fx.auth.RootPool(), Collateral: provider}
+	v := softVerifier(fx.auth)
+	v.Collateral = provider
 	if err := fx.verify(t, v); err != nil {
 		t.Fatalf("quote rejected through the HTTP collateral provider: %v", err)
 	}

@@ -14,6 +14,22 @@ type SessionRepository interface {
 	CreateWithID(ctx context.Context, id, userID, provider string, key []byte) (*Session, error)
 	Get(ctx context.Context, id string) (*Session, error)
 	UpdateKey(ctx context.Context, id string, key []byte) error
+	// RecordSequence judges and records one request sequence
+	// number of a session under the sliding-window replay rule
+	// (SessionStore.RecordSequence); it reports acceptance.
+	RecordSequence(ctx context.Context, sessionID string, seq uint64) (bool, error)
+}
+
+// replayState is the cache's mirror of one session's replay state:
+// the watermark and the in-window records (sequence to arrival
+// time, in Unix seconds). The mirror is a first-line check only:
+// every entry in it was accepted through the database, and its
+// watermark never exceeds the database's, so a rejection from the
+// mirror is always sound, while an acceptance is always confirmed
+// by the store.
+type replayState struct {
+	watermark uint64
+	seen      map[uint64]int64
 }
 
 // CachedSessions wraps a SessionStore with an in-memory cache of
@@ -36,13 +52,18 @@ type SessionRepository interface {
 type CachedSessions struct {
 	Store *SessionStore
 
-	mu    sync.Mutex
-	cache map[string]*Session
+	mu     sync.Mutex
+	cache  map[string]*Session
+	replay map[string]*replayState
 }
 
 // NewCachedSessions creates a caching wrapper around store.
 func NewCachedSessions(store *SessionStore) *CachedSessions {
-	return &CachedSessions{Store: store, cache: make(map[string]*Session)}
+	return &CachedSessions{
+		Store:  store,
+		cache:  make(map[string]*Session),
+		replay: make(map[string]*replayState),
+	}
 }
 
 func (c *CachedSessions) put(sess *Session) {
@@ -66,8 +87,11 @@ func (c *CachedSessions) Get(ctx context.Context, id string) (*Session, error) {
 		// Expired: drop the local copy and delete the database
 		// row, then report missing. The expiry judgement happens
 		// here, on this request, against the cached expires_at.
+		// The session's replay state goes with it, in the cache
+		// and (through the store's Delete) in the database.
 		c.mu.Lock()
 		delete(c.cache, id)
+		delete(c.replay, id)
 		c.mu.Unlock()
 		if err := c.Store.Delete(ctx, id); err != nil {
 			return nil, err
@@ -79,10 +103,73 @@ func (c *CachedSessions) Get(ctx context.Context, id string) (*Session, error) {
 		return nil, err
 	}
 	if sess == nil {
+		// The store reports the session gone (expired or deleted
+		// elsewhere); its local replay mirror is of no use either.
+		c.mu.Lock()
+		delete(c.replay, id)
+		c.mu.Unlock()
 		return nil, nil
 	}
 	c.put(sess)
 	return sess, nil
+}
+
+// RecordSequence judges one request sequence of a session. The
+// cache's mirror of the session's replay state is consulted
+// first: a sequence the mirror already condemns (at or below its
+// watermark, or still in its window) is rejected without touching
+// the database. Anything else is decided by the store, whose
+// state covers every host instance serving the session; an
+// acceptance there is added to the mirror. When the store rejects
+// a sequence the mirror would have accepted, the mirror is
+// missing state another instance recorded, so it is dropped and
+// rebuilt by later calls.
+func (c *CachedSessions) RecordSequence(ctx context.Context, sessionID string, seq uint64) (bool, error) {
+	now := c.Store.now().Unix()
+	cutoff := now - replayWindowSeconds
+	c.mu.Lock()
+	st := c.replay[sessionID]
+	if st == nil {
+		st = &replayState{seen: make(map[uint64]int64)}
+		c.replay[sessionID] = st
+	}
+	for seen, arrived := range st.seen {
+		if arrived <= cutoff {
+			if seen > st.watermark {
+				st.watermark = seen
+			}
+			delete(st.seen, seen)
+		}
+	}
+	if seq <= st.watermark {
+		c.mu.Unlock()
+		return false, nil
+	}
+	if _, dup := st.seen[seq]; dup {
+		c.mu.Unlock()
+		return false, nil
+	}
+	c.mu.Unlock()
+
+	accepted, err := c.Store.RecordSequence(ctx, sessionID, seq)
+	if err != nil {
+		return false, err
+	}
+	if !accepted {
+		c.mu.Lock()
+		delete(c.replay, sessionID)
+		c.mu.Unlock()
+		return false, nil
+	}
+	c.mu.Lock()
+	st = c.replay[sessionID]
+	if st == nil {
+		st = &replayState{seen: make(map[uint64]int64)}
+		c.replay[sessionID] = st
+	}
+	st.seen[seq] = now
+	c.mu.Unlock()
+	return true, nil
 }
 
 // Create stores a new session in the database and caches it.

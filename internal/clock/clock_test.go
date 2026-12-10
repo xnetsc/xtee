@@ -137,8 +137,42 @@ func TestSyncAllServersFail(t *testing.T) {
 	if err == nil {
 		t.Fatal("Sync with all servers unreachable succeeded, want error")
 	}
-	if !strings.Contains(err.Error(), "all 2 configured servers failed") {
+	if !strings.Contains(err.Error(), "all 2 configured NTP servers failed") {
 		t.Fatalf("error does not name the failure: %v", err)
+	}
+}
+
+// TestInitialized: with no servers configured the startup
+// system-time anchor is adopted from construction; with servers
+// configured the clock is uninitialised until a sync succeeds, and
+// a failed sync does not initialise it.
+func TestInitialized(t *testing.T) {
+	if clk := New(nil, nil); !clk.Initialized() {
+		t.Fatal("clock with no servers must be initialised from construction")
+	}
+
+	clk := New([]string{closedAddr(t)}, nil)
+	clk.queryTimeout = 300 * time.Millisecond
+	if clk.Initialized() {
+		t.Fatal("clock with servers must start uninitialised")
+	}
+	if err := clk.Sync(); err == nil {
+		t.Fatal("Sync against a dead server succeeded, want error")
+	}
+	if clk.Initialized() {
+		t.Fatal("a failed sync must not initialise the clock")
+	}
+
+	s := startFakeNTPServer(t, 0)
+	clk2 := New([]string{s.addr()}, nil)
+	if clk2.Initialized() {
+		t.Fatal("clock with servers must start uninitialised")
+	}
+	if err := clk2.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if !clk2.Initialized() {
+		t.Fatal("a successful sync must initialise the clock")
 	}
 }
 
@@ -223,7 +257,7 @@ func TestResyncFailureInvokesOnFatal(t *testing.T) {
 	s.conn.Close()
 	select {
 	case err := <-fatal:
-		if !strings.Contains(err.Error(), "all 1 configured servers failed") {
+		if !strings.Contains(err.Error(), "all 1 configured NTP servers failed") {
 			t.Fatalf("fatal error does not name the failure: %v", err)
 		}
 	case <-time.After(5 * time.Second):

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,14 +15,60 @@ import (
 )
 
 // stubDB is an in-memory DBClient that understands only the session
-// store's statements.
+// store's statements, including the replay tables: sequence inserts
+// enforce the (session_id, seq) primary key with a constraint
+// error, exactly as the database does.
 type stubDB struct {
-	sessions map[string][]any
+	sessions   map[string][]any
+	seqs       map[string]map[int64]int64 // session id -> seq -> arrived_at
+	watermarks map[string]int64
+}
+
+func (s *stubDB) seqMap(id string) map[int64]int64 {
+	if s.seqs == nil {
+		s.seqs = map[string]map[int64]int64{}
+	}
+	m, ok := s.seqs[id]
+	if !ok {
+		m = map[int64]int64{}
+		s.seqs[id] = m
+	}
+	return m
 }
 
 func (s *stubDB) Execute(_ context.Context, sql string, params ...any) error {
 	switch {
 	case strings.HasPrefix(sql, "CREATE TABLE"):
+		return nil
+	case strings.HasPrefix(sql, "INSERT INTO app_session_sequences"):
+		id, seq, arrived := params[0].(string), params[1].(int64), params[2].(int64)
+		m := s.seqMap(id)
+		if _, dup := m[seq]; dup {
+			return fmt.Errorf("UNIQUE constraint failed: app_session_sequences.session_id, app_session_sequences.seq")
+		}
+		m[seq] = arrived
+		return nil
+	case strings.HasPrefix(sql, "INSERT INTO app_session_replay"):
+		if s.watermarks == nil {
+			s.watermarks = map[string]int64{}
+		}
+		s.watermarks[params[0].(string)] = params[1].(int64)
+		return nil
+	case strings.HasPrefix(sql, "DELETE FROM app_session_sequences"):
+		id := params[0].(string)
+		if strings.Contains(sql, "arrived_at") {
+			cutoff := params[1].(int64)
+			for seq, arrived := range s.seqMap(id) {
+				if arrived <= cutoff {
+					delete(s.seqs[id], seq)
+				}
+			}
+			return nil
+		}
+		delete(s.seqs, id)
+		return nil
+	case strings.HasPrefix(sql, "DELETE FROM app_session_replay"):
+		delete(s.watermarks, params[0].(string))
 		return nil
 	case strings.HasPrefix(sql, "INSERT INTO app_sessions"):
 		id := params[0].(string)
@@ -39,12 +86,25 @@ func (s *stubDB) Execute(_ context.Context, sql string, params ...any) error {
 }
 
 func (s *stubDB) Query(_ context.Context, sql string, params ...any) ([]string, [][]any, error) {
-	if strings.HasPrefix(sql, "SELECT user_id, provider, session_key, expires_at FROM app_sessions") {
+	switch {
+	case strings.HasPrefix(sql, "SELECT user_id, provider, session_key, expires_at FROM app_sessions"):
 		row, ok := s.sessions[params[0].(string)]
 		if !ok {
 			return nil, nil, nil
 		}
 		return nil, [][]any{row}, nil
+	case strings.HasPrefix(sql, "SELECT watermark FROM app_session_replay"):
+		wm, ok := s.watermarks[params[0].(string)]
+		if !ok {
+			return nil, nil, nil
+		}
+		return nil, [][]any{{wm}}, nil
+	case strings.HasPrefix(sql, "SELECT seq, arrived_at FROM app_session_sequences"):
+		var rows [][]any
+		for seq, arrived := range s.seqs[params[0].(string)] {
+			rows = append(rows, []any{seq, arrived})
+		}
+		return nil, rows, nil
 	}
 	return nil, nil, nil
 }
@@ -81,7 +141,7 @@ func TestForwardRoundTrip(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	env, err := Seal(key, []byte(`{"body":"x"}`))
+	env, err := Seal(key, 1, []byte(`{"body":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}

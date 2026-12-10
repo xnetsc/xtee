@@ -12,10 +12,12 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
@@ -58,6 +60,42 @@ func FetchBoundToken(ctx context.Context, client *http.Client, mintURL string, e
 	return strings.TrimSpace(string(raw)), nil
 }
 
+// Sequencer issues the sequence numbers for one session's
+// envelopes. Numbers start at 1 and are handed out atomically, so
+// concurrent requests of the session never share one; the order
+// in which requests arrive at the host does not matter, only that
+// no number is used twice.
+type Sequencer struct {
+	next atomic.Uint64
+}
+
+// Next returns the session's next sequence number.
+func (s *Sequencer) Next() uint64 { return s.next.Add(1) }
+
+// SealRequest seals one request payload into the wire form of the
+// session envelope under the given sequence number.
+func SealRequest(key []byte, seq uint64, payload []byte) ([]byte, error) {
+	env, err := appgw.Seal(key, seq, payload)
+	if err != nil {
+		return nil, err
+	}
+	return appgw.EncodeEnvelope(env)
+}
+
+// OpenResponse decrypts a response envelope body. The response
+// must carry the sequence of the request it answers; a response
+// sealed under any other sequence is refused before decryption.
+func OpenResponse(key []byte, wantSeq uint64, body []byte) ([]byte, error) {
+	env, err := appgw.DecodeEnvelope(body)
+	if err != nil {
+		return nil, fmt.Errorf("response is not an envelope: %w", err)
+	}
+	if env.Seq != wantSeq {
+		return nil, fmt.Errorf("response sequence %d does not match request sequence %d", env.Seq, wantSeq)
+	}
+	return appgw.Open(key, env)
+}
+
 // AuthResponse is the framework host's /auth response.
 type AuthResponse struct {
 	SessionID       string `json:"sessionId"`
@@ -72,8 +110,9 @@ type AuthResponse struct {
 //
 //  1. the carried identity certificate is a valid RA-TLS
 //     certificate: self-signed, carrying a quote whose signature
-//     chain verifies against the roots (the Intel root plus any
-//     extra root PEM, in tests the software authority's root), and
+//     chain verifies and anchors at the Intel SGX Root CA (in
+//     tests, at the software authority's root, accepted through
+//     the verifier's anchor hook when extraRootPEM names it), and
 //     whose report data binds the certificate's public key
 //     (ratls.Verifier.VerifyLeaf);
 //  2. the certificate's measurement is in the expected set;
@@ -100,15 +139,18 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, expected []string, wantUserID
 	if err != nil {
 		return fmt.Errorf("parse host certificate: %w", err)
 	}
-	var extras [][]byte
+	v := &ratls.Verifier{}
 	if len(extraRootPEM) > 0 {
-		extras = append(extras, extraRootPEM)
+		block, _ := pem.Decode(extraRootPEM)
+		if block == nil {
+			return fmt.Errorf("extra root is not PEM")
+		}
+		rootCert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return fmt.Errorf("parse extra root: %w", err)
+		}
+		v.AnchorHook = func() *x509.Certificate { return rootCert }
 	}
-	roots, err := ratls.DefaultRoots(extras...)
-	if err != nil {
-		return err
-	}
-	v := &ratls.Verifier{Roots: roots}
 	m, err := v.VerifyLeaf(leaf)
 	if err != nil {
 		return fmt.Errorf("host attestation: %w", err)

@@ -126,7 +126,7 @@ func TestEnvelopeBoundToSessionID(t *testing.T) {
 	if bytes.Equal(keyA, keyB) {
 		t.Fatal("keys derived for different session ids are equal")
 	}
-	env, err := Seal(keyA, []byte("hello session"))
+	env, err := Seal(keyA, 1, []byte("hello session"))
 	if err != nil {
 		t.Fatal(err)
 	}

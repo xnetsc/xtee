@@ -13,9 +13,23 @@ import (
 // been fully verified and bound to the peer's handshake key.
 type PeerPolicy func(measurement [32]byte) error
 
-// Verifier verifies RA-TLS peer certificates against a root pool.
+// Verifier verifies RA-TLS peer certificates.
 type Verifier struct {
-	Roots *x509.CertPool
+	// AnchorHook is the anchor-acceptance seam of chain
+	// verification. Every certificate chain verification in this
+	// package (a quote's PCK chain, a collateral document's
+	// issuer chain) anchors at the embedded Intel SGX Root CA:
+	// the chain's root must be that root, judged at one place
+	// (verifyAnchored). When AnchorHook is set, it returns one
+	// additional root certificate that the anchor judgement
+	// treats as the Intel anchor. It exists for the software
+	// quote authority used when no SGX hardware is present
+	// (ratlsboot installs it from the software node configuration,
+	// and only then), and it is the only substitution in
+	// verification: parsing, signature verification, report-data
+	// binding, attribute checks and collateral evaluation do not
+	// depend on it.
+	AnchorHook func() *x509.Certificate
 	// ExpectedConfigID, when set and returning true, requires the
 	// peer's certificate to carry the same configuration identity:
 	// both sides must have resolved the same configuration from the
@@ -33,7 +47,9 @@ type Verifier struct {
 	// to updated nodes.
 	AcceptMissingConfigID bool
 	// Collateral, when set, supplies DCAP collateral (TCB info and
-	// QE identity) for hardware quotes. See checkCollateral.
+	// QE identity). When a provider is set, collateral evaluation
+	// is mandatory for every verified quote; when none is set, it
+	// does not run. See checkCollateral.
 	Collateral CollateralProvider
 	// Policy, when set and returning true, supplies the TCB policy
 	// for collateral evaluation. When it is unset, or returns
@@ -57,6 +73,66 @@ func (v *Verifier) now() time.Time {
 	return time.Now()
 }
 
+// errChainNotAnchored reports a certificate chain whose root is
+// not the Intel SGX Root CA (nor the anchor hook's root, when a
+// hook is installed).
+var errChainNotAnchored = errors.New("ratls: certificate chain does not anchor at the Intel SGX Root CA")
+
+// chainRoots returns the root pool chain building runs against:
+// the embedded Intel SGX Root CA, plus the anchor hook's root
+// when a hook is installed. Membership in this pool only lets a
+// chain be built; acceptance is decided by judgeAnchor.
+func (v *Verifier) chainRoots() *x509.CertPool {
+	pool := x509.NewCertPool()
+	pool.AddCert(intelRootCert())
+	if v.AnchorHook != nil {
+		if extra := v.AnchorHook(); extra != nil {
+			pool.AddCert(extra)
+		}
+	}
+	return pool
+}
+
+// judgeAnchor applies the anchor judgement to one verified chain:
+// the chain's root must be the embedded Intel SGX Root CA, or the
+// anchor hook's root when a hook is installed. This is the single
+// place where chain anchoring is decided.
+func (v *Verifier) judgeAnchor(chain []*x509.Certificate) error {
+	root := chain[len(chain)-1]
+	if root.Equal(intelRootCert()) {
+		return nil
+	}
+	if v.AnchorHook != nil {
+		if extra := v.AnchorHook(); extra != nil && root.Equal(extra) {
+			return nil
+		}
+	}
+	return errChainNotAnchored
+}
+
+// verifyAnchored verifies leaf against intermediates and applies
+// the anchor judgement to the verified chain. Every certificate
+// chain verification in this package goes through it.
+func (v *Verifier) verifyAnchored(leaf *x509.Certificate, intermediates *x509.CertPool, at time.Time) ([]*x509.Certificate, error) {
+	chains, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         v.chainRoots(),
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		CurrentTime:   at,
+	})
+	if err != nil {
+		var uaErr x509.UnknownAuthorityError
+		if errors.As(err, &uaErr) {
+			return nil, fmt.Errorf("%w (chain building failed: %v)", errChainNotAnchored, err)
+		}
+		return nil, err
+	}
+	if err := v.judgeAnchor(chains[0]); err != nil {
+		return nil, err
+	}
+	return chains[0], nil
+}
+
 // VerifyPeerCertificate is a tls.Config verification callback. It
 // replaces CA-chain verification: trust comes from the quote inside
 // the certificate, not from the certificate's issuer. It verifies, in
@@ -64,11 +140,13 @@ func (v *Verifier) now() time.Time {
 //
 //  1. the certificate is self-signed with its own key;
 //  2. the certificate carries a quote;
-//  3. the quote's signature chain verifies against Roots;
+//  3. the quote's signature chain verifies and anchors at the
+//     Intel SGX Root CA;
 //  4. the enclave attributes in the quote's report body are
 //     acceptable (initialized, 64-bit, not a debug enclave);
 //  5. the quote's report data binds the certificate's public key;
-//  6. for hardware quotes, the DCAP collateral evaluation passes;
+//  6. when a collateral provider is configured, the DCAP
+//     collateral evaluation passes;
 //  7. the policy accepts the quote's measurement.
 func (v *Verifier) VerifyPeerCertificate(policy PeerPolicy) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -111,7 +189,7 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	if !ok {
 		return zero, errors.New("ratls: certificate carries no quote")
 	}
-	pckLeaf, pckChain, err := verifyQuoteChainFull(quoteRaw, v.Roots, v.now())
+	pckLeaf, pckChain, err := v.verifyQuoteChainFull(quoteRaw)
 	if err != nil {
 		return zero, fmt.Errorf("ratls: quote verification failed: %w", err)
 	}

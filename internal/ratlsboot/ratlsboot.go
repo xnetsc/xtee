@@ -19,7 +19,9 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -41,7 +43,6 @@ import (
 // RATLS_CHAIN_ID.
 type Params struct {
 	SoftNodeFile  string
-	ExtraRootFile string
 	RegistryFile  string
 	RegistryRPC   string
 	ContractAddr  string
@@ -55,7 +56,11 @@ type Params struct {
 	// configuration item.
 	TCBPolicyJSON string
 	// CollateralBaseURL is the base URL of the collateral service
-	// (Intel PCS). Empty means the default Intel endpoint.
+	// (Intel PCS). Empty means no collateral provider is
+	// configured and collateral is not evaluated: whether a
+	// provider is configured is a deployment configuration
+	// dimension, and it applies identically to hardware and
+	// software quotes.
 	CollateralBaseURL string
 	// NTPServers is the bootstrap NTP server list for the
 	// coordinated clock (host or host:port entries). Like every
@@ -207,7 +212,12 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	envFallback(&p)
 
 	var soft ratls.QuoteSource
-	var extraRoots [][]byte
+	// The verifier's anchor hook is installed only in software
+	// quote mode, from the software node configuration itself:
+	// the stub arrives with the software quote source and with
+	// nothing else. In hardware mode there is no hook and every
+	// chain must anchor at the embedded Intel SGX Root CA.
+	var anchorHook func() *x509.Certificate
 	if p.SoftNodeFile != "" {
 		nf, err := ratls.ReadSoftNodeFile(p.SoftNodeFile)
 		if err != nil {
@@ -219,19 +229,16 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 		soft = src
 		if nf.RootPEM != "" {
-			extraRoots = append(extraRoots, []byte(nf.RootPEM))
+			block, _ := pem.Decode([]byte(nf.RootPEM))
+			if block == nil {
+				return nil, fmt.Errorf("soft node file: root is not PEM")
+			}
+			rootCert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, fmt.Errorf("soft node file: parse root: %w", err)
+			}
+			anchorHook = func() *x509.Certificate { return rootCert }
 		}
-	}
-	if p.ExtraRootFile != "" {
-		raw, err := os.ReadFile(p.ExtraRootFile)
-		if err != nil {
-			return nil, fmt.Errorf("read extra root file: %w", err)
-		}
-		extraRoots = append(extraRoots, raw)
-	}
-	roots, err := ratls.DefaultRoots(extraRoots...)
-	if err != nil {
-		return nil, err
 	}
 
 	b := &Boot{Peers: ratls.NewPeerTable(), filePath: p.RegistryFile, params: p}
@@ -287,7 +294,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	})
 	if len(ntpServers) > 0 {
 		if err := clk.Sync(); err != nil {
-			return nil, fmt.Errorf("initial NTP synchronisation: %w", err)
+			return nil, fmt.Errorf("NTP coordinated clock initialisation failed: %w", err)
 		}
 	}
 	clk.Start(ctx)
@@ -306,12 +313,20 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	b.identity.Store(id)
 	b.Software, b.HardwareErr = source.UsedSoftware()
 
-	// DCAP collateral: the provider is the Intel PCS HTTP client.
-	// The policy getter follows the same rules as every other
-	// configuration item: the contract's policy when the follower
-	// has one, then the bootstrap value, then (signalled by
-	// returning false) the strict default in the verifier.
-	collateral := ratls.NewHTTPCollateralProvider(p.CollateralBaseURL)
+	// DCAP collateral: the provider is the Intel PCS HTTP client,
+	// and an empty base URL leaves it on the default Intel PCS
+	// endpoint. In the software test configuration the provider is
+	// created only when a collateral service is configured, so a
+	// test deployment evaluates collateral only against a service
+	// set up for the software chain. The policy getter follows the
+	// same rules as every other configuration item: the contract's
+	// policy when the follower has one, then the bootstrap value,
+	// then (signalled by returning false) the strict default in
+	// the verifier.
+	var collateral ratls.CollateralProvider
+	if p.CollateralBaseURL != "" || p.SoftNodeFile == "" {
+		collateral = ratls.NewHTTPCollateralProvider(p.CollateralBaseURL)
+	}
 	var bootstrapPolicy *ratls.TCBPolicy
 	if p.TCBPolicyJSON != "" {
 		var bp ratls.TCBPolicy
@@ -333,9 +348,9 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 		return ratls.TCBPolicy{}, false
 	}
-	b.Verifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
-	b.httpVerifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, AcceptMissingConfigID: true, Now: clk.Now}
-	b.configLoadVerifier = &ratls.Verifier{Roots: roots, Collateral: collateral, Policy: policyFn, Now: clk.Now}
+	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
+	b.httpVerifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, AcceptMissingConfigID: true, Now: clk.Now}
+	b.configLoadVerifier = &ratls.Verifier{AnchorHook: anchorHook, Collateral: collateral, Policy: policyFn, Now: clk.Now}
 	b.Classifier = &registry.NodeClassifier{Own: id.Measurement, Holder: b.Holder}
 
 	period := p.RefreshPeriod

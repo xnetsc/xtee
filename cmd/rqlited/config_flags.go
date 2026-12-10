@@ -62,15 +62,13 @@ type Config struct {
 	RATLSRegistryFile string
 	// Software quote source file for this node, used only when no SGX hardware quote is available
 	RATLSSoftNodeFile string
-	// Additional root CA PEM file for quote chain verification
-	RATLSExtraRootFile string
 	// Expected chain ID of the measurement registry contract (0 means unset)
 	RATLSChainID uint64
 	// How often to refresh the measurement lists
 	RATLSRefresh time.Duration
 	// Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read
 	RATLSTCBPolicy string
-	// Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)
+	// Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint; in the software test configuration, no collateral provider)
 	RATLSCollateralURL string
 	// Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read
 	RATLSNTPServers string
@@ -212,11 +210,10 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.StringVar(&config.RATLSContractAddr, "ratls-contract-addr", "", "Address of the measurement registry contract")
 	fs.StringVar(&config.RATLSRegistryFile, "ratls-registry-file", "", "JSON file with measurement lists, instead of the contract")
 	fs.StringVar(&config.RATLSSoftNodeFile, "ratls-soft-node-file", "", "Software quote source file for this node, used only when no SGX hardware quote is available")
-	fs.StringVar(&config.RATLSExtraRootFile, "ratls-extra-root", "", "Additional root CA PEM file for quote chain verification")
 	fs.Uint64Var(&config.RATLSChainID, "ratls-chain-id", 0, "Expected chain ID of the measurement registry contract (0 means unset)")
 	fs.DurationVar(&config.RATLSRefresh, "ratls-refresh", mustParseDuration("30s"), "How often to refresh the measurement lists")
 	fs.StringVar(&config.RATLSTCBPolicy, "ratls-tcb-policy", "", "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read")
-	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)")
+	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint; in the software test configuration, no collateral provider)")
 	fs.StringVar(&config.RATLSNTPServers, "ratls-ntp-servers", "", "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read")
 	fs.StringVar(&config.RaftAddr, "raft-addr", "localhost:4002", "Raft communication bind address")
 	fs.StringVar(&config.RaftAdv, "raft-adv-addr", "", "Advertised Raft communication address. If not set, same as Raft bind address")

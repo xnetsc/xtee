@@ -2,12 +2,21 @@ package ratls
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
+
+// softVerifier returns a verifier whose anchor hook accepts the
+// software authority's root as the Intel anchor: the one
+// substitution the software chain needs.
+func softVerifier(auth *SoftAuthority) *Verifier {
+	return &Verifier{AnchorHook: func() *x509.Certificate { return auth.RootCert }}
+}
 
 func testIdentity(t *testing.T, auth *SoftAuthority, mr [32]byte) *Identity {
 	t.Helper()
@@ -31,7 +40,7 @@ func TestQuoteChainVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := testIdentity(t, auth, [32]byte{1})
-	v := &Verifier{Roots: auth.RootPool()}
+	v := softVerifier(auth)
 	leaf, err := id.Leaf()
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +51,42 @@ func TestQuoteChainVerifies(t *testing.T) {
 	}
 	if m != ([32]byte{1}) {
 		t.Fatalf("measurement = %x", m)
+	}
+}
+
+// TestAnchorSeamRequiredForSoftwareChain proves the anchor
+// judgement is the one place the software chain is substituted:
+// the same software chain is rejected as not Intel-anchored by a
+// verifier without the anchor hook, and verifies with it. A hook
+// naming a different authority's root does not accept the chain
+// either: the hook accepts exactly its own root as the anchor.
+func TestAnchorSeamRequiredForSoftwareChain(t *testing.T) {
+	auth, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := testIdentity(t, auth, [32]byte{1})
+	leaf, err := id.Leaf()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v := &Verifier{}
+	if _, err := v.VerifyLeaf(leaf); err == nil || !strings.Contains(err.Error(), "does not anchor at the Intel SGX Root CA") {
+		t.Fatalf("software chain accepted without the anchor hook, or rejected for another reason: %v", err)
+	}
+
+	if _, err := softVerifier(auth).VerifyLeaf(leaf); err != nil {
+		t.Fatalf("software chain rejected with its anchor hook installed: %v", err)
+	}
+
+	other, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v = &Verifier{AnchorHook: func() *x509.Certificate { return other.RootCert }}
+	if _, err := v.VerifyLeaf(leaf); err == nil || !strings.Contains(err.Error(), "does not anchor at the Intel SGX Root CA") {
+		t.Fatalf("software chain accepted under a different authority's anchor: %v", err)
 	}
 }
 
@@ -60,11 +105,11 @@ func TestTamperedQuoteFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyQuoteSignatureChain(quote, auth.RootPool()); err != nil {
+	if err := VerifyQuoteSignatureChain(quote, softVerifier(auth)); err != nil {
 		t.Fatalf("untampered quote failed: %v", err)
 	}
 	quote[100] ^= 0xff // inside the report body, covered by the quote signature
-	if err := VerifyQuoteSignatureChain(quote, auth.RootPool()); err == nil {
+	if err := VerifyQuoteSignatureChain(quote, softVerifier(auth)); err == nil {
 		t.Fatal("tampered quote verified successfully")
 	}
 }
@@ -118,7 +163,7 @@ func TestMutualHandshakeSameMeasurement(t *testing.T) {
 	mr := [32]byte{7}
 	a := testIdentity(t, auth, mr)
 	b := testIdentity(t, auth, mr)
-	v := &Verifier{Roots: auth.RootPool()}
+	v := softVerifier(auth)
 	same := func(m [32]byte) error {
 		if m != mr {
 			return errors.New("wrong measurement")
@@ -137,7 +182,7 @@ func TestMutualHandshakeDifferentMeasurementRejected(t *testing.T) {
 	}
 	a := testIdentity(t, auth, [32]byte{1})
 	b := testIdentity(t, auth, [32]byte{2})
-	v := &Verifier{Roots: auth.RootPool()}
+	v := softVerifier(auth)
 	onlyOne := func(m [32]byte) error {
 		if m != ([32]byte{1}) {
 			return errors.New("wrong measurement")
@@ -178,13 +223,12 @@ func TestConfigIdentityEnforcement(t *testing.T) {
 	cfgA := [32]byte{0xA}
 	cfgB := [32]byte{0xB}
 	expecting := func(cfg [32]byte, acceptMissing bool) *Verifier {
-		return &Verifier{
-			Roots: auth.RootPool(),
-			ExpectedConfigID: func() ([32]byte, bool) {
-				return cfg, true
-			},
-			AcceptMissingConfigID: acceptMissing,
+		v := softVerifier(auth)
+		v.ExpectedConfigID = func() ([32]byte, bool) {
+			return cfg, true
 		}
+		v.AcceptMissingConfigID = acceptMissing
+		return v
 	}
 	verify := func(v *Verifier, id *Identity) error {
 		leaf, err := id.Leaf()
@@ -223,11 +267,9 @@ func TestConfigIdentityEnforcement(t *testing.T) {
 
 	// A verifier that has not resolved a configuration yet imposes
 	// no configuration identity check.
-	unresolved := &Verifier{
-		Roots: auth.RootPool(),
-		ExpectedConfigID: func() ([32]byte, bool) {
-			return [32]byte{}, false
-		},
+	unresolved := softVerifier(auth)
+	unresolved.ExpectedConfigID = func() ([32]byte, bool) {
+		return [32]byte{}, false
 	}
 	if err := verify(unresolved, other); err != nil {
 		t.Fatalf("unresolved verifier rejected a peer: %v", err)

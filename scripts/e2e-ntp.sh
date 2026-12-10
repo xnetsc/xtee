@@ -60,7 +60,8 @@ if [ "$rc" -eq 0 ]; then
   echo "FAIL: rqlited with an unreachable NTP server exited 0"
   exit 1
 fi
-grep -q "all 1 configured servers failed" "$W/rqlited-bad.log" \
+grep -q "NTP coordinated clock initialisation failed" "$W/rqlited-bad.log" \
+  && grep -q "all 1 configured NTP servers failed" "$W/rqlited-bad.log" \
   && echo "db-bad: exited $rc at startup, log names the NTP failure"
 
 echo "E2E NTP PASS"

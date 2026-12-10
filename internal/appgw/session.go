@@ -8,9 +8,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -52,9 +54,35 @@ const sessionSchema = `CREATE TABLE IF NOT EXISTS app_sessions (
 	expires_at INTEGER NOT NULL
 )`
 
-// EnsureSchema creates the session table if needed.
+// sequenceSchema holds the in-window replay records of a session:
+// one row per accepted request sequence, with the coordinated time
+// at which it arrived. Rows leave the table as they slide out of
+// the replay window, so the table holds at most one window of
+// traffic per session.
+const sequenceSchema = `CREATE TABLE IF NOT EXISTS app_session_sequences (
+	session_id TEXT NOT NULL,
+	seq INTEGER NOT NULL,
+	arrived_at INTEGER NOT NULL,
+	PRIMARY KEY (session_id, seq)
+)`
+
+// replaySchema holds the per-session replay watermark: the maximum
+// sequence number that has slid out of the replay window. A
+// sequence at or below the watermark is rejected even though its
+// record is gone.
+const replaySchema = `CREATE TABLE IF NOT EXISTS app_session_replay (
+	session_id TEXT PRIMARY KEY,
+	watermark INTEGER NOT NULL
+)`
+
+// EnsureSchema creates the session and replay tables if needed.
 func (s *SessionStore) EnsureSchema(ctx context.Context) error {
-	return s.DB.Execute(ctx, sessionSchema)
+	for _, stmt := range []string{sessionSchema, sequenceSchema, replaySchema} {
+		if err := s.DB.Execute(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // NewSessionID generates a random session id.
@@ -128,9 +156,146 @@ func (s *SessionStore) Get(ctx context.Context, id string) (*Session, error) {
 	return sess, nil
 }
 
-// Delete removes a session from the database.
+// Delete removes a session from the database, together with all
+// of its replay state (the in-window sequence records and the
+// watermark row).
 func (s *SessionStore) Delete(ctx context.Context, id string) error {
-	return s.DB.Execute(ctx, `DELETE FROM app_sessions WHERE session_id = ?`, id)
+	for _, stmt := range []string{
+		`DELETE FROM app_session_sequences WHERE session_id = ?`,
+		`DELETE FROM app_session_replay WHERE session_id = ?`,
+		`DELETE FROM app_sessions WHERE session_id = ?`,
+	} {
+		if err := s.DB.Execute(ctx, stmt, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replayWindowSeconds is the width of the sliding replay window:
+// the trailing sixty seconds of coordinated time.
+const replayWindowSeconds = 60
+
+// RecordSequence judges one request sequence number of a session
+// under the sliding-window replay rule and, when it accepts,
+// records it. It reports whether the sequence was accepted.
+//
+// The window is the trailing replayWindowSeconds of coordinated
+// time, judged at the request's arrival. Judgement first evicts
+// every recorded sequence whose arrival time has slid out of the
+// window; the session watermark rises to the largest evicted
+// sequence and never decreases. A sequence at or below the
+// watermark is rejected, as is a sequence still recorded inside
+// the window. Any other sequence is accepted, in any order: there
+// is no ordering requirement beyond the watermark rule. Eviction
+// is driven by request arrivals, so the state the database holds
+// per session is the watermark plus one window of records.
+//
+// An insert conflict on the sequence record means a concurrent
+// request recorded the same sequence first; that is a replay, not
+// an error.
+func (s *SessionStore) RecordSequence(ctx context.Context, sessionID string, seq uint64) (bool, error) {
+	now := s.now().Unix()
+	cutoff := now - replayWindowSeconds
+
+	watermark, err := s.sequenceWatermark(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	_, recs, err := s.DB.Query(ctx,
+		`SELECT seq, arrived_at FROM app_session_sequences WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return false, err
+	}
+	inWindow := make(map[uint64]struct{}, len(recs))
+	evicted := false
+	for _, r := range recs {
+		rseq, ok1 := rowInt64(r[0])
+		arrived, ok2 := rowInt64(r[1])
+		if !ok1 || !ok2 {
+			return false, fmt.Errorf("unexpected replay record types %T, %T", r[0], r[1])
+		}
+		if arrived <= cutoff {
+			evicted = true
+			if rseq >= 0 && uint64(rseq) > watermark {
+				watermark = uint64(rseq)
+			}
+			continue
+		}
+		if rseq >= 0 {
+			inWindow[uint64(rseq)] = struct{}{}
+		}
+	}
+	if evicted {
+		// Persist the raised watermark before deleting the rows:
+		// if the delete then fails, the rows are still there to be
+		// evicted again on the next request, while a deleted row
+		// with a stale watermark would let a slid-out sequence be
+		// accepted a second time.
+		if err := s.DB.Execute(ctx,
+			`INSERT INTO app_session_replay (session_id, watermark) VALUES (?, ?)
+			 ON CONFLICT(session_id) DO UPDATE SET watermark = excluded.watermark`,
+			sessionID, int64(watermark)); err != nil {
+			return false, err
+		}
+		if err := s.DB.Execute(ctx,
+			`DELETE FROM app_session_sequences WHERE session_id = ? AND arrived_at <= ?`,
+			sessionID, cutoff); err != nil {
+			return false, err
+		}
+	}
+	if seq <= watermark {
+		return false, nil
+	}
+	if _, dup := inWindow[seq]; dup {
+		return false, nil
+	}
+	err = s.DB.Execute(ctx,
+		`INSERT INTO app_session_sequences (session_id, seq, arrived_at) VALUES (?, ?, ?)`,
+		sessionID, int64(seq), now)
+	if err != nil {
+		if strings.Contains(err.Error(), "constraint") {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// sequenceWatermark loads a session's replay watermark, or zero
+// when the session has no replay row yet.
+func (s *SessionStore) sequenceWatermark(ctx context.Context, sessionID string) (uint64, error) {
+	_, rows, err := s.DB.Query(ctx,
+		`SELECT watermark FROM app_session_replay WHERE session_id = ?`, sessionID)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	w, ok := rowInt64(rows[0][0])
+	if !ok {
+		return 0, fmt.Errorf("unexpected watermark type %T", rows[0][0])
+	}
+	if w < 0 {
+		return 0, nil
+	}
+	return uint64(w), nil
+}
+
+// rowInt64 reads an integer column value across the forms the
+// database layer returns (int64 from SQLite, float64 after a JSON
+// round trip).
+func rowInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	}
+	return 0, false
 }
 
 // DeriveSessionKey derives the session encryption key from the
@@ -140,14 +305,31 @@ func DeriveSessionKey(sharedSecret []byte, sessionID string) ([]byte, error) {
 }
 
 // Envelope is the encrypted channel message format between the app
-// client and the gateway: AES-256-GCM under the session key.
+// client and the gateway: AES-256-GCM under the session key. Seq
+// is the message's per-session sequence number; it is carried in
+// the clear but authenticated, because it is passed to GCM as
+// additional data: changing it makes decryption fail. The gateway
+// rejects a sequence it has already accepted in the session (see
+// SessionStore.RecordSequence), and seals its response with the
+// request's sequence, so the client can match the response to the
+// request it answers.
 type Envelope struct {
+	Seq   uint64 `json:"seq"`
 	Nonce string `json:"nonce"`
 	Data  string `json:"data"`
 }
 
-// Seal encrypts plaintext into an Envelope.
-func Seal(key, plaintext []byte) (*Envelope, error) {
+// sequenceAD is the GCM additional data authenticating a sequence
+// number: its fixed-width big-endian encoding.
+func sequenceAD(seq uint64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], seq)
+	return b[:]
+}
+
+// Seal encrypts plaintext into an Envelope under the given
+// sequence number.
+func Seal(key []byte, seq uint64, plaintext []byte) (*Envelope, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
 		return nil, err
@@ -156,14 +338,17 @@ func Seal(key, plaintext []byte) (*Envelope, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct := gcm.Seal(nil, nonce, plaintext, nil)
+	ct := gcm.Seal(nil, nonce, plaintext, sequenceAD(seq))
 	return &Envelope{
+		Seq:   seq,
 		Nonce: base64.StdEncoding.EncodeToString(nonce),
 		Data:  base64.StdEncoding.EncodeToString(ct),
 	}, nil
 }
 
-// Open decrypts an Envelope.
+// Open decrypts an Envelope. The sequence number carried in the
+// envelope is part of the authentication: an envelope whose
+// sequence field was altered after sealing does not open.
 func Open(key []byte, env *Envelope) ([]byte, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
@@ -177,7 +362,7 @@ func Open(key []byte, env *Envelope) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gcm.Open(nil, nonce, ct, nil)
+	return gcm.Open(nil, nonce, ct, sequenceAD(env.Seq))
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {

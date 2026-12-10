@@ -3,28 +3,35 @@ package ratls
 import (
 	"crypto/x509"
 	_ "embed"
-	"fmt"
+	"encoding/pem"
+	"sync"
 )
 
 //go:embed intel_sgx_root_ca.pem
 var intelSGXRootCAPEM []byte
 
-// DefaultRoots returns the root pool for quote chain verification: the
-// Intel SGX Provisioning Certification Root CA, plus any extra roots
-// supplied as PEM (for example the root of a software quote authority
-// used when hardware is unavailable).
-func DefaultRoots(extraPEMs ...[]byte) (*x509.CertPool, error) {
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(intelSGXRootCAPEM) {
-		return nil, fmt.Errorf("failed to load embedded Intel SGX root CA")
-	}
-	for _, pem := range extraPEMs {
-		if len(pem) == 0 {
-			continue
+var (
+	intelRootOnce sync.Once
+	intelRoot     *x509.Certificate
+)
+
+// intelRootCert returns the embedded Intel SGX Provisioning
+// Certification Root CA certificate. It is the anchor of chain
+// verification: every verified certificate chain (a quote's PCK
+// chain, a collateral document's issuer chain) must terminate at
+// this root, judged at one place (see Verifier.verifyAnchored).
+// The single substitution is Verifier.AnchorHook.
+func intelRootCert() *x509.Certificate {
+	intelRootOnce.Do(func() {
+		block, _ := pem.Decode(intelSGXRootCAPEM)
+		if block == nil {
+			panic("ratls: embedded Intel SGX root CA is not PEM")
 		}
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("failed to load extra root CA")
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			panic("ratls: embedded Intel SGX root CA does not parse: " + err.Error())
 		}
-	}
-	return pool, nil
+		intelRoot = cert
+	})
+	return intelRoot
 }

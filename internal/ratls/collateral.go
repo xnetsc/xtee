@@ -73,7 +73,9 @@ func (p TCBPolicy) AllowsQE(status string) bool {
 var (
 	oidSGXExtensions = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1}
 	oidSGXTCB        = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1, 2}
+	oidSGXPCEID      = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1, 3}
 	oidSGXFMSPC      = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1, 4}
+	oidSGXType       = asn1.ObjectIdentifier{1, 2, 840, 113741, 1, 13, 1, 5}
 )
 
 // PCKExtensions is the platform TCB data a PCK certificate carries
@@ -87,8 +89,7 @@ type PCKExtensions struct {
 
 // ParsePCKExtensions extracts the SGX TCB extensions from a PCK
 // certificate. The second result is false when the certificate
-// carries no SGX extensions, which is the case for software quotes:
-// collateral does not apply to them.
+// carries no SGX extensions.
 func ParsePCKExtensions(cert *x509.Certificate) (*PCKExtensions, bool) {
 	for _, ext := range cert.Extensions {
 		if !ext.Id.Equal(oidSGXExtensions) {
@@ -512,21 +513,16 @@ func checkCollateralFreshness(kind, issueDate string, at time.Time) error {
 }
 
 // verifyCollateralSignature verifies one collateral document: the
-// issuer chain (leaf first, PEM) must chain to roots, and the
-// document's hex signature (ECDSA P-256, r||s) must verify against
-// the chain leaf's key over the document's signed content (the
-// named member's raw value).
-func verifyCollateralSignature(raw []byte, member, sigHex string, chainPEM []byte, roots *x509.CertPool, at time.Time) error {
+// issuer chain (leaf first, PEM) must verify and anchor at the
+// Intel SGX Root CA, and the document's hex signature (ECDSA
+// P-256, r||s) must verify against the chain leaf's key over the
+// document's signed content (the named member's raw value).
+func (v *Verifier) verifyCollateralSignature(raw []byte, member, sigHex string, chainPEM []byte) error {
 	leaf, intermediates, err := parsePCKChain(chainPEM)
 	if err != nil {
 		return fmt.Errorf("parse collateral issuer chain: %w", err)
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: intermediates,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-		CurrentTime:   at,
-	}); err != nil {
+	if _, err := v.verifyAnchored(leaf, intermediates, v.now()); err != nil {
 		return fmt.Errorf("collateral issuer chain verification failed: %w", err)
 	}
 	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
@@ -641,20 +637,22 @@ func (v *Verifier) checkRevocation(ctx context.Context, chain []*x509.Certificat
 }
 
 // checkCollateral evaluates DCAP collateral for a verified quote.
-// It applies only when the peer's PCK certificate carries SGX TCB
-// extensions (a hardware quote); software quotes carry none and are
-// skipped. When it applies and a collateral provider is configured,
-// evaluation is mandatory: the PCK chain must survive the
-// revocation checks, the platform TCB status and the QE TCB status
-// must both be allowed by the effective policy (the configured
-// policy, or DefaultTCBPolicy when none is configured).
+// It runs when a collateral provider is configured, and then it is
+// mandatory for every quote: a PCK certificate without SGX TCB
+// extensions cannot be evaluated and fails verification. When it
+// runs, the PCK chain must survive the revocation checks, and the
+// platform TCB status and the QE TCB status must both be allowed
+// by the effective policy (the configured policy, or
+// DefaultTCBPolicy when none is configured). Whether a provider
+// is configured is a deployment configuration dimension; it
+// applies identically to hardware and software quotes.
 func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate, pckChain []*x509.Certificate) error {
-	ext, ok := ParsePCKExtensions(pckLeaf)
-	if !ok {
-		return nil
-	}
 	if v.Collateral == nil {
 		return nil
+	}
+	ext, ok := ParsePCKExtensions(pckLeaf)
+	if !ok {
+		return errors.New("ratls: PCK certificate carries no SGX extensions, so collateral cannot be evaluated")
 	}
 	policy := DefaultTCBPolicy()
 	if v.Policy != nil {
@@ -680,7 +678,7 @@ func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate, pckChain
 	if fmspc, err := hex.DecodeString(info.FMSPC); err != nil || len(fmspc) != 6 || !bytes.Equal(fmspc, ext.FMSPC[:]) {
 		return fmt.Errorf("ratls: TCB info FMSPC %q does not match the PCK certificate", info.FMSPC)
 	}
-	if err := verifyCollateralSignature(tcbRaw, "tcbInfo", tcbDoc.Signature, tcbChain, v.Roots, v.now()); err != nil {
+	if err := v.verifyCollateralSignature(tcbRaw, "tcbInfo", tcbDoc.Signature, tcbChain); err != nil {
 		return fmt.Errorf("ratls: TCB info: %w", err)
 	}
 	if err := checkCollateralFreshness("TCB info", info.IssueDate, v.now()); err != nil {
@@ -703,7 +701,7 @@ func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate, pckChain
 		return fmt.Errorf("ratls: parse QE identity: %w", err)
 	}
 	id := &qeDoc.Identity
-	if err := verifyCollateralSignature(qeRaw, "enclaveIdentity", qeDoc.Signature, qeChain, v.Roots, v.now()); err != nil {
+	if err := v.verifyCollateralSignature(qeRaw, "enclaveIdentity", qeDoc.Signature, qeChain); err != nil {
 		return fmt.Errorf("ratls: QE identity: %w", err)
 	}
 	if err := checkCollateralFreshness("QE identity", id.IssueDate, v.now()); err != nil {

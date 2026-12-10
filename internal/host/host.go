@@ -39,12 +39,14 @@
 //	                             collateral verification; the contract
 //	                             value replaces it once read
 //	RATLS_COLLATERAL_URL         collateral service base URL (empty
-//	                             means the default Intel PCS endpoint)
+//	                             means the default Intel PCS
+//	                             endpoint; in the software test
+//	                             configuration, no collateral
+//	                             provider)
 //	RATLS_NTP_SERVERS            bootstrap NTP server list for the
 //	                             coordinated clock, comma-separated
 //	                             host or host:port; the contract
 //	                             value replaces it once read
-//	RATLS_EXTRA_ROOT_FILE        extra quote-verification root PEM
 //	RATLS_GOOGLE_CLIENT_IDS      accepted Google OAuth audiences
 //	RATLS_APPLE_CLIENT_IDS       accepted Apple OAuth audiences
 //	RATLS_GOOGLE_JWKS_URL        Google JWKS URL override
@@ -79,7 +81,6 @@ type Config struct {
 	RegistryFile    string
 	RegistryRPC     string
 	ContractAddr    string
-	ExtraRootFile   string
 	ChainID         uint64
 	TCBPolicy       string
 	CollateralURL   string
@@ -118,7 +119,6 @@ func ConfigFromEnv() (*Config, error) {
 		RegistryFile:   os.Getenv("RATLS_REGISTRY_FILE"),
 		RegistryRPC:    os.Getenv("RATLS_REGISTRY_RPC"),
 		ContractAddr:   os.Getenv("RATLS_CONTRACT_ADDR"),
-		ExtraRootFile:  os.Getenv("RATLS_EXTRA_ROOT_FILE"),
 		TCBPolicy:      os.Getenv("RATLS_TCB_POLICY"),
 		CollateralURL:  os.Getenv("RATLS_COLLATERAL_URL"),
 		NTPServers:     splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
@@ -180,7 +180,6 @@ func Run(ctx context.Context, cfg *Config) error {
 	startTime := time.Now()
 	boot, err := ratlsboot.Setup(ctx, ratlsboot.Params{
 		SoftNodeFile:      cfg.SoftNodeFile,
-		ExtraRootFile:     cfg.ExtraRootFile,
 		RegistryFile:      cfg.RegistryFile,
 		RegistryRPC:       cfg.RegistryRPC,
 		ContractAddr:      cfg.ContractAddr,
@@ -273,6 +272,12 @@ func Run(ctx context.Context, cfg *Config) error {
 	// database every time. The database remains the system of
 	// record; the cache only spares the read on the hot path.
 	gw := appgw.NewServer(verifier, appgw.NewCachedSessions(sessions), cfg.SocketAddr)
+	// The gateway refuses every app request until the coordinated
+	// clock has adopted an anchor: all time on its serving path is
+	// coordinated time (the session store and the OAuth verifier
+	// above both take boot.Clock.Now), and none of it may be judged
+	// against an uninitialised clock.
+	gw.ClockReady = boot.Clock.Initialized
 	// /auth responses are signed with the host's RA-TLS identity,
 	// so app clients can verify that the session they are about to
 	// use was established by the attested host. The boot object

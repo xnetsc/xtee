@@ -113,12 +113,13 @@ func run() error {
 	fmt.Println("SESSIONKEY_HEX", hex.EncodeToString(key))
 	fmt.Println("authenticated, session", auth.SessionID, "(host attestation verified)")
 
+	seqs := &appclient.Sequencer{}
 	call := func(method, path string, payload []byte) (int, []byte, error) {
-		env, err := appgw.Seal(key, payload)
+		seq := seqs.Next()
+		body, err := appclient.SealRequest(key, seq, payload)
 		if err != nil {
 			return 0, nil, err
 		}
-		body, _ := appgw.EncodeEnvelope(env)
 		req, err := http.NewRequest(method, *base+path, bytes.NewReader(body))
 		if err != nil {
 			return 0, nil, err
@@ -134,11 +135,7 @@ func run() error {
 		if len(b) == 0 {
 			return resp.StatusCode, nil, nil
 		}
-		envResp, err := appgw.DecodeEnvelope(b)
-		if err != nil {
-			return resp.StatusCode, nil, fmt.Errorf("response is not an envelope: %s", b)
-		}
-		plain, err := appgw.Open(key, envResp)
+		plain, err := appclient.OpenResponse(key, seq, b)
 		if err != nil {
 			return resp.StatusCode, nil, err
 		}

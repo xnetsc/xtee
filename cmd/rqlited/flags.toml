@@ -257,14 +257,6 @@ short_help = "Software quote source file for this node, used only when no SGX ha
 default = ""
 
 [[flags]]
-name = "RATLSExtraRootFile"
-cli = "ratls-extra-root"
-section = "RA-TLS"
-type = "string"
-short_help = "Additional root CA PEM file for quote chain verification"
-default = ""
-
-[[flags]]
 name = "RATLSChainID"
 cli = "ratls-chain-id"
 section = "RA-TLS"
@@ -294,7 +286,7 @@ name = "RATLSCollateralURL"
 cli = "ratls-collateral-url"
 section = "RA-TLS"
 type = "string"
-short_help = "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)"
+short_help = "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint; in the software test configuration, no collateral provider)"
 default = ""
 
 [[flags]]

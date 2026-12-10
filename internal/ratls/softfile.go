@@ -24,12 +24,13 @@ type SoftNodeFile struct {
 	AttKeyPEM   string   `json:"attKeyPem"`
 	PCKChainPEM string   `json:"pckChainPem"`
 	RootPEM     string   `json:"rootPem"`
-	// Optional SoftSpec fields (see SoftSpec): they make the
-	// node's quotes hardware-shaped for collateral verification.
-	// All unset means a plain software quote, as before.
+	// Optional SoftSpec fields (see SoftSpec): the node's
+	// platform description. Unset field groups take the default
+	// software platform's values.
 	FMSPC         string   `json:"fmspc,omitempty"` // hex, six bytes
 	TCBComponents []int    `json:"tcbComponents,omitempty"`
 	PCESVN        int      `json:"pceSvn,omitempty"`
+	PCEID         string   `json:"pceId,omitempty"` // hex, two bytes
 	ISVAttributes [16]byte `json:"isvAttributes,omitempty"`
 	QEMRSigner    [32]byte `json:"qeMrSigner,omitempty"`
 	QEISVProdID   uint16   `json:"qeIsvProdId,omitempty"`
@@ -56,6 +57,16 @@ func (f *SoftNodeFile) Spec() (SoftSpec, error) {
 	} else if len(f.TCBComponents) != 0 {
 		return spec, fmt.Errorf("tcbComponents must have 16 entries, got %d", len(f.TCBComponents))
 	}
+	if f.PCEID != "" {
+		b, err := hex.DecodeString(strings.TrimPrefix(f.PCEID, "0x"))
+		if err != nil {
+			return spec, fmt.Errorf("pceId: %w", err)
+		}
+		if len(b) != 2 {
+			return spec, fmt.Errorf("pceId must be 2 bytes, got %d", len(b))
+		}
+		copy(spec.PCEID[:], b)
+	}
 	spec.PCESVN = f.PCESVN
 	spec.ISVAttributes = f.ISVAttributes
 	spec.QEMRSigner = f.QEMRSigner
@@ -63,15 +74,14 @@ func (f *SoftNodeFile) Spec() (SoftSpec, error) {
 	spec.QEISVSVN = f.QEISVSVN
 	spec.QEAttributes = f.QEAttributes
 	spec.QEMiscSelect = f.QEMiscSelect
-	return spec, nil
+	return spec.withDefaults(), nil
 }
 
 func specToFile(f *SoftNodeFile, spec SoftSpec) {
-	if len(spec.FMSPC) == 6 {
-		f.FMSPC = hex.EncodeToString(spec.FMSPC)
-		f.TCBComponents = append([]int{}, spec.TCBComponents[:]...)
-		f.PCESVN = spec.PCESVN
-	}
+	f.FMSPC = hex.EncodeToString(spec.FMSPC)
+	f.TCBComponents = append([]int{}, spec.TCBComponents[:]...)
+	f.PCESVN = spec.PCESVN
+	f.PCEID = hex.EncodeToString(spec.PCEID[:])
 	f.ISVAttributes = spec.ISVAttributes
 	f.QEMRSigner = spec.QEMRSigner
 	f.QEISVProdID = spec.QEISVProdID
@@ -105,6 +115,7 @@ func (a *SoftAuthority) IssueNodeFile(mrenclave [32]byte) (*SoftNodeFile, error)
 // IssueNodeFileEx is IssueNodeFile with a SoftSpec shaping the
 // node's quotes.
 func (a *SoftAuthority) IssueNodeFileEx(mrenclave [32]byte, spec SoftSpec) (*SoftNodeFile, error) {
+	spec = spec.withDefaults()
 	sum := sha256.Sum256(a.RootCert.Raw)
 	src, err := a.IssueNodeEx(mrenclave, sum, spec)
 	if err != nil {

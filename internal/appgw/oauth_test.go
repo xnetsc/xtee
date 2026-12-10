@@ -339,7 +339,7 @@ func TestAuthEndpointProviders(t *testing.T) {
 					row[0], row[1], tc.wantUser, tc.provider)
 			}
 
-			env, err := Seal(sessKey, []byte("ping"))
+			env, err := Seal(sessKey, 1, []byte("ping"))
 			if err != nil {
 				t.Fatal(err)
 			}

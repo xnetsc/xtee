@@ -75,10 +75,11 @@ type Clock struct {
 	resyncInterval   time.Duration
 	watchdogInterval time.Duration
 
-	mu         sync.Mutex
-	anchorWall time.Time // adopted wall time at the anchor
-	anchorMono time.Time // monotonic reading taken at the same instant
-	maxSeen    time.Time // largest value Now has ever returned
+	mu          sync.Mutex
+	anchorWall  time.Time // adopted wall time at the anchor
+	anchorMono  time.Time // monotonic reading taken at the same instant
+	maxSeen     time.Time // largest value Now has ever returned
+	initialized bool      // an anchor has been adopted (see Initialized)
 }
 
 // New builds a Clock for the given NTP server addresses (host or
@@ -102,7 +103,22 @@ func New(servers []string, onFatal func(error)) *Clock {
 	c.anchorWall = mono.Round(0) // strip the monotonic reading
 	c.anchorMono = mono
 	c.maxSeen = c.anchorWall
+	// With no servers configured, the startup system-time anchor is
+	// the adopted anchor. With servers configured, the anchor is
+	// provisional until a synchronisation round succeeds.
+	c.initialized = len(c.servers) == 0
 	return c
+}
+
+// Initialized reports whether the clock has adopted an anchor:
+// with servers configured, a synchronisation round has succeeded;
+// with none, the startup system-time anchor stands adopted from
+// construction. Callers that must not act on undisciplined time
+// (the app gateway is one) gate on this.
+func (c *Clock) Initialized() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.initialized
 }
 
 // Servers returns the configured NTP server addresses.
@@ -128,6 +144,7 @@ func (c *Clock) setAnchor(wall, mono time.Time) {
 	c.mu.Lock()
 	c.anchorWall = wall.Round(0)
 	c.anchorMono = mono
+	c.initialized = true
 	c.mu.Unlock()
 }
 
@@ -164,7 +181,7 @@ func (c *Clock) Sync() error {
 		offsets = append(offsets, r.off)
 	}
 	if len(offsets) == 0 {
-		return fmt.Errorf("ntp sync: all %d configured servers failed (%s): %w",
+		return fmt.Errorf("all %d configured NTP servers failed (%s): %w",
 			len(c.servers), strings.Join(c.servers, ", "), lastErr)
 	}
 	offset := median(offsets)

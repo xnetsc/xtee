@@ -54,6 +54,7 @@ func run() error {
 		expect = flag.String("expect", "", "comma-separated expected host measurements (hex)")
 		user   = flag.String("user", "", "expected authenticated user id (the token subject)")
 		note   = flag.String("note", "", "note text to store")
+		replay = flag.Bool("replay", false, "run the replay check instead of the normal flow: one sealed POST /notes is submitted twice verbatim, the second submission must be rejected, and the note must be stored exactly once")
 	)
 	flag.Parse()
 	if *base == "" || *mint == "" || *expect == "" || *note == "" {
@@ -120,12 +121,13 @@ func run() error {
 	fmt.Println("authenticated, session", auth.SessionID, "expires", auth.ExpiresAt,
 		"(host attestation verified)")
 
+	seqs := &appclient.Sequencer{}
 	call := func(method, path string, payload []byte) (int, []byte, error) {
-		env, err := appgw.Seal(key, payload)
+		seq := seqs.Next()
+		body, err := appclient.SealRequest(key, seq, payload)
 		if err != nil {
 			return 0, nil, err
 		}
-		body, _ := appgw.EncodeEnvelope(env)
 		req, err := http.NewRequest(method, *base+path, bytes.NewReader(body))
 		if err != nil {
 			return 0, nil, err
@@ -141,15 +143,67 @@ func run() error {
 		if len(b) == 0 {
 			return resp.StatusCode, nil, nil
 		}
-		envResp, err := appgw.DecodeEnvelope(b)
-		if err != nil {
-			return resp.StatusCode, nil, fmt.Errorf("response is not an envelope: %s", b)
-		}
-		plain, err := appgw.Open(key, envResp)
+		plain, err := appclient.OpenResponse(key, seq, b)
 		if err != nil {
 			return resp.StatusCode, nil, err
 		}
 		return resp.StatusCode, plain, nil
+	}
+
+	// rawCall posts already-sealed envelope bytes without opening
+	// the response, for the replay check, which submits one sealed
+	// request twice verbatim.
+	rawCall := func(path string, body []byte) (int, error) {
+		req, err := http.NewRequest(http.MethodPost, *base+path, bytes.NewReader(body))
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("X-Session-Id", auth.SessionID)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		_, _ = io.ReadAll(resp.Body)
+		return resp.StatusCode, nil
+	}
+
+	if *replay {
+		payload, _ := json.Marshal(map[string]any{"body": *note})
+		sealed, err := appclient.SealRequest(key, seqs.Next(), payload)
+		if err != nil {
+			return err
+		}
+		status, err := rawCall("/notes", sealed)
+		if err != nil {
+			return err
+		}
+		fmt.Println("POST /notes (first submission) ->", status)
+		if status != http.StatusCreated {
+			return fmt.Errorf("first submission status = %d, want 201", status)
+		}
+		status, err = rawCall("/notes", sealed)
+		if err != nil {
+			return err
+		}
+		fmt.Println("POST /notes (verbatim resubmission) ->", status)
+		if status != http.StatusConflict {
+			return fmt.Errorf("resubmission status = %d, want 409 (replay rejected)", status)
+		}
+		status, out, err := call(http.MethodGet, "/notes", nil)
+		if err != nil {
+			return err
+		}
+		fmt.Println("GET /notes ->", status, string(out))
+		if status != http.StatusOK {
+			return fmt.Errorf("note list status = %d, want 200", status)
+		}
+		if n := bytes.Count(out, []byte(*note)); n != 1 {
+			return fmt.Errorf("note appears %d times in the list, want exactly 1", n)
+		}
+		fmt.Println("replay check: duplicate submission rejected, note stored exactly once")
+		return nil
 	}
 
 	// The health endpoint is served by the business library itself

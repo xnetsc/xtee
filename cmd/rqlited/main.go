@@ -107,7 +107,6 @@ func main() {
 	if cfg.RATLSEnable {
 		ratlsBoot, err = ratlsboot.Setup(mainCtx, ratlsboot.Params{
 			SoftNodeFile:      cfg.RATLSSoftNodeFile,
-			ExtraRootFile:     cfg.RATLSExtraRootFile,
 			RegistryFile:      cfg.RATLSRegistryFile,
 			RegistryRPC:       cfg.RATLSRegistryRPC,
 			ContractAddr:      cfg.RATLSContractAddr,

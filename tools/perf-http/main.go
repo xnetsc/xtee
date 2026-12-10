@@ -54,8 +54,9 @@ var authConfig struct {
 }
 
 type session struct {
-	id  string
-	key []byte
+	id   string
+	key  []byte
+	seqs appclient.Sequencer
 }
 
 // authenticate performs one full /auth exchange (bound token,
@@ -109,11 +110,11 @@ func authenticate(base, _ string) (*session, error) {
 
 // call performs one envelope-sealed request in the session channel.
 func (s *session) call(base, method, path string, payload []byte) (int, []byte, error) {
-	env, err := appgw.Seal(s.key, payload)
+	seq := s.seqs.Next()
+	body, err := appclient.SealRequest(s.key, seq, payload)
 	if err != nil {
 		return 0, nil, err
 	}
-	body, _ := appgw.EncodeEnvelope(env)
 	req, err := http.NewRequest(method, base+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
@@ -132,11 +133,7 @@ func (s *session) call(base, method, path string, payload []byte) (int, []byte, 
 	if len(b) == 0 {
 		return resp.StatusCode, nil, nil
 	}
-	envResp, err := appgw.DecodeEnvelope(b)
-	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("response is not an envelope: %s", b)
-	}
-	plain, err := appgw.Open(s.key, envResp)
+	plain, err := appclient.OpenResponse(s.key, seq, b)
 	if err != nil {
 		return resp.StatusCode, nil, err
 	}

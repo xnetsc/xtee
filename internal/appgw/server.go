@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"time"
@@ -54,6 +55,14 @@ type Server struct {
 	// responses. It must be set before the server serves /auth;
 	// without it /auth fails closed.
 	Signer AuthSigner
+	// ClockReady reports whether the process's coordinated clock
+	// has been initialised. Every app-facing request is refused
+	// with 503 until it reports true: all time in this system is
+	// coordinated time, and no request is judged against a clock
+	// that has not adopted an anchor. The framework host always
+	// wires it to the coordinated clock; when nil, requests are
+	// served (the gateway is also used in tests without one).
+	ClockReady func() bool
 	// SocketAddr is the Unix socket address of the business logic,
 	// in the form accepted by net.Dial("unix", ...). An address
 	// starting with @ is an abstract socket.
@@ -81,11 +90,20 @@ func NewServer(v *OAuthVerifier, sessions SessionRepository, socketAddr string) 
 }
 
 // Handler returns the HTTP handler for the app-facing listener.
+// Every route sits behind the coordinated-clock gate: until the
+// clock reports initialised, every app-facing request is refused
+// with 503, /auth and forwarded traffic alike.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth", s.handleAuth)
 	mux.HandleFunc("/", s.handleForward)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.ClockReady != nil && !s.ClockReady() {
+			http.Error(w, "coordinated clock not initialised", http.StatusServiceUnavailable)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 type authRequest struct {
@@ -228,6 +246,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var plaintext []byte
+	var reqSeq uint64
 	if len(body) > 0 {
 		env, err := DecodeEnvelope(body)
 		if err != nil {
@@ -237,6 +256,21 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		plaintext, err = Open(sess.Key, env)
 		if err != nil {
 			http.Error(w, "decrypt failed", http.StatusBadRequest)
+			return
+		}
+		reqSeq = env.Seq
+		// Replay judgement happens on the authenticated sequence,
+		// before anything is forwarded: a sequence the session has
+		// already accepted is refused here and never reaches the
+		// business logic.
+		accepted, err := s.Sessions.RecordSequence(r.Context(), sess.ID, reqSeq)
+		if err != nil {
+			http.Error(w, "sequence check failed", http.StatusInternalServerError)
+			return
+		}
+		if !accepted {
+			log.Printf("appgw: rejected replayed request sequence %d", reqSeq)
+			http.Error(w, "request sequence already used in this session", http.StatusConflict)
 			return
 		}
 	}
@@ -279,7 +313,9 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(k, v)
 		}
 	}
-	env, err := Seal(sess.Key, respBody)
+	// The response envelope carries the request's sequence, so
+	// the client can match the response to the request it answers.
+	env, err := Seal(sess.Key, reqSeq, respBody)
 	if err != nil {
 		http.Error(w, "encrypt response failed", http.StatusInternalServerError)
 		return

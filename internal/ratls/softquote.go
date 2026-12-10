@@ -93,28 +93,26 @@ func NewSoftAuthority() (*SoftAuthority, error) {
 	}, nil
 }
 
-// RootPool returns a CertPool trusting this authority's root.
-func (a *SoftAuthority) RootPool() *x509.CertPool {
-	pool := x509.NewCertPool()
-	pool.AddCert(a.RootCert)
-	return pool
-}
-
-// SoftSpec optionally makes a software quote hardware-shaped: the
-// PCK certificate carries SGX extensions (FMSPC, TCB component
-// SVNs, PCESVN), the generated quote's ISV report body carries the
-// same TCB components as its CPU SVN and the header the same
-// PCESVN, and the QE report body carries the given QE identity
-// fields, so DCAP collateral verification runs against software
-// quotes exactly as it runs against hardware quotes. The zero
-// value produces the plain software quote used before this
-// existed: no SGX extensions, a zero QE report body.
+// SoftSpec shapes a software quote's platform description. A
+// software quote is a complete platform description, in the same
+// shape as a hardware quote: the PCK certificate carries the SGX
+// extensions (FMSPC, TCB component SVNs, PCEID, PCESVN, SGX
+// type), the generated quote's ISV report body carries the same
+// TCB components as its CPU SVN and the header the same PCESVN,
+// and the QE report body carries the given QE identity fields, so
+// DCAP collateral verification runs against software quotes
+// exactly as it runs against hardware quotes. A field group left
+// at its zero value takes the default software platform's value
+// (see defaultSoftSpec), so every software quote carries the
+// full description.
 type SoftSpec struct {
-	// FMSPC is the platform family, six bytes. Nil means the PCK
-	// certificate carries no SGX extensions at all.
+	// FMSPC is the platform family, six bytes.
 	FMSPC         []byte
 	TCBComponents [16]int
 	PCESVN        int
+	// PCEID is the platform's PCE identifier, two bytes. The
+	// zero value is the default platform's, which is also zero.
+	PCEID [2]byte
 	// ISVAttributes optionally overrides the ISV report body's
 	// enclave attributes. The zero value produces the default
 	// attributes of a normal enclave: initialized, 64-bit, not a
@@ -133,11 +131,48 @@ type SoftSpec struct {
 // flags initialized and 64-bit, XFRM legacy bits set.
 var defaultISVAttributes = [16]byte{0: attrFlagInitted | attrFlagMode64Bit, 8: attrXFRMLegacy}
 
+// defaultSoftSpec is the software platform profile a quote
+// carries for every field group its spec leaves at the zero
+// value: a current platform (all TCB component SVNs and the
+// PCESVN at 16) in the fixture family, with a zero QE report body
+// (zero MRSIGNER, product id, SVN, attributes and miscselect).
+var defaultSoftSpec = func() SoftSpec {
+	s := SoftSpec{
+		FMSPC:  []byte{0x00, 0x60, 0x6A, 0x00, 0x00, 0x00},
+		PCESVN: 16,
+	}
+	for i := range s.TCBComponents {
+		s.TCBComponents[i] = 16
+	}
+	return s
+}()
+
+// withDefaults returns the spec with every field group left at
+// its zero value taken from defaultSoftSpec. The certificate
+// extension, the quote's CPU SVN and header PCESVN, and the QE
+// report body are all built from the normalised spec, so they
+// agree with each other exactly as a hardware platform's do.
+func (s SoftSpec) withDefaults() SoftSpec {
+	if len(s.FMSPC) != 6 {
+		s.FMSPC = defaultSoftSpec.FMSPC
+	}
+	if s.TCBComponents == ([16]int{}) {
+		s.TCBComponents = defaultSoftSpec.TCBComponents
+	}
+	if s.PCESVN == 0 {
+		s.PCESVN = defaultSoftSpec.PCESVN
+	}
+	return s
+}
+
 // sgxExtensionValue builds the DER value of the SGX extensions
 // extension (OID 1.2.840.113741.1.13.1) for a PCK certificate: a
 // sequence of (OID, value) entries holding the TCB sequence (an
-// octet string wrapping a sequence of seventeen integers) and the
-// FMSPC (an octet string of six bytes).
+// octet string wrapping a sequence of seventeen integers), the
+// PCEID (an octet string of two bytes), the FMSPC (an octet
+// string of six bytes) and the SGX type (an enumerated value,
+// 0 for Standard), mirroring the entry set a hardware PCK
+// certificate carries.
 func sgxExtensionValue(spec SoftSpec) ([]byte, error) {
 	type entry struct {
 		OID   asn1.ObjectIdentifier
@@ -150,9 +185,15 @@ func sgxExtensionValue(spec SoftSpec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	sgxType, err := asn1.Marshal(asn1.Enumerated(0))
+	if err != nil {
+		return nil, err
+	}
 	return asn1.Marshal([]entry{
 		{OID: oidSGXTCB, Value: tcbSeq},
+		{OID: oidSGXPCEID, Value: spec.PCEID[:]},
 		{OID: oidSGXFMSPC, Value: spec.FMSPC},
+		{OID: oidSGXType, Value: sgxType},
 	})
 }
 
@@ -165,6 +206,7 @@ func (a *SoftAuthority) IssueNode(mrenclave, mrsigner [32]byte) (*SoftQuoteSourc
 
 // IssueNodeEx is IssueNode with a SoftSpec shaping the quote.
 func (a *SoftAuthority) IssueNodeEx(mrenclave, mrsigner [32]byte, spec SoftSpec) (*SoftQuoteSource, error) {
+	spec = spec.withDefaults()
 	pckKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -176,13 +218,11 @@ func (a *SoftAuthority) IssueNodeEx(mrenclave, mrsigner [32]byte, spec SoftSpec)
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 	}
-	if len(spec.FMSPC) == 6 {
-		extValue, err := sgxExtensionValue(spec)
-		if err != nil {
-			return nil, fmt.Errorf("build SGX extensions: %w", err)
-		}
-		pckTmpl.ExtraExtensions = []pkix.Extension{{Id: oidSGXExtensions, Value: extValue}}
+	extValue, err := sgxExtensionValue(spec)
+	if err != nil {
+		return nil, fmt.Errorf("build SGX extensions: %w", err)
 	}
+	pckTmpl.ExtraExtensions = []pkix.Extension{{Id: oidSGXExtensions, Value: extValue}}
 	pckDER, err := x509.CreateCertificate(rand.Reader, pckTmpl, a.interCert, &pckKey.PublicKey, a.interKey)
 	if err != nil {
 		return nil, err

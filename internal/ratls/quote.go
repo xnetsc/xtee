@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"time"
 )
 
 // DCAP quote (version 3) layout, as produced by Intel SGX hardware and by
@@ -165,30 +164,34 @@ func rawECDSASign(priv *ecdsa.PrivateKey, hash []byte) ([]byte, error) {
 // policy input and not part of the signature chain:
 //
 //  1. the PCK certificate chain in the quote's certification data,
-//     verified against roots;
+//     verified and anchored at the Intel SGX Root CA by v (a nil
+//     verifier applies the default anchor judgement, with no
+//     anchor hook);
 //  2. the QE report signature, made by the PCK key;
 //  3. the binding of the attestation key into the QE report's report
 //     data: SHA256(attestation key || QE auth data);
 //  4. the quote signature, made by the attestation key over the quote
 //     header and ISV report body.
-func VerifyQuoteSignatureChain(raw []byte, roots *x509.CertPool) error {
-	_, err := verifyQuoteChain(raw, roots, time.Now())
+func VerifyQuoteSignatureChain(raw []byte, v *Verifier) error {
+	if v == nil {
+		v = &Verifier{}
+	}
+	_, err := v.verifyQuoteChain(raw)
 	return err
 }
 
 // verifyQuoteChain is VerifyQuoteSignatureChain, additionally
 // returning the verified PCK leaf certificate (the collateral checks
-// read the platform TCB data from its SGX extensions). The PCK
-// chain's validity is judged at time at.
-func verifyQuoteChain(raw []byte, roots *x509.CertPool, at time.Time) (*x509.Certificate, error) {
-	leaf, _, err := verifyQuoteChainFull(raw, roots, at)
+// read the platform TCB data from its SGX extensions).
+func (v *Verifier) verifyQuoteChain(raw []byte) (*x509.Certificate, error) {
+	leaf, _, err := v.verifyQuoteChainFull(raw)
 	return leaf, err
 }
 
 // verifyQuoteChainFull is verifyQuoteChain, additionally returning
 // the full PCK certificate chain from the quote (leaf first), which
 // the collateral revocation checks run against.
-func verifyQuoteChainFull(raw []byte, roots *x509.CertPool, at time.Time) (*x509.Certificate, []*x509.Certificate, error) {
+func (v *Verifier) verifyQuoteChainFull(raw []byte) (*x509.Certificate, []*x509.Certificate, error) {
 	if _, err := ParseQuote(raw); err != nil {
 		return nil, nil, err
 	}
@@ -231,12 +234,7 @@ func verifyQuoteChainFull(raw []byte, roots *x509.CertPool, at time.Time) (*x509
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := pckLeaf.Verify(x509.VerifyOptions{
-		Roots:         roots,
-		Intermediates: intermediates,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
-		CurrentTime:   at,
-	}); err != nil {
+	if _, err := v.verifyAnchored(pckLeaf, intermediates, v.now()); err != nil {
 		return nil, nil, fmt.Errorf("PCK chain verification failed: %w", err)
 	}
 	pckPub, ok := pckLeaf.PublicKey.(*ecdsa.PublicKey)
