@@ -1,0 +1,64 @@
+# Gramine manifest template for the RA-TLS database service.
+#
+# Filesystem layout, per the deployment rules:
+#   - program files are integrity-protected by the manifest
+#     (sgx.trusted_files below),
+#   - the only writable path is /data, an encrypted mount holding
+#     all stored data, sealed with the MRENCLAVE key,
+#   - there are no other writable or encrypted paths.
+#
+# All configuration is written here, in the manifest (argv below);
+# the process accepts no configuration from the host environment.
+# Rendered with gramine-manifest; defines: node_id, http_adv,
+# raft_adv, registry_rpc, contract_addr, chain_id. When rendered
+# with DIRECT=1 in the environment, the software quote source flag
+# is added (used only when no SGX hardware is present) and, with
+# DATA_KEY_MODE=plain, /data is a plain mount for direct-mode runs.
+
+libos.entrypoint = "/app/rqlited"
+loader.log_level = "warning"
+
+loader.argv = [
+  "rqlited",
+  "-node-id", "{{ node_id }}",
+  "-http-addr", "0.0.0.0:4001",
+  "-http-adv-addr", "{{ http_adv }}",
+  "-raft-addr", "0.0.0.0:4002",
+  "-raft-adv-addr", "{{ raft_adv }}",
+  "-ratls",
+  "-ratls-registry-rpc", "{{ registry_rpc }}",
+  "-ratls-contract-addr", "{{ contract_addr }}",
+  "-ratls-chain-id", "{{ chain_id }}",
+{% if env.get('DIRECT') == '1' %}
+  "-ratls-soft-node-file", "/app/node.json",
+{% endif %}
+  "/data/db",
+]
+
+loader.env.HOME = "/data"
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/lib64", uri = "file:/lib64" },
+  { path = "/usr/lib", uri = "file:/usr/lib" },
+  { path = "/app", uri = "file:/app" },
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/data", uri = "file:/data" },
+{% else %}
+  { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
+]
+
+sgx.trusted_files = [
+  "file:{{ gramine.runtimedir() }}/",
+  "file:{{ arch_libdir }}/",
+  "file:/lib64/",
+  "file:/usr/lib/",
+  "file:/app/rqlited",
+]
+
+sgx.enclave_size = "4G"
+sgx.max_threads = 32
+sgx.edmm_enable = true
+sgx.use_exinfo = true

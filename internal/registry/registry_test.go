@@ -1,0 +1,118 @@
+package registry
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+)
+
+func m(b byte) [32]byte {
+	var out [32]byte
+	for i := range out {
+		out[i] = b
+	}
+	return out
+}
+
+func TestMemoryRegistryAndClassifier(t *testing.T) {
+	reg := &MemoryRegistry{}
+	reg.Set([][32]byte{m(1)}, [][32]byte{m(2)}, m(3), true)
+	h := NewHolder(reg)
+	if err := h.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c := &NodeClassifier{Own: m(1), Holder: h}
+	if got := c.Classify(m(1)); got != RolePeer {
+		t.Fatalf("own measurement role = %v", got)
+	}
+	if got := c.Classify(m(3)); got != RoleUpgradeSync {
+		t.Fatalf("upgrade target role = %v", got)
+	}
+	if got := c.Classify(m(9)); got != RoleRejected {
+		t.Fatalf("unknown measurement role = %v", got)
+	}
+	pol := c.Policy()
+	if err := pol(m(1)); err != nil {
+		t.Fatal("peer rejected by node policy")
+	}
+	if err := pol(m(3)); err != nil {
+		t.Fatal("upgrade target rejected by node policy")
+	}
+	if err := pol(m(9)); err == nil {
+		t.Fatal("unknown measurement accepted by node policy")
+	}
+	if err := h.DBPolicy()(m(1)); err != nil {
+		t.Fatal("db measurement rejected by DB policy")
+	}
+	if err := h.DBPolicy()(m(2)); err == nil {
+		t.Fatal("client measurement accepted by DB policy")
+	}
+	if err := h.ClientPolicy()(m(2)); err != nil {
+		t.Fatal("client measurement rejected by client policy")
+	}
+}
+
+func TestFileRegistry(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "registry.json")
+	content := `{"dbMeasurements": ["0x0101010101010101010101010101010101010101010101010101010101010101"], "clientMeasurements": [], "upgradeTarget": "0x0303030303030303030303030303030303030303030303030303030303030303"}`
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := &FileRegistry{Path: p}
+	dbs, err := reg.DBMeasurements(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dbs) != 1 || dbs[0] != m(1) {
+		t.Fatalf("db measurements = %v", dbs)
+	}
+	target, has, err := reg.UpgradeTarget(context.Background())
+	if err != nil || !has || target != m(3) {
+		t.Fatalf("upgrade target = %x, %v, %v", target, has, err)
+	}
+}
+
+func TestResolvedConfigIDBindsVersion(t *testing.T) {
+	base := ResolvedConfig{RPC: "http://127.0.0.1:8545", ChainID: 1, Contract: common.HexToAddress("0x1000000000000000000000000000000000000001"), Version: 1}
+	other := base
+	other.Version = 2
+	if base.ID() == other.ID() {
+		t.Fatal("configuration ID does not bind the version")
+	}
+	again := base
+	if base.ID() != again.ID() {
+		t.Fatal("configuration ID is not stable")
+	}
+}
+
+func TestParseNodeListDomainNames(t *testing.T) {
+	// Node list entries carry domain names, not IPs: the names are
+	// pinned in the manifest and the contract, and only DNS answers
+	// change at deployment time. Parsing must pass them through
+	// unchanged.
+	raw := []byte(`[
+		{"raft": "ratls-db1.example.internal:4002", "http": "ratls-db1.example.internal:4001"},
+		{"raft": "ratls-db2.example.internal:4002", "http": "ratls-db2.example.internal:4001"},
+		{"raft": "10.0.0.9:4002", "http": "10.0.0.9:4001"}
+	]`)
+	nodes, err := ParseNodeList(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 3 {
+		t.Fatalf("nodes = %v", nodes)
+	}
+	if nodes[0].Raft != "ratls-db1.example.internal:4002" ||
+		nodes[0].HTTP != "ratls-db1.example.internal:4001" {
+		t.Fatalf("domain entry altered: %+v", nodes[0])
+	}
+	if nodes[2].Raft != "10.0.0.9:4002" {
+		t.Fatalf("IP entry altered: %+v", nodes[2])
+	}
+	if _, err := ParseNodeList([]byte(`{"raft": 1}`)); err == nil {
+		t.Fatal("malformed node list accepted")
+	}
+}

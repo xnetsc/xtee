@@ -1,0 +1,240 @@
+// Command perf-http benchmarks the framework host's app-facing
+// HTTP service: /auth throughput (OAuth verification plus ML-KEM
+// session establishment), and session-envelope POST /notes and
+// GET /notes against the example business library. The client side
+// mirrors tools/e2e-appclient: it authenticates with an identity
+// token and an ML-KEM key, derives the session key, and seals every
+// request into the session envelope.
+//
+// Used by scripts/perf-http.sh only; not part of any deployment.
+package main
+
+import (
+	"bytes"
+	"crypto/mlkem"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/appgw"
+)
+
+var client = &http.Client{
+	Timeout: 60 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 256,
+	},
+}
+
+type session struct {
+	id  string
+	key []byte
+}
+
+// authenticate performs one full /auth exchange and returns the
+// established session.
+func authenticate(base, token string) (*session, error) {
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	authBody, _ := json.Marshal(map[string]any{
+		"provider": "google",
+		"idToken":  token,
+		"kemKey":   base64.StdEncoding.EncodeToString(dk.EncapsulationKey().Bytes()),
+	})
+	resp, err := client.Post(base+"/auth", "application/json", bytes.NewReader(authBody))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("auth: %s: %s", resp.Status, b)
+	}
+	var auth struct {
+		SessionID     string `json:"sessionId"`
+		KemCiphertext string `json:"kemCiphertext"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
+		return nil, err
+	}
+	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := dk.Decapsulate(ct)
+	if err != nil {
+		return nil, err
+	}
+	key, err := appgw.DeriveSessionKey(shared, auth.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &session{id: auth.SessionID, key: key}, nil
+}
+
+// call performs one envelope-sealed request in the session channel.
+func (s *session) call(base, method, path string, payload []byte) (int, []byte, error) {
+	env, err := appgw.Seal(s.key, payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	body, _ := appgw.EncodeEnvelope(env)
+	req, err := http.NewRequest(method, base+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("X-Session-Id", s.id)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(b) == 0 {
+		return resp.StatusCode, nil, nil
+	}
+	envResp, err := appgw.DecodeEnvelope(b)
+	if err != nil {
+		return resp.StatusCode, nil, fmt.Errorf("response is not an envelope: %s", b)
+	}
+	plain, err := appgw.Open(s.key, envResp)
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	return resp.StatusCode, plain, nil
+}
+
+// bench runs total operations across conc workers and prints one
+// result row. setup, when non-nil, runs once per worker and
+// returns that worker's state (its own session); a setup error
+// fails every operation the worker picks up.
+func bench(name string, total, conc int, setup func() (*session, error), fn func(*session) error) {
+	lat := make([]time.Duration, total)
+	errs := make([]error, total)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	for w := 0; w < conc; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var sess *session
+			var setupErr error
+			if setup != nil {
+				sess, setupErr = setup()
+			}
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= total {
+					return
+				}
+				if setupErr != nil {
+					errs[i] = setupErr
+					continue
+				}
+				t0 := time.Now()
+				errs[i] = fn(sess)
+				lat[i] = time.Since(t0)
+			}
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	for _, e := range errs {
+		if e != nil {
+			fmt.Printf("FAIL %s conc=%d: %v\n", name, conc, e)
+			os.Exit(1)
+		}
+	}
+	sort.Slice(lat, func(a, b int) bool { return lat[a] < lat[b] })
+	pct := func(p float64) time.Duration {
+		idx := int(p / 100 * float64(len(lat)))
+		if idx >= len(lat) {
+			idx = len(lat) - 1
+		}
+		return lat[idx]
+	}
+	fmt.Printf("%-22s conc=%-3d ops=%-6d %8.1f ops/s  p50=%7.2fms p95=%7.2fms p99=%7.2fms\n",
+		name, conc, total, float64(total)/elapsed.Seconds(),
+		ms(pct(50)), ms(pct(95)), ms(pct(99)))
+}
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func main() {
+	var (
+		base     = flag.String("base", "", "framework host base URL, e.g. http://127.0.0.1:3000")
+		token    = flag.String("token", "", "identity token for /auth")
+		authOps  = flag.Int("auth-ops", 300, "/auth operations per concurrency level")
+		postOps  = flag.Int("post-ops", 1000, "POST /notes operations per concurrency level")
+		getOps   = flag.Int("get-ops", 2000, "GET /notes operations per concurrency level")
+		concFlag = flag.String("concurrency", "1,8,32", "comma-separated concurrency levels")
+	)
+	flag.Parse()
+	if *base == "" || *token == "" {
+		fmt.Println("-base and -token are required")
+		os.Exit(2)
+	}
+	var concs []int
+	for _, s := range strings.Split(*concFlag, ",") {
+		var n int
+		if _, err := fmt.Sscanf(s, "%d", &n); err != nil || n <= 0 {
+			fmt.Println("bad -concurrency:", s)
+			os.Exit(2)
+		}
+		concs = append(concs, n)
+	}
+
+	fmt.Printf("== perf-http host=%s ==\n", *base)
+	for _, conc := range concs {
+		bench("auth", *authOps, conc, nil, func(*session) error {
+			_, err := authenticate(*base, *token)
+			return err
+		})
+	}
+	authSetup := func() (*session, error) { return authenticate(*base, *token) }
+	for _, conc := range concs {
+		var seq atomic.Int64
+		bench("POST /notes", *postOps, conc, authSetup, func(sess *session) error {
+			n := seq.Add(1)
+			payload, _ := json.Marshal(map[string]any{"body": fmt.Sprintf("perf-note-%d", n)})
+			status, _, err := sess.call(*base, http.MethodPost, "/notes", payload)
+			if err != nil {
+				return err
+			}
+			if status != http.StatusCreated {
+				return fmt.Errorf("POST /notes status %d", status)
+			}
+			return nil
+		})
+	}
+	for _, conc := range concs {
+		bench("GET /notes", *getOps, conc, authSetup, func(sess *session) error {
+			status, _, err := sess.call(*base, http.MethodGet, "/notes", nil)
+			if err != nil {
+				return err
+			}
+			if status != http.StatusOK {
+				return fmt.Errorf("GET /notes status %d", status)
+			}
+			return nil
+		})
+	}
+	fmt.Println("== perf-http done ==")
+}

@@ -1,0 +1,113 @@
+package appgw
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// stubDB is an in-memory DBClient that understands only the session
+// store's statements.
+type stubDB struct {
+	sessions map[string][]any
+}
+
+func (s *stubDB) Execute(_ context.Context, sql string, params ...any) error {
+	switch {
+	case strings.HasPrefix(sql, "CREATE TABLE"):
+		return nil
+	case strings.HasPrefix(sql, "INSERT INTO app_sessions"):
+		id := params[0].(string)
+		s.sessions[id] = []any{params[1], params[2], params[3], params[4]}
+		return nil
+	case strings.HasPrefix(sql, "UPDATE app_sessions"):
+		row := s.sessions[params[1].(string)]
+		row[2] = params[0]
+		return nil
+	case strings.HasPrefix(sql, "DELETE FROM app_sessions"):
+		delete(s.sessions, params[0].(string))
+		return nil
+	}
+	return nil
+}
+
+func (s *stubDB) Query(_ context.Context, sql string, params ...any) ([]string, [][]any, error) {
+	if strings.HasPrefix(sql, "SELECT user_id, provider, session_key, expires_at FROM app_sessions") {
+		row, ok := s.sessions[params[0].(string)]
+		if !ok {
+			return nil, nil, nil
+		}
+		return nil, [][]any{row}, nil
+	}
+	return nil, nil, nil
+}
+
+func TestForwardRoundTrip(t *testing.T) {
+	// Business logic on a Unix socket.
+	sock := "@appgw-test-" + t.Name()
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	biz := http.NewServeMux()
+	biz.HandleFunc("/notes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-User-Id") != "user-1" {
+			http.Error(w, "no user", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"stored":true}`))
+	})
+	go func() { _ = http.Serve(ln, biz) }()
+
+	db := &stubDB{sessions: map[string][]any{}}
+	store := &SessionStore{DB: db, TTL: time.Hour}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	sess, err := store.Create(context.Background(), "user-1", "google", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(nil, store, sock)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	env, err := Seal(key, []byte(`{"body":"x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := EncodeEnvelope(env)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/notes", strings.NewReader(string(body)))
+	req.Header.Set("X-Session-Id", sess.ID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, raw)
+	}
+	respEnv, err := DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("response not an envelope: %v (%s)", err, raw)
+	}
+	plain, err := Open(key, respEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(plain) != `{"stored":true}` {
+		t.Fatalf("plaintext = %q", plain)
+	}
+	_ = base64.StdEncoding
+	_ = json.Marshal
+}

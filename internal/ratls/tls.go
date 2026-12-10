@@ -1,0 +1,183 @@
+package ratls
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+)
+
+// PeerPolicy decides, from a verified peer measurement, whether the
+// peer is accepted. It is consulted only after the peer's quote has
+// been fully verified and bound to the peer's handshake key.
+type PeerPolicy func(measurement [32]byte) error
+
+// Verifier verifies RA-TLS peer certificates against a root pool.
+type Verifier struct {
+	Roots *x509.CertPool
+	// ExpectedConfigID, when set and returning true, requires the
+	// peer's certificate to carry the same configuration identity:
+	// both sides must have resolved the same configuration from the
+	// contract (the highest trust anchor) before they may connect.
+	ExpectedConfigID func() ([32]byte, bool)
+}
+
+// VerifyPeerCertificate is a tls.Config verification callback. It
+// replaces CA-chain verification: trust comes from the quote inside
+// the certificate, not from the certificate's issuer. It verifies, in
+// order:
+//
+//  1. the certificate is self-signed with its own key;
+//  2. the certificate carries a quote;
+//  3. the quote's signature chain verifies against Roots;
+//  4. the quote's report data binds the certificate's public key;
+//  5. the policy accepts the quote's measurement.
+func (v *Verifier) VerifyPeerCertificate(policy PeerPolicy) func([][]byte, [][]*x509.Certificate) error {
+	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		_, err := v.VerifyRawCerts(rawCerts, policy)
+		return err
+	}
+}
+
+// VerifyRawCerts verifies a peer's raw certificate chain and returns
+// the peer's verified measurement.
+func (v *Verifier) VerifyRawCerts(rawCerts [][]byte, policy PeerPolicy) ([32]byte, error) {
+	var zero [32]byte
+	if len(rawCerts) == 0 {
+		return zero, errors.New("ratls: peer presented no certificate")
+	}
+	leaf, err := x509.ParseCertificate(rawCerts[0])
+	if err != nil {
+		return zero, fmt.Errorf("ratls: parse peer certificate: %w", err)
+	}
+	m, err := v.VerifyLeaf(leaf)
+	if err != nil {
+		return zero, err
+	}
+	if policy != nil {
+		if err := policy(m); err != nil {
+			return zero, err
+		}
+	}
+	return m, nil
+}
+
+// VerifyLeaf verifies one parsed RA-TLS certificate and returns its
+// measurement.
+func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
+	var zero [32]byte
+	if err := leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature); err != nil {
+		return zero, fmt.Errorf("ratls: certificate is not self-signed with its own key: %w", err)
+	}
+	quoteRaw, ok := ExtractQuote(leaf)
+	if !ok {
+		return zero, errors.New("ratls: certificate carries no quote")
+	}
+	if err := VerifyQuoteSignatureChain(quoteRaw, v.Roots); err != nil {
+		return zero, fmt.Errorf("ratls: quote verification failed: %w", err)
+	}
+	q, err := ParseQuote(quoteRaw)
+	if err != nil {
+		return zero, err
+	}
+	rd, err := ReportDataForKey(leaf.PublicKey)
+	if err != nil {
+		return zero, err
+	}
+	if q.ReportData != rd {
+		return zero, errors.New("ratls: quote report data does not bind certificate key")
+	}
+	if v.ExpectedConfigID != nil {
+		if want, ok := v.ExpectedConfigID(); ok {
+			got, present := ExtractConfigID(leaf)
+			if !present {
+				return zero, errors.New("ratls: peer certificate carries no configuration identity")
+			}
+			if got != want {
+				return zero, errors.New("ratls: peer configuration identity does not match this node's")
+			}
+		}
+	}
+	return q.MRENCLAVE, nil
+}
+
+// MeasurementFromCert extracts and verifies the measurement of an
+// RA-TLS certificate. Used where the TLS stack has already terminated
+// (for example, an HTTP handler reading the request's TLS state).
+func (v *Verifier) MeasurementFromCert(leaf *x509.Certificate) ([32]byte, error) {
+	return v.VerifyLeaf(leaf)
+}
+
+// pqGroups is the TLS key-agreement preference: the hybrid post-quantum
+// group first. Key agreement itself is performed by the TLS library;
+// this configuration only states the preference.
+var pqGroups = []tls.CurveID{
+	tls.X25519MLKEM768,
+	tls.X25519,
+	tls.CurveP256,
+}
+
+// ServerConfig returns the server side TLS configuration for an
+// identity: the identity certificate is served, and every connecting
+// peer must present an RA-TLS certificate accepted by policy.
+func (v *Verifier) ServerConfig(id *Identity, policy PeerPolicy) *tls.Config {
+	return &tls.Config{
+		Certificates: []tls.Certificate{id.Certificate},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return &id.Certificate, nil
+		},
+		ClientAuth:            tls.RequireAnyClientCert,
+		InsecureSkipVerify:    false, // unused on the server side
+		VerifyPeerCertificate: v.VerifyPeerCertificate(policy),
+		CurvePreferences:      pqGroups,
+		MinVersion:            tls.VersionTLS12,
+	}
+}
+
+// ServerConfigDynamic is ServerConfig with the identity taken from
+// get on every handshake, so the identity can be rotated (for
+// example when the resolved configuration changes) without
+// rebuilding listeners.
+func (v *Verifier) ServerConfigDynamic(get func() *Identity, policy PeerPolicy) *tls.Config {
+	cfg := v.ServerConfig(&Identity{}, policy)
+	cfg.Certificates = nil
+	cfg.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		id := get()
+		if id == nil {
+			return nil, errors.New("ratls: no identity")
+		}
+		return &id.Certificate, nil
+	}
+	return cfg
+}
+
+// ClientConfigDynamic is ClientConfig with the identity taken from
+// get on every handshake.
+func (v *Verifier) ClientConfigDynamic(get func() *Identity, policy PeerPolicy) *tls.Config {
+	cfg := v.ClientConfig(&Identity{}, policy)
+	cfg.Certificates = nil
+	cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		id := get()
+		if id == nil {
+			return nil, errors.New("ratls: no identity")
+		}
+		return &id.Certificate, nil
+	}
+	return cfg
+}
+
+// ClientConfig returns the client side TLS configuration for an
+// identity: the identity certificate is presented, and the server's
+// RA-TLS certificate must be accepted by policy.
+func (v *Verifier) ClientConfig(id *Identity, policy PeerPolicy) *tls.Config {
+	return &tls.Config{
+		Certificates: []tls.Certificate{id.Certificate},
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &id.Certificate, nil
+		},
+		InsecureSkipVerify:    true, // verification is done by VerifyPeerCertificate, quote-based
+		VerifyPeerCertificate: v.VerifyPeerCertificate(policy),
+		CurvePreferences:      pqGroups,
+		MinVersion:            tls.VersionTLS12,
+	}
+}
