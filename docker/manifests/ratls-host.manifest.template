@@ -62,7 +62,8 @@ sgx.trusted_files = [
 {{ plugin_trusted }}
 ]
 
-sgx.enclave_size = "2G"
+sgx.enclave_size = "1024G"
 sgx.max_threads = 16
 sgx.edmm_enable = true
+sgx.remote_attestation = "dcap"
 sgx.use_exinfo = true
