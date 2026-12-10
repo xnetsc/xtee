@@ -50,7 +50,7 @@ func NewSoftAuthority() (*SoftAuthority, error) {
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(24 * time.Hour),
 		IsCA:                  true,
-		KeyUsage:              x509.KeyUsageCertSign,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 	}
 	rootDER, err := x509.CreateCertificate(rand.Reader, rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
@@ -72,7 +72,7 @@ func NewSoftAuthority() (*SoftAuthority, error) {
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(24 * time.Hour),
 		IsCA:                  true,
-		KeyUsage:              x509.KeyUsageCertSign,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
 		BasicConstraintsValid: true,
 	}
 	interDER, err := x509.CreateCertificate(rand.Reader, interTmpl, rootCert, &interKey.PublicKey, rootKey)
@@ -102,17 +102,24 @@ func (a *SoftAuthority) RootPool() *x509.CertPool {
 
 // SoftSpec optionally makes a software quote hardware-shaped: the
 // PCK certificate carries SGX extensions (FMSPC, TCB component
-// SVNs, PCESVN) and the generated quote's QE report body carries
-// the given QE identity fields, so DCAP collateral verification
-// runs against software quotes exactly as it runs against hardware
-// quotes. The zero value produces the plain software quote used
-// before this existed: no SGX extensions, a zero QE report body.
+// SVNs, PCESVN), the generated quote's ISV report body carries the
+// same TCB components as its CPU SVN and the header the same
+// PCESVN, and the QE report body carries the given QE identity
+// fields, so DCAP collateral verification runs against software
+// quotes exactly as it runs against hardware quotes. The zero
+// value produces the plain software quote used before this
+// existed: no SGX extensions, a zero QE report body.
 type SoftSpec struct {
 	// FMSPC is the platform family, six bytes. Nil means the PCK
 	// certificate carries no SGX extensions at all.
 	FMSPC         []byte
 	TCBComponents [16]int
 	PCESVN        int
+	// ISVAttributes optionally overrides the ISV report body's
+	// enclave attributes. The zero value produces the default
+	// attributes of a normal enclave: initialized, 64-bit, not a
+	// debug enclave, XFRM with the legacy x87 and SSE bits.
+	ISVAttributes [16]byte
 	// QE report body fields.
 	QEMRSigner   [32]byte
 	QEISVProdID  uint16
@@ -120,6 +127,11 @@ type SoftSpec struct {
 	QEAttributes [16]byte
 	QEMiscSelect uint32
 }
+
+// defaultISVAttributes is the report body attributes value the
+// software quote source emits when the spec does not override it:
+// flags initialized and 64-bit, XFRM legacy bits set.
+var defaultISVAttributes = [16]byte{0: attrFlagInitted | attrFlagMode64Bit, 8: attrXFRMLegacy}
 
 // sgxExtensionValue builds the DER value of the SGX extensions
 // extension (OID 1.2.840.113741.1.13.1) for a PCK certificate: a
@@ -180,6 +192,9 @@ func (a *SoftAuthority) IssueNodeEx(mrenclave, mrsigner [32]byte, spec SoftSpec)
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pckDER}),
 		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: interDER})...,
 	)
+	// The chain ends with the root certificate, as a hardware
+	// quote's certification data does.
+	chainPEM = append(chainPEM, a.RootCertPEM...)
 
 	attKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -208,16 +223,27 @@ type SoftQuoteSource struct {
 
 // GetQuote builds and signs a quote binding reportData.
 func (s *SoftQuoteSource) GetQuote(reportData [sgxReportDataSize]byte) ([]byte, error) {
-	// ISV report body.
+	// ISV report body. The CPU SVN carries the spec's TCB
+	// components, as a hardware report carries the platform's.
 	body := make([]byte, reportBodyLen)
+	for i, svn := range s.spec.TCBComponents {
+		body[i] = byte(svn)
+	}
+	attrs := s.spec.ISVAttributes
+	if attrs == ([16]byte{}) {
+		attrs = defaultISVAttributes
+	}
+	copy(body[attributesOff:], attrs[:])
 	copy(body[mrEnclaveOff:], s.mrenclave[:])
 	copy(body[mrSignerOff:], s.mrsigner[:])
 	copy(body[reportDataOff:], reportData[:])
 
-	// Header: version 3, ECDSA attestation key type (2).
+	// Header: version 3, ECDSA attestation key type (2), and the
+	// spec's PCESVN.
 	header := make([]byte, quoteHeaderLen)
 	binary.LittleEndian.PutUint16(header[0:2], 3)
 	binary.LittleEndian.PutUint16(header[2:4], 2)
+	binary.LittleEndian.PutUint16(header[10:12], uint16(s.spec.PCESVN))
 
 	signed := append(append([]byte{}, header...), body...)
 

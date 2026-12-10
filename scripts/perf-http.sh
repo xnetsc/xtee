@@ -39,9 +39,8 @@ for i in $(seq 1 50); do
 done
 grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "db: RA-TLS enabled"
 
-"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/token.txt" 2>"$W/jwks.log" &
+"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
-TOKEN=$(head -1 "$W/token.txt")
 
 RATLS_HOST_PORT=3000 \
 RATLS_HOST_PLUGIN="$W/business.so" \
@@ -57,5 +56,6 @@ for i in $(seq 1 75); do
 done
 grep -q "business library" "$W/host.log" && echo "host: business library started"
 
-"$W/perf-http" -base http://127.0.0.1:3000 -token "$TOKEN"
+"$W/perf-http" -base http://127.0.0.1:3000 -mint http://127.0.0.1:18080/token \
+  -root "$W/auth/root.pem" -expect "$CLM" -user user-123
 echo "PERF PASS"

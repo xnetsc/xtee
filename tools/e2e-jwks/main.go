@@ -1,6 +1,11 @@
-// Command e2e-jwks is a test helper: it generates an RSA key, serves
-// a JWKS document for it, and prints a signed Google-shaped identity
-// token. Used by scripts/e2e.sh only; not part of any deployment.
+// Command e2e-jwks is a test helper: it generates an RSA key and
+// serves a JWKS document for it, plus a /token endpoint that mints
+// signed Google-shaped identity tokens. A token request may carry
+// a "nonce" query parameter, which is signed into the token as its
+// nonce claim: that is how the tests bind a token to the exact
+// ML-KEM encapsulation key the app client will submit to /auth.
+// It also prints one unbound token at startup. Used by the e2e and
+// perf scripts only; not part of any deployment.
 package main
 
 import (
@@ -36,26 +41,37 @@ func main() {
 			"e":   b64(big.NewInt(int64(key.PublicKey.E)).Bytes()),
 		}},
 	}
+	mint := func(nonce string) string {
+		claims := map[string]any{
+			"iss": "https://accounts.google.com",
+			"aud": aud,
+			"sub": sub,
+			"exp": time.Now().Add(time.Hour).Unix(),
+		}
+		if nonce != "" {
+			claims["nonce"] = nonce
+		}
+		header := b64([]byte(`{"alg":"RS256","kid":"e2e-1","typ":"JWT"}`))
+		payloadRaw, _ := json.Marshal(claims)
+		input := header + "." + b64(payloadRaw)
+		h := sha256.Sum256([]byte(input))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, h[:])
+		if err != nil {
+			panic(err)
+		}
+		return input + "." + b64(sig)
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/jwks.json", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(jwks)
 	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprintln(w, mint(r.URL.Query().Get("nonce")))
+	})
 	go func() { _ = http.ListenAndServe(addr, mux) }()
 
-	header := b64([]byte(`{"alg":"RS256","kid":"e2e-1","typ":"JWT"}`))
-	claims, _ := json.Marshal(map[string]any{
-		"iss": "https://accounts.google.com",
-		"aud": aud,
-		"sub": sub,
-		"exp": time.Now().Add(time.Hour).Unix(),
-	})
-	payload := b64(claims)
-	input := header + "." + payload
-	h := sha256.Sum256([]byte(input))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, h[:])
-	if err != nil {
-		panic(err)
-	}
-	fmt.Println(input + "." + b64(sig))
+	fmt.Println(mint(""))
 	select {}
 }

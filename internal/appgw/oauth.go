@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+// defaultJWKSRefetchInterval is the minimum time between two JWKS
+// fetches for the same provider, applied on cache misses. It damps
+// fetch amplification: a stream of tokens with invented key ids
+// must not turn into a stream of fetches against the provider.
+const defaultJWKSRefetchInterval = 5 * time.Second
+
 // OAuthVerifier verifies Google and Apple identity tokens (JWTs
 // signed with RS256) against the providers' published JWKS, checking
 // issuer, audience, and expiry. The verified subject is the user id.
@@ -24,9 +30,18 @@ type OAuthVerifier struct {
 	GoogleJWKSURL   string
 	AppleJWKSURL    string
 	HTTP            *http.Client
+	// JWKSRefetchInterval is the minimum interval between JWKS
+	// fetches per provider on cache misses. Zero (or negative)
+	// selects defaultJWKSRefetchInterval.
+	JWKSRefetchInterval time.Duration
+	// Now supplies the current time for the token expiry check:
+	// the host wires it to the coordinated clock, so token expiry
+	// is judged on coordinated time. When nil, time.Now is used.
+	Now func() time.Time
 
-	mu   sync.Mutex
-	keys map[string]*rsa.PublicKey // by provider/kid
+	mu        sync.Mutex
+	keys      map[string]*rsa.PublicKey // by provider/kid
+	lastFetch map[string]time.Time      // by provider
 }
 
 func NewOAuthVerifier(googleIDs, appleIDs []string) *OAuthVerifier {
@@ -37,7 +52,17 @@ func NewOAuthVerifier(googleIDs, appleIDs []string) *OAuthVerifier {
 		AppleJWKSURL:    "https://appleid.apple.com/auth/keys",
 		HTTP:            &http.Client{Timeout: 10 * time.Second},
 		keys:            make(map[string]*rsa.PublicKey),
+		lastFetch:       make(map[string]time.Time),
 	}
+}
+
+// now returns the verifier's current time: Now when set, the
+// system wall clock otherwise.
+func (v *OAuthVerifier) now() time.Time {
+	if v.Now != nil {
+		return v.Now()
+	}
+	return time.Now()
 }
 
 type jwtClaims struct {
@@ -45,6 +70,7 @@ type jwtClaims struct {
 	Subject  string `json:"sub"`
 	Audience string `json:"aud"`
 	Expiry   int64  `json:"exp"`
+	Nonce    string `json:"nonce"`
 }
 
 func b64urlDecode(s string) ([]byte, error) {
@@ -52,8 +78,15 @@ func b64urlDecode(s string) ([]byte, error) {
 }
 
 // Verify checks an identity token from the named provider ("google"
-// or "apple") and returns the user id (the token subject).
-func (v *OAuthVerifier) Verify(ctx context.Context, provider, token string) (string, error) {
+// or "apple") and returns the user id (the token subject) and the
+// token's nonce claim. The nonce is how the client's key-negotiation
+// public key participates in the OAuth flow: the client places the
+// SHA-256 hash of its ML-KEM encapsulation key in the nonce when it
+// starts the flow, the provider signs it into the token, and the
+// caller of Verify (the /auth handler) checks the submitted key
+// against it. Verify returns the nonce as found, possibly empty;
+// requiring its presence is the handler's decision.
+func (v *OAuthVerifier) Verify(ctx context.Context, provider, token string) (string, string, error) {
 	var issuers, audiences []string
 	var jwksURL string
 	switch provider {
@@ -66,64 +99,64 @@ func (v *OAuthVerifier) Verify(ctx context.Context, provider, token string) (str
 		audiences = v.AppleClientIDs
 		jwksURL = v.AppleJWKSURL
 	default:
-		return "", fmt.Errorf("unsupported provider %q", provider)
+		return "", "", fmt.Errorf("unsupported provider %q", provider)
 	}
 	if len(audiences) == 0 {
-		return "", fmt.Errorf("no client IDs configured for provider %q", provider)
+		return "", "", fmt.Errorf("no client IDs configured for provider %q", provider)
 	}
 
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", fmt.Errorf("malformed token")
+		return "", "", fmt.Errorf("malformed token")
 	}
 	headerRaw, err := b64urlDecode(parts[0])
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var header struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(headerRaw, &header); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if header.Alg != "RS256" {
-		return "", fmt.Errorf("unexpected token alg %q", header.Alg)
+		return "", "", fmt.Errorf("unexpected token alg %q", header.Alg)
 	}
 	key, err := v.keyFor(ctx, provider, jwksURL, header.Kid)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	signingInput := parts[0] + "." + parts[1]
 	sig, err := b64urlDecode(parts[2])
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	h := sha256.Sum256([]byte(signingInput))
 	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, h[:], sig); err != nil {
-		return "", fmt.Errorf("token signature invalid: %w", err)
+		return "", "", fmt.Errorf("token signature invalid: %w", err)
 	}
 	payloadRaw, err := b64urlDecode(parts[1])
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var claims jwtClaims
 	if err := json.Unmarshal(payloadRaw, &claims); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !contains(issuers, claims.Issuer) {
-		return "", fmt.Errorf("unexpected issuer %q", claims.Issuer)
+		return "", "", fmt.Errorf("unexpected issuer %q", claims.Issuer)
 	}
 	if !contains(audiences, claims.Audience) {
-		return "", fmt.Errorf("unexpected audience %q", claims.Audience)
+		return "", "", fmt.Errorf("unexpected audience %q", claims.Audience)
 	}
-	if claims.Expiry <= time.Now().Unix() {
-		return "", fmt.Errorf("token expired")
+	if claims.Expiry <= v.now().Unix() {
+		return "", "", fmt.Errorf("token expired")
 	}
 	if claims.Subject == "" {
-		return "", fmt.Errorf("token has no subject")
+		return "", "", fmt.Errorf("token has no subject")
 	}
-	return claims.Subject, nil
+	return claims.Subject, claims.Nonce, nil
 }
 
 func contains(xs []string, x string) bool {
@@ -144,12 +177,43 @@ type jwks struct {
 	} `json:"keys"`
 }
 
+func (v *OAuthVerifier) refetchInterval() time.Duration {
+	if v.JWKSRefetchInterval > 0 {
+		return v.JWKSRefetchInterval
+	}
+	return defaultJWKSRefetchInterval
+}
+
+// keyFor returns the provider's public key with the given kid,
+// fetching the provider's JWKS on a cache miss. Two properties of
+// the cache matter:
+//
+//   - A refetch REPLACES the provider's cached key set with the
+//     fetched set. A key the provider has removed from its JWKS
+//     (for example a compromised key) stops being trusted at the
+//     next refetch instead of verifying tokens for the life of
+//     the process.
+//   - Refetches are damped: at most one fetch per provider per
+//     refetch interval. An unknown kid inside the interval is
+//     rejected without fetching, so invented kids cannot amplify
+//     into JWKS traffic. The cost is that a newly published key
+//     can take up to one interval to be picked up.
 func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (*rsa.PublicKey, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if v.keys == nil {
+		v.keys = make(map[string]*rsa.PublicKey)
+	}
+	if v.lastFetch == nil {
+		v.lastFetch = make(map[string]time.Time)
+	}
 	if k, ok := v.keys[provider+"/"+kid]; ok {
 		return k, nil
 	}
+	if last, ok := v.lastFetch[provider]; ok && time.Since(last) < v.refetchInterval() {
+		return nil, fmt.Errorf("no JWKS key with kid %q", kid)
+	}
+	v.lastFetch[provider] = time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -165,6 +229,11 @@ func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (
 	var set jwks
 	if err := json.NewDecoder(resp.Body).Decode(&set); err != nil {
 		return nil, err
+	}
+	for id := range v.keys {
+		if strings.HasPrefix(id, provider+"/") {
+			delete(v.keys, id)
+		}
 	}
 	for _, k := range set.Keys {
 		if k.Kty != "RSA" {
@@ -182,11 +251,10 @@ func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (
 		for _, b := range eb {
 			e = e<<8 | int(b)
 		}
-		pub := &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: e}
-		v.keys[provider+"/"+k.Kid] = pub
-		if k.Kid == kid {
-			return pub, nil
-		}
+		v.keys[provider+"/"+k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: e}
+	}
+	if k, ok := v.keys[provider+"/"+kid]; ok {
+		return k, nil
 	}
 	return nil, fmt.Errorf("no JWKS key with kid %q", kid)
 }

@@ -26,6 +26,11 @@
 #      configuration. Step 5 therefore uses the independent
 #      contract, which is the configuration mismatch the gate
 #      exists for.
+#   6. client self-update: a test client account registers its
+#      measurement on the current (successor) contract, then the
+#      Go helper EthRegistry.UpdateMyClientMeasurement replaces
+#      it; the contract's client list afterwards holds the new
+#      measurement and not the old one.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -53,6 +58,7 @@ go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -o "$W/e2e-configdump" ./tools/e2e-configdump
+go build -o "$W/e2e-clientreg" ./tools/e2e-clientreg
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
@@ -118,7 +124,8 @@ start_host() {
 }
 
 run_app() {
-  "$W/e2e-appclient" http://127.0.0.1:3000 "$TOKEN" "$1"
+  "$W/e2e-appclient" -base http://127.0.0.1:3000 -mint http://127.0.0.1:18080/token \
+    -root "$W/auth/root.pem" -expect "$CLM" -user user-123 -note "$1"
 }
 
 config_row() {
@@ -167,9 +174,8 @@ for i in $(seq 1 75); do
 done
 grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "db2: joined cluster through the contract node list"
 
-"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/token.txt" 2>"$W/jwks.log" &
+"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
-TOKEN=$(head -1 "$W/token.txt")
 
 start_host "$W/host.log"
 grep -q "business library" "$W/host.log" && echo "host: up, contract mode"
@@ -248,5 +254,24 @@ kill "$DB3_PID" 2>/dev/null || true
 # against the two original nodes.
 run_app "hello-after-mismatch-attempt"
 echo "app flow: OK after the mismatch attempt"
+
+# ---------------------------------------------------------------------------
+# 6. Client self-update through the Go registry helper.
+# ---------------------------------------------------------------------------
+OLDCM=0x4444444444444444444444444444444444444444444444444444444444444444
+NEWCM=0x5555555555555555555555555555555555555555555555555555555555555555
+CLIENT_MEAS="$OLDCM" CLIENT_KEY_FILE="$W/client-key.txt" ACTION=register-client CONTRACT="$C2" \
+  admin > "$W/register-client.log" 2>&1
+grep -q REGISTER_DONE "$W/register-client.log"
+"$W/e2e-clientreg" -rpc "$RPC" -contract "$C2" -key-file "$W/client-key.txt" \
+  -old "$OLDCM" -new "$NEWCM" > "$W/clientreg.out" 2>&1 || { cat "$W/clientreg.out"; exit 1; }
+grep -q "CLIENT_MEASUREMENT $NEWCM" "$W/clientreg.out"
+if grep -q "CLIENT_MEASUREMENT $OLDCM" "$W/clientreg.out"; then
+  echo "CLIENT UPDATE FAILED: old measurement still in the client list"
+  cat "$W/clientreg.out"
+  exit 1
+fi
+grep -q "CLIENT_MEASUREMENT $CLM" "$W/clientreg.out"
+echo "client update: Go helper replaced the registered client measurement on the successor contract"
 
 echo "E2E CONTRACT PASS"

@@ -12,6 +12,7 @@ extern int hostDBExecute(char *sql, char *params_json, char **err_out);
 extern int hostDBQuery(char *sql, char *params_json, char **result_json_out, char **err_out);
 extern int hostHTTPRequest(char *method, char *url, char *headers_json, char *body, char **result_json_out, char **err_out);
 extern void hostFreeString(char *s);
+extern int64_t hostNowUnixNano(void);
 
 static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	static RatlsFrameworkAPI api;
@@ -20,6 +21,7 @@ static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	api.db_query = (int (*)(const char *, const char *, char **, char **))hostDBQuery;
 	api.http_request = (int (*)(const char *, const char *, const char *, const char *, char **, char **))hostHTTPRequest;
 	api.free_string = hostFreeString;
+	api.now_unix_nano = hostNowUnixNano;
 	return &api;
 }
 
@@ -50,6 +52,9 @@ import (
 var frameworkServices struct {
 	db  appgw.DBClient
 	net *http.Client
+	// now supplies the coordinated time for the now_unix_nano
+	// framework callback: the host's coordinated clock.
+	now func() time.Time
 }
 
 func setErr(errOut **C.char, err error) {
@@ -166,6 +171,14 @@ func hostHTTPRequest(method, url, headersJSON, body *C.char, resultJSONOut **C.c
 //export hostFreeString
 func hostFreeString(s *C.char) {
 	C.free(unsafe.Pointer(s))
+}
+
+//export hostNowUnixNano
+func hostNowUnixNano() C.int64_t {
+	if frameworkServices.now == nil {
+		return C.int64_t(time.Now().UnixNano())
+	}
+	return C.int64_t(frameworkServices.now().UnixNano())
 }
 
 // loadAndStartPlugin loads the business library at path and calls its

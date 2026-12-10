@@ -129,11 +129,27 @@ type NodeClassifier struct {
 }
 
 // Classify returns the role for a verified peer measurement.
+//
+// The upgrade pairing is accepted from both sides. A running node
+// accepts the contract's upgrade target so the target can join it
+// for full data synchronisation. The upgrade target itself accepts
+// the running cluster's measurements (the database list) for the
+// same synchronisation: without that direction the target could not
+// even dial the cluster to join, nor accept the leader's
+// replication connections, because the same policy guards both
+// dialing and listening.
 func (c *NodeClassifier) Classify(m [32]byte) NodeRole {
 	if m == c.Own {
 		return RolePeer
 	}
-	if s := c.Holder.Get(); s != nil && s.HasUpgrade && s.Upgrade == m {
+	s := c.Holder.Get()
+	if s == nil || !s.HasUpgrade {
+		return RoleRejected
+	}
+	if s.Upgrade == m {
+		return RoleUpgradeSync
+	}
+	if s.Upgrade == c.Own && s.ContainsDB(m) {
 		return RoleUpgradeSync
 	}
 	return RoleRejected

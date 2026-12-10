@@ -40,6 +40,10 @@
 //	                             value replaces it once read
 //	RATLS_COLLATERAL_URL         collateral service base URL (empty
 //	                             means the default Intel PCS endpoint)
+//	RATLS_NTP_SERVERS            bootstrap NTP server list for the
+//	                             coordinated clock, comma-separated
+//	                             host or host:port; the contract
+//	                             value replaces it once read
 //	RATLS_EXTRA_ROOT_FILE        extra quote-verification root PEM
 //	RATLS_GOOGLE_CLIENT_IDS      accepted Google OAuth audiences
 //	RATLS_APPLE_CLIENT_IDS       accepted Apple OAuth audiences
@@ -79,6 +83,7 @@ type Config struct {
 	ChainID         uint64
 	TCBPolicy       string
 	CollateralURL   string
+	NTPServers      []string
 	GoogleClientIDs []string
 	AppleClientIDs  []string
 	GoogleJWKSURL   string
@@ -116,6 +121,7 @@ func ConfigFromEnv() (*Config, error) {
 		ExtraRootFile:  os.Getenv("RATLS_EXTRA_ROOT_FILE"),
 		TCBPolicy:      os.Getenv("RATLS_TCB_POLICY"),
 		CollateralURL:  os.Getenv("RATLS_COLLATERAL_URL"),
+		NTPServers:     splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -181,6 +187,7 @@ func Run(ctx context.Context, cfg *Config) error {
 		ChainID:           cfg.ChainID,
 		TCBPolicyJSON:     cfg.TCBPolicy,
 		CollateralBaseURL: cfg.CollateralURL,
+		NTPServers:        cfg.NTPServers,
 	})
 	if err != nil {
 		return fmt.Errorf("RA-TLS setup: %w", err)
@@ -223,7 +230,7 @@ func Run(ctx context.Context, cfg *Config) error {
 		},
 	})
 	boot.SetConfigSink(ctx, newDBConfigSink(sinkClient))
-	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL}
+	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL, Now: boot.Clock.Now}
 	// The database cluster may still be electing a leader when the
 	// host starts; retry schema creation for a while.
 	for {
@@ -243,6 +250,7 @@ func Run(ctx context.Context, cfg *Config) error {
 
 	frameworkServices.db = dbClient
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}
+	frameworkServices.now = boot.Clock.Now
 
 	if err := loadAndStartPlugin(cfg.Plugin, cfg.SocketAddr, cfg.PluginDeps); err != nil {
 		return fmt.Errorf("load business library: %w", err)
@@ -253,13 +261,24 @@ func Run(ctx context.Context, cfg *Config) error {
 	log.Printf("business library %s started, listening on %s", cfg.Plugin, cfg.SocketAddr)
 
 	verifier := appgw.NewOAuthVerifier(cfg.GoogleClientIDs, cfg.AppleClientIDs)
+	verifier.Now = boot.Clock.Now
 	if cfg.GoogleJWKSURL != "" {
 		verifier.GoogleJWKSURL = cfg.GoogleJWKSURL
 	}
 	if cfg.AppleJWKSURL != "" {
 		verifier.AppleJWKSURL = cfg.AppleJWKSURL
 	}
-	gw := appgw.NewServer(verifier, sessions, cfg.SocketAddr)
+	// The gateway reads sessions through an in-memory cache over
+	// the database store, so serving a request does not query the
+	// database every time. The database remains the system of
+	// record; the cache only spares the read on the hot path.
+	gw := appgw.NewServer(verifier, appgw.NewCachedSessions(sessions), cfg.SocketAddr)
+	// /auth responses are signed with the host's RA-TLS identity,
+	// so app clients can verify that the session they are about to
+	// use was established by the attested host. The boot object
+	// exposes only the certificate and a signing operation; the
+	// identity private key stays inside it.
+	gw.Signer = boot
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),
 		Handler: gw.Handler(),

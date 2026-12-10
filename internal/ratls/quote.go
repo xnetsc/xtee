@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"time"
 )
 
 // DCAP quote (version 3) layout, as produced by Intel SGX hardware and by
@@ -56,6 +57,15 @@ type Quote struct {
 	MRENCLAVE  [32]byte
 	MRSIGNER   [32]byte
 	ReportData [sgxReportDataSize]byte
+	// CPUSVN is the platform TCB component SVN vector, from the
+	// ISV report body, and PCESVN is the PCE SVN from the quote
+	// header. Together they are the platform TCB the collateral
+	// TCB level derivation runs against.
+	CPUSVN [16]byte
+	PCESVN uint16
+	// Attributes is the ISV report body's enclave attributes
+	// (flags then XFRM, eight bytes each).
+	Attributes [16]byte
 	// QEReport is the parsed QE report body from the quote's
 	// signature data, used by QE identity collateral checks.
 	QEReport QEReportBody
@@ -71,17 +81,21 @@ type QEReportBody struct {
 	MiscSelect uint32
 }
 
-// ParseQuote parses the fixed-layout parts of a DCAP v3 quote.
+// ParseQuote parses the fixed-layout parts of a DCAP quote.
+// Quote versions 3 and 4 share the layout parsed here.
 func ParseQuote(raw []byte) (*Quote, error) {
 	if len(raw) < sigDataOff+ecdsaSigLen+ecdsaPubKeyLen+reportBodyLen+ecdsaSigLen+2 {
 		return nil, fmt.Errorf("quote too short: %d bytes", len(raw))
 	}
 	q := &Quote{Raw: raw}
 	q.Version = binary.LittleEndian.Uint16(raw[0:2])
-	if q.Version != 3 {
+	if q.Version != 3 && q.Version != 4 {
 		return nil, fmt.Errorf("unsupported quote version %d", q.Version)
 	}
+	q.PCESVN = binary.LittleEndian.Uint16(raw[10:12])
 	body := raw[quoteHeaderLen:quoteSignedLen]
+	copy(q.CPUSVN[:], body[0:16])
+	copy(q.Attributes[:], body[attributesOff:attributesOff+16])
 	copy(q.MRENCLAVE[:], body[mrEnclaveOff:mrEnclaveOff+32])
 	copy(q.MRSIGNER[:], body[mrSignerOff:mrSignerOff+32])
 	copy(q.ReportData[:], body[reportDataOff:reportDataOff+sgxReportDataSize])
@@ -92,6 +106,38 @@ func ParseQuote(raw []byte) (*Quote, error) {
 	copy(q.QEReport.Attributes[:], qe[attributesOff:attributesOff+16])
 	q.QEReport.MiscSelect = binary.LittleEndian.Uint32(qe[miscSelectOff:])
 	return q, nil
+}
+
+// Enclave attribute flag bits in the first eight bytes of the
+// report body attributes field, and the XFRM bits in the second
+// eight bytes that every enclave must request.
+const (
+	attrFlagInitted   = 0x01 // enclave has been initialized
+	attrFlagDebug     = 0x02 // enclave is a debug enclave
+	attrFlagMode64Bit = 0x04 // enclave runs in 64-bit mode
+	attrXFRMLegacy    = 0x03 // x87 and SSE state
+)
+
+// checkEnclaveAttributes applies the enclave attribute rules to an
+// ISV report body attributes field: the enclave must be
+// initialized and in 64-bit mode, it must not be a debug enclave,
+// and its XFRM must include the legacy x87 and SSE bits.
+func checkEnclaveAttributes(attrs [16]byte) error {
+	flags := binary.LittleEndian.Uint64(attrs[0:8])
+	xfrm := binary.LittleEndian.Uint64(attrs[8:16])
+	if flags&attrFlagInitted == 0 {
+		return errors.New("ratls: enclave is not initialized (INIT attribute not set)")
+	}
+	if flags&attrFlagMode64Bit == 0 {
+		return errors.New("ratls: enclave is not in 64-bit mode")
+	}
+	if flags&attrFlagDebug != 0 {
+		return errors.New("ratls: debug enclave is not allowed (DEBUG attribute is set)")
+	}
+	if xfrm&attrXFRMLegacy != attrXFRMLegacy {
+		return errors.New("ratls: enclave XFRM lacks the legacy x87 and SSE bits")
+	}
+	return nil
 }
 
 func rawECDSAVerify(pub *ecdsa.PublicKey, hash []byte, sig []byte) bool {
@@ -126,25 +172,34 @@ func rawECDSASign(priv *ecdsa.PrivateKey, hash []byte) ([]byte, error) {
 //  4. the quote signature, made by the attestation key over the quote
 //     header and ISV report body.
 func VerifyQuoteSignatureChain(raw []byte, roots *x509.CertPool) error {
-	_, err := verifyQuoteChain(raw, roots)
+	_, err := verifyQuoteChain(raw, roots, time.Now())
 	return err
 }
 
 // verifyQuoteChain is VerifyQuoteSignatureChain, additionally
 // returning the verified PCK leaf certificate (the collateral checks
-// read the platform TCB data from its SGX extensions).
-func verifyQuoteChain(raw []byte, roots *x509.CertPool) (*x509.Certificate, error) {
+// read the platform TCB data from its SGX extensions). The PCK
+// chain's validity is judged at time at.
+func verifyQuoteChain(raw []byte, roots *x509.CertPool, at time.Time) (*x509.Certificate, error) {
+	leaf, _, err := verifyQuoteChainFull(raw, roots, at)
+	return leaf, err
+}
+
+// verifyQuoteChainFull is verifyQuoteChain, additionally returning
+// the full PCK certificate chain from the quote (leaf first), which
+// the collateral revocation checks run against.
+func verifyQuoteChainFull(raw []byte, roots *x509.CertPool, at time.Time) (*x509.Certificate, []*x509.Certificate, error) {
 	if _, err := ParseQuote(raw); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	sigLen := int(binary.LittleEndian.Uint32(raw[sigDataLenOff:sigDataOff]))
 	if sigDataOff+sigLen > len(raw) {
-		return nil, errors.New("quote signature data overruns quote")
+		return nil, nil, errors.New("quote signature data overruns quote")
 	}
 	sig := raw[sigDataOff : sigDataOff+sigLen]
 	if len(sig) < ecdsaSigLen+ecdsaPubKeyLen+reportBodyLen+ecdsaSigLen+2 {
-		return nil, errors.New("quote signature data too short")
+		return nil, nil, errors.New("quote signature data too short")
 	}
 	quoteSig := sig[:ecdsaSigLen]
 	attKeyBytes := sig[ecdsaSigLen : ecdsaSigLen+ecdsaPubKeyLen]
@@ -152,12 +207,12 @@ func verifyQuoteChain(raw []byte, roots *x509.CertPool) (*x509.Certificate, erro
 	qeReportSig := sig[ecdsaSigLen+ecdsaPubKeyLen+reportBodyLen : ecdsaSigLen+ecdsaPubKeyLen+reportBodyLen+ecdsaSigLen]
 	rest := sig[ecdsaSigLen+ecdsaPubKeyLen+reportBodyLen+ecdsaSigLen:]
 	if len(rest) < 2 {
-		return nil, errors.New("missing QE auth data size")
+		return nil, nil, errors.New("missing QE auth data size")
 	}
 	authSize := int(binary.LittleEndian.Uint16(rest[:2]))
 	rest = rest[2:]
 	if len(rest) < authSize+2+4 {
-		return nil, errors.New("truncated QE auth / certification data")
+		return nil, nil, errors.New("truncated QE auth / certification data")
 	}
 	authData := rest[:authSize]
 	rest = rest[authSize:]
@@ -165,33 +220,34 @@ func verifyQuoteChain(raw []byte, roots *x509.CertPool) (*x509.Certificate, erro
 	certSize := int(binary.LittleEndian.Uint32(rest[2:6]))
 	rest = rest[6:]
 	if len(rest) < certSize {
-		return nil, errors.New("truncated certification data")
+		return nil, nil, errors.New("truncated certification data")
 	}
 	certData := rest[:certSize]
 	if certType != certDataTypePCK {
-		return nil, fmt.Errorf("unsupported certification data type %d", certType)
+		return nil, nil, fmt.Errorf("unsupported certification data type %d", certType)
 	}
 
-	pckLeaf, intermediates, err := parsePCKChain(certData)
+	pckLeaf, intermediates, chain, err := parsePCKChainAll(certData)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := pckLeaf.Verify(x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: intermediates,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		CurrentTime:   at,
 	}); err != nil {
-		return nil, fmt.Errorf("PCK chain verification failed: %w", err)
+		return nil, nil, fmt.Errorf("PCK chain verification failed: %w", err)
 	}
 	pckPub, ok := pckLeaf.PublicKey.(*ecdsa.PublicKey)
 	if !ok {
-		return nil, errors.New("PCK leaf public key is not ECDSA")
+		return nil, nil, errors.New("PCK leaf public key is not ECDSA")
 	}
 
 	// QE report signature by PCK key.
 	h := sha256.Sum256(qeReport)
 	if !rawECDSAVerify(pckPub, h[:], qeReportSig) {
-		return nil, errors.New("QE report signature verification failed")
+		return nil, nil, errors.New("QE report signature verification failed")
 	}
 
 	// QE report data binds the attestation key and the auth data.
@@ -200,7 +256,7 @@ func verifyQuoteChain(raw []byte, roots *x509.CertPool) (*x509.Certificate, erro
 	copy(expectRD[:32], bind[:])
 	qeRD := qeReport[reportDataOff : reportDataOff+sgxReportDataSize]
 	if !bytes.Equal(expectRD[:], qeRD) {
-		return nil, errors.New("QE report data does not bind attestation key")
+		return nil, nil, errors.New("QE report data does not bind attestation key")
 	}
 
 	// Quote signature by attestation key.
@@ -210,18 +266,25 @@ func verifyQuoteChain(raw []byte, roots *x509.CertPool) (*x509.Certificate, erro
 		Y:     new(big.Int).SetBytes(attKeyBytes[32:]),
 	}
 	if !elliptic.P256().IsOnCurve(attPub.X, attPub.Y) {
-		return nil, errors.New("attestation key is not on P-256")
+		return nil, nil, errors.New("attestation key is not on P-256")
 	}
 	h = sha256.Sum256(raw[:quoteSignedLen])
 	if !rawECDSAVerify(attPub, h[:], quoteSig) {
-		return nil, errors.New("quote signature verification failed")
+		return nil, nil, errors.New("quote signature verification failed")
 	}
-	return pckLeaf, nil
+	return pckLeaf, chain, nil
 }
 
 func parsePCKChain(data []byte) (leaf *x509.Certificate, intermediates *x509.CertPool, err error) {
+	leaf, intermediates, _, err = parsePCKChainAll(data)
+	return leaf, intermediates, err
+}
+
+// parsePCKChainAll parses a PEM certificate chain (leaf first),
+// additionally returning the certificates as a slice in chain
+// order.
+func parsePCKChainAll(data []byte) (leaf *x509.Certificate, intermediates *x509.CertPool, certs []*x509.Certificate, err error) {
 	intermediates = x509.NewCertPool()
-	var certs []*x509.Certificate
 	rest := data
 	for {
 		var block *pem.Block
@@ -234,16 +297,16 @@ func parsePCKChain(data []byte) (leaf *x509.Certificate, intermediates *x509.Cer
 		}
 		c, err := x509.ParseCertificate(block.Bytes)
 		if err != nil {
-			return nil, nil, fmt.Errorf("parse PCK chain certificate: %w", err)
+			return nil, nil, nil, fmt.Errorf("parse PCK chain certificate: %w", err)
 		}
 		certs = append(certs, c)
 	}
 	if len(certs) == 0 {
-		return nil, nil, errors.New("no certificates in PCK chain")
+		return nil, nil, nil, errors.New("no certificates in PCK chain")
 	}
 	leaf = certs[0]
 	for _, c := range certs[1:] {
 		intermediates.AddCert(c)
 	}
-	return leaf, intermediates, nil
+	return leaf, intermediates, certs, nil
 }

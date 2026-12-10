@@ -77,6 +77,7 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg APPLE_IDS="${APPLE_IDS:-}"
       --build-arg TCB_POLICY="${TCB_POLICY:-}"
       --build-arg COLLATERAL_URL="${COLLATERAL_URL:-}"
+      --build-arg NTP_SERVERS="${NTP_SERVERS:-}"
       --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
       --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}")
 
@@ -101,7 +102,9 @@ $B bud --isolation chroot --network host -f docker/Dockerfile \
 $B bud --isolation chroot --network host -f docker/Dockerfile \
   "${SECRET_FLAGS[@]}" \
   --target host "${ARGS[@]}" -t ratls-host:latest .
+rm -f "$DIST/ratls-db.tar"
 $B push ratls-db:latest "docker-archive:$DIST/ratls-db.tar:ratls-db:latest"
+rm -f "$DIST/ratls-host.tar"
 $B push ratls-host:latest "docker-archive:$DIST/ratls-host.tar:ratls-host:latest"
 
 if [ "${FINALIZE:-0}" = "1" ]; then

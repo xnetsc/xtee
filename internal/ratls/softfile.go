@@ -30,6 +30,7 @@ type SoftNodeFile struct {
 	FMSPC         string   `json:"fmspc,omitempty"` // hex, six bytes
 	TCBComponents []int    `json:"tcbComponents,omitempty"`
 	PCESVN        int      `json:"pceSvn,omitempty"`
+	ISVAttributes [16]byte `json:"isvAttributes,omitempty"`
 	QEMRSigner    [32]byte `json:"qeMrSigner,omitempty"`
 	QEISVProdID   uint16   `json:"qeIsvProdId,omitempty"`
 	QEISVSVN      uint16   `json:"qeIsvSvn,omitempty"`
@@ -56,6 +57,7 @@ func (f *SoftNodeFile) Spec() (SoftSpec, error) {
 		return spec, fmt.Errorf("tcbComponents must have 16 entries, got %d", len(f.TCBComponents))
 	}
 	spec.PCESVN = f.PCESVN
+	spec.ISVAttributes = f.ISVAttributes
 	spec.QEMRSigner = f.QEMRSigner
 	spec.QEISVProdID = f.QEISVProdID
 	spec.QEISVSVN = f.QEISVSVN
@@ -70,6 +72,7 @@ func specToFile(f *SoftNodeFile, spec SoftSpec) {
 		f.TCBComponents = append([]int{}, spec.TCBComponents[:]...)
 		f.PCESVN = spec.PCESVN
 	}
+	f.ISVAttributes = spec.ISVAttributes
 	f.QEMRSigner = spec.QEMRSigner
 	f.QEISVProdID = spec.QEISVProdID
 	f.QEISVSVN = spec.QEISVSVN

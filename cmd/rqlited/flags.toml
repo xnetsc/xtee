@@ -298,6 +298,14 @@ short_help = "Base URL of the collateral service for DCAP collateral verificatio
 default = ""
 
 [[flags]]
+name = "RATLSNTPServers"
+cli = "ratls-ntp-servers"
+section = "RA-TLS"
+type = "string"
+short_help = "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read"
+default = ""
+
+[[flags]]
 name = "RaftAddr"
 cli = "raft-addr"
 section = "Clustering"

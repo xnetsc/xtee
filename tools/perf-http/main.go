@@ -2,15 +2,20 @@
 // HTTP service: /auth throughput (OAuth verification plus ML-KEM
 // session establishment), and session-envelope POST /notes and
 // GET /notes against the example business library. The client side
-// mirrors tools/e2e-appclient: it authenticates with an identity
-// token and an ML-KEM key, derives the session key, and seals every
-// request into the session envelope.
+// mirrors tools/e2e-appclient: each authentication generates a
+// fresh ML-KEM key, fetches an identity token bound to that key
+// from the test minter, verifies the /auth response's attestation
+// binding (identity certificate quote chain, measurement, response
+// signature) before using the session, derives the session key,
+// and seals every request into the session envelope. The measured
+// /auth latency therefore includes the local token mint fetch.
 //
 // Used by scripts/perf-http.sh only; not part of any deployment.
 package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
@@ -25,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
 
@@ -36,22 +42,39 @@ var client = &http.Client{
 	},
 }
 
+// authConfig carries what authenticate needs beyond the base URL:
+// the token endpoint of the test minter, the extra quote
+// verification root, the expected host measurements, and the
+// expected authenticated user id.
+var authConfig struct {
+	mint     string
+	rootPEM  []byte
+	expected []string
+	user     string
+}
+
 type session struct {
 	id  string
 	key []byte
 }
 
-// authenticate performs one full /auth exchange and returns the
+// authenticate performs one full /auth exchange (bound token,
+// attestation verification, decapsulation) and returns the
 // established session.
-func authenticate(base, token string) (*session, error) {
+func authenticate(base, _ string) (*session, error) {
 	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	ekBytes := dk.EncapsulationKey().Bytes()
+	token, err := appclient.FetchBoundToken(context.Background(), client, authConfig.mint, ekBytes)
 	if err != nil {
 		return nil, err
 	}
 	authBody, _ := json.Marshal(map[string]any{
 		"provider": "google",
 		"idToken":  token,
-		"kemKey":   base64.StdEncoding.EncodeToString(dk.EncapsulationKey().Bytes()),
+		"kemKey":   base64.StdEncoding.EncodeToString(ekBytes),
 	})
 	resp, err := client.Post(base+"/auth", "application/json", bytes.NewReader(authBody))
 	if err != nil {
@@ -62,12 +85,12 @@ func authenticate(base, token string) (*session, error) {
 		b, _ := io.ReadAll(resp.Body)
 		return nil, fmt.Errorf("auth: %s: %s", resp.Status, b)
 	}
-	var auth struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
-	}
+	var auth appclient.AuthResponse
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return nil, err
+	}
+	if err := auth.Verify(authConfig.rootPEM, authConfig.expected, authConfig.user); err != nil {
+		return nil, fmt.Errorf("auth response verification: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
 	if err != nil {
@@ -180,16 +203,30 @@ func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 func main() {
 	var (
 		base     = flag.String("base", "", "framework host base URL, e.g. http://127.0.0.1:3000")
-		token    = flag.String("token", "", "identity token for /auth")
+		mint     = flag.String("mint", "", "token endpoint of the test minter, e.g. http://127.0.0.1:18080/token")
+		root     = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
+		expect   = flag.String("expect", "", "comma-separated expected host measurements (hex)")
+		user     = flag.String("user", "", "expected authenticated user id (the token subject)")
 		authOps  = flag.Int("auth-ops", 300, "/auth operations per concurrency level")
 		postOps  = flag.Int("post-ops", 1000, "POST /notes operations per concurrency level")
 		getOps   = flag.Int("get-ops", 2000, "GET /notes operations per concurrency level")
 		concFlag = flag.String("concurrency", "1,8,32", "comma-separated concurrency levels")
 	)
 	flag.Parse()
-	if *base == "" || *token == "" {
-		fmt.Println("-base and -token are required")
+	if *base == "" || *mint == "" || *expect == "" {
+		fmt.Println("-base, -mint and -expect are required")
 		os.Exit(2)
+	}
+	authConfig.mint = *mint
+	authConfig.expected = strings.Split(*expect, ",")
+	authConfig.user = *user
+	if *root != "" {
+		pem, err := os.ReadFile(*root)
+		if err != nil {
+			fmt.Println("read root PEM:", err)
+			os.Exit(2)
+		}
+		authConfig.rootPEM = pem
 	}
 	var concs []int
 	for _, s := range strings.Split(*concFlag, ",") {
@@ -204,11 +241,11 @@ func main() {
 	fmt.Printf("== perf-http host=%s ==\n", *base)
 	for _, conc := range concs {
 		bench("auth", *authOps, conc, nil, func(*session) error {
-			_, err := authenticate(*base, *token)
+			_, err := authenticate(*base, "")
 			return err
 		})
 	}
-	authSetup := func() (*session, error) { return authenticate(*base, *token) }
+	authSetup := func() (*session, error) { return authenticate(*base, "") }
 	for _, conc := range concs {
 		var seq atomic.Int64
 		bench("POST /notes", *postOps, conc, authSetup, func(sess *session) error {

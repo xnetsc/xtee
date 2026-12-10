@@ -30,6 +30,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dchain_id="${CHAIN_ID:-31337}" \
     -Dgoogle_ids="${GOOGLE_IDS:-}" -Dapple_ids="${APPLE_IDS:-}" \
     -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
+    -Dntp_servers="${NTP_SERVERS:-}" \
     -Dplugin="$PLUGIN_FILE" \
     -Dplugin_deps="$PLUGIN_DEPS" -Dplugin_trusted="$PLUGIN_TRUSTED" \
     -Darch_libdir=/lib/x86_64-linux-gnu \

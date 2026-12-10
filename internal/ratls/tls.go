@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // PeerPolicy decides, from a verified peer measurement, whether the
@@ -38,6 +39,22 @@ type Verifier struct {
 	// for collateral evaluation. When it is unset, or returns
 	// false, DefaultTCBPolicy applies.
 	Policy func() (TCBPolicy, bool)
+	// Now, when set, supplies the time at which certificate
+	// validity is judged (the PCK chain inside the quote and the
+	// collateral issuer chains). The services set it to the
+	// coordinated clock, so validity judgements follow coordinated
+	// time, not the system wall clock. When unset, time.Now is
+	// used.
+	Now func() time.Time
+}
+
+// now returns the time for validity judgements: Now when set, the
+// system wall clock otherwise.
+func (v *Verifier) now() time.Time {
+	if v.Now != nil {
+		return v.Now()
+	}
+	return time.Now()
 }
 
 // VerifyPeerCertificate is a tls.Config verification callback. It
@@ -48,8 +65,11 @@ type Verifier struct {
 //  1. the certificate is self-signed with its own key;
 //  2. the certificate carries a quote;
 //  3. the quote's signature chain verifies against Roots;
-//  4. the quote's report data binds the certificate's public key;
-//  5. the policy accepts the quote's measurement.
+//  4. the enclave attributes in the quote's report body are
+//     acceptable (initialized, 64-bit, not a debug enclave);
+//  5. the quote's report data binds the certificate's public key;
+//  6. for hardware quotes, the DCAP collateral evaluation passes;
+//  7. the policy accepts the quote's measurement.
 func (v *Verifier) VerifyPeerCertificate(policy PeerPolicy) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		_, err := v.VerifyRawCerts(rawCerts, policy)
@@ -91,12 +111,15 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	if !ok {
 		return zero, errors.New("ratls: certificate carries no quote")
 	}
-	pckLeaf, err := verifyQuoteChain(quoteRaw, v.Roots)
+	pckLeaf, pckChain, err := verifyQuoteChainFull(quoteRaw, v.Roots, v.now())
 	if err != nil {
 		return zero, fmt.Errorf("ratls: quote verification failed: %w", err)
 	}
 	q, err := ParseQuote(quoteRaw)
 	if err != nil {
+		return zero, err
+	}
+	if err := checkEnclaveAttributes(q.Attributes); err != nil {
 		return zero, err
 	}
 	rd, err := ReportDataForKey(leaf.PublicKey)
@@ -106,7 +129,7 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	if q.ReportData != rd {
 		return zero, errors.New("ratls: quote report data does not bind certificate key")
 	}
-	if err := v.checkCollateral(q, pckLeaf); err != nil {
+	if err := v.checkCollateral(q, pckLeaf, pckChain); err != nil {
 		return zero, err
 	}
 	if v.ExpectedConfigID != nil {

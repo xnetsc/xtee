@@ -63,9 +63,8 @@ for i in $(seq 1 75); do
 done
 grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "db2: joined cluster over WSS (by domain name)"
 
-"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/token.txt" 2>"$W/jwks.log" &
+"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
-TOKEN=$(head -1 "$W/token.txt")
 
 # Framework host: database list in bare domain host:port form, two
 # nodes, load spread by the client.
@@ -83,5 +82,6 @@ for i in $(seq 1 75); do
 done
 grep -q "business library" "$W/host.log" && echo "host: business library started"
 
-"$W/e2e-appclient" http://127.0.0.1:3000 "$TOKEN" "hello-from-domain-e2e"
+"$W/e2e-appclient" -base "http://$DB1:3000" -mint http://127.0.0.1:18080/token \
+  -root "$W/auth/root.pem" -expect "$CLM" -user user-123 -note "hello-from-domain-e2e"
 echo "E2E DOMAIN PASS"

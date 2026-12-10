@@ -8,7 +8,7 @@ The framework is the shell. The business library is the application.
 
 **Database service** (`cmd/rqlited`). rqlite (Raft replicated SQLite) extended with RA-TLS. Nodes authenticate each other with RA-TLS certificates that carry a DCAP quote; a node only accepts peers whose enclave measurement is identical to its own, plus, during upgrades, the single upgrade target measurement read from the registry contract, which may join for full data synchronisation only and never as a voter. Node to node synchronisation runs over WSS (WebSocket over RA-TLS), because plain TCP is hard to route in complex networks. The database HTTP API runs over HTTPS with the same RA-TLS verification: only clients whose measurement is on the contract whitelist may connect.
 
-**Framework host** (`cmd/ratls-host`). An independent enclave that faces the application clients. It authenticates app clients with Google or Apple OAuth, performs an ML-KEM-768 key agreement during authentication, and stores the resulting session key, its expiry, and the user id in the database, so any host instance can serve any session. Every application request is decrypted with the session key and forwarded in plaintext over a Unix socket to the business library, and the response travels back through the same channel. The host is also the database client for the business library: it exposes a generic SQL interface to the library, so the library gets data storage without holding database credentials of its own. The host has no writable filesystem path and no encrypted path; everything it uses is a protected (trusted) file.
+**Framework host** (`cmd/ratls-host`). An independent enclave that faces the application clients. It authenticates app clients with Google or Apple OAuth and performs an ML-KEM-768 key agreement during authentication. The client's key-negotiation public key participates in the OAuth flow itself: its SHA-256 hash rides in the ID token's nonce claim, under the provider's signature, and the host verifies the token and that binding before any session is created, so a key that did not go through the OAuth flow has no relation to the credential and a substituted key is rejected. The /auth response is signed with the host's RA-TLS identity and carries the identity certificate; the client verifies the quote chain, the measurement, and the response signature before using the session, so the return values of session establishment are attestation-bound. The resulting session key, its expiry, and the user id are stored in the database, so any host instance can serve any session. Later traffic is authenticated by the session password alone, with no further attestation: only the TEE knows the session password, so a response that decrypts under it is thereby proven to come from the TEE. Every application request is decrypted with the session key and forwarded in plaintext over a Unix socket to the business library, and the response travels back through the same channel. The host is also the database client for the business library: it exposes a generic SQL interface to the library, so the library gets data storage without holding database credentials of its own. The host has no writable filesystem path and no encrypted path; everything it uses is a protected (trusted) file.
 
 **Business library** (a `.so` you provide). Loaded by the host at startup through the stable C interface in `pluginapi/ratls_plugin.h`. It listens on the Unix socket the host gives it and serves the application HTTP logic. `examples/business-plugin` is a complete reference implementation, written so that authors of real business libraries can copy its shape.
 
@@ -110,22 +110,18 @@ The contract between the framework and your library is `pluginapi/ratls_plugin.h
 - Use the framework API for everything else: `db_execute` and `db_query` run SQL against the database service (parameters are JSON arrays bound to `?` placeholders; query results come back as JSON), and `http_request` performs outbound HTTP calls. Strings the framework returns are released with `free_string`.
 - The entry point must not block before the socket is listening; the host waits for the socket to appear.
 
-`examples/business-plugin` implements all of this (a small notes service) and is covered by the end to end tests. The host loads exactly one business library. Which library, and which dependencies, are configuration protected by the manifest, as described above.
+`examples/business-plugin` implements all of this (a small notes service). The host loads exactly one business library. Which library, and which dependencies, are configuration protected by the manifest, as described above.
 
 ## Tests
 
 ```sh
 go build ./... && go vet ./... && go test ./...
-(cd contracts && npx hardhat test)     # registry contract, 14 tests
+(cd contracts && npx hardhat test)     # registry contract tests
 bash scripts/e2e.sh                    # two database nodes over WSS, host, plugin, app client flow
 bash scripts/e2e-domain.sh             # same, with domain name node addresses throughout
 bash scripts/e2e-contract.sh           # contract mode against a local chain: deployment, fallback cache, migration, mismatch
+bash scripts/e2e-attest.sh             # app client refuses a host whose measurement is not in its expected set
+bash scripts/e2e-oauth-dns.sh          # OAuth via the production JWKS URLs, provider hostnames hijacked to a local real-shaped JWKS
 bash scripts/perf-db.sh                # database performance: writes, batched writes, linearizable reads
 bash scripts/perf-http.sh              # HTTP service performance: auth and application requests
 ```
-
-The end to end and performance scripts run without SGX hardware, using the software quote source; they verify functional behaviour only.
-
-## Current limitations
-
-- The SGX path (real quotes, gramine-sgx execution, encrypted storage sealing) is implemented but has not been run on SGX hardware in the development environment, because none is available there. It is verified by code inspection and by the identical direct mode code paths used in tests.

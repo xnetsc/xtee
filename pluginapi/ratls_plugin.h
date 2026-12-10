@@ -45,6 +45,15 @@ typedef struct RatlsFrameworkAPI {
 
   /* Free a string allocated by the framework. */
   void (*free_string)(char *s);
+
+  /* The current coordinated time as Unix nanoseconds. The
+   * framework keeps a coordinated clock disciplined by the
+   * configured NTP servers, and every absolute time inside the
+   * framework (session expiry, token expiry, certificate validity)
+   * is taken from it. Business logic that needs absolute time
+   * must take it from here, never from the system clock, whose
+   * later changes cannot disturb the coordinated clock. */
+  int64_t (*now_unix_nano)(void);
 } RatlsFrameworkAPI;
 
 /* The one entry point the framework calls after loading the library.

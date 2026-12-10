@@ -9,6 +9,7 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -20,10 +21,12 @@ import (
 )
 
 // This file implements DCAP collateral verification: the TCB Info
-// and QE Identity documents published by Intel PCS, checked against
-// the platform data carried in the quote itself (the SGX extensions
-// of the PCK certificate, and the QE report body). It complements
-// VerifyQuoteSignatureChain, which verifies signatures only.
+// and QE Identity documents and the revocation lists published by
+// Intel PCS, checked against the platform data carried in the
+// quote itself (the report body's CPU SVN and QE report body, the
+// header's PCESVN, and the SGX extensions of the PCK certificate).
+// It complements VerifyQuoteSignatureChain, which verifies
+// signatures only.
 
 // TCBPolicy states which TCB statuses are acceptable for a platform
 // and for its quoting enclave. It is configuration: in deployment it
@@ -142,10 +145,16 @@ func parseTCBSequence(v asn1.RawValue) ([]int, error) {
 
 // CollateralProvider supplies the DCAP collateral documents (TCB
 // Info and QE Identity) together with the PEM issuer chain that
-// signed each of them.
+// signed each of them, and the certificate revocation lists (the
+// root CA CRL and the per-CA PCK CRLs). A CRL method returns an
+// error when the list cannot be fetched; revocation checking then
+// skips that list, while a fetched list is always verified and
+// enforced.
 type CollateralProvider interface {
 	TCBInfo(ctx context.Context, fmspc [6]byte) (infoJSON, issuerChainPEM []byte, err error)
 	QEIdentity(ctx context.Context) (identityJSON, issuerChainPEM []byte, err error)
+	RootCACRL(ctx context.Context) (crl []byte, err error)
+	PCKCRL(ctx context.Context, ca string) (crl []byte, err error)
 }
 
 // DefaultCollateralBaseURL is the Intel Provisioning Certification
@@ -161,6 +170,8 @@ type HTTPCollateralProvider struct {
 	mu      sync.Mutex
 	tcbInfo map[[6]byte]*collateralDoc
 	qeID    *collateralDoc
+	rootCRL []byte
+	pckCRLs map[string][]byte
 }
 
 type collateralDoc struct {
@@ -178,31 +189,56 @@ func NewHTTPCollateralProvider(baseURL string) *HTTPCollateralProvider {
 		BaseURL: strings.TrimSuffix(baseURL, "/"),
 		Client:  &http.Client{Timeout: 30 * time.Second},
 		tcbInfo: make(map[[6]byte]*collateralDoc),
+		pckCRLs: make(map[string][]byte),
 	}
 }
 
-func (p *HTTPCollateralProvider) fetch(ctx context.Context, path, chainHeader string) (*collateralDoc, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL+path, nil)
+// fetch retrieves one collateral document: the response body and
+// the issuer chain carried in one of the given response headers
+// (the first that is present). More than one header name is
+// accepted per document because the PCS generations name the QE
+// identity and TCB info issuer chain headers differently.
+func (p *HTTPCollateralProvider) fetch(ctx context.Context, path string, chainHeaders []string) (*collateralDoc, error) {
+	body, header, err := p.fetchBody(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := p.Client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch collateral %s: %w", path, err)
+	var chainHeader string
+	for _, name := range chainHeaders {
+		if header.Get(name) != "" {
+			chainHeader = name
+			break
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("fetch collateral %s: status %s", path, resp.Status)
+	if chainHeader == "" {
+		return nil, fmt.Errorf("fetch collateral %s: no issuer chain header in response", path)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	chain, err := unescapeChainHeader(resp.Header.Get(chainHeader))
+	chain, err := unescapeChainHeader(header.Get(chainHeader))
 	if err != nil {
 		return nil, fmt.Errorf("collateral issuer chain header %s: %w", chainHeader, err)
 	}
 	return &collateralDoc{json: body, chain: chain}, nil
+}
+
+// fetchBody retrieves a collateral response body on its own.
+func (p *HTTPCollateralProvider) fetchBody(ctx context.Context, path string) ([]byte, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL+path, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	resp, err := p.Client.Do(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetch collateral %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, nil, fmt.Errorf("fetch collateral %s: status %s", path, resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, resp.Header, nil
 }
 
 // unescapeChainHeader decodes an issuer chain response header: a
@@ -228,7 +264,8 @@ func (p *HTTPCollateralProvider) TCBInfo(ctx context.Context, fmspc [6]byte) ([]
 		return d.json, d.chain, nil
 	}
 	p.mu.Unlock()
-	d, err := p.fetch(ctx, fmt.Sprintf("/sgx/certification/v4/tcb?fmspc=%X", fmspc), "SGX-TCB-Info-Issuer-Chain")
+	d, err := p.fetch(ctx, fmt.Sprintf("/sgx/certification/v4/tcb?fmspc=%X", fmspc),
+		[]string{"SGX-TCB-Info-Issuer-Chain", "TCB-Info-Issuer-Chain"})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -247,7 +284,8 @@ func (p *HTTPCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte
 		return d.json, d.chain, nil
 	}
 	p.mu.Unlock()
-	d, err := p.fetch(ctx, "/sgx/certification/v4/qe/identity", "SGX-QE-Identity-Issuer-Chain")
+	d, err := p.fetch(ctx, "/sgx/certification/v4/qe/identity",
+		[]string{"SGX-QE-Identity-Issuer-Chain", "SGX-Enclave-Identity-Issuer-Chain"})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -257,11 +295,57 @@ func (p *HTTPCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte
 	return d.json, d.chain, nil
 }
 
-// tcbInfo is the parsed form of an Intel TCB Info document.
+// RootCACRL implements CollateralProvider.
+func (p *HTTPCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) {
+	p.mu.Lock()
+	if p.rootCRL != nil {
+		d := p.rootCRL
+		p.mu.Unlock()
+		return d, nil
+	}
+	p.mu.Unlock()
+	body, _, err := p.fetchBody(ctx, "/sgx/certification/v4/rootcacrl")
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.rootCRL = body
+	p.mu.Unlock()
+	return body, nil
+}
+
+// PCKCRL implements CollateralProvider. The ca argument is the
+// PCK CA selector Intel PCS uses: "processor" or "platform".
+func (p *HTTPCollateralProvider) PCKCRL(ctx context.Context, ca string) ([]byte, error) {
+	p.mu.Lock()
+	if d, ok := p.pckCRLs[ca]; ok {
+		p.mu.Unlock()
+		return d, nil
+	}
+	p.mu.Unlock()
+	body, _, err := p.fetchBody(ctx, "/sgx/certification/v4/pckcrl?ca="+url.QueryEscape(ca))
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.pckCRLs[ca] = body
+	p.mu.Unlock()
+	return body, nil
+}
+
+// tcbInfoDoc is the parsed form of an Intel TCB Info response:
+// the signed tcbInfo member next to its signature member.
+type tcbInfoDoc struct {
+	Info      tcbInfo `json:"tcbInfo"`
+	Signature string  `json:"signature"`
+}
+
+// tcbInfo is the signed content of a TCB Info document.
 type tcbInfo struct {
-	FMSPC     string         `json:"fmspc"`
-	TCBLevels []tcbInfoLevel `json:"tcbLevels"`
-	Signature string         `json:"signature"`
+	IssueDate  string         `json:"issueDate"`
+	NextUpdate string         `json:"nextUpdate"`
+	FMSPC      string         `json:"fmspc"`
+	TCBLevels  []tcbInfoLevel `json:"tcbLevels"`
 }
 
 type tcbInfoLevel struct {
@@ -269,34 +353,59 @@ type tcbInfoLevel struct {
 		Components []struct {
 			SVN int `json:"svn"`
 		} `json:"sgxtcbcomponents"`
+		// ComponentsAlt carries the same component list under
+		// the shorter member name some PCS generations emit.
+		ComponentsAlt []struct {
+			SVN int `json:"svn"`
+		} `json:"sgxtcbcomp"`
 		PCESVN int `json:"pcesvn"`
 	} `json:"tcb"`
 	TCBStatus string `json:"tcbStatus"`
 }
 
-// tcbStatusFor returns the platform's TCB status: the status of the
-// highest TCB level whose component SVNs and PCESVN are all less
-// than or equal to the platform's own (from the PCK certificate).
-// When no level matches, the platform is below every published
-// level and its status is OutOfDate.
-func tcbStatusFor(info *tcbInfo, ext *PCKExtensions) string {
+// tcbStatusFor derives the platform's TCB status from a TCB Info
+// document and the quote itself: the platform TCB is the ISV
+// report body's CPU SVN together with the quote header's PCESVN,
+// and the status is that of the first TCB level (the document
+// lists levels from highest to lowest) whose component SVNs and
+// PCESVN are all less than or equal to the platform's. A platform
+// below every published level matches none, which is a
+// verification failure, not a status.
+func tcbStatusFor(info *tcbInfo, q *Quote) (string, error) {
 	for _, lvl := range info.TCBLevels {
-		match := lvl.TCB.PCESVN <= ext.PCESVN
-		for i, c := range lvl.TCB.Components {
-			if i >= len(ext.TCBComponents) || c.SVN > ext.TCBComponents[i] {
+		components := lvl.TCB.Components
+		if len(components) == 0 {
+			components = lvl.TCB.ComponentsAlt
+		}
+		if len(components) < len(q.CPUSVN) {
+			continue
+		}
+		match := lvl.TCB.PCESVN <= int(q.PCESVN)
+		for i := range q.CPUSVN {
+			if components[i].SVN > int(q.CPUSVN[i]) {
 				match = false
 				break
 			}
 		}
 		if match {
-			return lvl.TCBStatus
+			return lvl.TCBStatus, nil
 		}
 	}
-	return "OutOfDate"
+	return "", errors.New("ratls: no TCB level in the TCB info matches the platform TCB")
 }
 
-// qeIdentity is the parsed form of an Intel QE Identity document.
+// qeIdentityDoc is the parsed form of an Intel QE Identity
+// response: the signed enclaveIdentity member next to its
+// signature member.
+type qeIdentityDoc struct {
+	Identity  qeIdentity `json:"enclaveIdentity"`
+	Signature string     `json:"signature"`
+}
+
+// qeIdentity is the signed content of a QE Identity document.
 type qeIdentity struct {
+	IssueDate      string `json:"issueDate"`
+	NextUpdate     string `json:"nextUpdate"`
 	MiscSelect     string `json:"miscselect"`
 	MiscSelectMask string `json:"miscselectMask"`
 	Attributes     string `json:"attributes"`
@@ -309,7 +418,6 @@ type qeIdentity struct {
 		} `json:"tcb"`
 		TCBStatus string `json:"tcbStatus"`
 	} `json:"tcbLevels"`
-	Signature string `json:"signature"`
 }
 
 // qeStatusFor checks a QE report body against the QE identity and
@@ -367,26 +475,48 @@ func qeStatusFor(id *qeIdentity, qe QEReportBody) (string, error) {
 	return "OutOfDate", nil
 }
 
-// collateralSignedContent returns the bytes a collateral document's
-// signature covers: the JSON object with the signature member
-// removed. Intel PCS emits the signature member last, so the signed
-// content is everything before it, with the closing brace restored.
-func collateralSignedContent(raw []byte) ([]byte, error) {
-	idx := bytes.LastIndex(raw, []byte(`,"signature"`))
-	if idx < 0 {
-		return nil, errors.New("collateral document has no signature member")
+// collateralSignedContent returns the bytes a collateral
+// document's signature covers: the raw JSON encoding of the named
+// member's value (the tcbInfo member of a TCB Info document, the
+// enclaveIdentity member of a QE Identity document), exactly as
+// it appears in the served document.
+func collateralSignedContent(raw []byte, member string) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse collateral document: %w", err)
 	}
-	out := make([]byte, 0, idx+1)
-	out = append(out, raw[:idx]...)
-	out = append(out, '}')
-	return out, nil
+	content, ok := doc[member]
+	if !ok {
+		return nil, fmt.Errorf("collateral document has no %s member", member)
+	}
+	return content, nil
+}
+
+// checkCollateralFreshness applies the validity rule a collateral
+// document's own dates carry: a document whose issue date is
+// still in the future at time at is not yet valid and fails. The
+// next update date is not enforced: an overdue document is stale
+// collateral, not invalid collateral.
+func checkCollateralFreshness(kind, issueDate string, at time.Time) error {
+	if issueDate == "" {
+		return nil
+	}
+	issued, err := time.Parse(time.RFC3339, issueDate)
+	if err != nil {
+		return fmt.Errorf("ratls: %s has an unparseable issue date %q", kind, issueDate)
+	}
+	if at.Before(issued) {
+		return fmt.Errorf("ratls: %s is not yet valid (issued %s)", kind, issueDate)
+	}
+	return nil
 }
 
 // verifyCollateralSignature verifies one collateral document: the
 // issuer chain (leaf first, PEM) must chain to roots, and the
 // document's hex signature (ECDSA P-256, r||s) must verify against
-// the chain leaf's key over the document's signed content.
-func verifyCollateralSignature(raw []byte, sigHex string, chainPEM []byte, roots *x509.CertPool) error {
+// the chain leaf's key over the document's signed content (the
+// named member's raw value).
+func verifyCollateralSignature(raw []byte, member, sigHex string, chainPEM []byte, roots *x509.CertPool, at time.Time) error {
 	leaf, intermediates, err := parsePCKChain(chainPEM)
 	if err != nil {
 		return fmt.Errorf("parse collateral issuer chain: %w", err)
@@ -395,6 +525,7 @@ func verifyCollateralSignature(raw []byte, sigHex string, chainPEM []byte, roots
 		Roots:         roots,
 		Intermediates: intermediates,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+		CurrentTime:   at,
 	}); err != nil {
 		return fmt.Errorf("collateral issuer chain verification failed: %w", err)
 	}
@@ -406,7 +537,7 @@ func verifyCollateralSignature(raw []byte, sigHex string, chainPEM []byte, roots
 	if err != nil {
 		return fmt.Errorf("collateral signature is not hex: %w", err)
 	}
-	content, err := collateralSignedContent(raw)
+	content, err := collateralSignedContent(raw, member)
 	if err != nil {
 		return err
 	}
@@ -417,14 +548,107 @@ func verifyCollateralSignature(raw []byte, sigHex string, chainPEM []byte, roots
 	return nil
 }
 
+// parseCollateralCRL parses a revocation list in any of the
+// encodings PCS serves it in: raw DER, PEM, or hex-encoded DER.
+// Raw DER is tried on the exact served bytes first. The text
+// encodings tolerate surrounding whitespace, but whitespace
+// handling must stay confined to them: a DER value can itself
+// end in a byte that whitespace trimming would remove (the last
+// byte of the signature), and trimming it corrupts the encoding,
+// so trimming a DER input is not a safe normalisation.
+func parseCollateralCRL(raw []byte) (*x509.RevocationList, error) {
+	crl, err := x509.ParseRevocationList(raw)
+	if err == nil {
+		return crl, nil
+	}
+	text := bytes.TrimSpace(raw)
+	if block, _ := pem.Decode(text); block != nil {
+		if crl, perr := x509.ParseRevocationList(block.Bytes); perr == nil {
+			return crl, nil
+		}
+	}
+	if decoded, derr := hex.DecodeString(string(text)); derr == nil && len(decoded) > 0 {
+		if crl, herr := x509.ParseRevocationList(decoded); herr == nil {
+			return crl, nil
+		}
+	}
+	return nil, fmt.Errorf("parse CRL: %w", err)
+}
+
+// checkRevocation runs the revocation checks over the quote's PCK
+// certificate chain. A CRL that cannot be fetched is skipped; a
+// fetched CRL is verified and enforced:
+//
+//   - the root CA CRL must carry a valid signature from the chain
+//     certificate that issued it (the root), must not predate its
+//     own thisUpdate, and no certificate in the chain may appear
+//     in it;
+//   - each PCK CRL (processor and platform) whose issuer is the
+//     chain's PCK CA must carry that CA's valid signature, and
+//     the PCK leaf may not appear in it.
+func (v *Verifier) checkRevocation(ctx context.Context, chain []*x509.Certificate) error {
+	if raw, err := v.Collateral.RootCACRL(ctx); err == nil && len(raw) > 0 {
+		crl, err := parseCollateralCRL(raw)
+		if err != nil {
+			return fmt.Errorf("ratls: root CA CRL: %w", err)
+		}
+		verified := false
+		for _, cert := range chain {
+			if bytes.Equal(cert.RawSubject, crl.RawIssuer) && crl.CheckSignatureFrom(cert) == nil {
+				verified = true
+				break
+			}
+		}
+		if !verified {
+			return errors.New("ratls: root CA CRL signature verification failed")
+		}
+		if v.now().Before(crl.ThisUpdate) {
+			return fmt.Errorf("ratls: root CA CRL is not yet valid (this update %s)", crl.ThisUpdate)
+		}
+		for _, cert := range chain {
+			for _, entry := range crl.RevokedCertificateEntries {
+				if entry.SerialNumber.Cmp(cert.SerialNumber) == 0 {
+					return fmt.Errorf("ratls: certificate with serial %s is revoked by the root CA CRL", cert.SerialNumber)
+				}
+			}
+		}
+	}
+	if len(chain) >= 2 {
+		leaf, ca := chain[0], chain[1]
+		for _, name := range []string{"processor", "platform"} {
+			raw, err := v.Collateral.PCKCRL(ctx, name)
+			if err != nil || len(raw) == 0 {
+				continue
+			}
+			crl, err := parseCollateralCRL(raw)
+			if err != nil {
+				return fmt.Errorf("ratls: %s PCK CRL: %w", name, err)
+			}
+			if !bytes.Equal(crl.RawIssuer, ca.RawSubject) {
+				continue // this CRL belongs to the other PCK CA
+			}
+			if err := crl.CheckSignatureFrom(ca); err != nil {
+				return fmt.Errorf("ratls: %s PCK CRL signature verification failed: %w", name, err)
+			}
+			for _, entry := range crl.RevokedCertificateEntries {
+				if entry.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
+					return fmt.Errorf("ratls: PCK certificate with serial %s is revoked by the %s PCK CRL", leaf.SerialNumber, name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // checkCollateral evaluates DCAP collateral for a verified quote.
 // It applies only when the peer's PCK certificate carries SGX TCB
 // extensions (a hardware quote); software quotes carry none and are
 // skipped. When it applies and a collateral provider is configured,
-// evaluation is mandatory: the platform TCB status and the QE TCB
-// status must both be allowed by the effective policy (the
-// configured policy, or DefaultTCBPolicy when none is configured).
-func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate) error {
+// evaluation is mandatory: the PCK chain must survive the
+// revocation checks, the platform TCB status and the QE TCB status
+// must both be allowed by the effective policy (the configured
+// policy, or DefaultTCBPolicy when none is configured).
+func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate, pckChain []*x509.Certificate) error {
 	ext, ok := ParsePCKExtensions(pckLeaf)
 	if !ok {
 		return nil
@@ -440,21 +664,32 @@ func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate) error {
 	}
 	ctx := context.Background()
 
+	if err := v.checkRevocation(ctx, pckChain); err != nil {
+		return err
+	}
+
 	tcbRaw, tcbChain, err := v.Collateral.TCBInfo(ctx, ext.FMSPC)
 	if err != nil {
 		return fmt.Errorf("ratls: fetch TCB info: %w", err)
 	}
-	var info tcbInfo
-	if err := json.Unmarshal(tcbRaw, &info); err != nil {
+	var tcbDoc tcbInfoDoc
+	if err := json.Unmarshal(tcbRaw, &tcbDoc); err != nil {
 		return fmt.Errorf("ratls: parse TCB info: %w", err)
 	}
+	info := &tcbDoc.Info
 	if fmspc, err := hex.DecodeString(info.FMSPC); err != nil || len(fmspc) != 6 || !bytes.Equal(fmspc, ext.FMSPC[:]) {
 		return fmt.Errorf("ratls: TCB info FMSPC %q does not match the PCK certificate", info.FMSPC)
 	}
-	if err := verifyCollateralSignature(tcbRaw, info.Signature, tcbChain, v.Roots); err != nil {
+	if err := verifyCollateralSignature(tcbRaw, "tcbInfo", tcbDoc.Signature, tcbChain, v.Roots, v.now()); err != nil {
 		return fmt.Errorf("ratls: TCB info: %w", err)
 	}
-	status := tcbStatusFor(&info, ext)
+	if err := checkCollateralFreshness("TCB info", info.IssueDate, v.now()); err != nil {
+		return err
+	}
+	status, err := tcbStatusFor(info, q)
+	if err != nil {
+		return err
+	}
 	if !policy.Allows(status) {
 		return fmt.Errorf("ratls: platform TCB status %s is not allowed by the TCB policy", status)
 	}
@@ -463,14 +698,18 @@ func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate) error {
 	if err != nil {
 		return fmt.Errorf("ratls: fetch QE identity: %w", err)
 	}
-	var id qeIdentity
-	if err := json.Unmarshal(qeRaw, &id); err != nil {
+	var qeDoc qeIdentityDoc
+	if err := json.Unmarshal(qeRaw, &qeDoc); err != nil {
 		return fmt.Errorf("ratls: parse QE identity: %w", err)
 	}
-	if err := verifyCollateralSignature(qeRaw, id.Signature, qeChain, v.Roots); err != nil {
+	id := &qeDoc.Identity
+	if err := verifyCollateralSignature(qeRaw, "enclaveIdentity", qeDoc.Signature, qeChain, v.Roots, v.now()); err != nil {
 		return fmt.Errorf("ratls: QE identity: %w", err)
 	}
-	qeStatus, err := qeStatusFor(&id, q.QEReport)
+	if err := checkCollateralFreshness("QE identity", id.IssueDate, v.now()); err != nil {
+		return err
+	}
+	qeStatus, err := qeStatusFor(id, q.QEReport)
 	if err != nil {
 		return fmt.Errorf("ratls: QE identity check: %w", err)
 	}

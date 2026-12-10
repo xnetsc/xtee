@@ -29,6 +29,19 @@ type Session struct {
 type SessionStore struct {
 	DB  DBClient
 	TTL time.Duration
+	// Now supplies the current time for session expiry: the host
+	// wires it to the coordinated clock, so session lifetimes are
+	// judged on coordinated time. When nil, time.Now is used.
+	Now func() time.Time
+}
+
+// now returns the store's current time: Now when set, the system
+// wall clock otherwise.
+func (s *SessionStore) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 const sessionSchema = `CREATE TABLE IF NOT EXISTS app_sessions (
@@ -69,7 +82,7 @@ func (s *SessionStore) CreateWithID(ctx context.Context, id, userID, provider st
 		UserID:    userID,
 		Provider:  provider,
 		Key:       key,
-		ExpiresAt: time.Now().Add(s.TTL).Unix(),
+		ExpiresAt: s.now().Add(s.TTL).Unix(),
 	}
 	err := s.DB.Execute(ctx,
 		`INSERT INTO app_sessions (session_id, user_id, provider, session_key, expires_at) VALUES (?, ?, ?, ?, ?)`,
@@ -108,11 +121,16 @@ func (s *SessionStore) Get(ctx context.Context, id string) (*Session, error) {
 	default:
 		return nil, fmt.Errorf("unexpected expiry type %T", r[3])
 	}
-	if sess.ExpiresAt <= time.Now().Unix() {
-		_ = s.DB.Execute(ctx, `DELETE FROM app_sessions WHERE session_id = ?`, id)
+	if sess.ExpiresAt <= s.now().Unix() {
+		_ = s.Delete(ctx, id)
 		return nil, nil
 	}
 	return sess, nil
+}
+
+// Delete removes a session from the database.
+func (s *SessionStore) Delete(ctx context.Context, id string) error {
+	return s.DB.Execute(ctx, `DELETE FROM app_sessions WHERE session_id = ?`, id)
 }
 
 // DeriveSessionKey derives the session encryption key from the

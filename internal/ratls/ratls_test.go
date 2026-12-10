@@ -150,6 +150,90 @@ func TestMutualHandshakeDifferentMeasurementRejected(t *testing.T) {
 	}
 }
 
+func testIdentityWithConfig(t *testing.T, auth *SoftAuthority, mr, cfg [32]byte) *Identity {
+	t.Helper()
+	src, err := auth.IssueNode(mr, [32]byte{9})
+	if err != nil {
+		t.Fatalf("issue node: %v", err)
+	}
+	id, err := GenerateIdentity(src, cfg)
+	if err != nil {
+		t.Fatalf("generate identity: %v", err)
+	}
+	return id
+}
+
+// The configuration identity binds a certificate to the resolved
+// configuration: a verifier that has resolved a configuration
+// accepts only peers carrying the same identity. A peer carrying a
+// different identity is rejected; a peer carrying none is rejected
+// too, unless the verifier is the database HTTP listener's
+// (AcceptMissingConfigID), which must let a host read the cached
+// configuration before it can adopt it.
+func TestConfigIdentityEnforcement(t *testing.T) {
+	auth, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgA := [32]byte{0xA}
+	cfgB := [32]byte{0xB}
+	expecting := func(cfg [32]byte, acceptMissing bool) *Verifier {
+		return &Verifier{
+			Roots: auth.RootPool(),
+			ExpectedConfigID: func() ([32]byte, bool) {
+				return cfg, true
+			},
+			AcceptMissingConfigID: acceptMissing,
+		}
+	}
+	verify := func(v *Verifier, id *Identity) error {
+		leaf, err := id.Leaf()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = v.VerifyLeaf(leaf)
+		return err
+	}
+
+	same := testIdentityWithConfig(t, auth, [32]byte{1}, cfgA)
+	if leaf, err := same.Leaf(); err != nil {
+		t.Fatal(err)
+	} else if got, present := ExtractConfigID(leaf); !present || got != cfgA {
+		t.Fatalf("ExtractConfigID = %x, %v; want %x, true", got, present, cfgA)
+	}
+	if err := verify(expecting(cfgA, false), same); err != nil {
+		t.Fatalf("matching configuration identity rejected: %v", err)
+	}
+
+	other := testIdentityWithConfig(t, auth, [32]byte{1}, cfgB)
+	if err := verify(expecting(cfgA, false), other); err == nil {
+		t.Fatal("different configuration identity accepted")
+	}
+	if err := verify(expecting(cfgA, true), other); err == nil {
+		t.Fatal("different configuration identity accepted by the missing-tolerant verifier")
+	}
+
+	none := testIdentityWithConfig(t, auth, [32]byte{1}, [32]byte{})
+	if err := verify(expecting(cfgA, false), none); err == nil {
+		t.Fatal("missing configuration identity accepted by the strict verifier")
+	}
+	if err := verify(expecting(cfgA, true), none); err != nil {
+		t.Fatalf("missing configuration identity rejected by the missing-tolerant verifier: %v", err)
+	}
+
+	// A verifier that has not resolved a configuration yet imposes
+	// no configuration identity check.
+	unresolved := &Verifier{
+		Roots: auth.RootPool(),
+		ExpectedConfigID: func() ([32]byte, bool) {
+			return [32]byte{}, false
+		},
+	}
+	if err := verify(unresolved, other); err != nil {
+		t.Fatalf("unresolved verifier rejected a peer: %v", err)
+	}
+}
+
 func TestHardwareFirstFallsBackOnFailure(t *testing.T) {
 	auth, err := NewSoftAuthority()
 	if err != nil {

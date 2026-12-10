@@ -2,7 +2,9 @@
 # Local end-to-end run of the RA-TLS database service and the trusted
 # framework host, without Gramine or SGX hardware. Exercises:
 #   software-quote RA-TLS between host and database, OAuth + ML-KEM
-#   session establishment, session storage in the database, plaintext
+#   session establishment (token bound to the client's ML-KEM key,
+#   /auth response signed by the host's RA-TLS identity and verified
+#   by the client), session storage in the database, plaintext
 #   forwarding over a Unix socket to the example business library,
 #   and storage of business data through the framework SQL interface.
 set -euo pipefail
@@ -53,10 +55,10 @@ for i in $(seq 1 75); do
 done
 grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "db2: joined cluster over WSS"
 
-# Fake Google JWKS + token minter.
-"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/token.txt" 2>"$W/jwks.log" &
+# Fake Google JWKS + token minter. The app client fetches its own
+# KEM-bound token from the minter's /token endpoint at run time.
+"$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
-TOKEN=$(head -1 "$W/token.txt")
 
 # Framework host with the example business library.
 RATLS_HOST_PORT=3000 \
@@ -73,5 +75,10 @@ for i in $(seq 1 75); do
 done
 grep -q "business library" "$W/host.log" && echo "host: business library started"
 
-"$W/e2e-appclient" http://127.0.0.1:3000 "$TOKEN" "hello-from-e2e"
+"$W/e2e-appclient" -base http://127.0.0.1:3000 \
+  -mint http://127.0.0.1:18080/token \
+  -root "$W/auth/root.pem" \
+  -expect "$CLM" \
+  -user user-123 \
+  -note "hello-from-e2e"
 echo "E2E PASS"

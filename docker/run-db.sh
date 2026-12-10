@@ -17,6 +17,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dcontract_addr="${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}" \
     -Dchain_id="${CHAIN_ID:-31337}" \
     -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
+    -Dntp_servers="${NTP_SERVERS:-}" \
     -Darch_libdir=/lib/x86_64-linux-gnu \
     /app/rqlited.manifest.template /app/rqlited.direct.manifest
   exec gramine-direct /app/rqlited.direct.manifest

@@ -180,3 +180,47 @@ func TestParseNodeListDomainNames(t *testing.T) {
 		t.Fatal("malformed node list accepted")
 	}
 }
+
+// The upgrade pairing must be accepted from the target's side as
+// well: a node whose own measurement is the upgrade target accepts
+// the running cluster's measurements (the database list) for data
+// synchronisation, and nothing else beyond the usual roles.
+func TestClassifierUpgradeTargetSide(t *testing.T) {
+	reg := &MemoryRegistry{}
+	reg.Set([][32]byte{m(1)}, [][32]byte{m(2)}, m(3), true)
+	h := NewHolder(reg)
+	if err := h.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c := &NodeClassifier{Own: m(3), Holder: h}
+	if got := c.Classify(m(3)); got != RolePeer {
+		t.Fatalf("own measurement role = %v", got)
+	}
+	if got := c.Classify(m(1)); got != RoleUpgradeSync {
+		t.Fatalf("running cluster measurement from target side role = %v, want RoleUpgradeSync", got)
+	}
+	if got := c.Classify(m(2)); got != RoleRejected {
+		t.Fatalf("client measurement from target side role = %v, want RoleRejected", got)
+	}
+	if got := c.Classify(m(9)); got != RoleRejected {
+		t.Fatalf("unknown measurement from target side role = %v, want RoleRejected", got)
+	}
+	pol := c.Policy()
+	if err := pol(m(1)); err != nil {
+		t.Fatal("running cluster measurement rejected by target-side policy")
+	}
+	if err := pol(m(9)); err == nil {
+		t.Fatal("unknown measurement accepted by target-side policy")
+	}
+
+	// With no upgrade in progress, the database list alone does not
+	// admit a different measurement.
+	reg.Set([][32]byte{m(1)}, [][32]byte{m(2)}, [32]byte{}, false)
+	if err := h.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c2 := &NodeClassifier{Own: m(3), Holder: h}
+	if got := c2.Classify(m(1)); got != RoleRejected {
+		t.Fatalf("db measurement with no upgrade in progress role = %v, want RoleRejected", got)
+	}
+}

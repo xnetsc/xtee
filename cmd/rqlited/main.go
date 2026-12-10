@@ -115,6 +115,7 @@ func main() {
 			RefreshPeriod:     cfg.RATLSRefresh,
 			TCBPolicyJSON:     cfg.RATLSTCBPolicy,
 			CollateralBaseURL: cfg.RATLSCollateralURL,
+			NTPServers:        ratlsboot.SplitList(cfg.RATLSNTPServers),
 		})
 		if err != nil {
 			log.Fatalf("failed to set up RA-TLS: %s", err.Error())

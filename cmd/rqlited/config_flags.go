@@ -72,6 +72,8 @@ type Config struct {
 	RATLSTCBPolicy string
 	// Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)
 	RATLSCollateralURL string
+	// Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read
+	RATLSNTPServers string
 	// Raft communication bind address
 	RaftAddr string
 	// Advertised Raft communication address. If not set, same as Raft bind address
@@ -215,6 +217,7 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.DurationVar(&config.RATLSRefresh, "ratls-refresh", mustParseDuration("30s"), "How often to refresh the measurement lists")
 	fs.StringVar(&config.RATLSTCBPolicy, "ratls-tcb-policy", "", "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read")
 	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint)")
+	fs.StringVar(&config.RATLSNTPServers, "ratls-ntp-servers", "", "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read")
 	fs.StringVar(&config.RaftAddr, "raft-addr", "localhost:4002", "Raft communication bind address")
 	fs.StringVar(&config.RaftAdv, "raft-adv-addr", "", "Advertised Raft communication address. If not set, same as Raft bind address")
 	fs.IntVar(&config.NodeMaxRequestSize, "node-max-request-size", 1073741824, "Maximum size in bytes of internode request")

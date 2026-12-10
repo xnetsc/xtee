@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/mlkem"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -13,6 +15,33 @@ import (
 	"time"
 )
 
+// AuthSigner is the framework host's RA-TLS identity, exposed to
+// the gateway only as a certificate and a signing operation. The
+// gateway signs every /auth response with it, so the client can
+// verify that the response, and with it the session it is about to
+// use, was produced by the attested TEE it intended to talk to. The
+// private key itself never leaves the identity: it exists only in
+// the host process memory and is never written to disk.
+type AuthSigner interface {
+	// CertificateDER returns the identity certificate, DER encoded.
+	CertificateDER() []byte
+	// Sign signs a digest with the identity private key.
+	Sign(digest []byte) ([]byte, error)
+}
+
+// AuthResponseDigest computes the digest the host signs over an
+// /auth response. The signed content is canonical: the session id,
+// the ML-KEM ciphertext (base64, as transmitted), the expiry, and
+// the user id the host authenticated, in a fixed textual form with
+// a domain separator. Clients recompute this digest from the
+// response fields and verify the signature under the public key of
+// the identity certificate carried in the same response.
+func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID string) []byte {
+	h := sha256.New()
+	fmt.Fprintf(h, "ratls-auth-response-v1\n%s\n%s\n%d\n%s\n", sessionID, kemCiphertext, expiresAt, userID)
+	return h.Sum(nil)
+}
+
 // Server is the framework host's app-facing HTTP server. It
 // terminates OAuth authentication and the session encrypted channel,
 // and forwards every other request, decrypted, in plaintext over a
@@ -20,7 +49,11 @@ import (
 // response re-encrypted into the session channel.
 type Server struct {
 	Verifier *OAuthVerifier
-	Sessions *SessionStore
+	Sessions SessionRepository
+	// Signer is the host's RA-TLS identity, used to sign /auth
+	// responses. It must be set before the server serves /auth;
+	// without it /auth fails closed.
+	Signer AuthSigner
 	// SocketAddr is the Unix socket address of the business logic,
 	// in the form accepted by net.Dial("unix", ...). An address
 	// starting with @ is an abstract socket.
@@ -30,7 +63,7 @@ type Server struct {
 }
 
 // NewServer creates a Server forwarding to the given socket address.
-func NewServer(v *OAuthVerifier, sessions *SessionStore, socketAddr string) *Server {
+func NewServer(v *OAuthVerifier, sessions SessionRepository, socketAddr string) *Server {
 	return &Server{
 		Verifier:   v,
 		Sessions:   sessions,
@@ -59,7 +92,10 @@ type authRequest struct {
 	Provider string `json:"provider"`
 	IDToken  string `json:"idToken"`
 	// KemKey is the app client's ML-KEM-768 encapsulation key,
-	// base64 encoded.
+	// base64 encoded. The key is bound to the ID token: the token's
+	// nonce claim must be the SHA-256 hash of these key bytes, so a
+	// key that did not go through the OAuth flow has no relation to
+	// the credential and is rejected.
 	KemKey string `json:"kemKey"`
 }
 
@@ -67,11 +103,30 @@ type authResponse struct {
 	SessionID     string `json:"sessionId"`
 	KemCiphertext string `json:"kemCiphertext"`
 	ExpiresAt     int64  `json:"expiresAt"`
+	UserID        string `json:"userId"`
+	// HostCertificate is the host's RA-TLS identity certificate,
+	// DER encoded and base64 wrapped, and Signature is the host's
+	// ML-DSA signature over AuthResponseDigest of the fields above.
+	// Together they bind this response to the attested TEE: the
+	// client verifies the quote chain in the certificate, its
+	// measurement, and this signature before using the session.
+	HostCertificate string `json:"hostCertificate"`
+	Signature       string `json:"signature"`
 }
 
-// handleAuth performs OAuth verification and ML-KEM key agreement in
-// one step, then stores the session (key, user id, expiry) in the
-// database.
+// handleAuth performs OAuth verification, key binding verification,
+// and ML-KEM key agreement in one step, then stores the session
+// (key, user id, expiry) in the database and returns the session
+// parameters signed with the host's RA-TLS identity.
+//
+// The binding is the point of the flow: the client's encapsulation
+// key participates in the OAuth flow itself, carried as the
+// SHA-256 hash of the key bytes in the ID token's nonce claim,
+// under the provider's signature. Verification is mandatory and
+// happens before any encapsulation or session creation: a token
+// without a nonce, or a submitted key whose hash differs from the
+// nonce, is rejected, because such a key has no proven relation to
+// the authenticated user.
 func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -82,7 +137,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	userID, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
+	userID, nonce, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("authentication failed: %v", err), http.StatusUnauthorized)
 		return
@@ -90,6 +145,20 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	kemBytes, err := base64.StdEncoding.DecodeString(req.KemKey)
 	if err != nil {
 		http.Error(w, "bad kemKey", http.StatusBadRequest)
+		return
+	}
+	if nonce == "" {
+		http.Error(w, "authentication failed: token carries no key binding (nonce)", http.StatusUnauthorized)
+		return
+	}
+	nonceHash, err := base64.RawURLEncoding.DecodeString(nonce)
+	if err != nil || len(nonceHash) != sha256.Size {
+		http.Error(w, "authentication failed: token key binding (nonce) is not a SHA-256 hash", http.StatusUnauthorized)
+		return
+	}
+	keyHash := sha256.Sum256(kemBytes)
+	if subtle.ConstantTimeCompare(nonceHash, keyHash[:]) != 1 {
+		http.Error(w, "authentication failed: submitted key does not match the key bound in the token", http.StatusUnauthorized)
 		return
 	}
 	ek, err := mlkem.NewEncapsulationKey768(kemBytes)
@@ -117,7 +186,20 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		SessionID:     sess.ID,
 		KemCiphertext: base64.StdEncoding.EncodeToString(ciphertext),
 		ExpiresAt:     sess.ExpiresAt,
+		UserID:        userID,
 	}
+	if s.Signer == nil {
+		http.Error(w, "auth signing is not configured", http.StatusInternalServerError)
+		return
+	}
+	digest := AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID)
+	sig, err := s.Signer.Sign(digest)
+	if err != nil {
+		http.Error(w, "sign auth response failed", http.StatusInternalServerError)
+		return
+	}
+	resp.HostCertificate = base64.StdEncoding.EncodeToString(s.Signer.CertificateDER())
+	resp.Signature = base64.StdEncoding.EncodeToString(sig)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }

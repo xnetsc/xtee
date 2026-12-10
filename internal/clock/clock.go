@@ -1,0 +1,307 @@
+// Package clock provides the coordinated clock both services use
+// for every absolute-time decision: session expiry, token expiry,
+// certificate validity windows, and every other expiry judgement.
+//
+// The clock is disciplined by NTP servers given in configuration
+// (see the registry configuration keys and the bootstrap parameters
+// in internal/ratlsboot). At a sync, every configured server is
+// queried and the adopted offset is the median of the successful
+// answers, so one wrong or slow server cannot move the clock.
+//
+// Internally the clock keeps an anchor: an adopted wall time paired
+// with a monotonic reading. Now returns the anchor wall time plus
+// the monotonic time elapsed since the anchor. After the initial
+// anchor, Now never reads the system wall clock, so a later change
+// of the system time cannot disturb the process's time logic. Now
+// also never moves backward: it never returns a value below the
+// largest value it has already returned.
+//
+// Failure rules: if servers are configured and a sync round (the
+// initial one or a background resync) fails on every server, the
+// process must not keep running on undisciplined time: the initial
+// sync reports the failure to its caller, and a background failure
+// invokes the onFatal callback the clock was built with, which the
+// services wire to a fatal log and exit. A divergence watchdog
+// compares the system wall clock against the coordinated clock once
+// a minute; a difference over MaxDivergence is fatal the same way.
+// If no servers are configured, the clock anchors once to the
+// system time at startup and runs on monotonic progression alone:
+// no network traffic and no sync failure path.
+package clock
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// MaxDivergence is the largest tolerated absolute difference
+// between the system wall clock and the coordinated clock. The
+// divergence watchdog treats a larger difference as fatal.
+const MaxDivergence = 10 * time.Minute
+
+const (
+	// defaultQueryTimeout bounds each single NTP query.
+	defaultQueryTimeout = 3 * time.Second
+	// defaultResyncInterval is how often the background loop
+	// re-synchronises against the configured servers.
+	defaultResyncInterval = 5 * time.Minute
+	// defaultWatchdogInterval is how often the background loop
+	// compares the system wall clock against the coordinated one.
+	defaultWatchdogInterval = time.Minute
+
+	ntpPacketSize  = 48
+	ntpEpochOffset = 2208988800 // seconds from 1900-01-01 to 1970-01-01
+)
+
+// Clock is a coordinated clock. The zero value is not usable; build
+// one with New.
+type Clock struct {
+	servers []string
+	onFatal func(error)
+
+	// SystemNow returns the system wall-clock time. It is read
+	// only by the divergence watchdog (and for the one-time anchor
+	// when no servers are configured); Now never consults it after
+	// anchoring. It defaults to time.Now.
+	SystemNow func() time.Time
+
+	queryTimeout     time.Duration
+	resyncInterval   time.Duration
+	watchdogInterval time.Duration
+
+	mu         sync.Mutex
+	anchorWall time.Time // adopted wall time at the anchor
+	anchorMono time.Time // monotonic reading taken at the same instant
+	maxSeen    time.Time // largest value Now has ever returned
+}
+
+// New builds a Clock for the given NTP server addresses (host or
+// host:port; the default NTP port 123 is filled in when no port is
+// present; hostnames are allowed). The clock starts out anchored to
+// the system time; call Sync to discipline it against the servers
+// and Start to keep it disciplined. onFatal, when non-nil, is
+// invoked when a background sync round fails on every configured
+// server or when the divergence watchdog trips; it is expected to
+// stop the process.
+func New(servers []string, onFatal func(error)) *Clock {
+	c := &Clock{
+		servers:          append([]string(nil), servers...),
+		onFatal:          onFatal,
+		SystemNow:        time.Now,
+		queryTimeout:     defaultQueryTimeout,
+		resyncInterval:   defaultResyncInterval,
+		watchdogInterval: defaultWatchdogInterval,
+	}
+	mono := time.Now()
+	c.anchorWall = mono.Round(0) // strip the monotonic reading
+	c.anchorMono = mono
+	c.maxSeen = c.anchorWall
+	return c
+}
+
+// Servers returns the configured NTP server addresses.
+func (c *Clock) Servers() []string {
+	return append([]string(nil), c.servers...)
+}
+
+// Now returns the current coordinated time: the anchored wall time
+// plus the monotonic time elapsed since the anchor, clamped so it
+// never moves backward.
+func (c *Clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.anchorWall.Add(time.Since(c.anchorMono))
+	if t.Before(c.maxSeen) {
+		return c.maxSeen
+	}
+	c.maxSeen = t
+	return t
+}
+
+func (c *Clock) setAnchor(wall, mono time.Time) {
+	c.mu.Lock()
+	c.anchorWall = wall.Round(0)
+	c.anchorMono = mono
+	c.mu.Unlock()
+}
+
+// Sync runs one synchronisation round against the configured
+// servers and re-anchors the clock to the median offset of the
+// successful answers. With no servers configured it is a no-op:
+// the clock keeps the system-time anchor it started with. When
+// servers are configured and every one of them fails, Sync returns
+// an error naming the servers; the caller decides whether that is
+// fatal (at startup it is).
+func (c *Clock) Sync() error {
+	if len(c.servers) == 0 {
+		return nil
+	}
+	type result struct {
+		off time.Duration
+		err error
+	}
+	results := make(chan result, len(c.servers))
+	for _, addr := range c.servers {
+		go func(addr string) {
+			off, err := queryServer(addr, c.queryTimeout)
+			results <- result{off, err}
+		}(addr)
+	}
+	var offsets []time.Duration
+	var lastErr error
+	for range c.servers {
+		r := <-results
+		if r.err != nil {
+			lastErr = r.err
+			continue
+		}
+		offsets = append(offsets, r.off)
+	}
+	if len(offsets) == 0 {
+		return fmt.Errorf("ntp sync: all %d configured servers failed (%s): %w",
+			len(c.servers), strings.Join(c.servers, ", "), lastErr)
+	}
+	offset := median(offsets)
+	mono := time.Now()
+	c.setAnchor(mono.Add(offset), mono)
+	return nil
+}
+
+// Start launches the background loops and returns immediately: a
+// resync every resync interval (only when servers are configured)
+// and the divergence watchdog every watchdog interval. The loops
+// run until ctx is done or a fatal condition invokes onFatal. Call
+// Start once.
+func (c *Clock) Start(ctx context.Context) {
+	go c.run(ctx)
+}
+
+func (c *Clock) run(ctx context.Context) {
+	watch := time.NewTicker(c.watchdogInterval)
+	defer watch.Stop()
+	var resyncC <-chan time.Time
+	if len(c.servers) > 0 {
+		resync := time.NewTicker(c.resyncInterval)
+		defer resync.Stop()
+		resyncC = resync.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-watch.C:
+			c.checkDivergence()
+		case <-resyncC:
+			if err := c.Sync(); err != nil {
+				c.fatal(err)
+				return
+			}
+		}
+	}
+}
+
+// checkDivergence compares the system wall clock against the
+// coordinated clock and invokes onFatal when the absolute
+// difference exceeds MaxDivergence.
+func (c *Clock) checkDivergence() {
+	sys := c.SystemNow()
+	coord := c.Now()
+	diff := sys.Sub(coord)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > MaxDivergence {
+		c.fatal(fmt.Errorf("system clock diverges from the coordinated clock by %s, over the %s limit (system time %s, coordinated time %s)",
+			diff.Round(time.Second), MaxDivergence,
+			sys.UTC().Format(time.RFC3339), coord.UTC().Format(time.RFC3339)))
+	}
+}
+
+func (c *Clock) fatal(err error) {
+	if c.onFatal != nil {
+		c.onFatal(err)
+	}
+}
+
+// median returns the median of the given offsets. For an even
+// number of values it is the mean of the two middle values.
+func median(offsets []time.Duration) time.Duration {
+	s := append([]time.Duration(nil), offsets...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	n := len(s)
+	if n%2 == 1 {
+		return s[n/2]
+	}
+	return (s[n/2-1] + s[n/2]) / 2
+}
+
+// queryServer runs one SNTP exchange (RFC 5905) against addr and
+// returns the server's clock offset relative to the local system
+// clock: a positive offset means the server is ahead.
+func queryServer(addr string, timeout time.Duration) (time.Duration, error) {
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		addr = net.JoinHostPort(addr, "123")
+	}
+	raddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return 0, err
+	}
+	conn, err := net.DialUDP("udp", nil, raddr)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return 0, err
+	}
+
+	var req [ntpPacketSize]byte
+	req[0] = 0x23 // LI 0, version 4, client mode 3
+	t1 := time.Now()
+	putNTPTimestamp(req[40:48], t1)
+	if _, err := conn.Write(req[:]); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	t4 := time.Now()
+	if err != nil {
+		return 0, err
+	}
+	if n < ntpPacketSize {
+		return 0, fmt.Errorf("short NTP response from %s: %d bytes", addr, n)
+	}
+	resp := buf[:ntpPacketSize]
+	if mode := resp[0] & 0x07; mode != 4 && mode != 5 {
+		return 0, fmt.Errorf("unexpected NTP mode %d from %s", mode, addr)
+	}
+	if resp[1] == 0 {
+		return 0, fmt.Errorf("NTP server %s reports stratum 0 (unsynchronised)", addr)
+	}
+	t2 := parseNTPTimestamp(resp[32:40]) // server receive time
+	t3 := parseNTPTimestamp(resp[40:48]) // server transmit time
+	if t3.Unix() == -ntpEpochOffset {
+		return 0, fmt.Errorf("NTP server %s sent a zero transmit timestamp", addr)
+	}
+	// Standard offset formula: the average of the two one-way
+	// offset estimates, which cancels the round-trip delay.
+	return (t2.Sub(t1) + t3.Sub(t4)) / 2, nil
+}
+
+func putNTPTimestamp(b []byte, t time.Time) {
+	binary.BigEndian.PutUint32(b[0:4], uint32(t.Unix()+ntpEpochOffset))
+	binary.BigEndian.PutUint32(b[4:8], uint32((uint64(t.Nanosecond())<<32)/uint64(time.Second)))
+}
+
+func parseNTPTimestamp(b []byte) time.Time {
+	sec := binary.BigEndian.Uint32(b[0:4])
+	frac := binary.BigEndian.Uint32(b[4:8])
+	nsec := int64((uint64(frac) * uint64(time.Second)) >> 32)
+	return time.Unix(int64(sec)-ntpEpochOffset, nsec).UTC()
+}

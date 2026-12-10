@@ -53,8 +53,18 @@ func ReportDataForKey(pub crypto.PublicKey) ([sgxReportDataSize]byte, error) {
 // GenerateIdentity creates a new in-memory ML-DSA-65 key pair, obtains
 // a quote binding its public key from src, and builds the identity
 // certificate carrying the quote. A non-zero configID is embedded in
-// the certificate as the configuration identity.
+// the certificate as the configuration identity. The certificate's
+// validity window is centred on the system wall clock; services use
+// GenerateIdentityAt with the coordinated clock instead.
 func GenerateIdentity(src QuoteSource, configID [32]byte) (*Identity, error) {
+	return GenerateIdentityAt(src, configID, time.Now())
+}
+
+// GenerateIdentityAt is GenerateIdentity with the certificate's
+// validity window centred on now: the services pass the coordinated
+// clock's time, so the window is a coordinated-time statement like
+// every other absolute time in the system.
+func GenerateIdentityAt(src QuoteSource, configID [32]byte, now time.Time) (*Identity, error) {
 	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return nil, fmt.Errorf("generate ML-DSA key: %w", err)
@@ -84,8 +94,8 @@ func GenerateIdentity(src QuoteSource, configID [32]byte) (*Identity, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: "rqlite-ratls"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
 		ExtKeyUsage: []x509.ExtKeyUsage{
 			x509.ExtKeyUsageServerAuth,

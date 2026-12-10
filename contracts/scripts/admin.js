@@ -14,7 +14,15 @@
 //   migrate   Deploy a successor, populate it like setup (with
 //             BUMP), then point the contract at env OLD to it with
 //             setSuccessor. Prints ADDR= of the successor.
+//   register-client
+//             Register env CLIENT_MEAS as the client measurement
+//             of the node's second account (a test client, not the
+//             owner) on the contract at env CONTRACT, and write
+//             that account's private key to env CLIENT_KEY_FILE so
+//             the Go helper can act as the same account. Prints
+//             CLIENT_ADDR= and REGISTER_DONE.
 const { ethers } = require("hardhat");
+const fs = require("fs");
 
 function configEntries() {
   const coder = ethers.AbiCoder.defaultAbiCoder();
@@ -63,6 +71,26 @@ async function main() {
     const old = factory.attach(process.env.OLD);
     await (await old.setSuccessor(addr)).wait();
     console.log(`ADDR=${addr}`);
+  } else if (action === "register-client") {
+    // The test client is the local node's second account. The
+    // node uses Hardhat's built-in default mnemonic (a publicly
+    // documented constant of the tool, not a secret), so the
+    // account's wallet is derived from it directly: the Hardhat
+    // signer objects do not expose their private key, and the Go
+    // helper needs the key to act as the same account.
+    const client = ethers.HDNodeWallet
+      .fromPhrase("test test test test test test test test test test test junk",
+        undefined, "m/44'/60'/0'/0/1")
+      .connect(ethers.provider);
+    const signers = await ethers.getSigners();
+    if (client.address !== signers[1].address) {
+      throw new Error(`derived client ${client.address} is not the node's second account ${signers[1].address}`);
+    }
+    const c = factory.attach(process.env.CONTRACT).connect(client);
+    await (await c.registerClient(process.env.CLIENT_MEAS)).wait();
+    fs.writeFileSync(process.env.CLIENT_KEY_FILE, client.privateKey, { mode: 0o600 });
+    console.log(`CLIENT_ADDR=${client.address}`);
+    console.log("REGISTER_DONE");
   } else {
     throw new Error(`unknown ACTION ${action}`);
   }

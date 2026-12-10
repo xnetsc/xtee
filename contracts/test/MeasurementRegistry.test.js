@@ -182,4 +182,94 @@ describe("MeasurementRegistry", function () {
     expect(await contract.clientMeasurements()).to.deep.equal([M(20), M(21)]);
     await expect(contract.connect(client2).registerClient(M(20))).to.be.revertedWith("measurement managed");
   });
+
+  it("owner removes managed client measurements", async function () {
+    await contract.addClientMeasurements([M(1), M(2), M(3)]);
+    await contract.removeClientMeasurements([M(1)]);
+    expect(await contract.isClientMeasurement(M(1))).to.equal(false);
+    expect(await contract.isClientMeasurement(M(2))).to.equal(true);
+    expect(await contract.clientMeasurements()).to.deep.equal([M(3), M(2)]);
+    // Removing an entry that is not in the list is a no-op.
+    await contract.removeClientMeasurements([M(9)]);
+    expect(await contract.clientMeasurements()).to.deep.equal([M(3), M(2)]);
+    // Removal also works through the passkey.
+    const data = contract.interface.encodeFunctionData("removeClientMeasurements", [[M(2)]]);
+    await passkeyCall(contract, relayer, passkey, data);
+    expect(await contract.clientMeasurements()).to.deep.equal([M(3)]);
+  });
+
+  it("clearPasskey disables passkey execution until a new passkey is set", async function () {
+    await contract.clearPasskey();
+    expect(await contract.passkeySet()).to.equal(false);
+    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("no passkey");
+    const fresh = makePasskey();
+    await contract.setPasskey(fresh.x, fresh.y);
+    expect(await contract.passkeySet()).to.equal(true);
+    await passkeyCall(contract, relayer, fresh, data);
+    expect(await contract.isDBMeasurement(M(3))).to.equal(true);
+  });
+
+  it("ownership transfers to a new owner and the old owner loses its rights", async function () {
+    await expect(contract.transferOwnership(ethers.ZeroAddress)).to.be.revertedWith("zero address");
+    await contract.transferOwnership(other.address);
+    expect(await contract.owner()).to.equal(other.address);
+    await expect(contract.addDBMeasurements([M(1)])).to.be.revertedWith("only owner or passkey");
+    await contract.connect(other).addDBMeasurements([M(1)]);
+    expect(await contract.isDBMeasurement(M(1))).to.equal(true);
+    // The new owner can also replace the passkey.
+    const fresh = makePasskey();
+    await contract.connect(other).setPasskey(fresh.x, fresh.y);
+    expect(await contract.passkeySet()).to.equal(true);
+  });
+
+  it("setConfig rejects mismatched key and value counts", async function () {
+    const k1 = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.rpc"));
+    const k2 = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.chainId"));
+    const v = ethers.toUtf8Bytes("x");
+    await expect(contract.setConfig([k1, k2], [v])).to.be.revertedWith("length mismatch");
+    await expect(contract.setConfig([k1], [v, v])).to.be.revertedWith("length mismatch");
+    // A rejected call must not bump the configuration version.
+    expect(await contract.configVersion()).to.equal(0n);
+  });
+
+  it("executeWithPasskey rejects a malformed signature length", async function () {
+    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    const nonce = await contract.passkeyNonce();
+    const { chainId } = await ethers.provider.getNetwork();
+    const digest = ethers.keccak256(
+      ethers.AbiCoder.defaultAbiCoder().encode(
+        ["uint256", "address", "uint256", "bytes"],
+        [chainId, await contract.getAddress(), nonce, data]
+      )
+    );
+    const sig = signDigest(passkey, digest);
+    await expect(
+      contract.connect(relayer).executeWithPasskey(data, nonce, sig.slice(0, 32))
+    ).to.be.revertedWith("bad signature length");
+    const longSig = ethers.concat([sig, "0x00"]);
+    await expect(
+      contract.connect(relayer).executeWithPasskey(data, nonce, longSig)
+    ).to.be.revertedWith("bad signature length");
+    // The nonce is untouched by the rejected calls.
+    expect(await contract.passkeyNonce()).to.equal(nonce);
+  });
+
+  it("zero measurements are rejected everywhere", async function () {
+    await expect(contract.addDBMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
+    await expect(contract.addClientMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
+    await expect(contract.setUpgradeTarget(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
+    await expect(contract.connect(client1).registerClient(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
+  });
+
+  it("a client cannot update to a taken or managed measurement", async function () {
+    await contract.connect(client1).registerClient(M(11));
+    await contract.connect(client2).registerClient(M(13));
+    await expect(contract.connect(client1).updateMyClientMeasurement(M(13))).to.be.revertedWith("measurement taken");
+    await contract.addClientMeasurements([M(15)]);
+    await expect(contract.connect(client1).updateMyClientMeasurement(M(15))).to.be.revertedWith("measurement managed");
+    await expect(contract.connect(client1).updateMyClientMeasurement(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
+    // The failed updates leave the registration unchanged.
+    expect(await contract.clientMeasurementOf(client1.address)).to.equal(M(11));
+  });
 });

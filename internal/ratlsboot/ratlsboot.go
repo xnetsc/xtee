@@ -16,17 +16,22 @@ package ratlsboot
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 )
@@ -52,6 +57,14 @@ type Params struct {
 	// CollateralBaseURL is the base URL of the collateral service
 	// (Intel PCS). Empty means the default Intel endpoint.
 	CollateralBaseURL string
+	// NTPServers is the bootstrap NTP server list for the
+	// coordinated clock (host or host:port entries). Like every
+	// other bootstrap value it only stands until the contract has
+	// been read: the contract's NTP server entry replaces it,
+	// under the same resolution rules. Empty means no NTP
+	// discipline: the clock anchors to the system time at startup
+	// and runs on monotonic progression.
+	NTPServers []string
 }
 
 // Boot is the assembled RA-TLS state for one process.
@@ -60,6 +73,11 @@ type Boot struct {
 	Holder     *registry.Holder
 	Classifier *registry.NodeClassifier
 	Peers      *ratls.PeerTable
+	// Clock is the process's coordinated clock. Every absolute
+	// time in the process (session and token expiry, certificate
+	// validity windows, the time handed to business libraries)
+	// comes from it, never from the system wall clock directly.
+	Clock *clock.Clock
 
 	// httpVerifier is the verifier for the database HTTP listener:
 	// identical to Verifier except that it accepts client
@@ -75,9 +93,8 @@ type Boot struct {
 	// construction. It is never used for session or business data.
 	configLoadVerifier *ratls.Verifier
 
-	// Software reports whether quotes come from the software source
-	// (no SGX hardware was available). HardwareErr is the error the
-	// hardware attempt produced.
+	// Software reports whether quotes come from the software source.
+	// HardwareErr is the error the hardware attempt produced.
 	Software    bool
 	HardwareErr error
 	// RegistryErr records the last registry resolution error, for
@@ -155,6 +172,30 @@ func envFallback(p *Params) {
 	if p.CollateralBaseURL == "" {
 		p.CollateralBaseURL = os.Getenv("RATLS_COLLATERAL_URL")
 	}
+	if len(p.NTPServers) == 0 {
+		p.NTPServers = SplitList(os.Getenv("RATLS_NTP_SERVERS"))
+	}
+}
+
+// SplitList splits a comma-separated configuration value into its
+// non-empty, whitespace-trimmed entries.
+func SplitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// now returns the coordinated time, or the system wall clock when
+// the clock has not been built yet.
+func (b *Boot) now() time.Time {
+	if b.Clock != nil {
+		return b.Clock.Now()
+	}
+	return time.Now()
 }
 
 // Setup resolves the registry, generates the process identity
@@ -222,13 +263,43 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		b.RegistryErr = err
 	}
 
+	// The coordinated clock is built after the first registry
+	// refresh attempt, because its server list follows the same
+	// rules as every other configuration item: the contract's list
+	// replaces the bootstrap list as soon as the follower has read
+	// it, and the bootstrap list applies until then (the bootstrap
+	// isolation rule). When servers are configured, the initial
+	// synchronisation runs here and its failure fails Setup: a
+	// process whose configured time source is entirely unreachable
+	// must not start. Background failures after startup are fatal
+	// through the clock's onFatal callback, which logs the cause
+	// and the key values to stderr and exits.
+	ntpServers := p.NTPServers
+	if b.follower != nil {
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if list, ok, err := b.follower.NTPServers(rctx); err == nil && ok {
+			ntpServers = list
+		}
+		cancel()
+	}
+	clk := clock.New(ntpServers, func(err error) {
+		log.Fatalf("coordinated clock fatal, process exiting: %v", err)
+	})
+	if len(ntpServers) > 0 {
+		if err := clk.Sync(); err != nil {
+			return nil, fmt.Errorf("initial NTP synchronisation: %w", err)
+		}
+	}
+	clk.Start(ctx)
+	b.Clock = clk
+
 	source := &ratls.HardwareFirstSource{
 		Hardware: ratls.GramineQuoteSource{},
 		Software: soft,
 	}
 	b.source = source
 	cfgID, _ := b.ConfigID()
-	id, err := ratls.GenerateIdentity(source, cfgID)
+	id, err := ratls.GenerateIdentityAt(source, cfgID, clk.Now())
 	if err != nil {
 		return nil, fmt.Errorf("generate RA-TLS identity: %w", err)
 	}
@@ -262,9 +333,9 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 		return ratls.TCBPolicy{}, false
 	}
-	b.Verifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn}
-	b.httpVerifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, AcceptMissingConfigID: true}
-	b.configLoadVerifier = &ratls.Verifier{Roots: roots, Collateral: collateral, Policy: policyFn}
+	b.Verifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
+	b.httpVerifier = &ratls.Verifier{Roots: roots, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, AcceptMissingConfigID: true, Now: clk.Now}
+	b.configLoadVerifier = &ratls.Verifier{Roots: roots, Collateral: collateral, Policy: policyFn, Now: clk.Now}
 	b.Classifier = &registry.NodeClassifier{Own: id.Measurement, Holder: b.Holder}
 
 	period := p.RefreshPeriod
@@ -323,7 +394,7 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	if cur != nil && cur.ConfigID == cfgID {
 		return
 	}
-	id, err := ratls.GenerateIdentity(b.source, cfgID)
+	id, err := ratls.GenerateIdentityAt(b.source, cfgID, b.now())
 	if err != nil {
 		return
 	}
@@ -369,6 +440,30 @@ func (b *Boot) ConfigLoadConfig() *tls.Config {
 // connected to.
 func (b *Boot) DBClientConfig() *tls.Config {
 	return b.Verifier.ClientConfigDynamic(b.Identity, b.Holder.DBPolicy())
+}
+
+// CertificateDER returns the current identity certificate, DER
+// encoded. Together with Sign it implements the app gateway's
+// AuthSigner interface: the framework host signs its /auth
+// responses with the identity, and clients verify the signature
+// against the certificate (and the quote inside it).
+func (b *Boot) CertificateDER() []byte {
+	id := b.Identity()
+	if id == nil || len(id.Certificate.Certificate) == 0 {
+		return nil
+	}
+	return id.Certificate.Certificate[0]
+}
+
+// Sign signs a digest with the current identity's ML-DSA private
+// key. The key is never exposed and never leaves process memory;
+// only signatures come out.
+func (b *Boot) Sign(digest []byte) ([]byte, error) {
+	id := b.Identity()
+	if id == nil {
+		return nil, errors.New("ratlsboot: no identity")
+	}
+	return id.PrivateKey.Sign(rand.Reader, digest, nil)
 }
 
 // MuxPeerCallback returns the callback that records accepted node

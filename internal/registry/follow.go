@@ -48,6 +48,13 @@ var (
 	// like an RPC or node list change. There is no separate
 	// mechanism for it.
 	KeyTCBPolicy = crypto.Keccak256Hash([]byte("ratls.config.tcbPolicy"))
+	// KeyNTPServers holds the NTP server list for the coordinated
+	// clock (UTF-8 JSON): an array of server address strings, each
+	// a host or host:port with the host allowed to be a domain
+	// name. It follows the same resolution rules as every other
+	// entry: manifest or environment at bootstrap, the contract
+	// once read, the database table only as a fallback cache.
+	KeyNTPServers = crypto.Keccak256Hash([]byte("ratls.config.ntpServers"))
 )
 
 // NodeEntry is one entry of the contract's node list. Both fields
@@ -117,6 +124,51 @@ func (f *FollowingRegistry) TCBPolicy(ctx context.Context) (ratls.TCBPolicy, boo
 		return ratls.TCBPolicy{}, false, err
 	}
 	return p, true, nil
+}
+
+// ParseNTPServers parses the contract NTP server list value: a
+// JSON array of address strings, each a host or host:port (the
+// default NTP port is filled in by the clock package when no port
+// is present; the host part may be a domain name). An empty entry
+// or an entry containing whitespace is rejected: a malformed list
+// must fail loudly rather than silently discipline the clock
+// against the wrong servers.
+func ParseNTPServers(b []byte) ([]string, error) {
+	var servers []string
+	if err := json.Unmarshal(b, &servers); err != nil {
+		return nil, fmt.Errorf("parse contract NTP server list: %w", err)
+	}
+	for _, s := range servers {
+		if s == "" || strings.ContainsAny(s, " \t\r\n") {
+			return nil, fmt.Errorf("parse contract NTP server list: invalid server address %q", s)
+		}
+	}
+	return servers, nil
+}
+
+// NTPServers returns the NTP server list from the active
+// contract's configuration. The second result is false when the
+// contract carries no NTP server entry, in which case the caller
+// keeps its bootstrap list. An entry that is present but an empty
+// list returns an empty list with the second result true: the
+// contract value wins, and it says no NTP servers.
+func (f *FollowingRegistry) NTPServers(ctx context.Context) ([]string, bool, error) {
+	reg, err := f.ensure(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	b, err := reg.GetConfig(ctx, KeyNTPServers)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(b) == 0 {
+		return nil, false, nil
+	}
+	servers, err := ParseNTPServers(b)
+	if err != nil {
+		return nil, false, err
+	}
+	return servers, true, nil
 }
 
 // ResolvedConfig is the configuration a reader has resolved from the

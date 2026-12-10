@@ -1,121 +1,186 @@
-// Command e2e-appclient is a test helper acting as an app client of
-// the framework host: it authenticates with an identity token and an
-// ML-KEM key, derives the session key, and performs encrypted note
-// operations. Used by scripts/e2e.sh only.
+// Command e2e-appclient is a test helper acting as an app client
+// of the framework host. It performs session establishment exactly
+// as a production app client does:
+//
+//   - it generates an ML-KEM-768 key pair and obtains an identity
+//     token bound to that key (the key's SHA-256 hash rides in the
+//     token's nonce claim, under the provider's signature);
+//   - it submits token and key to /auth;
+//   - it verifies the /auth response's attestation binding before
+//     using the session: the host's RA-TLS identity certificate
+//     (quote chain to the configured roots, report-data binding of
+//     the certificate key, measurement in the expected set) and
+//     the host's signature over the response. Any failure refuses
+//     the session.
+//
+// Later traffic uses only the session envelope: only the TEE knows
+// the session password, so responses that decrypt under it are
+// thereby proven to come from the TEE.
+//
+// Used by the e2e scripts only.
 package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
 
 func main() {
-	base := os.Args[1]  // framework host base URL, e.g. http://127.0.0.1:3000
-	token := os.Args[2] // identity token
-	note := os.Args[3]  // note text to store
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "appclient:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		base   = flag.String("base", "", "framework host base URL, e.g. http://127.0.0.1:3000")
+		mint   = flag.String("mint", "", "token endpoint of the OAuth provider (test minter), e.g. http://127.0.0.1:18080/token")
+		prov   = flag.String("provider", "google", "OAuth provider the token is for: google or apple")
+		root   = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
+		expect = flag.String("expect", "", "comma-separated expected host measurements (hex)")
+		user   = flag.String("user", "", "expected authenticated user id (the token subject)")
+		note   = flag.String("note", "", "note text to store")
+	)
+	flag.Parse()
+	if *base == "" || *mint == "" || *expect == "" || *note == "" {
+		return fmt.Errorf("-base, -mint, -expect and -note are required")
+	}
+	var rootPEM []byte
+	if *root != "" {
+		var err error
+		rootPEM, err = os.ReadFile(*root)
+		if err != nil {
+			return err
+		}
+	}
+	expected := strings.Split(*expect, ",")
+
+	client := &http.Client{Timeout: 15 * time.Second}
+	ctx := context.Background()
 
 	dk, err := mlkem.GenerateKey768()
 	if err != nil {
-		panic(err)
+		return err
 	}
 	ekBytes := dk.EncapsulationKey().Bytes()
+	token, err := appclient.FetchBoundToken(ctx, client, *mint, ekBytes)
+	if err != nil {
+		return err
+	}
 	authBody, _ := json.Marshal(map[string]any{
-		"provider": "google",
+		"provider": *prov,
 		"idToken":  token,
 		"kemKey":   base64.StdEncoding.EncodeToString(ekBytes),
 	})
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Post(base+"/auth", "application/json", bytes.NewReader(authBody))
+	resp, err := client.Post(*base+"/auth", "application/json", bytes.NewReader(authBody))
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("auth request: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		panic(fmt.Sprintf("auth failed: %s: %s", resp.Status, b))
+		return fmt.Errorf("auth failed: %s: %s", resp.Status, b)
 	}
-	var auth struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
-		ExpiresAt     int64  `json:"expiresAt"`
-	}
+	var auth appclient.AuthResponse
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
-		panic(err)
+		return err
+	}
+	// Attestation is verified at session establishment, before
+	// anything in the response is used. Subsequent traffic is
+	// authenticated by the session password alone.
+	if err := auth.Verify(rootPEM, expected, *user); err != nil {
+		return fmt.Errorf("auth response verification failed: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	shared, err := dk.Decapsulate(ct)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	key, err := appgw.DeriveSessionKey(shared, auth.SessionID)
 	if err != nil {
-		panic(err)
+		return err
 	}
-	fmt.Println("authenticated, session", auth.SessionID, "expires", auth.ExpiresAt)
+	fmt.Println("authenticated, session", auth.SessionID, "expires", auth.ExpiresAt,
+		"(host attestation verified)")
 
-	call := func(method, path string, payload []byte) (int, []byte) {
+	call := func(method, path string, payload []byte) (int, []byte, error) {
 		env, err := appgw.Seal(key, payload)
 		if err != nil {
-			panic(err)
+			return 0, nil, err
 		}
 		body, _ := appgw.EncodeEnvelope(env)
-		req, err := http.NewRequest(method, base+path, bytes.NewReader(body))
+		req, err := http.NewRequest(method, *base+path, bytes.NewReader(body))
 		if err != nil {
-			panic(err)
+			return 0, nil, err
 		}
 		req.Header.Set("X-Session-Id", auth.SessionID)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
-			panic(err)
+			return 0, nil, err
 		}
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(resp.Body)
 		if len(b) == 0 {
-			return resp.StatusCode, nil
+			return resp.StatusCode, nil, nil
 		}
 		envResp, err := appgw.DecodeEnvelope(b)
 		if err != nil {
-			panic(fmt.Sprintf("response is not an envelope: %s", b))
+			return resp.StatusCode, nil, fmt.Errorf("response is not an envelope: %s", b)
 		}
 		plain, err := appgw.Open(key, envResp)
 		if err != nil {
-			panic(err)
+			return resp.StatusCode, nil, err
 		}
-		return resp.StatusCode, plain
+		return resp.StatusCode, plain, nil
 	}
 
 	// The health endpoint is served by the business library itself
 	// over the Unix socket; its response body proves the request
 	// reached the library and the reply came back through the host.
-	status, out := call(http.MethodGet, "/healthz", nil)
+	status, out, err := call(http.MethodGet, "/healthz", nil)
+	if err != nil {
+		return err
+	}
 	fmt.Println("GET /healthz ->", status, string(out))
 	if status != http.StatusOK || !bytes.Contains(out, []byte(`"ok":true`)) {
-		panic("business library health check failed")
+		return fmt.Errorf("business library health check failed")
 	}
 
-	payload, _ := json.Marshal(map[string]any{"body": note})
-	status, out = call(http.MethodPost, "/notes", payload)
+	payload, _ := json.Marshal(map[string]any{"body": *note})
+	status, out, err = call(http.MethodPost, "/notes", payload)
+	if err != nil {
+		return err
+	}
 	fmt.Println("POST /notes ->", status, string(out))
 	if status != http.StatusCreated || !bytes.Contains(out, []byte(`"stored":true`)) {
-		panic("note create failed")
+		return fmt.Errorf("note create failed")
 	}
-	status, out = call(http.MethodGet, "/notes", nil)
+	status, out, err = call(http.MethodGet, "/notes", nil)
+	if err != nil {
+		return err
+	}
 	fmt.Println("GET /notes ->", status, string(out))
-	if status != http.StatusOK || !bytes.Contains(out, []byte(note)) {
-		panic("note not found in list")
+	if status != http.StatusOK || !bytes.Contains(out, []byte(*note)) {
+		return fmt.Errorf("note not found in list")
 	}
 	fmt.Println("E2E APP FLOW PASS")
+	return nil
 }
