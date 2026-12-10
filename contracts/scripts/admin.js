@@ -14,6 +14,10 @@
 //   migrate   Deploy a successor, populate it like setup (with
 //             BUMP), then point the contract at env OLD to it with
 //             setSuccessor. Prints ADDR= of the successor.
+//   set-successor
+//             Point the contract at env CONTRACT to the address
+//             at env SUCCESSOR with setSuccessor. The successor
+//             need not be a contract. Prints SET_DONE.
 //   register-client
 //             Register env CLIENT_MEAS as the client measurement
 //             of the node's second account (a test client, not the
@@ -71,6 +75,11 @@ async function main() {
     const old = factory.attach(process.env.OLD);
     await (await old.setSuccessor(addr)).wait();
     console.log(`ADDR=${addr}`);
+  } else if (action === "set-successor") {
+    const c = factory.attach(process.env.CONTRACT);
+    await (await c.setSuccessor(process.env.SUCCESSOR)).wait();
+    const version = await c.configVersion();
+    console.log(`SET_DONE version=${version}`);
   } else if (action === "register-client") {
     // The test client is the local node's second account. The
     // node uses Hardhat's built-in default mnemonic (a publicly

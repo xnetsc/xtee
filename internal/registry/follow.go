@@ -354,9 +354,17 @@ func NewFollowingRegistry(rpcURL string, chainID uint64, addr common.Address) *F
 }
 
 // SetConfigSink sets the persistence sink. It may be called after
-// construction, once the local database service is reachable.
+// construction, once the local database service is reachable. A
+// state adopted before the sink was installed has not been
+// persisted through it (adoptions without a sink mark the state
+// as saved, there being nothing to save to), so installing a sink
+// re-arms the save: the next adoption persists the then-current
+// state through the new sink even when nothing changed.
 func (f *FollowingRegistry) SetConfigSink(s ConfigSink) {
 	f.sink.Store(&configSinkHolder{sink: s})
+	f.mu.Lock()
+	f.savedOK = false
+	f.mu.Unlock()
 }
 
 // Resolved returns the current resolved configuration, if a contract
@@ -441,6 +449,120 @@ func (f *FollowingRegistry) adoptSavedLocked(ctx context.Context) bool {
 	return true
 }
 
+// levelState is one contract level whose complete state has been
+// read during a resolution walk: the chain id and RPC entries it
+// carries, its configuration version, its measurement lists and
+// upgrade target, and its successor. The location recorded here
+// is the endpoint the level was read through.
+type levelState struct {
+	reg       *EthRegistry
+	rpc       string
+	chainID   uint64
+	contract  common.Address
+	version   uint64
+	lists     *listCache
+	successor common.Address
+	// declaredRPC is the RPC entry the level's configuration
+	// carries, or empty when it carries none. When it names a
+	// different endpoint than the one the level was read through,
+	// the walk re-reads the level through the declared endpoint
+	// before moving on.
+	declaredRPC string
+}
+
+// readLevelOnce reads one contract level completely through the
+// given client. Any read failure is an error: a level that could
+// not be read completely is never adopted, and no part of its
+// state (in particular its lists) is used.
+func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient.Client, rpcURL string, chainID uint64, contract common.Address) (*levelState, error) {
+	reg, err := NewEthRegistryWithClient(client, contract)
+	if err != nil {
+		return nil, err
+	}
+	// Contract-held configuration, when present, replaces the
+	// current values.
+	if b, err := reg.GetConfig(ctx, KeyChainID); err != nil {
+		return nil, err
+	} else if len(b) > 0 {
+		if len(b) != 32 {
+			return nil, fmt.Errorf("contract chainId config has %d bytes", len(b))
+		}
+		chainID = binary.BigEndian.Uint64(b[24:])
+	}
+	if chainID != 0 {
+		actual, err := client.ChainID(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if actual.Uint64() != chainID {
+			return nil, fmt.Errorf("chain id mismatch: configuration says %d, RPC serves %d", chainID, actual.Uint64())
+		}
+	}
+	declaredRPC := ""
+	if b, err := reg.GetConfig(ctx, KeyRPC); err != nil {
+		return nil, err
+	} else if len(b) > 0 {
+		declaredRPC = string(b)
+	}
+	version, err := reg.ConfigVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dbList, err := reg.DBMeasurements(ctx)
+	if err != nil {
+		return nil, err
+	}
+	clList, err := reg.ClientMeasurements(ctx)
+	if err != nil {
+		return nil, err
+	}
+	up, hasUp, err := reg.UpgradeTarget(ctx)
+	if err != nil {
+		return nil, err
+	}
+	successor, err := reg.Successor(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &levelState{
+		reg:         reg,
+		rpc:         rpcURL,
+		chainID:     chainID,
+		contract:    contract,
+		version:     version,
+		lists:       &listCache{db: dbList, clients: clList, upgrade: up, hasUp: hasUp},
+		successor:   successor,
+		declaredRPC: declaredRPC,
+	}, nil
+}
+
+// adoptLevel installs a completely read level as the resolved
+// configuration: the active contract binding, the resolved record
+// and the cached lists move to the level, and the record is
+// persisted through the sink when it changed, or when an earlier
+// save is still outstanding. Callers must hold f.mu and must have
+// checked the level's version against f.maxVersion.
+func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState) {
+	resolved := ResolvedConfig{RPC: lvl.rpc, ChainID: lvl.chainID, Contract: lvl.contract, Version: lvl.version}
+	listsChanged := !lvl.lists.equal(f.cached)
+	f.cached = lvl.lists
+	f.cached.applyTo(&resolved)
+	changed := f.resolved == nil || !f.resolved.sameCoreAs(resolved) || listsChanged
+	f.active = lvl.reg
+	f.resolved = &resolved
+	f.resolvedAt = time.Now()
+	f.maxVersion = lvl.version
+	if changed || !f.savedOK {
+		if h := f.sink.Load(); h != nil {
+			if err := h.sink.Save(ctx, resolved); err == nil {
+				f.savedOK = true
+			}
+		} else {
+			f.savedOK = true // no sink: nothing to persist
+		}
+	}
+}
+
 func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 	// Normal path: read from the contract, starting from the last
 	// resolved location, or from the bootstrap location on first
@@ -461,98 +583,76 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 		}
 		return err
 	}
-	for hop := 0; hop < maxMigrationHops; hop++ {
-		reg, err := NewEthRegistryWithClient(client, contract)
-		if err != nil {
-			return err
-		}
-		// Contract-held configuration, when present, replaces the
-		// current values.
-		if b, err := reg.GetConfig(ctx, KeyChainID); err == nil && len(b) > 0 {
-			if len(b) != 32 {
-				return fmt.Errorf("contract chainId config has %d bytes", len(b))
-			}
-			chainID = binary.BigEndian.Uint64(b[24:])
-		}
-		if chainID != 0 {
-			actual, err := client.ChainID(ctx)
-			if err != nil {
-				return err
-			}
-			if actual.Uint64() != chainID {
-				return fmt.Errorf("chain id mismatch: configuration says %d, RPC serves %d", chainID, actual.Uint64())
-			}
-		}
-		if b, err := reg.GetConfig(ctx, KeyRPC); err == nil && len(b) > 0 {
-			if string(b) != rpcURL {
-				rpcURL = string(b)
-				client, err = ethclient.Dial(rpcURL)
-				if err != nil {
-					return err
+
+	// The walk reads one contract level at a time and adopts each
+	// level that passes the adoption checks: its version is not
+	// below the highest version already adopted, its measurement
+	// lists and upgrade target were read with it, and the adopted
+	// record is the one persisted through the sink. A level that
+	// is only reached or read without being adopted advances
+	// nothing. When the walk stalls partway (the next level or
+	// the next endpoint cannot be read), it settles on the last
+	// level adopted in this walk, which is already in force; the
+	// record from before the walk is never revived over an
+	// adopted level. When no level in the walk is adopted, the
+	// previously adopted state simply remains in force.
+	adopted := false
+	hops := 0
+	for {
+		// Read and adopt the level at contract. When the level
+		// declares a different RPC endpoint for its chain, the
+		// level is adopted as read through the serving endpoint
+		// first, then re-read through the declared endpoint and
+		// adopted again in that form; a failure during the
+		// re-read leaves the serving form adopted.
+		var lvl *levelState
+		for {
+			if hops >= maxMigrationHops {
+				if adopted {
+					return nil
 				}
-				continue // re-read this contract through the new RPC
+				return fmt.Errorf("contract migration did not settle within %d hops", maxMigrationHops)
 			}
-		}
-		successor, err := reg.Successor(ctx)
-		if err != nil {
-			return err
-		}
-		if successor == (common.Address{}) || successor == contract {
-			// Settled: this is the active contract.
-			version, err := reg.ConfigVersion(ctx)
+			hops++
+			l, err := f.readLevelOnce(ctx, client, rpcURL, chainID, contract)
 			if err != nil {
+				if adopted {
+					return nil
+				}
 				return err
 			}
-			if version < f.maxVersion {
-				// Configuration rollback: the contract state is
-				// older than a configuration already adopted. Never
-				// adopt it.
+			if l.version < f.maxVersion {
+				// Configuration rollback: this level's state is
+				// older than a configuration already adopted. It
+				// is not adopted and the walk makes no further
+				// progress.
+				if adopted {
+					return nil
+				}
 				if f.active != nil {
 					f.resolvedAt = time.Now()
 					return nil
 				}
-				return fmt.Errorf("configuration rollback: contract version %d is below already-seen version %d", version, f.maxVersion)
+				return fmt.Errorf("configuration rollback: contract version %d is below already-seen version %d", l.version, f.maxVersion)
 			}
-			resolved := ResolvedConfig{RPC: rpcURL, ChainID: chainID, Contract: contract, Version: version}
-			final, err := NewEthRegistryWithClient(client, contract)
+			f.adoptLevel(ctx, l)
+			adopted = true
+			lvl = l
+			if l.declaredRPC == "" || l.declaredRPC == rpcURL {
+				break
+			}
+			nc, err := ethclient.Dial(l.declaredRPC)
 			if err != nil {
-				return err
+				return nil // settle on the level as adopted
 			}
-			f.maxVersion = version
-			// Read the lists from the same contract state and
-			// persist them with the configuration, so the
-			// database fallback cache is complete. If the list
-			// reads fail, keep the last known lists.
-			listsChanged := false
-			dbList, errDB := final.DBMeasurements(ctx)
-			clList, errCl := final.ClientMeasurements(ctx)
-			up, hasUp, errUp := final.UpgradeTarget(ctx)
-			if errDB == nil && errCl == nil && errUp == nil {
-				fresh := &listCache{db: dbList, clients: clList, upgrade: up, hasUp: hasUp}
-				listsChanged = !fresh.equal(f.cached)
-				f.cached = fresh
-			}
-			if f.cached != nil {
-				f.cached.applyTo(&resolved)
-			}
-			changed := f.resolved == nil || !f.resolved.sameCoreAs(resolved) || listsChanged
-			f.active = final
-			f.resolved = &resolved
-			f.resolvedAt = time.Now()
-			if changed || !f.savedOK {
-				if h := f.sink.Load(); h != nil {
-					if err := h.sink.Save(ctx, resolved); err == nil {
-						f.savedOK = true
-					}
-				} else {
-					f.savedOK = true // no sink: nothing to persist
-				}
-			}
+			client, rpcURL, chainID = nc, l.declaredRPC, l.chainID
+		}
+		if lvl.successor == (common.Address{}) || lvl.successor == contract {
+			// Settled: this is the active contract.
 			return nil
 		}
-		contract = successor
+		contract = lvl.successor
 	}
-	return fmt.Errorf("contract migration did not settle within %d hops", maxMigrationHops)
 }
 
 // cachedLists returns the last known lists, if any. Callers must

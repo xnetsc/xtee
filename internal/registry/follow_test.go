@@ -1,0 +1,397 @@
+package registry
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+)
+
+// fakeContract is the state one fake chain serves for one
+// contract address.
+type fakeContract struct {
+	noCode    bool
+	chainID   uint64
+	hasChain  bool
+	rpc       string
+	version   uint64
+	db        [][32]byte
+	clients   [][32]byte
+	upgrade   [32]byte
+	hasUp     bool
+	successor common.Address
+	failLists bool
+}
+
+// fakeChain is a minimal JSON-RPC endpoint answering the calls
+// EthRegistry makes: eth_chainId and eth_call against a fixed set
+// of fake contracts.
+type fakeChain struct {
+	chainID   uint64
+	parsed    abi.ABI
+	contracts map[common.Address]*fakeContract
+}
+
+func newFakeChain(chainID uint64, contracts map[common.Address]*fakeContract) *fakeChain {
+	parsed, err := abi.JSON(strings.NewReader(contractABI))
+	if err != nil {
+		panic(err)
+	}
+	return &fakeChain{chainID: chainID, parsed: parsed, contracts: contracts}
+}
+
+type rpcRequest struct {
+	ID     json.RawMessage   `json:"id"`
+	Method string            `json:"method"`
+	Params []json.RawMessage `json:"params"`
+}
+
+func (fc *fakeChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	var req rpcRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	var result any
+	var rpcErr string
+	switch req.Method {
+	case "eth_chainId":
+		result = hexutil.EncodeUint64(fc.chainID)
+	case "eth_call":
+		var call struct {
+			To    common.Address `json:"to"`
+			Data  hexutil.Bytes  `json:"data"`
+			Input hexutil.Bytes  `json:"input"`
+		}
+		if len(req.Params) == 0 || json.Unmarshal(req.Params[0], &call) != nil {
+			rpcErr = "bad call params"
+			break
+		}
+		if len(call.Data) == 0 {
+			call.Data = call.Input
+		}
+		out, err := fc.call(call.To, call.Data)
+		if err != nil {
+			rpcErr = err.Error()
+		} else {
+			result = hexutil.Encode(out)
+		}
+	default:
+		rpcErr = "unsupported method " + req.Method
+	}
+	resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	if rpcErr != "" {
+		resp["error"] = map[string]any{"code": -32000, "message": rpcErr}
+	} else {
+		resp["result"] = result
+	}
+	w.Header().Set("content-type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
+	c, ok := fc.contracts[to]
+	if !ok || c.noCode {
+		// eth_call to an address without code succeeds and
+		// returns empty output, which the caller cannot unpack.
+		return []byte{}, nil
+	}
+	if len(data) < 4 {
+		return nil, fmt.Errorf("short calldata")
+	}
+	for name, m := range fc.parsed.Methods {
+		if len(m.ID) != 4 || string(m.ID) != string(data[:4]) {
+			continue
+		}
+		switch name {
+		case "getConfig":
+			args, err := m.Inputs.Unpack(data[4:])
+			if err != nil {
+				return nil, err
+			}
+			key := args[0].([32]byte)
+			var val []byte
+			switch key {
+			case KeyRPC:
+				if c.rpc != "" {
+					val = []byte(c.rpc)
+				}
+			case KeyChainID:
+				if c.hasChain {
+					val = make([]byte, 32)
+					binary.BigEndian.PutUint64(val[24:], c.chainID)
+				}
+			}
+			return m.Outputs.Pack(val)
+		case "successor":
+			return m.Outputs.Pack(c.successor)
+		case "configVersion":
+			return m.Outputs.Pack(new(big.Int).SetUint64(c.version))
+		case "dbMeasurements":
+			if c.failLists {
+				return nil, fmt.Errorf("list read failed")
+			}
+			return m.Outputs.Pack(c.db)
+		case "clientMeasurements":
+			if c.failLists {
+				return nil, fmt.Errorf("list read failed")
+			}
+			return m.Outputs.Pack(c.clients)
+		case "upgradeTarget":
+			return m.Outputs.Pack(c.upgrade)
+		}
+		return nil, fmt.Errorf("unhandled method %s", name)
+	}
+	return nil, fmt.Errorf("unknown selector")
+}
+
+// memSink is an in-memory ConfigSink recording the last saved
+// configuration.
+type memSink struct {
+	saved *ResolvedConfig
+	saves int
+}
+
+func (s *memSink) Save(_ context.Context, cfg ResolvedConfig) error {
+	cp := cfg
+	s.saved = &cp
+	s.saves++
+	return nil
+}
+
+func (s *memSink) Load(_ context.Context) (*ResolvedConfig, error) {
+	return s.saved, nil
+}
+
+func meas(b byte) [32]byte {
+	var m [32]byte
+	for i := range m {
+		m[i] = b
+	}
+	return m
+}
+
+var (
+	addrA = common.HexToAddress("0x00000000000000000000000000000000000000a1")
+	addrB = common.HexToAddress("0x00000000000000000000000000000000000000b2")
+	addrC = common.HexToAddress("0x00000000000000000000000000000000000000c3")
+)
+
+// A -> B -> C, where C is an address with no contract code: the
+// walk adopts A, adopts B, stalls at C, and settles on B.
+func TestFollowStallSettlesOnLastAdoptedLevel(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 4,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrC},
+		addrC: {noCode: true},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrB {
+		t.Fatalf("resolved contract = %s, want B %s", cfg.Contract, addrB)
+	}
+	if cfg.Version != 4 {
+		t.Fatalf("resolved version = %d, want 4 (B)", cfg.Version)
+	}
+	if cfg.RPC != srv.URL {
+		t.Fatalf("resolved RPC = %q, want %q", cfg.RPC, srv.URL)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrB || sink.saved.Version != 4 {
+		t.Fatalf("sink holds %+v, want B at version 4", sink.saved)
+	}
+	list, err := f.DBMeasurements(ctx)
+	if err != nil {
+		t.Fatalf("DBMeasurements: %v", err)
+	}
+	if len(list) != 1 || list[0] != meas(0xb1) {
+		t.Fatalf("DBMeasurements = %v, want B's list", list)
+	}
+}
+
+// B declares an RPC endpoint that is dead. B's state is read
+// through the serving endpoint and B is adopted as read there;
+// following the declared endpoint fails and the walk settles on
+// B's already-read state.
+func TestFollowDeadDeclaredRPCSettlesOnReadState(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 3, rpc: deadURL,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrB || cfg.Version != 3 {
+		t.Fatalf("resolved = %s version %d, want B version 3", cfg.Contract, cfg.Version)
+	}
+	if cfg.RPC != srv.URL {
+		t.Fatalf("resolved RPC = %q, want the serving endpoint %q (the dead declared endpoint never served the adopted state)", cfg.RPC, srv.URL)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrB {
+		t.Fatalf("sink holds %+v, want B", sink.saved)
+	}
+}
+
+// B declares a second, live endpoint for the same chain: after
+// the re-read through it, the adopted record names the declared
+// endpoint.
+func TestFollowWorkingDeclaredRPCAdopted(t *testing.T) {
+	bState := func(rpc string) *fakeContract {
+		return &fakeContract{chainID: 31337, hasChain: true, version: 3, rpc: rpc,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}}
+	}
+	srv2 := httptest.NewServer(newFakeChain(31337, map[common.Address]*fakeContract{}))
+	defer srv2.Close()
+	// Rebuild srv2's chain now that its URL is known.
+	srv2.Config.Handler = newFakeChain(31337, map[common.Address]*fakeContract{addrB: bState(srv2.URL)})
+
+	srv1 := httptest.NewServer(newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: bState(srv2.URL),
+	}))
+	defer srv1.Close()
+
+	f := NewFollowingRegistry(srv1.URL, 31337, addrA)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrB || cfg.Version != 3 {
+		t.Fatalf("resolved = %s version %d, want B version 3", cfg.Contract, cfg.Version)
+	}
+	if cfg.RPC != srv2.URL {
+		t.Fatalf("resolved RPC = %q, want the declared endpoint %q", cfg.RPC, srv2.URL)
+	}
+}
+
+// B's version is below the version already adopted from A: B is
+// not adopted, is not persisted, and the walk reports no progress
+// past A.
+func TestFollowRollbackLevelNotAdopted(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 3,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrA || cfg.Version != 5 {
+		t.Fatalf("resolved = %s version %d, want A version 5", cfg.Contract, cfg.Version)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrA || sink.saved.Version != 5 {
+		t.Fatalf("sink holds %+v, want A at version 5 only", sink.saved)
+	}
+	if f.maxVersion != 5 {
+		t.Fatalf("maxVersion = %d, want 5 (B must not move it)", f.maxVersion)
+	}
+}
+
+// B's measurement lists cannot be read: B is not adopted even
+// though its version is higher, and the walk settles on A.
+func TestFollowUnreadableListsLevelNotAdopted(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 4, failLists: true,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrA || cfg.Version != 2 {
+		t.Fatalf("resolved = %s version %d, want A version 2 (B was not adopted)", cfg.Contract, cfg.Version)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrA {
+		t.Fatalf("sink holds %+v, want A only", sink.saved)
+	}
+	if f.maxVersion != 2 {
+		t.Fatalf("maxVersion = %d, want 2 (B must not move it)", f.maxVersion)
+	}
+}
+
+// The starting contract cannot be read at all and the sink is
+// empty: resolution fails, as before.
+func TestFollowFirstLevelUnreadable(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrC: {noCode: true},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	f := NewFollowingRegistry(srv.URL, 31337, addrC)
+	f.SetConfigSink(&memSink{})
+	if _, err := f.ensure(context.Background()); err == nil {
+		t.Fatal("ensure succeeded against a codeless contract, want error")
+	}
+	if _, ok := f.Resolved(); ok {
+		t.Fatal("resolved configuration exists after a failed first read")
+	}
+}
