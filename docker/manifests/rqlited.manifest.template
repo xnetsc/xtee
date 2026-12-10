@@ -43,6 +43,7 @@ fs.mounts = [
   { path = "/lib64", uri = "file:/lib64" },
   { path = "/usr/lib", uri = "file:/usr/lib" },
   { path = "/app", uri = "file:/app" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
 {% if env.get('DATA_KEY_MODE') == 'plain' %}
   { path = "/data", uri = "file:/data" },
 {% else %}

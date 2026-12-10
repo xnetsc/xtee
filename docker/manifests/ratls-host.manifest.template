@@ -44,6 +44,7 @@ fs.mounts = [
   { path = "/lib64", uri = "file:/lib64" },
   { path = "/usr/lib", uri = "file:/usr/lib" },
   { path = "/app", uri = "file:/app" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
 ]
 
 sgx.trusted_files = [
