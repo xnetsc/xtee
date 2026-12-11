@@ -346,10 +346,14 @@ func main() {
 	}
 
 	// Tell the user the node is ready for HTTP, giving some advice on how to connect.
-	log.Printf("node HTTP API available at %s", cfg.HTTPURL())
-	h, p, _ := net.SplitHostPort(cfg.HTTPAdv)
-	log.Printf("connect using the command-line tool via 'rqlite -H %s -p %s'", h, p)
-	log.Printf("visit the rqlite console for this node at %s/console/", cfg.HTTPURL())
+	if cfg.RATLSEnable {
+		log.Printf("node database API available on Unix socket %s (enclave-internal, this node's gateway only)", dbSocketPath(cfg))
+	} else {
+		log.Printf("node HTTP API available at %s", cfg.HTTPURL())
+		h, p, _ := net.SplitHostPort(cfg.HTTPAdv)
+		log.Printf("connect using the command-line tool via 'rqlite -H %s -p %s'", h, p)
+		log.Printf("visit the rqlite console for this node at %s/console/", cfg.HTTPURL())
+	}
 
 	// Start any requested auto-backups
 	backupSrv, err := startAutoBackups(mainCtx, cfg, str)
@@ -430,6 +434,17 @@ func main() {
 
 	stopProfile()
 	log.Println("rqlite server stopped")
+}
+
+// dbSocketPath returns the Unix socket the database HTTP API is
+// served on in RA-TLS mode: the -ratls-db-socket flag when set,
+// else db.sock inside the node's data directory (which is also
+// where the configuration cache file lives).
+func dbSocketPath(cfg *Config) string {
+	if cfg.RATLSDBSocket != "" {
+		return cfg.RATLSDBSocket
+	}
+	return filepath.Join(cfg.DataPath, "db.sock")
 }
 
 func startAutoBackups(ctx context.Context, cfg *Config, str *store.Store) (*backup.Uploader, error) {
@@ -626,7 +641,14 @@ func startHTTPService(cfg *Config, str *store.Store, cltr *cluster.Client, credS
 	s.DefaultQueueTimeout = cfg.WriteQueueTimeout
 	s.DefaultQueueTx = cfg.WriteQueueTx
 	if cfg.RATLSEnable {
-		s.TLSConfig = ratlsBoot.HTTPServerConfig()
+		// In RA-TLS mode the database HTTP API has no TCP
+		// listener: it is served on the enclave-internal Unix
+		// socket, reachable only by this node's own gateway.
+		// Node-to-node traffic runs over the WSS channel, and
+		// writes the local node cannot apply are forwarded to
+		// the leader over that channel by the proxy, so nothing
+		// outside the enclave needs this API.
+		s.UnixSocketPath = dbSocketPath(cfg)
 	}
 	s.EnablePprof = cfg.HTTPPprof
 	s.BuildInfo = map[string]any{

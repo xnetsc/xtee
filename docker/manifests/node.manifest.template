@@ -1,0 +1,102 @@
+# Gramine manifest template for the combined node: one enclave
+# running the node's two programs, rqlited and ratls-host, under
+# the ratls-node entrypoint, which starts the gateway once the
+# database is up.
+#
+# Filesystem layout, per the deployment rules:
+#   - program files are integrity-protected by the manifest
+#     (sgx.trusted_files below),
+#   - the only writable path is /data, an encrypted mount holding
+#     the database data (in /data/db, which also holds the node's
+#     one configuration cache file and the database Unix socket),
+#     sealed with the MRENCLAVE key,
+#   - there are no other writable or encrypted paths.
+#
+# All configuration is written here, in the manifest: the
+# database takes its configuration from the entrypoint's argv
+# (passed through to rqlited), the gateway from the loader.env
+# entries below; neither program accepts configuration from the
+# host environment. Which business libraries may be loaded is
+# decided by RATLS_HOST_PLUGIN and RATLS_HOST_PLUGINS_ALLOWED,
+# protected by this manifest. Rendered with gramine-manifest;
+# defines: node_id, raft_adv, registry_rpc, contract_addr,
+# chain_id, google_ids, apple_ids, plugin, plugin_deps,
+# tcb_policy, collateral_url, ntp_servers, plugin_trusted
+# (trusted-file entries for the business library's dependency
+# libraries packaged next to it). When rendered with DIRECT=1 in
+# the environment, the software quote source file is named for
+# both programs (used only when no SGX hardware is present) and,
+# with DATA_KEY_MODE=plain, /data is a plain mount for
+# direct-mode runs.
+
+libos.entrypoint = "/app/ratls-node"
+loader.log_level = "warning"
+
+loader.argv = [
+  "ratls-node",
+  "-node-id", "{{ node_id }}",
+  "-raft-addr", "0.0.0.0:4002",
+  "-raft-adv-addr", "{{ raft_adv }}",
+  "-ratls",
+  "-ratls-registry-rpc", "{{ registry_rpc }}",
+  "-ratls-contract-addr", "{{ contract_addr }}",
+  "-ratls-chain-id", "{{ chain_id }}",
+  "-ratls-tcb-policy", '{{ tcb_policy }}',
+  "-ratls-collateral-url", "{{ collateral_url }}",
+  "-ratls-ntp-servers", "{{ ntp_servers }}",
+{% if env.get('DIRECT') == '1' %}
+  "-ratls-soft-node-file", "/app/node.json",
+{% endif %}
+  "/data/db",
+]
+
+loader.env.HOME = "/data"
+loader.env.RATLS_HOST_PORT = "3000"
+loader.env.RATLS_HOST_PLUGIN = "{{ plugin }}"
+loader.env.RATLS_HOST_PLUGINS_ALLOWED = "{{ plugin }}"
+loader.env.RATLS_HOST_PLUGIN_DEPS = "{{ plugin_deps }}"
+loader.env.RATLS_HOST_SOCKET = "@ratls-business"
+loader.env.RATLS_HOST_DB_SOCKET = "/data/db/db.sock"
+loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
+loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
+loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
+loader.env.RATLS_TCB_POLICY = '{{ tcb_policy }}'
+loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
+loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
+loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
+loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
+{% if env.get('DIRECT') == '1' %}
+loader.env.RATLS_SOFT_NODE_FILE = "/app/node.json"
+{% endif %}
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/lib64", uri = "file:/lib64" },
+  { path = "/usr/lib", uri = "file:/usr/lib" },
+  { path = "/app", uri = "file:/app" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/data", uri = "file:/data" },
+{% else %}
+  { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
+]
+
+sgx.trusted_files = [
+  "file:{{ gramine.runtimedir() }}/",
+  "file:{{ arch_libdir }}/",
+  "file:/lib64/",
+  "file:/usr/lib/",
+  "file:/app/ratls-node",
+  "file:/app/rqlited",
+  "file:/app/ratls-host",
+  "file:{{ plugin }}",
+{{ plugin_trusted }}
+]
+
+sgx.enclave_size = "1024G"
+sgx.max_threads = 32
+sgx.edmm_enable = true
+sgx.remote_attestation = "dcap"
+sgx.use_exinfo = true

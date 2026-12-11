@@ -38,11 +38,11 @@ async function passkeyCall(contract, signer, passkey, data) {
 }
 
 describe("MeasurementRegistry", function () {
-  let owner, other, client1, client2, relayer;
+  let owner, other, relayer;
   let contract, passkey;
 
   beforeEach(async function () {
-    [owner, other, client1, client2, relayer] = await ethers.getSigners();
+    [owner, other, relayer] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("MeasurementRegistry");
     contract = await Factory.deploy(0);
     passkey = makePasskey();
@@ -60,30 +60,64 @@ describe("MeasurementRegistry", function () {
     expect(await seeded.configVersion()).to.equal(9n);
   });
 
-  it("owner manages database measurements directly", async function () {
-    await contract.addDBMeasurements([M(1), M(2)]);
-    expect(await contract.isDBMeasurement(M(1))).to.equal(true);
-    expect(await contract.dbMeasurements()).to.deep.equal([M(1), M(2)]);
-    await contract.removeDBMeasurements([M(1)]);
-    expect(await contract.isDBMeasurement(M(1))).to.equal(false);
-    expect(await contract.dbMeasurements()).to.deep.equal([M(2)]);
+  it("owner manages node measurements directly", async function () {
+    await contract.addNodeMeasurements([M(1), M(2)]);
+    expect(await contract.isNodeMeasurement(M(1))).to.equal(true);
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(1), M(2)]);
+    await contract.removeNodeMeasurements([M(1)]);
+    expect(await contract.isNodeMeasurement(M(1))).to.equal(false);
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(2)]);
+  });
+
+  it("the node list is the only measurement list the contract keeps", async function () {
+    // The combined node has one measurement list: nodes check each
+    // other against it, and app clients check the node they open a
+    // session with against the same list. There is no client list
+    // and no self-registration surface left in the ABI.
+    for (const name of [
+      "addClientMeasurements",
+      "removeClientMeasurements",
+      "clientMeasurements",
+      "isClientMeasurement",
+      "registerClient",
+      "updateMyClientMeasurement",
+      "clientMeasurementOf",
+      "clientOwnerOf",
+    ]) {
+      const found = contract.interface.fragments.some((f) => f.name === name);
+      expect(found, name).to.equal(false);
+    }
+    await contract.addNodeMeasurements([M(1), M(2)]);
+    const list = await contract.nodeMeasurements();
+    expect(list).to.deep.equal([M(1), M(2)]);
+    expect(await contract.isNodeMeasurement(list[0])).to.equal(true);
+    expect(await contract.isNodeMeasurement(M(9))).to.equal(false);
+  });
+
+  it("owner removes node measurements; removal of an absent entry is a no-op", async function () {
+    await contract.addNodeMeasurements([M(1), M(2), M(3)]);
+    await contract.removeNodeMeasurements([M(1)]);
+    expect(await contract.isNodeMeasurement(M(1))).to.equal(false);
+    expect(await contract.isNodeMeasurement(M(2))).to.equal(true);
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(3), M(2)]);
+    await contract.removeNodeMeasurements([M(9)]);
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(3), M(2)]);
+    // Removal also works through the passkey.
+    const data = contract.interface.encodeFunctionData("removeNodeMeasurements", [[M(2)]]);
+    await passkeyCall(contract, relayer, passkey, data);
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(3)]);
   });
 
   it("strangers cannot manage lists", async function () {
-    await expect(contract.connect(other).addDBMeasurements([M(1)])).to.be.revertedWith("only owner or passkey");
+    await expect(contract.connect(other).addNodeMeasurements([M(1)])).to.be.revertedWith("only owner or passkey");
     await expect(contract.connect(other).setUpgradeTarget(M(9))).to.be.revertedWith("only owner or passkey");
     await expect(contract.connect(other).setPasskey(1, 2)).to.be.revertedWith("only owner");
   });
 
   it("passkey manages lists through executeWithPasskey", async function () {
-    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3), M(4)]]);
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3), M(4)]]);
     await passkeyCall(contract, relayer, passkey, data);
-    expect(await contract.dbMeasurements()).to.deep.equal([M(3), M(4)]);
-
-    const data2 = contract.interface.encodeFunctionData("addClientMeasurements", [[M(5)]]);
-    await passkeyCall(contract, relayer, passkey, data2);
-    expect(await contract.isClientMeasurement(M(5))).to.equal(true);
-    expect(await contract.clientMeasurements()).to.deep.equal([M(5)]);
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(3), M(4)]);
 
     const data3 = contract.interface.encodeFunctionData("setUpgradeTarget", [M(6)]);
     await passkeyCall(contract, relayer, passkey, data3);
@@ -91,7 +125,7 @@ describe("MeasurementRegistry", function () {
   });
 
   it("passkey signatures cannot be replayed", async function () {
-    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
     const nonce = await contract.passkeyNonce();
     const { chainId } = await ethers.provider.getNetwork();
     const digest = ethers.keccak256(
@@ -107,7 +141,7 @@ describe("MeasurementRegistry", function () {
 
   it("a wrong passkey signature is rejected", async function () {
     const wrong = makePasskey();
-    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
     await expect(passkeyCall(contract, relayer, wrong, data)).to.be.revertedWith("bad passkey signature");
   });
 
@@ -122,44 +156,26 @@ describe("MeasurementRegistry", function () {
   it("owner replaces the passkey; the old one stops working", async function () {
     const fresh = makePasskey();
     await contract.setPasskey(fresh.x, fresh.y);
-    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
     await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("bad passkey signature");
     await passkeyCall(contract, relayer, fresh, data);
-    expect(await contract.isDBMeasurement(M(3))).to.equal(true);
+    expect(await contract.isNodeMeasurement(M(3))).to.equal(true);
   });
 
   it("owner can do everything the passkey can, directly", async function () {
-    await contract.addClientMeasurements([M(7)]);
+    await contract.addNodeMeasurements([M(7)]);
     await contract.setUpgradeTarget(M(8));
-    expect(await contract.isClientMeasurement(M(7))).to.equal(true);
+    expect(await contract.isNodeMeasurement(M(7))).to.equal(true);
     expect(await contract.upgradeTarget()).to.equal(M(8));
     await contract.clearUpgradeTarget();
     expect(await contract.upgradeTarget()).to.equal(ethers.ZeroHash);
   });
 
-  it("clients register and update their own measurement", async function () {
-    await contract.connect(client1).registerClient(M(11));
-    expect(await contract.isClientMeasurement(M(11))).to.equal(true);
-    expect(await contract.clientMeasurements()).to.deep.equal([M(11)]);
-
-    await contract.connect(client1).updateMyClientMeasurement(M(12));
-    expect(await contract.isClientMeasurement(M(11))).to.equal(false);
-    expect(await contract.isClientMeasurement(M(12))).to.equal(true);
-    expect(await contract.clientMeasurements()).to.deep.equal([M(12)]);
-    expect(await contract.clientMeasurementOf(client1.address)).to.equal(M(12));
-  });
-
-  it("a client cannot take another client's measurement or update without registering", async function () {
-    await contract.connect(client1).registerClient(M(11));
-    await expect(contract.connect(client2).registerClient(M(11))).to.be.revertedWith("measurement taken");
-    await expect(contract.connect(client2).updateMyClientMeasurement(M(13))).to.be.revertedWith("not registered");
-    await expect(contract.connect(client1).registerClient(M(14))).to.be.revertedWith("already registered");
-  });
-
   it("owner sets a successor; passkey cannot", async function () {
     await contract.setSuccessor(other.address);
     expect(await contract.successor()).to.equal(other.address);
-    const data = contract.interface.encodeFunctionData("setSuccessor", [client1.address]);
+    const [, , third] = await ethers.getSigners();
+    const data = contract.interface.encodeFunctionData("setSuccessor", [third.address]);
     await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("only owner");
   });
 
@@ -183,51 +199,29 @@ describe("MeasurementRegistry", function () {
     expect(await contract.configVersion()).to.equal(1n);
     await contract.setSuccessor(other.address);
     expect(await contract.configVersion()).to.equal(2n);
-    await contract.addDBMeasurements([M(1)]);
+    await contract.addNodeMeasurements([M(1)]);
     expect(await contract.configVersion()).to.equal(2n);
-  });
-
-  it("managed and self-registered clients share one view", async function () {
-    await contract.addClientMeasurements([M(20)]);
-    await contract.connect(client1).registerClient(M(21));
-    expect(await contract.clientMeasurements()).to.deep.equal([M(20), M(21)]);
-    await expect(contract.connect(client2).registerClient(M(20))).to.be.revertedWith("measurement managed");
-  });
-
-  it("owner removes managed client measurements", async function () {
-    await contract.addClientMeasurements([M(1), M(2), M(3)]);
-    await contract.removeClientMeasurements([M(1)]);
-    expect(await contract.isClientMeasurement(M(1))).to.equal(false);
-    expect(await contract.isClientMeasurement(M(2))).to.equal(true);
-    expect(await contract.clientMeasurements()).to.deep.equal([M(3), M(2)]);
-    // Removing an entry that is not in the list is a no-op.
-    await contract.removeClientMeasurements([M(9)]);
-    expect(await contract.clientMeasurements()).to.deep.equal([M(3), M(2)]);
-    // Removal also works through the passkey.
-    const data = contract.interface.encodeFunctionData("removeClientMeasurements", [[M(2)]]);
-    await passkeyCall(contract, relayer, passkey, data);
-    expect(await contract.clientMeasurements()).to.deep.equal([M(3)]);
   });
 
   it("clearPasskey disables passkey execution until a new passkey is set", async function () {
     await contract.clearPasskey();
     expect(await contract.passkeySet()).to.equal(false);
-    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
     await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("no passkey");
     const fresh = makePasskey();
     await contract.setPasskey(fresh.x, fresh.y);
     expect(await contract.passkeySet()).to.equal(true);
     await passkeyCall(contract, relayer, fresh, data);
-    expect(await contract.isDBMeasurement(M(3))).to.equal(true);
+    expect(await contract.isNodeMeasurement(M(3))).to.equal(true);
   });
 
   it("ownership transfers to a new owner and the old owner loses its rights", async function () {
     await expect(contract.transferOwnership(ethers.ZeroAddress)).to.be.revertedWith("zero address");
     await contract.transferOwnership(other.address);
     expect(await contract.owner()).to.equal(other.address);
-    await expect(contract.addDBMeasurements([M(1)])).to.be.revertedWith("only owner or passkey");
-    await contract.connect(other).addDBMeasurements([M(1)]);
-    expect(await contract.isDBMeasurement(M(1))).to.equal(true);
+    await expect(contract.addNodeMeasurements([M(1)])).to.be.revertedWith("only owner or passkey");
+    await contract.connect(other).addNodeMeasurements([M(1)]);
+    expect(await contract.isNodeMeasurement(M(1))).to.equal(true);
     // The new owner can also replace the passkey.
     const fresh = makePasskey();
     await contract.connect(other).setPasskey(fresh.x, fresh.y);
@@ -245,7 +239,7 @@ describe("MeasurementRegistry", function () {
   });
 
   it("executeWithPasskey rejects a malformed signature length", async function () {
-    const data = contract.interface.encodeFunctionData("addDBMeasurements", [[M(3)]]);
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
     const nonce = await contract.passkeyNonce();
     const { chainId } = await ethers.provider.getNetwork();
     const digest = ethers.keccak256(
@@ -267,20 +261,7 @@ describe("MeasurementRegistry", function () {
   });
 
   it("zero measurements are rejected everywhere", async function () {
-    await expect(contract.addDBMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
-    await expect(contract.addClientMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
+    await expect(contract.addNodeMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
     await expect(contract.setUpgradeTarget(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
-    await expect(contract.connect(client1).registerClient(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
-  });
-
-  it("a client cannot update to a taken or managed measurement", async function () {
-    await contract.connect(client1).registerClient(M(11));
-    await contract.connect(client2).registerClient(M(13));
-    await expect(contract.connect(client1).updateMyClientMeasurement(M(13))).to.be.revertedWith("measurement taken");
-    await contract.addClientMeasurements([M(15)]);
-    await expect(contract.connect(client1).updateMyClientMeasurement(M(15))).to.be.revertedWith("measurement managed");
-    await expect(contract.connect(client1).updateMyClientMeasurement(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
-    // The failed updates leave the registration unchanged.
-    expect(await contract.clientMeasurementOf(client1.address)).to.equal(M(11));
   });
 });

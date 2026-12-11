@@ -8,9 +8,9 @@
 //   deploy    Deploy a fresh MeasurementRegistry, its
 //             configuration version starting at 0. Prints ADDR=.
 //   setup     Populate the contract at env CONTRACT: register the
-//             DBM and CLM measurements and write the rpc, chainId,
-//             nodes and tcbPolicy configuration entries in one
-//             setConfig call.
+//             NODEM measurement in the node list and write the
+//             rpc, chainId, nodes and tcbPolicy configuration
+//             entries in one setConfig call.
 //   migrate   Deploy a successor seeded with the current
 //             configuration version of the contract at env OLD, so
 //             the version sequence continues across the migration;
@@ -20,15 +20,7 @@
 //             Point the contract at env CONTRACT to the address
 //             at env SUCCESSOR with setSuccessor. The successor
 //             need not be a contract. Prints SET_DONE.
-//   register-client
-//             Register env CLIENT_MEAS as the client measurement
-//             of the node's second account (a test client, not the
-//             owner) on the contract at env CONTRACT, and write
-//             that account's private key to env CLIENT_KEY_FILE so
-//             the Go helper can act as the same account. Prints
-//             CLIENT_ADDR= and REGISTER_DONE.
 const { ethers } = require("hardhat");
-const fs = require("fs");
 
 function configEntries() {
   const coder = ethers.AbiCoder.defaultAbiCoder();
@@ -60,8 +52,7 @@ function configEntries() {
 
 async function setup(contract) {
   const { keys, values } = configEntries();
-  await (await contract.addDBMeasurements([process.env.DBM])).wait();
-  await (await contract.addClientMeasurements([process.env.CLM])).wait();
+  await (await contract.addNodeMeasurements([process.env.NODEM])).wait();
   await (await contract.setConfig(keys, values)).wait();
   const version = await contract.configVersion();
   console.log(`SETUP_DONE version=${version}`);
@@ -96,26 +87,6 @@ async function main() {
     await (await c.setSuccessor(process.env.SUCCESSOR)).wait();
     const version = await c.configVersion();
     console.log(`SET_DONE version=${version}`);
-  } else if (action === "register-client") {
-    // The test client is the local node's second account. The
-    // node uses Hardhat's built-in default mnemonic (a publicly
-    // documented constant of the tool, not a secret), so the
-    // account's wallet is derived from it directly: the Hardhat
-    // signer objects do not expose their private key, and the Go
-    // helper needs the key to act as the same account.
-    const client = ethers.HDNodeWallet
-      .fromPhrase("test test test test test test test test test test test junk",
-        undefined, "m/44'/60'/0'/0/1")
-      .connect(ethers.provider);
-    const signers = await ethers.getSigners();
-    if (client.address !== signers[1].address) {
-      throw new Error(`derived client ${client.address} is not the node's second account ${signers[1].address}`);
-    }
-    const c = factory.attach(process.env.CONTRACT).connect(client);
-    await (await c.registerClient(process.env.CLIENT_MEAS)).wait();
-    fs.writeFileSync(process.env.CLIENT_KEY_FILE, client.privateKey, { mode: 0o600 });
-    console.log(`CLIENT_ADDR=${client.address}`);
-    console.log("REGISTER_DONE");
   } else {
     throw new Error(`unknown ACTION ${action}`);
   }

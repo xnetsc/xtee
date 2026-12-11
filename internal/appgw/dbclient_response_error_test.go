@@ -23,7 +23,7 @@ func TestHTTPDBClientResponseLevelError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewHTTPDBClient([]string{bareAddr(srv)}, srv.Client())
+	client := NewHTTPDBClient(srv.URL, srv.Client())
 	err := client.Execute(context.Background(), "INSERT INTO t VALUES (1)")
 	if err == nil {
 		t.Fatal("Execute returned nil for a response-level error, want the refusal surfaced")

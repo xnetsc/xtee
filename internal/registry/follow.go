@@ -31,11 +31,10 @@ var (
 	// chain.
 	KeyChainID = crypto.Keccak256Hash([]byte("ratls.config.chainId"))
 	// KeyNodes holds the node list (UTF-8 JSON): an array of
-	// {"raft": "host:port", "http": "host:port"} entries naming
-	// the database nodes. Node addresses never carry a scheme in
-	// configuration: node-to-node synchronisation is always WSS
-	// and the database HTTP API is always HTTPS, both supplied by
-	// the programs. Like every configuration entry it
+	// {"raft": "host:port"} entries naming the cluster nodes.
+	// Node addresses never carry a scheme in configuration:
+	// node-to-node synchronisation is always WSS, supplied by the
+	// programs. Like every configuration entry it
 	// follows the same resolution rules: the manifest at bootstrap,
 	// the contract once read, the local cache file as the persisted
 	// record.
@@ -66,12 +65,11 @@ var (
 	KeyCollateralURL = crypto.Keccak256Hash([]byte("ratls.config.collateralUrl"))
 )
 
-// NodeEntry is one entry of the contract's node list. Both fields
-// are bare host:port addresses without a scheme; the host part may
+// NodeEntry is one entry of the contract's node list. The field
+// is a bare host:port address without a scheme; the host part may
 // be a domain name or an IP.
 type NodeEntry struct {
 	Raft string `json:"raft"`
-	HTTP string `json:"http"`
 }
 
 // Nodes returns the node list from the active contract's
@@ -227,17 +225,16 @@ type ResolvedConfig struct {
 	// Version is the contract's configuration version at the time
 	// this configuration was resolved. Versions only ever increase.
 	Version uint64 `json:"version"`
-	// The measurement lists and upgrade target from the same
+	// The measurement list and upgrade target from the same
 	// contract read, persisted with the configuration so the cache
 	// record holds everything the version comparison needs. They
 	// are not part of the configuration identity
 	// (see ID): the identity binds where the configuration came
-	// from and its version, and the lists are read from that same
+	// from and its version, and the list is read from that same
 	// contract state.
-	DBMeasurements     []string `json:"dbMeasurements,omitempty"`
-	ClientMeasurements []string `json:"clientMeasurements,omitempty"`
-	UpgradeTarget      string   `json:"upgradeTarget,omitempty"`
-	HasUpgradeTarget   bool     `json:"hasUpgradeTarget,omitempty"`
+	NodeMeasurements []string `json:"nodeMeasurements,omitempty"`
+	UpgradeTarget    string   `json:"upgradeTarget,omitempty"`
+	HasUpgradeTarget bool     `json:"hasUpgradeTarget,omitempty"`
 }
 
 // sameCoreAs reports whether two resolved configurations agree on
@@ -248,11 +245,10 @@ func (c ResolvedConfig) sameCoreAs(o ResolvedConfig) bool {
 
 // sameRecordAs reports whether two resolved configurations are the
 // same record in full: the identity fields and the persisted
-// measurement lists and upgrade target.
+// measurement list and upgrade target.
 func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 	return c.sameCoreAs(o) &&
-		slices.Equal(c.DBMeasurements, o.DBMeasurements) &&
-		slices.Equal(c.ClientMeasurements, o.ClientMeasurements) &&
+		slices.Equal(c.NodeMeasurements, o.NodeMeasurements) &&
 		c.UpgradeTarget == o.UpgradeTarget &&
 		c.HasUpgradeTarget == o.HasUpgradeTarget
 }
@@ -280,18 +276,16 @@ func parseHexMeasurements(ss []string) ([][32]byte, error) {
 	return out, nil
 }
 
-// listCache is the last known copy of the measurement lists, from a
+// listCache is the last known copy of the measurement list, from a
 // successful contract read or from the persisted record.
 type listCache struct {
-	db      [][32]byte
-	clients [][32]byte
+	nodes   [][32]byte
 	upgrade [32]byte
 	hasUp   bool
 }
 
 func (c *listCache) applyTo(cfg *ResolvedConfig) {
-	cfg.DBMeasurements = hexMeasurements(c.db)
-	cfg.ClientMeasurements = hexMeasurements(c.clients)
+	cfg.NodeMeasurements = hexMeasurements(c.nodes)
 	if c.hasUp {
 		cfg.UpgradeTarget = FormatMeasurement(c.upgrade)
 		cfg.HasUpgradeTarget = true
@@ -302,18 +296,14 @@ func (c *listCache) applyTo(cfg *ResolvedConfig) {
 }
 
 func listCacheFrom(cfg *ResolvedConfig) (*listCache, error) {
-	if len(cfg.DBMeasurements) == 0 && len(cfg.ClientMeasurements) == 0 && !cfg.HasUpgradeTarget {
+	if len(cfg.NodeMeasurements) == 0 && !cfg.HasUpgradeTarget {
 		return nil, nil
 	}
-	db, err := parseHexMeasurements(cfg.DBMeasurements)
+	nodes, err := parseHexMeasurements(cfg.NodeMeasurements)
 	if err != nil {
 		return nil, err
 	}
-	cl, err := parseHexMeasurements(cfg.ClientMeasurements)
-	if err != nil {
-		return nil, err
-	}
-	c := &listCache{db: db, clients: cl, hasUp: cfg.HasUpgradeTarget}
+	c := &listCache{nodes: nodes, hasUp: cfg.HasUpgradeTarget}
 	if cfg.HasUpgradeTarget {
 		m, err := ParseMeasurement(cfg.UpgradeTarget)
 		if err != nil {
@@ -328,23 +318,18 @@ func (c *listCache) equal(o *listCache) bool {
 	if c == nil || o == nil {
 		return c == o
 	}
-	if len(c.db) != len(o.db) || len(c.clients) != len(o.clients) || c.hasUp != o.hasUp || c.upgrade != o.upgrade {
+	if len(c.nodes) != len(o.nodes) || c.hasUp != o.hasUp || c.upgrade != o.upgrade {
 		return false
 	}
-	for i := range c.db {
-		if c.db[i] != o.db[i] {
-			return false
-		}
-	}
-	for i := range c.clients {
-		if c.clients[i] != o.clients[i] {
+	for i := range c.nodes {
+		if c.nodes[i] != o.nodes[i] {
 			return false
 		}
 	}
 	return true
 }
 
-// ID is the configuration identity: two services may connect only
+// ID is the configuration identity: two nodes may connect only
 // when the configuration they resolved from the contract is the
 // same, which is checked by comparing IDs during the RA-TLS
 // handshake.
@@ -650,11 +635,7 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 	if err != nil {
 		return nil, err
 	}
-	dbList, err := reg.DBMeasurements(ctx)
-	if err != nil {
-		return nil, err
-	}
-	clList, err := reg.ClientMeasurements(ctx)
+	nodeList, err := reg.NodeMeasurements(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -672,7 +653,7 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 		chainID:     chainID,
 		contract:    contract,
 		version:     version,
-		lists:       &listCache{db: dbList, clients: clList, upgrade: up, hasUp: hasUp},
+		lists:       &listCache{nodes: nodeList, upgrade: up, hasUp: hasUp},
 		successor:   successor,
 		declaredRPC: declaredRPC,
 	}, nil
@@ -987,63 +968,36 @@ func (f *FollowingRegistry) storeCachedLists(c *listCache) {
 	f.cached = c
 }
 
-// DBMeasurements implements Registry. When the contract cannot be
+// NodeMeasurements implements Registry. When the contract cannot be
 // read, the last known list (from a successful read, or from the
 // persisted record) is served instead.
-func (f *FollowingRegistry) DBMeasurements(ctx context.Context) ([][32]byte, error) {
+func (f *FollowingRegistry) NodeMeasurements(ctx context.Context) ([][32]byte, error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {
 		if c := f.cachedLists(); c != nil {
-			return c.db, nil
+			return c.nodes, nil
 		}
 		return nil, err
 	}
-	list, err := reg.DBMeasurements(ctx)
+	list, err := reg.NodeMeasurements(ctx)
 	if err != nil {
 		if c := f.cachedLists(); c != nil {
-			return c.db, nil
+			return c.nodes, nil
 		}
 		return nil, err
 	}
 	if c := f.cachedLists(); c == nil {
-		f.storeCachedLists(&listCache{db: list})
+		f.storeCachedLists(&listCache{nodes: list})
 	} else {
 		nc := *c
-		nc.db = list
-		f.storeCachedLists(&nc)
-	}
-	return list, nil
-}
-
-// ClientMeasurements implements Registry, with the same fallback
-// behaviour as DBMeasurements.
-func (f *FollowingRegistry) ClientMeasurements(ctx context.Context) ([][32]byte, error) {
-	reg, err := f.ensure(ctx)
-	if err != nil {
-		if c := f.cachedLists(); c != nil {
-			return c.clients, nil
-		}
-		return nil, err
-	}
-	list, err := reg.ClientMeasurements(ctx)
-	if err != nil {
-		if c := f.cachedLists(); c != nil {
-			return c.clients, nil
-		}
-		return nil, err
-	}
-	if c := f.cachedLists(); c == nil {
-		f.storeCachedLists(&listCache{clients: list})
-	} else {
-		nc := *c
-		nc.clients = list
+		nc.nodes = list
 		f.storeCachedLists(&nc)
 	}
 	return list, nil
 }
 
 // UpgradeTarget implements Registry, with the same fallback
-// behaviour as DBMeasurements.
+// behaviour as NodeMeasurements.
 func (f *FollowingRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Database performance run: a 3-node RA-TLS cluster (file registry,
-# software quotes) benchmarked through the RA-TLS HTTPS API, then a
-# plain 3-node rqlite cluster as the no-RA-TLS baseline. Node
-# addresses are bare host:port in domain form throughout.
+# software quotes) benchmarked through the leader node's internal
+# database socket (the combined node's database API; node-to-node
+# traffic is RA-TLS WSS), then a plain 3-node rqlite cluster, over
+# its plain HTTP API, as the baseline.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -15,14 +16,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
-CLM=0x2222222222222222222222222222222222222222222222222222222222222222
+M=0x1111111111111111111111111111111111111111111111111111111111111111
 
 go build -o "$W/rqlited" ./cmd/rqlited
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/perf-db" ./tools/perf-db
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -31,7 +31,7 @@ python3 scripts/collateral-server.py "$W/auth/collateral" 18102 "$W/collateral.l
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18102"
 sleep 0.5
 cat > "$W/registry.json" <<EOF
-{"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"]}
+{"nodeMeasurements": ["$M"]}
 EOF
 
 wait_log() { # file pattern label
@@ -41,29 +41,27 @@ wait_log() { # file pattern label
   echo "TIMEOUT waiting for '$2' in $1 ($3)"; tail -5 "$1"; exit 1
 }
 
-# --- RA-TLS cluster: localhost:4001/4101/4201 (HTTP), 4002/4102/4202 (node) ---
-"$W/rqlited" -node-id db1 -http-addr localhost:4001 -raft-addr localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+# --- RA-TLS cluster: raft localhost:4002/4102/4202, one database socket per node ---
+"$W/rqlited" -node-id db1 -raft-addr localhost:4002 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   "$W/dbdata1" > "$W/rqlited1.log" 2>&1 &
 wait_log "$W/rqlited1.log" "service listening on" db1
-"$W/rqlited" -node-id db2 -http-addr localhost:4101 -raft-addr localhost:4102 \
+"$W/rqlited" -node-id db2 -raft-addr localhost:4102 \
   -join localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   "$W/dbdata2" > "$W/rqlited2.log" 2>&1 &
 wait_log "$W/rqlited2.log" "successfully joined cluster" db2
-"$W/rqlited" -node-id db3 -http-addr localhost:4201 -raft-addr localhost:4202 \
+"$W/rqlited" -node-id db3 -raft-addr localhost:4202 \
   -join localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   "$W/dbdata3" > "$W/rqlited3.log" 2>&1 &
 wait_log "$W/rqlited3.log" "successfully joined cluster" db3
 echo "ratls cluster up: 3 nodes"
 
-"$W/perf-db" -bases localhost:4001,localhost:4101,localhost:4201 \
-  -soft-node-file "$W/auth/node-host.json" \
-  -registry-file "$W/registry.json"
+"$W/perf-db" -socket "$W/dbdata1/db.sock"
 
 kill $(jobs -p) 2>/dev/null || true
 wait 2>/dev/null || true

@@ -9,20 +9,18 @@
 #   bash docker/finalize.sh --contract-addr 0x... --rpc https://... --chain-id 1
 #
 # It writes the parameters into .env and rebuilds with FINALIZE=1:
-# only this run signs the manifests and produces measurements, so
+# only this run signs the manifest and produces the measurement, so
 # every image and manifest in docker/dist is regenerated with the
 # real contract address, RPC endpoint and chain id baked in, and
-# measurements.json carries the final measurements. Register those measurements in
-# the contract (database and client lists), then start the services
-# with the scripts in docker/dist:
+# measurements.json carries the final measurement. Register that
+# measurement in the contract (the node list), then start the node
+# with the script in docker/dist:
 #
-#   ./start-db.sh     database node
-#   ./start-host.sh   HTTP node
-#   ./start-all.sh    both, database first
+#   ./start-node.sh     the combined node
 #
-# Optional parameters mirror the .env keys: --http-adv, --raft-adv,
-# --db-addrs, --google-ids, --apple-ids, --plugin-sha256. Any
-# parameter not given keeps its current .env value.
+# Optional parameters mirror the .env keys: --raft-adv,
+# --google-ids, --apple-ids, --plugin-sha256. Any parameter not
+# given keeps its current .env value.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,9 +38,7 @@ while [ $# -gt 0 ]; do
     --contract-addr) set_env CONTRACT_ADDR "$2"; shift 2 ;;
     --rpc)           set_env REGISTRY_RPC "$2"; shift 2 ;;
     --chain-id)      set_env CHAIN_ID "$2"; shift 2 ;;
-    --http-adv)      set_env HTTP_ADV "$2"; shift 2 ;;
     --raft-adv)      set_env RAFT_ADV "$2"; shift 2 ;;
-    --db-addrs)      set_env DB_ADDRS "$2"; shift 2 ;;
     --google-ids)    set_env GOOGLE_IDS "$2"; shift 2 ;;
     --apple-ids)     set_env APPLE_IDS "$2"; shift 2 ;;
     --plugin-sha256) set_env PLUGIN_SHA256 "$2"; shift 2 ;;
@@ -62,8 +58,8 @@ FINALIZE=1 bash docker/build.sh
 echo
 echo "=== finalized ==="
 echo "Artifacts in docker/dist are now built against the contract in .env."
-echo "Final measurements:"
+echo "Final measurement:"
 cat docker/dist/measurements.json
-echo "Next: register both measurements in the contract (database and"
-echo "client lists), then start the services from docker/dist:"
-echo "  ./start-db.sh   ./start-host.sh   (or ./start-all.sh)"
+echo "Next: register the measurement in the contract (the node list),"
+echo "then start the node from docker/dist:"
+echo "  ./start-node.sh"

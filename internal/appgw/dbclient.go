@@ -1,9 +1,10 @@
 // Package appgw is the application gateway that runs inside the
-// client enclave of the trusted framework: it authenticates app
+// combined node of the trusted framework: it authenticates app
 // clients with Google or Apple OAuth, establishes a per-session
 // encrypted channel by ML-KEM key agreement at authentication time,
-// stores sessions in the database, and forwards decrypted requests
-// in plaintext over a Unix socket to the business logic.
+// stores sessions in the node's own database, and forwards
+// decrypted requests in plaintext over a Unix socket to the
+// business logic.
 package appgw
 
 import (
@@ -12,46 +13,54 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"sync/atomic"
 	"time"
 )
 
-// DBClient is the gateway's access to the database, over RA-TLS.
+// DBClient is the gateway's access to the node's own database.
 // SQL statements use ? placeholders; params are bound by the server.
 type DBClient interface {
 	Execute(ctx context.Context, sql string, params ...any) error
 	Query(ctx context.Context, sql string, params ...any) (columns []string, rows [][]any, err error)
 }
 
-// HTTPDBClient is a DBClient speaking to a rqlite HTTP API over an
-// RA-TLS-configured HTTP client.
-//
-// Requests are spread over the node list: every request starts at a
-// different node (round-robin over an atomic counter) and walks the
-// list from there, failing over to the next node on error. This is
-// safe for both writes and reads: any node accepts a write and
-// forwards it to the leader if needed, and linearizable reads can
-// be served by any node.
+// HTTPDBClient is a DBClient speaking to the rqlite HTTP API of the
+// node's own database service, over the enclave-internal Unix
+// socket the database serves that API on. There is exactly one
+// endpoint: the combined node's gateway connects only to its own
+// database. The hop never leaves the enclave, so it carries no
+// RA-TLS; the socket itself is the boundary. Writes the local node
+// cannot apply itself are forwarded to the leader by the database
+// service over the node-to-node channel, as for any rqlite node.
 type HTTPDBClient struct {
-	// Bases are the database node addresses as bare host:port
-	// strings, without a scheme. Node addresses never carry a
-	// scheme in configuration; the database HTTP API is always
-	// HTTPS, and this client supplies the scheme itself.
-	Bases []string
-	HTTP  *http.Client
-
-	counter atomic.Uint64
+	// Base is the base URL requests are posted to, without a
+	// trailing slash (for example "http://unix" over a Unix
+	// transport).
+	Base string
+	HTTP *http.Client
 }
 
-// NewHTTPDBClient creates a client for the given database node
-// addresses (bare host:port, no scheme) using the given (RA-TLS)
-// HTTP transport configuration.
-func NewHTTPDBClient(bases []string, httpClient *http.Client) *HTTPDBClient {
+// NewHTTPDBClient creates a client for the given base URL using the
+// given HTTP client.
+func NewHTTPDBClient(base string, httpClient *http.Client) *HTTPDBClient {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &HTTPDBClient{Bases: bases, HTTP: httpClient}
+	return &HTTPDBClient{Base: base, HTTP: httpClient}
+}
+
+// NewUnixDBClient creates a DBClient speaking to the database HTTP
+// API on the given Unix socket (a filesystem path, or an abstract
+// address with a leading @).
+func NewUnixDBClient(socketPath string) *HTTPDBClient {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	return NewHTTPDBClient("http://unix", &http.Client{Timeout: 30 * time.Second, Transport: transport})
 }
 
 type rqliteResult struct {
@@ -74,51 +83,36 @@ func (c *HTTPDBClient) post(ctx context.Context, path string, stmts [][]any) (*r
 	if err != nil {
 		return nil, err
 	}
-	if len(c.Bases) == 0 {
-		return nil, fmt.Errorf("no database nodes configured")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
-	// Round-robin the starting node so load spreads over the whole
-	// list; on failure keep walking the list from that offset.
-	start := int(c.counter.Add(1)-1) % len(c.Bases)
-	var lastErr error
-	for i := range c.Bases {
-		base := c.Bases[(start+i)%len(c.Bases)]
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+base+path, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := c.HTTP.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		b, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if resp.StatusCode/100 != 2 {
-			lastErr = fmt.Errorf("database returned %s: %s", resp.Status, string(b))
-			continue
-		}
-		var rr rqliteResult
-		if err := json.Unmarshal(b, &rr); err != nil {
-			return nil, fmt.Errorf("decode database response: %w", err)
-		}
-		if rr.Error != "" {
-			lastErr = fmt.Errorf("database error: %s", rr.Error)
-			continue
-		}
-		for _, r := range rr.Results {
-			if r.Error != "" {
-				return nil, fmt.Errorf("database error: %s", r.Error)
-			}
-		}
-		return &rr, nil
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fmt.Errorf("all database nodes failed: %w", lastErr)
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("database returned %s: %s", resp.Status, string(b))
+	}
+	var rr rqliteResult
+	if err := json.Unmarshal(b, &rr); err != nil {
+		return nil, fmt.Errorf("decode database response: %w", err)
+	}
+	if rr.Error != "" {
+		return nil, fmt.Errorf("database error: %s", rr.Error)
+	}
+	for _, r := range rr.Results {
+		if r.Error != "" {
+			return nil, fmt.Errorf("database error: %s", r.Error)
+		}
+	}
+	return &rr, nil
 }
 
 // Execute runs a write statement.
@@ -138,7 +132,7 @@ func (c *HTTPDBClient) ExecuteMany(ctx context.Context, stmts [][]any) error {
 }
 
 // Query runs a read statement at linearizable consistency, so a
-// session written by any node is visible to reads on any node.
+// session written through any node of the cluster is visible.
 func (c *HTTPDBClient) Query(ctx context.Context, sql string, params ...any) ([]string, [][]any, error) {
 	stmt := append([]any{sql}, params...)
 	rr, err := c.post(ctx, "/db/query?level=linearizable", [][]any{stmt})

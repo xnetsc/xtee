@@ -12,16 +12,12 @@ import (
 
 type fakeUpgradeRegistry struct {
 	db      [][32]byte
-	clients [][32]byte
 	upgrade [32]byte
 	hasUp   bool
 }
 
-func (f *fakeUpgradeRegistry) DBMeasurements(context.Context) ([][32]byte, error) {
+func (f *fakeUpgradeRegistry) NodeMeasurements(context.Context) ([][32]byte, error) {
 	return f.db, nil
-}
-func (f *fakeUpgradeRegistry) ClientMeasurements(context.Context) ([][32]byte, error) {
-	return f.clients, nil
 }
 func (f *fakeUpgradeRegistry) UpgradeTarget(context.Context) ([32]byte, bool, error) {
 	return f.upgrade, f.hasUp, nil

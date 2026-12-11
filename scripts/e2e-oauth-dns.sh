@@ -33,8 +33,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
-CLM=0x2222222222222222222222222222222222222222222222222222222222222222
+M=0x1111111111111111111111111111111111111111111111111111111111111111
 GOOGLE_AUD=dns-google-client-id
 APPLE_AUD=dns-apple-client-id
 
@@ -45,7 +44,7 @@ go build -o "$W/e2e-oauth-idp" ./tools/e2e-oauth-idp
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -54,7 +53,7 @@ python3 scripts/collateral-server.py "$W/auth/collateral" 18098 "$W/collateral.l
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18098"
 sleep 0.5
 cat > "$W/registry.json" <<EOF
-{"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"]}
+{"nodeMeasurements": ["$M"]}
 EOF
 
 # Local CA and the identity provider's server certificate, valid
@@ -85,17 +84,17 @@ echo "dns: provider hostnames resolve to 127.0.0.1"
 sleep 1
 grep -q "e2e-oauth-idp" "$W/idp.log"
 
-# Database service with RA-TLS.
-"$W/rqlited" -node-id db1 -http-addr localhost:4001 -raft-addr localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+# The node's database with RA-TLS.
+"$W/rqlited" -node-id db1 -raft-addr localhost:4002 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   "$W/dbdata" > "$W/rqlited.log" 2>&1 &
 for i in $(seq 1 50); do
   grep -q "service listening on" "$W/rqlited.log" && break || sleep 0.4
 done
-grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "db: RA-TLS enabled"
+grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "node database: RA-TLS enabled"
 
-# Framework host: production OAuth configuration. Both client id
+# The node's gateway: production OAuth configuration. Both client id
 # sets are configured, NO JWKS URL overrides are set (the verifier
 # uses its default provider URLs), the local CA is trusted through
 # SSL_CERT_FILE, and proxy variables are removed so the JWKS fetch
@@ -104,8 +103,8 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u al
 RATLS_HOST_PORT=3000 \
 RATLS_HOST_PLUGIN="$W/business.so" \
 RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
-RATLS_HOST_DB_ADDRS="localhost:4001" \
-RATLS_SOFT_NODE_FILE="$W/auth/node-host.json" \
+RATLS_HOST_DB_SOCKET="$W/dbdata/db.sock" \
+RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
 RATLS_REGISTRY_FILE="$W/registry.json" \
 RATLS_GOOGLE_CLIENT_IDS="$GOOGLE_AUD" \
 RATLS_APPLE_CLIENT_IDS="$APPLE_AUD" \
@@ -114,13 +113,13 @@ SSL_CERT_FILE="$W/ca.pem" \
 for i in $(seq 1 75); do
   grep -q "serving app clients" "$W/host.log" && break || sleep 0.4
 done
-grep -q "business library" "$W/host.log" && echo "host: up, production OAuth endpoints, no JWKS overrides"
+grep -q "business library" "$W/host.log" && echo "gateway: up, production OAuth endpoints, no JWKS overrides"
 
 run_app() {
   # $1 = provider, $2 = mint path, $3 = note text.
   "$W/e2e-appclient" -base http://127.0.0.1:3000 \
     -mint "http://127.0.0.1:18081$2" -provider "$1" \
-    -root "$W/auth/root.pem" -expect "$CLM" -user user-123 -note "$3"
+    -root "$W/auth/root.pem" -expect "$M" -user user-123 -note "$3"
 }
 
 # Both providers end to end through the real endpoint path.

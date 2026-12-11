@@ -19,7 +19,7 @@ func m(b byte) [32]byte {
 
 func TestMemoryRegistryAndClassifier(t *testing.T) {
 	reg := &MemoryRegistry{}
-	reg.Set([][32]byte{m(1)}, [][32]byte{m(2)}, m(3), true)
+	reg.Set([][32]byte{m(1)}, m(3), true)
 	h := NewHolder(reg)
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -44,30 +44,28 @@ func TestMemoryRegistryAndClassifier(t *testing.T) {
 	if err := pol(m(9)); err == nil {
 		t.Fatal("unknown measurement accepted by node policy")
 	}
-	if err := h.DBPolicy()(m(1)); err != nil {
-		t.Fatal("db measurement rejected by DB policy")
+	// The one list is also what a client verifies a node against.
+	if err := h.NodePolicy()(m(1)); err != nil {
+		t.Fatal("node measurement rejected by the node-list policy")
 	}
-	if err := h.DBPolicy()(m(2)); err == nil {
-		t.Fatal("client measurement accepted by DB policy")
-	}
-	if err := h.ClientPolicy()(m(2)); err != nil {
-		t.Fatal("client measurement rejected by client policy")
+	if err := h.NodePolicy()(m(2)); err == nil {
+		t.Fatal("unlisted measurement accepted by the node-list policy")
 	}
 }
 
 func TestFileRegistry(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "registry.json")
-	content := `{"dbMeasurements": ["0x0101010101010101010101010101010101010101010101010101010101010101"], "clientMeasurements": [], "upgradeTarget": "0x0303030303030303030303030303030303030303030303030303030303030303"}`
+	content := `{"nodeMeasurements": ["0x0101010101010101010101010101010101010101010101010101010101010101"], "upgradeTarget": "0x0303030303030303030303030303030303030303030303030303030303030303"}`
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	reg := &FileRegistry{Path: p}
-	dbs, err := reg.DBMeasurements(context.Background())
+	nodes, err := reg.NodeMeasurements(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dbs) != 1 || dbs[0] != m(1) {
-		t.Fatalf("db measurements = %v", dbs)
+	if len(nodes) != 1 || nodes[0] != m(1) {
+		t.Fatalf("node measurements = %v", nodes)
 	}
 	target, has, err := reg.UpgradeTarget(context.Background())
 	if err != nil || !has || target != m(3) {
@@ -124,16 +122,15 @@ func TestParseTCBPolicy(t *testing.T) {
 }
 
 func TestResolvedConfigListsRoundTrip(t *testing.T) {
-	// The persisted fallback state carries the measurement lists;
-	// the configuration identity must not depend on them.
+	// The persisted fallback state carries the measurement list;
+	// the configuration identity must not depend on it.
 	base := ResolvedConfig{RPC: "http://127.0.0.1:8545", ChainID: 31337, Contract: common.HexToAddress("0x1000000000000000000000000000000000000001"), Version: 3}
 	withLists := base
-	withLists.DBMeasurements = []string{FormatMeasurement(m(1))}
-	withLists.ClientMeasurements = []string{FormatMeasurement(m(2))}
+	withLists.NodeMeasurements = []string{FormatMeasurement(m(1))}
 	withLists.UpgradeTarget = FormatMeasurement(m(3))
 	withLists.HasUpgradeTarget = true
 	if base.ID() != withLists.ID() {
-		t.Fatal("configuration ID depends on the cached lists")
+		t.Fatal("configuration ID depends on the cached list")
 	}
 	text, err := MarshalResolved(withLists)
 	if err != nil {
@@ -147,7 +144,7 @@ func TestResolvedConfigListsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c == nil || len(c.db) != 1 || c.db[0] != m(1) || len(c.clients) != 1 || c.clients[0] != m(2) || !c.hasUp || c.upgrade != m(3) {
+	if c == nil || len(c.nodes) != 1 || c.nodes[0] != m(1) || !c.hasUp || c.upgrade != m(3) {
 		t.Fatalf("list cache from persisted config = %+v", c)
 	}
 }
@@ -158,9 +155,9 @@ func TestParseNodeListDomainNames(t *testing.T) {
 	// change at deployment time. Parsing must pass them through
 	// unchanged.
 	raw := []byte(`[
-		{"raft": "ratls-db1.example.internal:4002", "http": "ratls-db1.example.internal:4001"},
-		{"raft": "ratls-db2.example.internal:4002", "http": "ratls-db2.example.internal:4001"},
-		{"raft": "10.0.0.9:4002", "http": "10.0.0.9:4001"}
+		{"raft": "ratls-db1.example.internal:4002"},
+		{"raft": "ratls-db2.example.internal:4002"},
+		{"raft": "10.0.0.9:4002"}
 	]`)
 	nodes, err := ParseNodeList(raw)
 	if err != nil {
@@ -169,8 +166,7 @@ func TestParseNodeListDomainNames(t *testing.T) {
 	if len(nodes) != 3 {
 		t.Fatalf("nodes = %v", nodes)
 	}
-	if nodes[0].Raft != "ratls-db1.example.internal:4002" ||
-		nodes[0].HTTP != "ratls-db1.example.internal:4001" {
+	if nodes[0].Raft != "ratls-db1.example.internal:4002" {
 		t.Fatalf("domain entry altered: %+v", nodes[0])
 	}
 	if nodes[2].Raft != "10.0.0.9:4002" {
@@ -183,11 +179,11 @@ func TestParseNodeListDomainNames(t *testing.T) {
 
 // The upgrade pairing must be accepted from the target's side as
 // well: a node whose own measurement is the upgrade target accepts
-// the running cluster's measurements (the database list) for data
+// the running cluster's measurements (the node list) for data
 // synchronisation, and nothing else beyond the usual roles.
 func TestClassifierUpgradeTargetSide(t *testing.T) {
 	reg := &MemoryRegistry{}
-	reg.Set([][32]byte{m(1)}, [][32]byte{m(2)}, m(3), true)
+	reg.Set([][32]byte{m(1)}, m(3), true)
 	h := NewHolder(reg)
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -200,7 +196,7 @@ func TestClassifierUpgradeTargetSide(t *testing.T) {
 		t.Fatalf("running cluster measurement from target side role = %v, want RoleUpgradeSync", got)
 	}
 	if got := c.Classify(m(2)); got != RoleRejected {
-		t.Fatalf("client measurement from target side role = %v, want RoleRejected", got)
+		t.Fatalf("unlisted measurement from target side role = %v, want RoleRejected", got)
 	}
 	if got := c.Classify(m(9)); got != RoleRejected {
 		t.Fatalf("unknown measurement from target side role = %v, want RoleRejected", got)
@@ -213,14 +209,14 @@ func TestClassifierUpgradeTargetSide(t *testing.T) {
 		t.Fatal("unknown measurement accepted by target-side policy")
 	}
 
-	// With no upgrade in progress, the database list alone does not
+	// With no upgrade in progress, the node list alone does not
 	// admit a different measurement.
-	reg.Set([][32]byte{m(1)}, [][32]byte{m(2)}, [32]byte{}, false)
+	reg.Set([][32]byte{m(1)}, [32]byte{}, false)
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	c2 := &NodeClassifier{Own: m(3), Holder: h}
 	if got := c2.Classify(m(1)); got != RoleRejected {
-		t.Fatalf("db measurement with no upgrade in progress role = %v, want RoleRejected", got)
+		t.Fatalf("node measurement with no upgrade in progress role = %v, want RoleRejected", got)
 	}
 }

@@ -7,12 +7,11 @@ import {P256} from "@openzeppelin/contracts/utils/cryptography/P256.sol";
 /// @notice Trust anchor for the rqlite RA-TLS deployment. Stores the
 /// measurements that RA-TLS peer policies are decided against:
 ///
-/// - database measurements: database enclaves a client may connect to;
-/// - client measurements: client enclaves a database node accepts,
-///   from two sources with one combined view: entries managed by the
-///   owner or the passkey, and entries a client address registered
-///   for itself (a client that upgraded replaces its own measurement);
-/// - one upgrade target measurement: during a database upgrade, the
+/// - node measurements: the single measurement list of the combined
+///   node (database and HTTP service in one enclave). Nodes check
+///   each other against this list, and app clients check the node
+///   they establish a session with against the same list;
+/// - one upgrade target measurement: during a node upgrade, the
 ///   single new measurement allowed to connect to the old nodes for
 ///   full data synchronisation only. Zero means no upgrade in
 ///   progress.
@@ -52,34 +51,19 @@ contract MeasurementRegistry {
     // endpoints, chain id, and similar). Once a reader has read the
     // contract, values here override its manifest and environment
     // configuration, and the reader persists them to its local
-    // database service.
+    // configuration cache file.
     mapping(bytes32 => bytes) private _config;
 
-    bytes32[] private _dbList;
-    mapping(bytes32 => bool) public isDBMeasurement;
-    mapping(bytes32 => uint256) private _dbIndex;
-
-    bytes32[] private _managedClientList;
-    mapping(bytes32 => bool) private _isManagedClient;
-    mapping(bytes32 => uint256) private _managedClientIndex;
-
-    // Client self-registration: an Ethereum address owns one client
-    // measurement at a time.
-    mapping(address => bytes32) public clientMeasurementOf;
-    mapping(bytes32 => address) public clientOwnerOf;
-    bytes32[] private _selfClientList;
-    mapping(bytes32 => uint256) private _selfClientIndex;
+    bytes32[] private _nodeList;
+    mapping(bytes32 => bool) public isNodeMeasurement;
+    mapping(bytes32 => uint256) private _nodeIndex;
 
     bool private _passkeyCall;
 
     event OwnerChanged(address indexed newOwner);
     event PasskeyChanged();
-    event DBMeasurementsAdded(bytes32[] measurements);
-    event DBMeasurementsRemoved(bytes32[] measurements);
-    event ClientMeasurementsAdded(bytes32[] measurements);
-    event ClientMeasurementsRemoved(bytes32[] measurements);
-    event ClientRegistered(address indexed client, bytes32 measurement);
-    event ClientMeasurementUpdated(address indexed client, bytes32 oldMeasurement, bytes32 newMeasurement);
+    event NodeMeasurementsAdded(bytes32[] measurements);
+    event NodeMeasurementsRemoved(bytes32[] measurements);
     event UpgradeTargetSet(bytes32 measurement);
     event UpgradeTargetCleared();
     event SuccessorSet(address indexed successor);
@@ -160,122 +144,39 @@ contract MeasurementRegistry {
         return ret;
     }
 
-    // ----- database measurements -----
+    // ----- node measurements -----
 
-    function addDBMeasurements(bytes32[] calldata ms) external onlyManager {
+    function addNodeMeasurements(bytes32[] calldata ms) external onlyManager {
         for (uint256 i = 0; i < ms.length; i++) {
             bytes32 m = ms[i];
             require(m != bytes32(0), "zero measurement");
-            if (!isDBMeasurement[m]) {
-                isDBMeasurement[m] = true;
-                _dbIndex[m] = _dbList.length;
-                _dbList.push(m);
+            if (!isNodeMeasurement[m]) {
+                isNodeMeasurement[m] = true;
+                _nodeIndex[m] = _nodeList.length;
+                _nodeList.push(m);
             }
         }
-        emit DBMeasurementsAdded(ms);
+        emit NodeMeasurementsAdded(ms);
     }
 
-    function removeDBMeasurements(bytes32[] calldata ms) external onlyManager {
+    function removeNodeMeasurements(bytes32[] calldata ms) external onlyManager {
         for (uint256 i = 0; i < ms.length; i++) {
             bytes32 m = ms[i];
-            if (isDBMeasurement[m]) {
-                uint256 idx = _dbIndex[m];
-                bytes32 last = _dbList[_dbList.length - 1];
-                _dbList[idx] = last;
-                _dbIndex[last] = idx;
-                _dbList.pop();
-                delete isDBMeasurement[m];
-                delete _dbIndex[m];
+            if (isNodeMeasurement[m]) {
+                uint256 idx = _nodeIndex[m];
+                bytes32 last = _nodeList[_nodeList.length - 1];
+                _nodeList[idx] = last;
+                _nodeIndex[last] = idx;
+                _nodeList.pop();
+                delete isNodeMeasurement[m];
+                delete _nodeIndex[m];
             }
         }
-        emit DBMeasurementsRemoved(ms);
+        emit NodeMeasurementsRemoved(ms);
     }
 
-    function dbMeasurements() external view returns (bytes32[] memory) {
-        return _dbList;
-    }
-
-    // ----- managed client measurements -----
-
-    function addClientMeasurements(bytes32[] calldata ms) external onlyManager {
-        for (uint256 i = 0; i < ms.length; i++) {
-            bytes32 m = ms[i];
-            require(m != bytes32(0), "zero measurement");
-            if (!_isManagedClient[m]) {
-                _isManagedClient[m] = true;
-                _managedClientIndex[m] = _managedClientList.length;
-                _managedClientList.push(m);
-            }
-        }
-        emit ClientMeasurementsAdded(ms);
-    }
-
-    function removeClientMeasurements(bytes32[] calldata ms) external onlyManager {
-        for (uint256 i = 0; i < ms.length; i++) {
-            bytes32 m = ms[i];
-            if (_isManagedClient[m]) {
-                uint256 idx = _managedClientIndex[m];
-                bytes32 last = _managedClientList[_managedClientList.length - 1];
-                _managedClientList[idx] = last;
-                _managedClientIndex[last] = idx;
-                _managedClientList.pop();
-                delete _isManagedClient[m];
-                delete _managedClientIndex[m];
-            }
-        }
-        emit ClientMeasurementsRemoved(ms);
-    }
-
-    /// @notice A measurement is an accepted client if it is in the
-    /// managed list or registered by a client address for itself.
-    function isClientMeasurement(bytes32 m) public view returns (bool) {
-        return _isManagedClient[m] || clientOwnerOf[m] != address(0);
-    }
-
-    function clientMeasurements() external view returns (bytes32[] memory out) {
-        uint256 n = _managedClientList.length;
-        uint256 k = _selfClientList.length;
-        out = new bytes32[](n + k);
-        for (uint256 i = 0; i < n; i++) {
-            out[i] = _managedClientList[i];
-        }
-        for (uint256 j = 0; j < k; j++) {
-            out[n + j] = _selfClientList[j];
-        }
-    }
-
-    // ----- client self-registration -----
-
-    /// @notice Register the caller's own client measurement. A client
-    /// address owns exactly one measurement at a time.
-    function registerClient(bytes32 m) external {
-        require(m != bytes32(0), "zero measurement");
-        require(clientMeasurementOf[msg.sender] == bytes32(0), "already registered");
-        require(clientOwnerOf[m] == address(0), "measurement taken");
-        require(!_isManagedClient[m], "measurement managed");
-        clientMeasurementOf[msg.sender] = m;
-        clientOwnerOf[m] = msg.sender;
-        _selfClientIndex[m] = _selfClientList.length;
-        _selfClientList.push(m);
-        emit ClientRegistered(msg.sender, m);
-    }
-
-    /// @notice Replace the caller's own client measurement, the write
-    /// a client performs on itself after it has been upgraded.
-    function updateMyClientMeasurement(bytes32 newM) external {
-        bytes32 oldM = clientMeasurementOf[msg.sender];
-        require(oldM != bytes32(0), "not registered");
-        require(newM != bytes32(0), "zero measurement");
-        require(clientOwnerOf[newM] == address(0), "measurement taken");
-        require(!_isManagedClient[newM], "measurement managed");
-        uint256 idx = _selfClientIndex[oldM];
-        _selfClientList[idx] = newM;
-        _selfClientIndex[newM] = idx;
-        delete _selfClientIndex[oldM];
-        delete clientOwnerOf[oldM];
-        clientOwnerOf[newM] = msg.sender;
-        clientMeasurementOf[msg.sender] = newM;
-        emit ClientMeasurementUpdated(msg.sender, oldM, newM);
+    function nodeMeasurements() external view returns (bytes32[] memory) {
+        return _nodeList;
     }
 
     // ----- upgrade target -----

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Migration-stall end-to-end run: a three-level contract chain
 # A -> B -> C where C is an address with no contract code, against
-# a real local chain (Hardhat node). A database node (and the
-# framework host) bootstrapped only at A must resolve to B: B is
+# a real local chain (Hardhat node). A combined node
+# bootstrapped only at A must resolve to B: B is
 # the last level whose adoption completes before the walk stalls
 # at C. Resolution must not fall back to A (the record from before
 # the walk) and must not fail.
@@ -28,9 +28,8 @@ trap cleanup EXIT
 
 RPC=http://127.0.0.1:8545
 CHAIN_ID=31337
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
-CLM=0x2222222222222222222222222222222222222222222222222222222222222222
-NODES="[{\"raft\":\"localhost:4002\",\"http\":\"localhost:4001\"}]"
+M=0x1111111111111111111111111111111111111111111111111111111111111111
+NODES="[{\"raft\":\"localhost:4002\"}]"
 TCB_POLICY_JSON='{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}'
 # An address with no contract code on the local chain.
 C_ADDR=0x000000000000000000000000000000000000dEaD
@@ -42,7 +41,7 @@ go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -75,12 +74,12 @@ curl -s --max-time 2 -X POST -H 'content-type: application/json' \
 # ---------------------------------------------------------------------------
 A=$(ACTION=deploy admin | grep '^ADDR=' | cut -d= -f2)
 RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
-  DBM="$DBM" CLM="$CLM" ACTION=setup CONTRACT="$A" admin > "$W/setup-a.log" 2>&1
+  NODEM="$M" ACTION=setup CONTRACT="$A" admin > "$W/setup-a.log" 2>&1
 grep -q SETUP_DONE "$W/setup-a.log"
 echo "contract A: $A"
 
 B=$(RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
-  DBM="$DBM" CLM="$CLM" ACTION=migrate OLD="$A" admin | grep '^ADDR=' | cut -d= -f2)
+  NODEM="$M" ACTION=migrate OLD="$A" admin | grep '^ADDR=' | cut -d= -f2)
 echo "contract B: $B"
 
 ACTION=set-successor CONTRACT="$B" SUCCESSOR="$C_ADDR" admin > "$W/set-successor.log" 2>&1
@@ -90,8 +89,8 @@ echo "contract B successor: $C_ADDR (no code)"
 # ---------------------------------------------------------------------------
 # The database node bootstraps at A only.
 # ---------------------------------------------------------------------------
-"$W/rqlited" -node-id db1 -http-addr localhost:4001 -raft-addr localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+"$W/rqlited" -node-id db1 -raft-addr localhost:4002 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-rpc "$RPC" -ratls-contract-addr "$A" -ratls-chain-id "$CHAIN_ID" \
   -ratls-refresh 5s \
   "$W/dbdata" > "$W/rqlited.log" 2>&1 &
@@ -121,8 +120,8 @@ echo "$ROW" | grep -q '"version":3' || {
 echo "stall settle: cached configuration names B at version 3 (not A, not failure)"
 
 # ---------------------------------------------------------------------------
-# The framework host also bootstraps at A only; the full app flow
-# proves both services settled on the same configuration (B).
+# The node's gateway also bootstraps at A only; the full app flow
+# proves the whole node settled on the same configuration (B).
 # ---------------------------------------------------------------------------
 "$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
@@ -130,9 +129,8 @@ sleep 1
 RATLS_HOST_PORT=3000 \
 RATLS_HOST_PLUGIN="$W/business.so" \
 RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
-RATLS_HOST_DB_ADDRS="localhost:4001" \
-RATLS_HOST_CONFIG_CACHE="$W/hostdata/ratls-config.json" \
-RATLS_SOFT_NODE_FILE="$W/auth/node-host.json" \
+RATLS_HOST_DB_SOCKET="$W/dbdata/db.sock" \
+RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
 RATLS_REGISTRY_RPC="$RPC" \
 RATLS_CONTRACT_ADDR="$A" \
 RATLS_CHAIN_ID="$CHAIN_ID" \
@@ -147,7 +145,7 @@ grep -q "serving app clients" "$W/host.log"
 echo "host: up, bootstrapped at A only"
 
 "$W/e2e-appclient" -base http://127.0.0.1:3000 -mint http://127.0.0.1:18080/token \
-  -root "$W/auth/root.pem" -expect "$CLM" -user user-123 -note "hello-from-migration-stall-e2e"
+  -root "$W/auth/root.pem" -expect "$M" -user user-123 -note "hello-from-migration-stall-e2e"
 echo "app flow: OK against the stalled-at-B configuration"
 
 echo "E2E MIGRATION STALL PASS"

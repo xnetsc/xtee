@@ -1,9 +1,11 @@
 // Package host is the trusted framework host: the stable shell of
-// the generic TEE framework. It holds an RA-TLS identity, connects
-// to the database service, authenticates app clients, loads one
-// business-logic shared library, and provides it a trusted
-// environment (database storage through SQL, outbound network,
-// decrypted app requests over a Unix socket).
+// the generic TEE framework, and the HTTP half of the combined
+// node. It holds an RA-TLS identity, talks to the node's own
+// database service over the enclave-internal Unix socket the
+// database serves its HTTP API on, authenticates app clients,
+// loads one business-logic shared library, and provides it a
+// trusted environment (database storage through SQL, outbound
+// network, decrypted app requests over a Unix socket).
 //
 // All configuration comes from environment variables. In deployment
 // every variable is written in the Gramine manifest, which is part
@@ -30,11 +32,13 @@
 //	                             logic (default "@ratls-business";
 //	                             a leading @ is an abstract socket, so
 //	                             the host needs no writable path)
-//	RATLS_HOST_DB_ADDRS          comma-separated database node addresses (bare host:port)
-//	RATLS_HOST_CONFIG_CACHE      path of the host's configuration
-//	                             cache JSON, in the host's own
-//	                             encrypted directory (the host's
-//	                             one writable path)
+//	RATLS_HOST_DB_SOCKET         Unix socket of this node's own
+//	                             database HTTP API (a filesystem
+//	                             path, or an abstract address with
+//	                             a leading @). The gateway connects
+//	                             only to its own database, over this
+//	                             socket; the hop never leaves the
+//	                             enclave and carries no RA-TLS.
 //	RATLS_SOFT_NODE_FILE         software quote source file
 //	RATLS_REGISTRY_FILE          measurement lists JSON file
 //	RATLS_REGISTRY_RPC           registry contract JSON-RPC URL
@@ -66,10 +70,8 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
@@ -83,13 +85,12 @@ type Config struct {
 	PluginsAllowed  []string
 	PluginDeps      []string
 	SocketAddr      string
-	DBAddrs         []string
+	DBSocket        string
 	SoftNodeFile    string
 	RegistryFile    string
 	RegistryRPC     string
 	ContractAddr    string
 	ChainID         uint64
-	ConfigCachePath string
 	TCBPolicy       string
 	CollateralURL   string
 	NTPServers      []string
@@ -117,20 +118,19 @@ func splitCSV(s string) []string {
 // ConfigFromEnv reads the configuration from the environment.
 func ConfigFromEnv() (*Config, error) {
 	c := &Config{
-		Port:            3000,
-		Plugin:          os.Getenv("RATLS_HOST_PLUGIN"),
-		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
-		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
-		SocketAddr:      os.Getenv("RATLS_HOST_SOCKET"),
-		DBAddrs:         splitCSV(os.Getenv("RATLS_HOST_DB_ADDRS")),
-		SoftNodeFile:    os.Getenv("RATLS_SOFT_NODE_FILE"),
-		RegistryFile:    os.Getenv("RATLS_REGISTRY_FILE"),
-		RegistryRPC:     os.Getenv("RATLS_REGISTRY_RPC"),
-		ContractAddr:    os.Getenv("RATLS_CONTRACT_ADDR"),
-		ConfigCachePath: os.Getenv("RATLS_HOST_CONFIG_CACHE"),
-		TCBPolicy:       os.Getenv("RATLS_TCB_POLICY"),
-		CollateralURL:   os.Getenv("RATLS_COLLATERAL_URL"),
-		NTPServers:      splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
+		Port:           3000,
+		Plugin:         os.Getenv("RATLS_HOST_PLUGIN"),
+		PluginsAllowed: splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
+		PluginDeps:     splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
+		SocketAddr:     os.Getenv("RATLS_HOST_SOCKET"),
+		DBSocket:       os.Getenv("RATLS_HOST_DB_SOCKET"),
+		SoftNodeFile:   os.Getenv("RATLS_SOFT_NODE_FILE"),
+		RegistryFile:   os.Getenv("RATLS_REGISTRY_FILE"),
+		RegistryRPC:    os.Getenv("RATLS_REGISTRY_RPC"),
+		ContractAddr:   os.Getenv("RATLS_CONTRACT_ADDR"),
+		TCBPolicy:      os.Getenv("RATLS_TCB_POLICY"),
+		CollateralURL:  os.Getenv("RATLS_COLLATERAL_URL"),
+		NTPServers:     splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -165,8 +165,8 @@ func ConfigFromEnv() (*Config, error) {
 	if c.Plugin == "" {
 		return nil, fmt.Errorf("RATLS_HOST_PLUGIN is not set")
 	}
-	if len(c.DBAddrs) == 0 {
-		return nil, fmt.Errorf("RATLS_HOST_DB_ADDRS is not set")
+	if c.DBSocket == "" {
+		return nil, fmt.Errorf("RATLS_HOST_DB_SOCKET is not set")
 	}
 	if len(c.PluginsAllowed) > 0 {
 		ok := false
@@ -187,6 +187,13 @@ func ConfigFromEnv() (*Config, error) {
 // component fails.
 func Run(ctx context.Context, cfg *Config) error {
 	startTime := time.Now()
+	// The host runs the same Setup as the database program: the
+	// node's one contract-reachability gate is in there (first
+	// resolution retried, exiting before anything serves). The
+	// host installs no configuration sink of its own: the node
+	// keeps exactly one cache file, written by the database
+	// program; the host's follower resolves live from the same
+	// bootstrap pointer.
 	boot, err := ratlsboot.Setup(ctx, ratlsboot.Params{
 		SoftNodeFile:      cfg.SoftNodeFile,
 		RegistryFile:      cfg.RegistryFile,
@@ -196,7 +203,6 @@ func Run(ctx context.Context, cfg *Config) error {
 		TCBPolicyJSON:     cfg.TCBPolicy,
 		CollateralBaseURL: cfg.CollateralURL,
 		NTPServers:        cfg.NTPServers,
-		ConfigCachePath:   cfg.ConfigCachePath,
 	})
 	if err != nil {
 		return fmt.Errorf("RA-TLS setup: %w", err)
@@ -208,25 +214,12 @@ func Run(ctx context.Context, cfg *Config) error {
 		log.Printf("framework host measurement %x, hardware quote source", boot.Identity().Measurement)
 	}
 
-	// Connection sequence: the contract comes first. Setup's
-	// startup gate has already resolved the first configuration
-	// from a live contract read (with retries, exiting on
-	// failure) before this process connected to anything: the
-	// host's own cache file supplied only the first-dial pointer
-	// and the version comparison. Only now does the host connect
-	// to the database, through the ordinary policy-checked
-	// database client, pointed at the accepted configuration's
-	// node list and re-pointed whenever that list changes.
-	newDBClient := func(addrs []string) *appgw.HTTPDBClient {
-		return appgw.NewHTTPDBClient(addrs, &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: boot.DBClientConfig(),
-			},
-		})
-	}
-	dbClient := newDynamicDBClient(contractDBAddrs(boot, cfg.DBAddrs), newDBClient)
-	go watchDBAddrs(ctx, boot, dbClient, cfg.DBAddrs)
+	// The gateway connects only to its own database: the database
+	// program of this same node serves its HTTP API on the
+	// enclave-internal Unix socket, and the gateway's client dials
+	// that one endpoint. There is no other database address, no
+	// list to spread over and nothing to fail over to.
+	dbClient := appgw.NewUnixDBClient(cfg.DBSocket)
 	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL, Now: boot.Clock.Now}
 	// The database cluster may still be electing a leader when the
 	// host starts; retry schema creation for a while.
@@ -295,89 +288,6 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	return nil
-}
-
-// contractDBAddrs returns the database HTTP addresses of the
-// accepted configuration's node list, or fallback (the bootstrap
-// addresses) when the accepted configuration carries no node list.
-func contractDBAddrs(boot *ratlsboot.Boot, fallback []string) []string {
-	nodes := boot.Nodes()
-	if len(nodes) == 0 {
-		return fallback
-	}
-	addrs := make([]string, 0, len(nodes))
-	for _, n := range nodes {
-		if n.HTTP != "" {
-			addrs = append(addrs, n.HTTP)
-		}
-	}
-	if len(addrs) == 0 {
-		return fallback
-	}
-	return addrs
-}
-
-// dynamicDBClient is a database client whose node addresses follow
-// the accepted configuration: when the configuration's node list
-// changes, the client is rebuilt against the new addresses and
-// swapped in. The RA-TLS configuration is rebuilt with it, and its
-// peer policy is consulted from the registry state on every
-// handshake in any case, so a swapped-in client never carries a
-// superseded policy either.
-type dynamicDBClient struct {
-	build func(addrs []string) *appgw.HTTPDBClient
-
-	mu    sync.RWMutex
-	inner *appgw.HTTPDBClient
-	addrs []string
-}
-
-func newDynamicDBClient(addrs []string, build func([]string) *appgw.HTTPDBClient) *dynamicDBClient {
-	return &dynamicDBClient{build: build, inner: build(addrs), addrs: append([]string(nil), addrs...)}
-}
-
-func (d *dynamicDBClient) current() *appgw.HTTPDBClient {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return d.inner
-}
-
-// repoint rebuilds the client against addrs when they differ from
-// the addresses currently in force.
-func (d *dynamicDBClient) repoint(addrs []string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if slices.Equal(addrs, d.addrs) {
-		return
-	}
-	d.inner = d.build(addrs)
-	d.addrs = append([]string(nil), addrs...)
-	log.Printf("database client re-pointed at the accepted configuration's node list: %v", addrs)
-}
-
-// Execute implements appgw.DBClient.
-func (d *dynamicDBClient) Execute(ctx context.Context, sql string, params ...any) error {
-	return d.current().Execute(ctx, sql, params...)
-}
-
-// Query implements appgw.DBClient.
-func (d *dynamicDBClient) Query(ctx context.Context, sql string, params ...any) ([]string, [][]any, error) {
-	return d.current().Query(ctx, sql, params...)
-}
-
-// watchDBAddrs keeps the database client's addresses following the
-// accepted configuration's node list for the life of the process.
-func watchDBAddrs(ctx context.Context, boot *ratlsboot.Boot, client *dynamicDBClient, fallback []string) {
-	t := time.NewTicker(5 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			client.repoint(contractDBAddrs(boot, fallback))
-		}
-	}
 }
 
 func waitForSocket(ctx context.Context, addr string, timeout time.Duration) error {

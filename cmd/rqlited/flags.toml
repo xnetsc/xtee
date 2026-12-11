@@ -221,7 +221,7 @@ name = "RATLSEnable"
 cli = "ratls"
 section = "RA-TLS"
 type = "bool"
-short_help = "Enable RA-TLS for node-to-node and HTTP traffic"
+short_help = "Enable RA-TLS for node-to-node traffic (the database HTTP API moves to an enclave-internal Unix socket)"
 default = false
 
 [[flags]]
@@ -295,6 +295,14 @@ cli = "ratls-ntp-servers"
 section = "RA-TLS"
 type = "string"
 short_help = "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read"
+default = ""
+
+[[flags]]
+name = "RATLSDBSocket"
+cli = "ratls-db-socket"
+section = "RA-TLS"
+type = "string"
+short_help = "Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock"
 default = ""
 
 [[flags]]

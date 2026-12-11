@@ -52,7 +52,7 @@ type Config struct {
 	NodeVerifyServerName string
 	// Required Common Name on incoming peer certificates. If not set, no Common Name required
 	NodeVerifyCommonName string
-	// Enable RA-TLS for node-to-node and HTTP traffic
+	// Enable RA-TLS for node-to-node traffic (the database HTTP API moves to an enclave-internal Unix socket)
 	RATLSEnable bool
 	// Ethereum JSON-RPC URL of the measurement registry contract
 	RATLSRegistryRPC string
@@ -72,6 +72,8 @@ type Config struct {
 	RATLSCollateralURL string
 	// Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read
 	RATLSNTPServers string
+	// Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock
+	RATLSDBSocket string
 	// Raft communication bind address
 	RaftAddr string
 	// Advertised Raft communication address. If not set, same as Raft bind address
@@ -205,7 +207,7 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.BoolVar(&config.NodeVerifyClient, "node-verify-client", false, "Enable mutual TLS for node-to-node communication")
 	fs.StringVar(&config.NodeVerifyServerName, "node-verify-server-name", "", "Hostname to verify on certificate returned by a node")
 	fs.StringVar(&config.NodeVerifyCommonName, "node-verify-common-name", "", "Required Common Name on incoming peer certificates. If not set, no Common Name required")
-	fs.BoolVar(&config.RATLSEnable, "ratls", false, "Enable RA-TLS for node-to-node and HTTP traffic")
+	fs.BoolVar(&config.RATLSEnable, "ratls", false, "Enable RA-TLS for node-to-node traffic (the database HTTP API moves to an enclave-internal Unix socket)")
 	fs.StringVar(&config.RATLSRegistryRPC, "ratls-registry-rpc", "", "Ethereum JSON-RPC URL of the measurement registry contract")
 	fs.StringVar(&config.RATLSContractAddr, "ratls-contract-addr", "", "Address of the measurement registry contract")
 	fs.StringVar(&config.RATLSRegistryFile, "ratls-registry-file", "", "JSON file with measurement lists, instead of the contract")
@@ -215,6 +217,7 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.StringVar(&config.RATLSTCBPolicy, "ratls-tcb-policy", "", "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read")
 	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the PCS endpoint DCAP collateral is fetched from and always evaluated against (the contract value replaces it once read; empty means the default Intel PCS endpoint)")
 	fs.StringVar(&config.RATLSNTPServers, "ratls-ntp-servers", "", "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read")
+	fs.StringVar(&config.RATLSDBSocket, "ratls-db-socket", "", "Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock")
 	fs.StringVar(&config.RaftAddr, "raft-addr", "localhost:4002", "Raft communication bind address")
 	fs.StringVar(&config.RaftAdv, "raft-adv-addr", "", "Advertised Raft communication address. If not set, same as Raft bind address")
 	fs.IntVar(&config.NodeMaxRequestSize, "node-max-request-size", 1073741824, "Maximum size in bytes of internode request")

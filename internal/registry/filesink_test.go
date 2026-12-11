@@ -18,12 +18,11 @@ func TestFileConfigSinkRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ratls-config.json")
 	want := ResolvedConfig{
 		RPC: "http://127.0.0.1:8545", ChainID: 31337,
-		Contract:           common.HexToAddress("0x00000000000000000000000000000000000000a1"),
-		Version:            7,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
-		UpgradeTarget:      FormatMeasurement(meas(0xa3)),
-		HasUpgradeTarget:   true,
+		Contract:         common.HexToAddress("0x00000000000000000000000000000000000000a1"),
+		Version:          7,
+		NodeMeasurements: []string{FormatMeasurement(meas(0xa1))},
+		UpgradeTarget:    FormatMeasurement(meas(0xa3)),
+		HasUpgradeTarget: true,
 	}
 	sink := NewFileConfigSink(path)
 	if got, err := sink.Load(ctx); err != nil || got != nil {

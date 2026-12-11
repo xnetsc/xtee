@@ -31,9 +31,8 @@ trap cleanup EXIT
 
 RPC=http://127.0.0.1:8545
 CHAIN_ID=31337
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
-CLM=0x2222222222222222222222222222222222222222222222222222222222222222
-NODES="[{\"raft\":\"localhost:4002\",\"http\":\"localhost:4001\"}]"
+M=0x1111111111111111111111111111111111111111111111111111111111111111
+NODES="[{\"raft\":\"localhost:4002\"}]"
 TCB_POLICY_JSON='{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}'
 
 go build -o "$W/rqlited" ./cmd/rqlited
@@ -44,7 +43,7 @@ go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
 python3 scripts/collateral-server.py "$W/auth/collateral" 18106 "$W/collateral.log" &
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18106"
@@ -81,7 +80,7 @@ setup_contract() {
   addr=$(ACTION=deploy admin | grep '^ADDR=' | cut -d= -f2)
   RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
     NTP_SERVERS_JSON="$1" \
-    DBM="$DBM" CLM="$CLM" ACTION=setup CONTRACT="$addr" admin > "$W/setup.log" 2>&1
+    NODEM="$M" ACTION=setup CONTRACT="$addr" admin > "$W/setup.log" 2>&1
   grep -q SETUP_DONE "$W/setup.log"
   echo "$addr"
 }
@@ -91,15 +90,15 @@ set_ntp() {
   # the running contract, raising its configuration version.
   RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
     NTP_SERVERS_JSON="$1" \
-    DBM="$DBM" CLM="$CLM" ACTION=setup CONTRACT="$C1" admin > "$W/setup-ntp.log" 2>&1
+    NODEM="$M" ACTION=setup CONTRACT="$C1" admin > "$W/setup-ntp.log" 2>&1
   grep -q SETUP_DONE "$W/setup-ntp.log"
 }
 
 C1=$(setup_contract '["127.0.0.1:11230"]')
 echo "contract: $C1 (ntpServers = first set)"
 
-"$W/rqlited" -node-id db1 -http-addr localhost:4001 -raft-addr localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+"$W/rqlited" -node-id db1 -raft-addr localhost:4002 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-rpc "$RPC" -ratls-contract-addr "$C1" -ratls-chain-id "$CHAIN_ID" \
   -ratls-refresh 5s \
   "$W/dbdata" > "$W/rqlited.log" 2>&1 &
@@ -114,8 +113,8 @@ sleep 1
 RATLS_HOST_PORT=3000 \
 RATLS_HOST_PLUGIN="$W/business.so" \
 RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
-RATLS_HOST_DB_ADDRS="localhost:4001" \
-RATLS_SOFT_NODE_FILE="$W/auth/node-host.json" \
+RATLS_HOST_DB_SOCKET="$W/dbdata/db.sock" \
+RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
 RATLS_REGISTRY_RPC="$RPC" \
 RATLS_CONTRACT_ADDR="$C1" \
 RATLS_CHAIN_ID="$CHAIN_ID" \
@@ -130,7 +129,7 @@ grep -q "serving app clients" "$W/host.log" && echo "host: up, clock initialised
 
 run_app() {
   "$W/e2e-appclient" -base http://127.0.0.1:3000 -mint http://127.0.0.1:18080/token \
-    -root "$W/auth/root.pem" -expect "$CLM" -user user-123 -note "$1"
+    -root "$W/auth/root.pem" -expect "$M" -user user-123 -note "$1"
 }
 
 gate_status() {

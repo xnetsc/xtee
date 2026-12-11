@@ -11,10 +11,10 @@ import (
 
 // The cycle tests below bound termination by the number of
 // JSON-RPC requests served by the fake endpoints, never by a
-// wall-clock timeout. One complete level read costs exactly 8
+// wall-clock timeout. One complete level read costs exactly 7
 // requests: the chainId config entry, eth_chainId, the RPC
-// config entry, the configuration version, the database list,
-// the client list, the upgrade target, and the successor. Each
+// config entry, the configuration version, the node list, the
+// upgrade target, and the successor. Each
 // test states its bound as a multiple of that.
 
 // cycleEqual reports whether two address slices are identical.
@@ -40,21 +40,20 @@ func cycleEqual(a, b []common.Address) bool {
 // Request bound: pass 0 reads A and B (2 levels) before the
 // cycle closes; the fixpoint then adopts the record and pass 1
 // re-reads A once, where the rollback rule stops it. At most 3
-// level reads, 24 requests.
+// level reads, 21 requests.
 func TestFollowCycleNeitherAdoptableSettlesOnRecord(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrA},
+			db: [][32]byte{meas(0xb1)}, successor: addrA},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 9,
-		DBMeasurements:     []string{FormatMeasurement(meas(0x91))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x92))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0x91))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -70,8 +69,8 @@ func TestFollowCycleNeitherAdoptableSettlesOnRecord(t *testing.T) {
 	if cfg.Contract != addrA || cfg.Version != 9 {
 		t.Fatalf("resolved = %s version %d, want the record's A version 9 (the cyclic levels never take effect)", cfg.Contract, cfg.Version)
 	}
-	if len(cfg.DBMeasurements) != 1 || cfg.DBMeasurements[0] != FormatMeasurement(meas(0x91)) {
-		t.Fatalf("resolved DB list = %v, want the record's list", cfg.DBMeasurements)
+	if len(cfg.NodeMeasurements) != 1 || cfg.NodeMeasurements[0] != FormatMeasurement(meas(0x91)) {
+		t.Fatalf("resolved DB list = %v, want the record's list", cfg.NodeMeasurements)
 	}
 	if sink.saved == nil || sink.saved.Contract != addrA || sink.saved.Version != 9 {
 		t.Fatalf("sink holds %+v, want the version 9 record untouched", sink.saved)
@@ -79,8 +78,8 @@ func TestFollowCycleNeitherAdoptableSettlesOnRecord(t *testing.T) {
 	if sink.saves != 0 {
 		t.Fatalf("sink Save called %d times, want 0 (no cyclic state was persisted)", sink.saves)
 	}
-	if n := chain.hits.Load(); n > 24 {
-		t.Fatalf("endpoint served %d requests, want at most 24 (3 level reads)", n)
+	if n := chain.hits.Load(); n > 21 {
+		t.Fatalf("endpoint served %d requests, want at most 21 (3 level reads)", n)
 	}
 	if c := f.DetectedCycle(); !cycleEqual(c, []common.Address{addrA, addrB, addrA}) {
 		t.Fatalf("DetectedCycle = %v, want [A B A]", c)
@@ -93,15 +92,15 @@ func TestFollowCycleNeitherAdoptableSettlesOnRecord(t *testing.T) {
 // successor is never followed and no cycle is reported: a level
 // that is not adopted advances nothing.
 //
-// Request bound: three complete level reads, 24 requests.
+// Request bound: three complete level reads, 21 requests.
 func TestFollowCycleABCSettlesOnLastAdopted(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 4,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrC},
+			db: [][32]byte{meas(0xb1)}, successor: addrC},
 		addrC: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xc1)}, clients: [][32]byte{meas(0xc2)}, successor: addrA},
+			db: [][32]byte{meas(0xc1)}, successor: addrA},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -120,8 +119,8 @@ func TestFollowCycleABCSettlesOnLastAdopted(t *testing.T) {
 	if sink.saved == nil || sink.saved.Contract != addrB || sink.saved.Version != 4 {
 		t.Fatalf("sink holds %+v, want B version 4", sink.saved)
 	}
-	if n := chain.hits.Load(); n > 24 {
-		t.Fatalf("endpoint served %d requests, want at most 24 (3 level reads)", n)
+	if n := chain.hits.Load(); n > 21 {
+		t.Fatalf("endpoint served %d requests, want at most 21 (3 level reads)", n)
 	}
 	if c := f.DetectedCycle(); c != nil {
 		t.Fatalf("DetectedCycle = %v, want nil (C was never adopted, so its successor was never followed)", c)
@@ -130,11 +129,11 @@ func TestFollowCycleABCSettlesOnLastAdopted(t *testing.T) {
 
 // A names itself as its successor: the normal end of a chain,
 // not a cycle. A is adopted and the walk terminates after one
-// level read, 8 requests.
+// level read, 7 requests.
 func TestFollowSelfSuccessorIsNormalTermination(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrA},
+			db: [][32]byte{meas(0xa1)}, successor: addrA},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -149,8 +148,8 @@ func TestFollowSelfSuccessorIsNormalTermination(t *testing.T) {
 	if !ok || cfg.Contract != addrA || cfg.Version != 3 {
 		t.Fatalf("resolved = %+v, %v; want A version 3", cfg, ok)
 	}
-	if n := chain.hits.Load(); n > 8 {
-		t.Fatalf("endpoint served %d requests, want at most 8 (1 level read)", n)
+	if n := chain.hits.Load(); n > 7 {
+		t.Fatalf("endpoint served %d requests, want at most 7 (1 level read)", n)
 	}
 	if c := f.DetectedCycle(); c != nil {
 		t.Fatalf("DetectedCycle = %v, want nil (a self-successor is not a cycle)", c)
@@ -165,21 +164,20 @@ func TestFollowSelfSuccessorIsNormalTermination(t *testing.T) {
 // rule: A, adopted from the live chain at equal version. The
 // loop is detected by the visited set, not by the hop backstop.
 //
-// Request bound: two complete level reads, 16 requests.
+// Request bound: two complete level reads, 14 requests.
 func TestFollowRecordAndChainPingPongCycle(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 7,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 7,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrA},
+			db: [][32]byte{meas(0xb1)}, successor: addrA},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrB, Version: 7,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xb1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xb2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xb1))},
 	}
 	sink := &memSink{saved: saved}
 	// The manifest pointer names A; the record names B, so the
@@ -194,8 +192,8 @@ func TestFollowRecordAndChainPingPongCycle(t *testing.T) {
 	if !ok || cfg.Contract != addrA || cfg.Version != 7 {
 		t.Fatalf("resolved = %+v, %v; want A version 7 (the walk's last adopted level at equal version)", cfg, ok)
 	}
-	if len(cfg.DBMeasurements) != 1 || cfg.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
-		t.Fatalf("resolved DB list = %v, want A's list", cfg.DBMeasurements)
+	if len(cfg.NodeMeasurements) != 1 || cfg.NodeMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("resolved DB list = %v, want A's list", cfg.NodeMeasurements)
 	}
 	if sink.saved == nil || sink.saved.Contract != addrA || sink.saved.Version != 7 {
 		t.Fatalf("sink holds %+v, want A's version 7 record", sink.saved)
@@ -203,8 +201,8 @@ func TestFollowRecordAndChainPingPongCycle(t *testing.T) {
 	if sink.saves != 1 {
 		t.Fatalf("sink Save called %d times, want exactly 1 (A written over the record)", sink.saves)
 	}
-	if n := chain.hits.Load(); n > 16 {
-		t.Fatalf("endpoint served %d requests, want at most 16 (2 level reads)", n)
+	if n := chain.hits.Load(); n > 14 {
+		t.Fatalf("endpoint served %d requests, want at most 14 (2 level reads)", n)
 	}
 	if c := f.DetectedCycle(); !cycleEqual(c, []common.Address{addrB, addrA, addrB}) {
 		t.Fatalf("DetectedCycle = %v, want [B A B]", c)
@@ -218,13 +216,13 @@ func TestFollowRecordAndChainPingPongCycle(t *testing.T) {
 // its observable behaviour: the whole re-resolution costs at
 // most two one-level walks.
 //
-// Request bound: 2 level reads, 16 requests.
+// Request bound: 2 level reads, 14 requests.
 func TestFollowRepointFixpointTerminatesBounded(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 		addrB: {chainID: 31337, hasChain: true, version: 7,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -239,8 +237,7 @@ func TestFollowRepointFixpointTerminatesBounded(t *testing.T) {
 	// The record is replaced by a newer one naming B.
 	sink.saved = &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrB, Version: 7,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xb1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xb2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xb1))},
 	}
 	before := chain.hits.Load()
 	f.mu.Lock()
@@ -253,8 +250,8 @@ func TestFollowRepointFixpointTerminatesBounded(t *testing.T) {
 	if !ok || cfg.Contract != addrB || cfg.Version != 7 {
 		t.Fatalf("resolved = %+v, %v; want B version 7", cfg, ok)
 	}
-	if n := chain.hits.Load() - before; n > 16 {
-		t.Fatalf("re-resolution served %d requests, want at most 16 (2 level reads)", n)
+	if n := chain.hits.Load() - before; n > 14 {
+		t.Fatalf("re-resolution served %d requests, want at most 14 (2 level reads)", n)
 	}
 }
 
@@ -265,13 +262,13 @@ func TestFollowRepointFixpointTerminatesBounded(t *testing.T) {
 // rolled back, never regressed, and the sink is not rewritten
 // once the winner is stored.
 //
-// Request bound per resolution: 2 level reads, 16 requests.
+// Request bound per resolution: 2 level reads, 14 requests.
 func TestFollowRepeatedResolutionsOverCycle(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 4,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrA},
+			db: [][32]byte{meas(0xb1)}, successor: addrA},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -290,8 +287,8 @@ func TestFollowRepeatedResolutionsOverCycle(t *testing.T) {
 	if !ok || cfg.Contract != addrB || cfg.Version != 4 {
 		t.Fatalf("resolved = %+v, %v; want B version 4", cfg, ok)
 	}
-	if n := chain.hits.Load(); n > 16 {
-		t.Fatalf("first resolution served %d requests, want at most 16 (2 level reads)", n)
+	if n := chain.hits.Load(); n > 14 {
+		t.Fatalf("first resolution served %d requests, want at most 14 (2 level reads)", n)
 	}
 	if c := f.DetectedCycle(); !cycleEqual(c, []common.Address{addrA, addrB, addrA}) {
 		t.Fatalf("DetectedCycle = %v, want [A B A]", c)
@@ -310,8 +307,8 @@ func TestFollowRepeatedResolutionsOverCycle(t *testing.T) {
 		if _, err := f.ensure(ctx); err != nil {
 			t.Fatalf("ensure (repeat %d): %v", i, err)
 		}
-		if n := chain.hits.Load() - before; n > 16 {
-			t.Fatalf("repeat resolution %d served %d requests, want at most 16 (2 level reads)", i, n)
+		if n := chain.hits.Load() - before; n > 14 {
+			t.Fatalf("repeat resolution %d served %d requests, want at most 14 (2 level reads)", i, n)
 		}
 		cfg, ok := f.Resolved()
 		if !ok || cfg.Contract != addrB || cfg.Version != 4 {

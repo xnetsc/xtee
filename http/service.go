@@ -300,6 +300,7 @@ type Service struct {
 	ClientVerify           bool        // Whether client certificates should be verified.
 	ClientVerifyCommonName string      // If non-empty, required Common Name on client certificates.
 	TLSConfig              *tls.Config // If set, used as the server TLS configuration, taking precedence over the file-based settings.
+	UnixSocketPath         string      // If set, the service listens on this Unix socket (path, or abstract with a leading @) instead of the TCP address, with no TLS: used by the combined RA-TLS node, whose database API is enclave-internal only.
 	certReloader           *rtls.CertReloader
 	tlsConfig              *tls.Config
 
@@ -353,7 +354,18 @@ func (s *Service) Start() error {
 
 	var ln net.Listener
 	var err error
-	if s.TLSConfig != nil {
+	if s.UnixSocketPath != "" {
+		// A stale socket file from a previous run must not block
+		// the bind; an abstract address (leading @) has no file.
+		if !strings.HasPrefix(s.UnixSocketPath, "@") {
+			_ = os.Remove(s.UnixSocketPath)
+		}
+		ln, err = net.Listen("unix", s.UnixSocketPath)
+		if err != nil {
+			return err
+		}
+		s.logger.Println("service listening on Unix socket", s.UnixSocketPath)
+	} else if s.TLSConfig != nil {
 		s.tlsConfig = s.TLSConfig
 		ln, err = tls.Listen("tcp", s.addr, s.tlsConfig)
 		if err != nil {

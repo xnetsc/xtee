@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Local end-to-end run of the RA-TLS database service and the trusted
-# framework host, without Gramine or SGX hardware. Exercises:
-#   software-quote RA-TLS between host and database, OAuth + ML-KEM
-#   session establishment (token bound to the client's ML-KEM key,
-#   /auth response signed by the host's RA-TLS identity and verified
-#   by the client), session storage in the database, plaintext
-#   forwarding over a Unix socket to the example business library,
-#   and storage of business data through the framework SQL interface.
+# Local end-to-end run of two combined nodes (each one rqlited
+# plus its ratls-host gateway), without Gramine or SGX hardware.
+# Exercises: software-quote RA-TLS between the nodes (WSS),
+# OAuth + ML-KEM session establishment at a node's gateway
+# (token bound to the client's ML-KEM key, /auth response signed
+# by the node's RA-TLS identity and verified by the client
+# against the one node measurement list), the gateway reaching
+# its own database over the node's internal Unix socket, session
+# storage in the database, plaintext forwarding over a Unix
+# socket to the example business library, and storage of
+# business data through the framework SQL interface.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -19,17 +22,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
-CLM=0x2222222222222222222222222222222222222222222222222222222222222222
+M=0x1111111111111111111111111111111111111111111111111111111111111111
 
 go build -o "$W/rqlited" ./cmd/rqlited
 go build -o "$W/ratls-host" ./cmd/ratls-host
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
+go build -o "$W/e2e-dbclient" ./tools/e2e-dbclient
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -38,56 +41,79 @@ python3 scripts/collateral-server.py "$W/auth/collateral" 18091 "$W/collateral.l
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18091"
 sleep 0.5
 cat > "$W/registry.json" <<EOF
-{"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"]}
+{"nodeMeasurements": ["$M"]}
 EOF
 
-# Database service with RA-TLS.
-"$W/rqlited" -node-id db1 -http-addr localhost:4001 -raft-addr localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+# Node 1's database with RA-TLS.
+"$W/rqlited" -node-id db1 -raft-addr localhost:4002 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   "$W/dbdata" > "$W/rqlited.log" 2>&1 &
 for i in $(seq 1 50); do
   grep -q "service listening on" "$W/rqlited.log" && break || sleep 0.4
 done
-grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "db: RA-TLS enabled"
+grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "node1 database: RA-TLS enabled"
 
-# Second database node joining over WSS (Raft + cluster channels).
-"$W/rqlited" -node-id db2 -http-addr localhost:4101 -raft-addr localhost:4102 \
+# Node 2's database joining over WSS (Raft + cluster channels).
+"$W/rqlited" -node-id db2 -raft-addr localhost:4102 \
   -join localhost:4002 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   "$W/dbdata2" > "$W/rqlited2.log" 2>&1 &
 for i in $(seq 1 75); do
   grep -q "successfully joined cluster" "$W/rqlited2.log" && break || sleep 0.4
 done
-grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "db2: joined cluster over WSS"
+grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "node2 database: joined cluster over WSS"
 
 # Fake Google JWKS + token minter. The app client fetches its own
 # KEM-bound token from the minter's /token endpoint at run time.
 "$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
 
-# Framework host with the example business library.
-RATLS_HOST_PORT=3000 \
-RATLS_HOST_PLUGIN="$W/business.so" \
-RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
-RATLS_HOST_DB_ADDRS="localhost:4001" \
-RATLS_SOFT_NODE_FILE="$W/auth/node-host.json" \
-RATLS_REGISTRY_FILE="$W/registry.json" \
-RATLS_GOOGLE_CLIENT_IDS=test-client-id \
-RATLS_GOOGLE_JWKS_URL="http://127.0.0.1:18080/jwks.json" \
-"$W/ratls-host" > "$W/host.log" 2>&1 &
-for i in $(seq 1 75); do
-  grep -q "serving app clients" "$W/host.log" && break || sleep 0.4
-done
-grep -q "business library" "$W/host.log" && echo "host: business library started"
+start_host() { # $1 = port, $2 = db data dir, $3 = business socket, $4 = log
+  RATLS_HOST_PORT="$1" \
+  RATLS_HOST_PLUGIN="$W/business.so" \
+  RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
+  RATLS_HOST_DB_SOCKET="$2/db.sock" \
+  RATLS_HOST_SOCKET="$3" \
+  RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
+  RATLS_REGISTRY_FILE="$W/registry.json" \
+  RATLS_GOOGLE_CLIENT_IDS=test-client-id \
+  RATLS_GOOGLE_JWKS_URL="http://127.0.0.1:18080/jwks.json" \
+  "$W/ratls-host" > "$4" 2>&1 &
+  for i in $(seq 1 75); do
+    grep -q "serving app clients" "$4" && break || sleep 0.4
+  done
+  grep -q "business library" "$4"
+}
+
+# Each node's gateway, against its own database only.
+start_host 3000 "$W/dbdata" "@ratls-business-1" "$W/host.log"
+echo "node1 gateway: business library started"
+start_host 3100 "$W/dbdata2" "@ratls-business-2" "$W/host2.log"
+echo "node2 gateway: business library started"
 
 "$W/e2e-appclient" -base http://127.0.0.1:3000 \
   -mint http://127.0.0.1:18080/token \
   -root "$W/auth/root.pem" \
-  -expect "$CLM" \
+  -expect "$M" \
   -user user-123 \
   -note "hello-from-e2e"
+
+# The same data is served through node2's gateway (its database
+# was synchronised over RA-TLS): the note written through node1
+# is read back, and a second note is written, through node2.
+"$W/e2e-appclient" -base http://127.0.0.1:3100 \
+  -mint http://127.0.0.1:18080/token \
+  -root "$W/auth/root.pem" \
+  -expect "$M" \
+  -user user-123 \
+  -note "hello-from-node2"
+
+# The database API itself answers on the node's internal Unix
+# socket.
+"$W/e2e-dbclient" -socket "$W/dbdata/db.sock" query "SELECT 1" > /dev/null
+echo "database socket: query answered"
 
 # The collateral documents were actually fetched during the run:
 # the serving log records every request the verifiers made.

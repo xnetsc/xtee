@@ -579,25 +579,6 @@ func (b *Boot) NodeClientConfig() *tls.Config {
 	return b.Verifier.ClientConfigDynamic(b.Identity, b.Classifier.Policy())
 }
 
-// HTTPServerConfig is the RA-TLS configuration for the database HTTP
-// listener: only clients in the contract whitelist may connect, and
-// a client must carry the configuration identity of the
-// configuration this node has resolved, like every other
-// connection. There is no relaxation for a client that has not
-// adopted a configuration yet: a framework host connects to the
-// contract first and to the database only once it holds a
-// configuration, so no listener needs one.
-func (b *Boot) HTTPServerConfig() *tls.Config {
-	return b.Verifier.ServerConfigDynamic(b.Identity, b.Holder.ClientPolicy())
-}
-
-// DBClientConfig is the RA-TLS configuration for connecting to a
-// database node: only nodes in the contract database list may be
-// connected to.
-func (b *Boot) DBClientConfig() *tls.Config {
-	return b.Verifier.ClientConfigDynamic(b.Identity, b.Holder.DBPolicy())
-}
-
 // CertificateDER returns the current identity certificate, DER
 // encoded. Together with Sign it implements the app gateway's
 // AuthSigner interface: the framework host signs its /auth

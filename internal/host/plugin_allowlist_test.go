@@ -41,7 +41,7 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 	// Pin every environment input ConfigFromEnv looks at, so the
 	// outcome depends only on the allowlist cases below.
 	t.Setenv("RATLS_HOST_PLUGIN", pluginPath)
-	t.Setenv("RATLS_HOST_DB_ADDRS", "localhost:4001")
+	t.Setenv("RATLS_HOST_DB_SOCKET", "/tmp/ratls-test-db.sock")
 	t.Setenv("RATLS_HOST_PORT", "")
 	t.Setenv("RATLS_CHAIN_ID", "")
 	t.Setenv("RATLS_SESSION_TTL_SECONDS", "")

@@ -8,18 +8,15 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
-// contractABI is the read/write surface of MeasurementRegistry used
+// contractABI is the read surface of MeasurementRegistry used
 // by this package. It must match contracts/MeasurementRegistry.sol.
 const contractABI = `[
-  {"type":"function","name":"dbMeasurements","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32[]"}]},
-  {"type":"function","name":"clientMeasurements","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32[]"}]},
+  {"type":"function","name":"nodeMeasurements","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32[]"}]},
   {"type":"function","name":"upgradeTarget","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32"}]},
-  {"type":"function","name":"updateMyClientMeasurement","stateMutability":"nonpayable","inputs":[{"name":"newMeasurement","type":"bytes32"}],"outputs":[]},
   {"type":"function","name":"successor","stateMutability":"view","inputs":[],"outputs":[{"type":"address"}]},
   {"type":"function","name":"getConfig","stateMutability":"view","inputs":[{"name":"key","type":"bytes32"}],"outputs":[{"type":"bytes"}]},
   {"type":"function","name":"configVersion","stateMutability":"view","inputs":[],"outputs":[{"type":"uint256"}]}
@@ -126,12 +123,8 @@ func (r *EthRegistry) callBytes32List(ctx context.Context, method string) ([][32
 	return list, nil
 }
 
-func (r *EthRegistry) DBMeasurements(ctx context.Context) ([][32]byte, error) {
-	return r.callBytes32List(ctx, "dbMeasurements")
-}
-
-func (r *EthRegistry) ClientMeasurements(ctx context.Context) ([][32]byte, error) {
-	return r.callBytes32List(ctx, "clientMeasurements")
+func (r *EthRegistry) NodeMeasurements(ctx context.Context) ([][32]byte, error) {
+	return r.callBytes32List(ctx, "nodeMeasurements")
 }
 
 func (r *EthRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
@@ -171,16 +164,4 @@ func (r *EthRegistry) ConfigVersion(ctx context.Context) (uint64, error) {
 		return 0, fmt.Errorf("call configVersion: %d results", len(res))
 	}
 	return res[0].(*big.Int).Uint64(), nil
-}
-
-// UpdateMyClientMeasurement replaces the caller's own client
-// measurement in the contract. This is the write a client enclave
-// performs on itself after it has been upgraded: the contract accepts
-// it only from the address that the old measurement is registered
-// under. auth carries the caller's Ethereum account signer.
-func (r *EthRegistry) UpdateMyClientMeasurement(ctx context.Context, auth *bind.TransactOpts, newMeasurement [32]byte) error {
-	_ = ctx
-	bound := bind.NewBoundContract(r.contract, r.abi, r.client, r.client, r.client)
-	_, err := bound.Transact(auth, "updateMyClientMeasurement", newMeasurement)
-	return err
 }

@@ -17,13 +17,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
+M=0x1111111111111111111111111111111111111111111111111111111111111111
 
 go build -o "$W/rqlited" ./cmd/rqlited
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/fake-ntp" ./tools/fake-ntp
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM" -names db
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -32,7 +32,7 @@ python3 scripts/collateral-server.py "$W/auth/collateral" 18099 "$W/collateral.l
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18099"
 sleep 0.5
 cat > "$W/registry.json" <<EOF
-{"dbMeasurements": ["$DBM"], "clientMeasurements": []}
+{"nodeMeasurements": ["$M"]}
 EOF
 
 # Fake SNTP server with a +2s offset.
@@ -42,8 +42,8 @@ grep -q "listening" "$W/ntp.log" && echo "fake-ntp: listening"
 
 # Database service disciplined by the fake server: it must boot
 # and serve.
-"$W/rqlited" -node-id db1 -http-addr localhost:4201 -raft-addr localhost:4202 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+"$W/rqlited" -node-id db1 -raft-addr localhost:4202 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   -ratls-ntp-servers 127.0.0.1:11230 \
   "$W/dbdata" > "$W/rqlited.log" 2>&1 &
@@ -56,8 +56,8 @@ grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "db: RA-TLS enabled"
 # An instance whose only configured NTP server is unreachable must
 # exit non-zero at startup, with the reason in its log.
 set +e
-timeout 60 "$W/rqlited" -node-id db-bad -http-addr localhost:4301 -raft-addr localhost:4302 \
-  -ratls -ratls-soft-node-file "$W/auth/node-db.json" \
+timeout 60 "$W/rqlited" -node-id db-bad -raft-addr localhost:4302 \
+  -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   -ratls-ntp-servers 127.0.0.1:11299 \
   "$W/dbdata-bad" > "$W/rqlited-bad.log" 2>&1

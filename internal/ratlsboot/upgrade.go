@@ -549,7 +549,7 @@ func (d *UpgradeDriver) targetMeasurement() ([32]byte, bool) {
 }
 
 // oldMeasurement names the old generation's measurement for the
-// transition account lines: a database measurement in the
+// transition account lines: a node measurement in the
 // contract snapshot that is not the upgrade target (the
 // smallest, deterministically, when there are several).
 func (d *UpgradeDriver) oldMeasurement(target [32]byte) ([32]byte, bool) {
@@ -558,7 +558,7 @@ func (d *UpgradeDriver) oldMeasurement(target [32]byte) ([32]byte, bool) {
 		return [32]byte{}, false
 	}
 	var best *[32]byte
-	for m := range snap.DB {
+	for m := range snap.Nodes {
 		if m == target {
 			continue
 		}

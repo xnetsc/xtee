@@ -11,8 +11,7 @@ import (
 )
 
 // countingServer returns a TLS test server that counts requests
-// and replies with an empty rqlite result set. Node addresses are
-// bare host:port; the client supplies the https scheme itself.
+// and replies with an empty rqlite result set.
 func countingServer(count *atomic.Int64) *httptest.Server {
 	return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		count.Add(1)
@@ -21,73 +20,52 @@ func countingServer(count *atomic.Int64) *httptest.Server {
 	}))
 }
 
-func bareAddr(s *httptest.Server) string {
-	return strings.TrimPrefix(s.URL, "https://")
-}
+func TestHTTPDBClientSingleEndpoint(t *testing.T) {
+	var count atomic.Int64
+	s := countingServer(&count)
+	defer s.Close()
 
-func TestHTTPDBClientSpreadsLoad(t *testing.T) {
-	var c1, c2 atomic.Int64
-	s1 := countingServer(&c1)
-	defer s1.Close()
-	s2 := countingServer(&c2)
-	defer s2.Close()
-
-	client := NewHTTPDBClient([]string{bareAddr(s1), bareAddr(s2)}, s1.Client())
+	client := NewHTTPDBClient(s.URL, s.Client())
 	ctx := context.Background()
-	const n = 100
+	const n = 10
 	for i := 0; i < n; i++ {
 		if err := client.Execute(ctx, "INSERT INTO t VALUES (?)", i); err != nil {
 			t.Fatalf("execute %d: %v", i, err)
 		}
 	}
-	if c1.Load() == 0 || c2.Load() == 0 {
-		t.Fatalf("load not spread: node1=%d node2=%d", c1.Load(), c2.Load())
+	if count.Load() != n {
+		t.Fatalf("endpoint served %d requests, want %d", count.Load(), n)
 	}
-	if c1.Load()+c2.Load() != n {
-		t.Fatalf("request count mismatch: node1=%d node2=%d want total %d", c1.Load(), c2.Load(), n)
+	cols, rows, err := client.Query(ctx, "SELECT 1")
+	if err != nil {
+		t.Fatalf("query: %v", err)
 	}
-	// Sequential requests alternate strictly with round-robin.
-	if c1.Load() != n/2 || c2.Load() != n/2 {
-		t.Fatalf("round-robin not even: node1=%d node2=%d", c1.Load(), c2.Load())
+	if len(cols) != 1 || cols[0] != "x" || len(rows) != 1 || rows[0][0] != float64(1) {
+		t.Fatalf("query result = %v %v, want one column x and one row [1]", cols, rows)
 	}
 }
 
-func TestHTTPDBClientFailsOver(t *testing.T) {
-	var good atomic.Int64
-	sGood := countingServer(&good)
-	defer sGood.Close()
-	sBad := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestHTTPDBClientServerError(t *testing.T) {
+	s := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
-	defer sBad.Close()
+	defer s.Close()
 
-	// Bad node listed first: every request must still succeed by
-	// failing over, whichever node the round-robin starts at.
-	client := NewHTTPDBClient([]string{bareAddr(sBad), bareAddr(sGood)}, sGood.Client())
-	ctx := context.Background()
-	for i := 0; i < 10; i++ {
-		if _, _, err := client.Query(ctx, "SELECT 1"); err != nil {
-			t.Fatalf("query %d: %v", i, err)
-		}
-	}
-	if good.Load() != 10 {
-		t.Fatalf("failover node served %d requests, want 10", good.Load())
+	client := NewHTTPDBClient(s.URL, s.Client())
+	err := client.Execute(context.Background(), "INSERT INTO t VALUES (1)")
+	if err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("execute error = %v, want the server's 500 surfaced", err)
 	}
 }
 
-func TestHTTPDBClientUnreachableFailsOver(t *testing.T) {
-	var good atomic.Int64
-	sGood := countingServer(&good)
-	defer sGood.Close()
+func TestHTTPDBClientUnreachable(t *testing.T) {
 	dead := countingServer(&atomic.Int64{})
-	deadAddr := bareAddr(dead)
+	deadURL := dead.URL
+	deadClient := dead.Client()
 	dead.Close() // connections now refused
 
-	client := NewHTTPDBClient([]string{deadAddr, bareAddr(sGood)}, sGood.Client())
-	if err := client.Execute(context.Background(), "INSERT INTO t VALUES (1)"); err != nil {
-		t.Fatalf("execute with dead first node: %v", err)
-	}
-	if good.Load() != 1 {
-		t.Fatalf("failover node served %d requests, want 1", good.Load())
+	client := NewHTTPDBClient(deadURL, deadClient)
+	if err := client.Execute(context.Background(), "INSERT INTO t VALUES (1)"); err == nil {
+		t.Fatal("execute against a dead endpoint returned nil, want the connection error")
 	}
 }

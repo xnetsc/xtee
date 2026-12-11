@@ -11,22 +11,15 @@ import (
 // runs.
 type MemoryRegistry struct {
 	mu      sync.RWMutex
-	DB      [][32]byte
-	Clients [][32]byte
+	Nodes   [][32]byte
 	Upgrade [32]byte
 	HasUp   bool
 }
 
-func (r *MemoryRegistry) DBMeasurements(context.Context) ([][32]byte, error) {
+func (r *MemoryRegistry) NodeMeasurements(context.Context) ([][32]byte, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return append([][32]byte{}, r.DB...), nil
-}
-
-func (r *MemoryRegistry) ClientMeasurements(context.Context) ([][32]byte, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return append([][32]byte{}, r.Clients...), nil
+	return append([][32]byte{}, r.Nodes...), nil
 }
 
 func (r *MemoryRegistry) UpgradeTarget(context.Context) ([32]byte, bool, error) {
@@ -35,25 +28,23 @@ func (r *MemoryRegistry) UpgradeTarget(context.Context) ([32]byte, bool, error) 
 	return r.Upgrade, r.HasUp, nil
 }
 
-// Set replaces all lists.
-func (r *MemoryRegistry) Set(db, clients [][32]byte, upgrade [32]byte, hasUpgrade bool) {
+// Set replaces the list and the upgrade target.
+func (r *MemoryRegistry) Set(nodes [][32]byte, upgrade [32]byte, hasUpgrade bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.DB, r.Clients, r.Upgrade, r.HasUp = db, clients, upgrade, hasUpgrade
+	r.Nodes, r.Upgrade, r.HasUp = nodes, upgrade, hasUpgrade
 }
 
 type fileFormat struct {
-	DBMeasurements     []string `json:"dbMeasurements"`
-	ClientMeasurements []string `json:"clientMeasurements"`
-	UpgradeTarget      string   `json:"upgradeTarget,omitempty"`
+	NodeMeasurements []string `json:"nodeMeasurements"`
+	UpgradeTarget    string   `json:"upgradeTarget,omitempty"`
 }
 
-// FileRegistry reads the lists from a JSON file on every call, so
+// FileRegistry reads the list from a JSON file on every call, so
 // edits take effect on the next refresh:
 //
 //	{
-//	  "dbMeasurements": ["0x..."],
-//	  "clientMeasurements": ["0x..."],
+//	  "nodeMeasurements": ["0x..."],
 //	  "upgradeTarget": "0x..."
 //	}
 type FileRegistry struct {
@@ -84,20 +75,12 @@ func parseList(xs []string) ([][32]byte, error) {
 	return out, nil
 }
 
-func (r *FileRegistry) DBMeasurements(context.Context) ([][32]byte, error) {
+func (r *FileRegistry) NodeMeasurements(context.Context) ([][32]byte, error) {
 	f, err := r.load()
 	if err != nil {
 		return nil, err
 	}
-	return parseList(f.DBMeasurements)
-}
-
-func (r *FileRegistry) ClientMeasurements(context.Context) ([][32]byte, error) {
-	f, err := r.load()
-	if err != nil {
-		return nil, err
-	}
-	return parseList(f.ClientMeasurements)
+	return parseList(f.NodeMeasurements)
 }
 
 func (r *FileRegistry) UpgradeTarget(context.Context) ([32]byte, bool, error) {

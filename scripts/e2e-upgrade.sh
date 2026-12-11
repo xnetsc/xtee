@@ -56,8 +56,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DBM=0x1111111111111111111111111111111111111111111111111111111111111111
-CLM=0x2222222222222222222222222222222222222222222222222222222222222222
+M=0x1111111111111111111111111111111111111111111111111111111111111111
 UPG=0x3333333333333333333333333333333333333333333333333333333333333333
 ROGUE=0x4444444444444444444444444444444444444444444444444444444444444444
 
@@ -65,7 +64,7 @@ go build -o "$W/rqlited" ./cmd/rqlited
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-dbclient" ./tools/e2e-dbclient
 
-"$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM,$UPG,$ROGUE" -names db,host,upg,rogue
+"$W/ratls-softauth" -out "$W/auth" -measurements "$M,$UPG,$ROGUE" -names node,upg,rogue
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -74,18 +73,18 @@ python3 scripts/collateral-server.py "$W/auth/collateral" 18095 "$W/collateral.l
 sleep 0.5
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18095"
 cat > "$W/registry.json" <<EOF
-{"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"], "upgradeTarget": "$UPG"}
+{"nodeMeasurements": ["$M"], "upgradeTarget": "$UPG"}
 EOF
 
 NODE_PID=""
 start_node() {
-  # name http raft joinaddr identity datadir logfile
-  local name=$1 http=$2 raft=$3 join=$4 ident=$5 data=$6 log=$7
+  # name raft joinaddr identity datadir logfile
+  local name=$1 raft=$2 join=$3 ident=$4 data=$5 log=$6
   local joinargs=()
   if [ -n "$join" ]; then
     joinargs=(-join "$join")
   fi
-  "$W/rqlited" -node-id "$name" -http-addr "$http" -raft-addr "$raft" \
+  "$W/rqlited" -node-id "$name" -raft-addr "$raft" \
     "${joinargs[@]}" \
     -ratls -ratls-soft-node-file "$ident" \
     -ratls-registry-file "$W/registry.json" \
@@ -117,19 +116,19 @@ wait_log() {
 }
 
 dbexec() {
-  # httpaddr sql -- a client write that must succeed
-  local addr=$1 sql=$2
-  "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-    -servers "$DBM,$UPG" "$addr" exec "$sql"
+  # datadir sql -- a write through the node's own database
+  # socket that must succeed
+  local data=$1 sql=$2
+  "$W/e2e-dbclient" -socket "$data/db.sock" exec "$sql"
 }
 
 dbexec_any() {
-  # sql addr... -- succeeds if any of the given nodes accepts it
+  # sql datadir... -- succeeds if any of the given nodes accepts
+  # it
   local sql=$1; shift
-  local addr
-  for addr in "$@"; do
-    if "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-        -servers "$DBM,$UPG" "$addr" exec "$sql" 2>/dev/null; then
+  local data
+  for data in "$@"; do
+    if "$W/e2e-dbclient" -socket "$data/db.sock" exec "$sql" 2>/dev/null; then
       return 0
     fi
   done
@@ -137,17 +136,16 @@ dbexec_any() {
 }
 
 wait_config() {
-  # httpaddr tries raftaddr... -- poll /nodes until the
+  # datadir tries raftaddr... -- poll /nodes until the
   # configuration is exactly the given set of members, and prove
   # the configuration serves with a linearizable query through
   # it (the /nodes "leader" flag is not set for the local node
   # in this build, so it is not used)
-  local addr=$1 tries=$2; shift 2
+  local data=$1 tries=$2; shift 2
   local expected
   expected=$(printf '%s\n' "$@" | sort | paste -sd, -)
   for i in $(seq 1 "$tries"); do
-    if "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-        -servers "$DBM,$UPG" "$addr" get "/nodes?nonvoters&ver=2" > "$W/nodes-poll.txt" 2>/dev/null; then
+    if "$W/e2e-dbclient" -socket "$data/db.sock" get "/nodes?nonvoters&ver=2" > "$W/nodes-poll.txt" 2>/dev/null; then
       if python3 - "$W/nodes-poll.txt" "$expected" <<'PYEOF'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -156,35 +154,34 @@ got = ",".join(sorted(n["addr"] for n in nodes))
 sys.exit(0 if got == sys.argv[2] else 1)
 PYEOF
       then
-        if "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-            -servers "$DBM,$UPG" "$addr" query "SELECT 1" > /dev/null 2>&1; then
+        if "$W/e2e-dbclient" -socket "$data/db.sock" query "SELECT 1" > /dev/null 2>&1; then
           return 0
         fi
       fi
     fi
     sleep 0.5
   done
-  echo "timed out waiting for configuration ($expected) via $addr" >&2
+  echo "timed out waiting for configuration ($expected) via $data" >&2
   cat "$W/nodes-poll.txt" >&2 || true
   return 1
 }
 
 wait_single_member() {
-  # httpaddr raftaddr tries
-  local addr=$1 raft=$2 tries=$3
-  wait_config "$addr" "$tries" "$raft"
+  # datadir raftaddr tries
+  local data=$1 raft=$2 tries=$3
+  wait_config "$data" "$tries" "$raft"
 }
 
 first_write() {
-  # httpaddr sql -- retry a write until the cluster has a leader
-  local addr=$1 sql=$2 i
+  # datadir sql -- retry a write until the cluster has a leader
+  local data=$1 sql=$2 i
   for i in $(seq 1 75); do
-    if dbexec "$addr" "$sql" 2>/dev/null; then
+    if dbexec "$data" "$sql" 2>/dev/null; then
       return 0
     fi
     sleep 0.4
   done
-  echo "write never succeeded on $addr: $sql" >&2
+  echo "write never succeeded on $data: $sql" >&2
   return 1
 }
 
@@ -192,15 +189,15 @@ first_write() {
 # Phase A: two old nodes, continuous writes across the whole arc.
 # ----------------------------------------------------------------
 echo "== phase A: 2 old nodes, 2 new nodes, continuous writes =="
-start_node db1 localhost:4001 localhost:4002 "" "$W/auth/node-db.json" "$W/dbdata1" "$W/db1.log"; DB1_PID=$NODE_PID
+start_node db1 localhost:4002 "" "$W/auth/node-node.json" "$W/dbdata1" "$W/db1.log"; DB1_PID=$NODE_PID
 wait_log "$W/db1.log" "service listening on" 50
-start_node db2 localhost:4101 localhost:4102 localhost:4002 "$W/auth/node-db.json" "$W/dbdata2" "$W/db2.log"; DB2_PID=$NODE_PID
+start_node db2 localhost:4102 localhost:4002 "$W/auth/node-node.json" "$W/dbdata2" "$W/db2.log"; DB2_PID=$NODE_PID
 wait_log "$W/db2.log" "successfully joined cluster" 75
 echo "phase A: two-node cluster up"
 
-first_write localhost:4001 "CREATE TABLE upgrade_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:4001 "INSERT INTO upgrade_probe (id, note) VALUES (1, 'written-before-upgrade')"
-first_write localhost:4001 "CREATE TABLE cont_writes (id INTEGER PRIMARY KEY, note TEXT)"
+first_write "$W/dbdata1" "CREATE TABLE upgrade_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/dbdata1" "INSERT INTO upgrade_probe (id, note) VALUES (1, 'written-before-upgrade')"
+first_write "$W/dbdata1" "CREATE TABLE cont_writes (id INTEGER PRIMARY KEY, note TEXT)"
 echo "phase A: probe and workload tables created"
 
 # Continuous writer: one insert every ~0.3s, alternating between
@@ -213,7 +210,7 @@ echo "phase A: probe and workload tables created"
   n=0
   while [ ! -f "$W/writer.stop" ]; do
     n=$((n+1))
-    if dbexec_any "INSERT INTO cont_writes (id, note) VALUES ($n, 'w$n')" localhost:4001 localhost:4201; then
+    if dbexec_any "INSERT INTO cont_writes (id, note) VALUES ($n, 'w$n')" "$W/dbdata1" "$W/dbdata3"; then
       echo "OK $(date +%s) $n" >> "$W/writer.log"
     else
       echo "FAIL $(date +%s) $n" >> "$W/writer.log"
@@ -228,9 +225,9 @@ WRITER_PID=$!
 # the upgrade node even exists).
 sleep 8
 
-start_node db3 localhost:4201 localhost:4202 localhost:4002 "$W/auth/node-upg.json" "$W/dbdata3" "$W/db3.log"; DB3_PID=$NODE_PID
+start_node db3 localhost:4202 localhost:4002 "$W/auth/node-upg.json" "$W/dbdata3" "$W/db3.log"; DB3_PID=$NODE_PID
 wait_log "$W/db3.log" "successfully joined cluster" 75
-start_node db5 localhost:9001 localhost:9002 localhost:4002 "$W/auth/node-upg.json" "$W/dbdata5" "$W/db5.log"; DB5_PID=$NODE_PID
+start_node db5 localhost:9002 localhost:4002 "$W/auth/node-upg.json" "$W/dbdata5" "$W/db5.log"; DB5_PID=$NODE_PID
 wait_log "$W/db5.log" "successfully joined cluster" 75
 echo "phase A: upgrade nodes joined"
 
@@ -242,9 +239,8 @@ echo "phase A: join decider forced non-voter"
 
 found=""
 for i in $(seq 1 75); do
-  out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-    -servers "$DBM,$UPG" \
-    localhost:4201 query "SELECT note FROM upgrade_probe WHERE id = 1" 2>/dev/null || true)
+  out=$("$W/e2e-dbclient" \
+    -socket "$W/dbdata3/db.sock" query "SELECT note FROM upgrade_probe WHERE id = 1" 2>/dev/null || true)
   case "$out" in
     *written-before-upgrade*) found=1; break ;;
   esac
@@ -253,22 +249,22 @@ done
 [ -n "$found" ] || { echo "probe row never became readable on the upgrade node" >&2; exit 1; }
 echo "phase A: synchronised data read back from the upgrade node itself"
 
-wait_config localhost:4201 360 localhost:4202 localhost:9002
+wait_config "$W/dbdata3" 360 localhost:4202 localhost:9002
 echo "phase A: transition complete, the successor set leads"
 
 # The transition's printed account: the old leader logged the
 # start (at the marker) and the end (at its step-down), the new
 # leader logged the start (taking over) and the end (the last
 # old node removed), each naming the old and new measurements.
-grep -h "transition started on the old leader" "$W/db1.log" "$W/db2.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition started on the old leader" "$W/db1.log" "$W/db2.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase A: old leader's transition start line missing or names the wrong measurements" >&2
   exit 1
 }
-grep -h "transition ended on the old leader" "$W/db1.log" "$W/db2.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition ended on the old leader" "$W/db1.log" "$W/db2.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase A: old leader's transition end line missing or names the wrong measurements" >&2
   exit 1
 }
-grep -h "transition started on the new leader" "$W/db3.log" "$W/db5.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition started on the new leader" "$W/db3.log" "$W/db5.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase A: new leader's transition start line missing or names the wrong measurements" >&2
   exit 1
 }
@@ -276,7 +272,7 @@ for i in $(seq 1 50); do
   grep -q "transition complete on the new leader" "$W/db3.log" "$W/db5.log" && break
   sleep 0.4
 done
-grep -h "transition complete on the new leader" "$W/db3.log" "$W/db5.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition complete on the new leader" "$W/db3.log" "$W/db5.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase A: new leader's transition end line missing or names the wrong measurements" >&2
   exit 1
 }
@@ -331,8 +327,8 @@ with open(sys.argv[1] + ".okids", "w") as fh:
 PYEOF
 OKIDS=$(cat "$W/writer.log.okids")
 OKCOUNT=$(tr ',' '\n' <<< "$OKIDS" | wc -l)
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:4201 query "SELECT COUNT(*) FROM cont_writes WHERE id IN ($OKIDS)")
+out=$("$W/e2e-dbclient" \
+  -socket "$W/dbdata3/db.sock" query "SELECT COUNT(*) FROM cont_writes WHERE id IN ($OKIDS)")
 python3 - "$out" "$OKCOUNT" <<'PYEOF'
 import json, sys
 got = json.loads(sys.argv[1])["rows"][0][0]
@@ -346,13 +342,13 @@ echo "phase A: full written dataset verified on the new leader ($OKCOUNT rows)"
 # Old processes retire; a fresh write succeeds on the new leader.
 stop_pid $DB2_PID
 stop_pid $DB1_PID
-dbexec localhost:4201 "INSERT INTO upgrade_probe (id, note) VALUES (2, 'after-transition')"
+dbexec "$W/dbdata3" "INSERT INTO upgrade_probe (id, note) VALUES (2, 'after-transition')"
 echo "phase A: writes succeed on the new leader after the old processes stopped"
 
 # A restarted old node cannot return as a writer.
-start_node db1 localhost:4001 localhost:4002 "" "$W/auth/node-db.json" "$W/dbdata1" "$W/db1-restart.log"; DB1R_PID=$NODE_PID
+start_node db1 localhost:4002 "" "$W/auth/node-node.json" "$W/dbdata1" "$W/db1-restart.log"; DB1R_PID=$NODE_PID
 sleep 8
-if dbexec localhost:4001 "INSERT INTO upgrade_probe (id, note) VALUES (3, 'zombie')" 2>/dev/null; then
+if dbexec "$W/dbdata1" "INSERT INTO upgrade_probe (id, note) VALUES (3, 'zombie')" 2>/dev/null; then
   echo "restarted old node accepted a write" >&2
   exit 1
 fi
@@ -361,14 +357,14 @@ echo "phase A: restarted old node refused as a writer"
 
 # A node with an unrelated measurement is refused by the final
 # cluster: it never joins and never appears in the configuration.
-start_node db4 localhost:4301 localhost:4302 localhost:4202 "$W/auth/node-rogue.json" "$W/dbdata4" "$W/db4.log"; DB4_PID=$NODE_PID
+start_node db4 localhost:4302 localhost:4202 "$W/auth/node-rogue.json" "$W/dbdata4" "$W/db4.log"; DB4_PID=$NODE_PID
 sleep 12
 if grep -q "successfully joined cluster" "$W/db4.log"; then
   echo "rogue node joined the cluster" >&2
   exit 1
 fi
-"$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:4201 get "/nodes?nonvoters&ver=2" > "$W/nodes-final.txt"
+"$W/e2e-dbclient" \
+  -socket "$W/dbdata3/db.sock" get "/nodes?nonvoters&ver=2" > "$W/nodes-final.txt"
 if grep -q "localhost:4302" "$W/nodes-final.txt"; then
   echo "rogue node appears in the cluster configuration" >&2
   exit 1
@@ -385,16 +381,16 @@ echo "phase A PASS"
 # leader stays writable; nothing is retired.
 # ----------------------------------------------------------------
 echo "== phase B: withheld replication =="
-start_node b1 localhost:4401 localhost:4402 "" "$W/auth/node-db.json" "$W/bdata1" "$W/b1.log"; B1_PID=$NODE_PID
+start_node b1 localhost:4402 "" "$W/auth/node-node.json" "$W/bdata1" "$W/b1.log"; B1_PID=$NODE_PID
 wait_log "$W/b1.log" "service listening on" 50
-first_write localhost:4401 "CREATE TABLE b_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:4401 "INSERT INTO b_probe (id, note) VALUES (1, 'before')"
+first_write "$W/bdata1" "CREATE TABLE b_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/bdata1" "INSERT INTO b_probe (id, note) VALUES (1, 'before')"
 
-start_node b2 localhost:4501 localhost:4502 localhost:4402 "$W/auth/node-upg.json" "$W/bdata2" "$W/b2.log"; B2_PID=$NODE_PID
+start_node b2 localhost:4502 localhost:4402 "$W/auth/node-upg.json" "$W/bdata2" "$W/b2.log"; B2_PID=$NODE_PID
 kill -STOP $B2_PID
 sleep 3
-dbexec localhost:4401 "INSERT INTO b_probe (id, note) VALUES (2, 'while-frozen')"
-dbexec localhost:4401 "INSERT INTO b_probe (id, note) VALUES (3, 'while-frozen-2')"
+dbexec "$W/bdata1" "INSERT INTO b_probe (id, note) VALUES (2, 'while-frozen')"
+dbexec "$W/bdata1" "INSERT INTO b_probe (id, note) VALUES (3, 'while-frozen-2')"
 if grep -q "transition marker appended" "$W/b1.log"; then
   echo "marker appended while replication was withheld" >&2
   exit 1
@@ -405,9 +401,9 @@ if grep -q "promoted successor" "$W/b1.log"; then
 fi
 echo "phase B: no marker, no promotion, old leader still writable"
 kill -CONT $B2_PID
-wait_single_member localhost:4501 localhost:4502 360
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:4501 query "SELECT COUNT(*) FROM b_probe")
+wait_single_member "$W/bdata2" localhost:4502 360
+out=$("$W/e2e-dbclient" \
+  -socket "$W/bdata2/db.sock" query "SELECT COUNT(*) FROM b_probe")
 python3 - "$out" <<'PYEOF'
 import json, sys
 got = json.loads(sys.argv[1])["rows"][0][0]
@@ -424,15 +420,15 @@ echo "phase B PASS"
 # A new old leader resumes the flow; the transition completes.
 # ----------------------------------------------------------------
 echo "== phase C: leader killed after promotion, before the marker =="
-start_node c1 localhost:4601 localhost:4602 "" "$W/auth/node-db.json" "$W/cdata1" "$W/c1.log"; C1_PID=$NODE_PID
+start_node c1 localhost:4602 "" "$W/auth/node-node.json" "$W/cdata1" "$W/c1.log"; C1_PID=$NODE_PID
 wait_log "$W/c1.log" "service listening on" 50
-start_node c2 localhost:4701 localhost:4702 localhost:4602 "$W/auth/node-db.json" "$W/cdata2" "$W/c2.log"; C2_PID=$NODE_PID
+start_node c2 localhost:4702 localhost:4602 "$W/auth/node-node.json" "$W/cdata2" "$W/c2.log"; C2_PID=$NODE_PID
 wait_log "$W/c2.log" "successfully joined cluster" 75
-first_write localhost:4601 "CREATE TABLE c_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:4601 "INSERT INTO c_probe (id, note) VALUES (1, 'before-kill')"
-start_node c3 localhost:4801 localhost:4802 localhost:4602 "$W/auth/node-upg.json" "$W/cdata3" "$W/c3.log"; C3_PID=$NODE_PID
+first_write "$W/cdata1" "CREATE TABLE c_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/cdata1" "INSERT INTO c_probe (id, note) VALUES (1, 'before-kill')"
+start_node c3 localhost:4802 localhost:4602 "$W/auth/node-upg.json" "$W/cdata3" "$W/c3.log"; C3_PID=$NODE_PID
 wait_log "$W/c3.log" "successfully joined cluster" 75
-start_node c4 localhost:9101 localhost:9102 localhost:4602 "$W/auth/node-upg.json" "$W/cdata4" "$W/c4.log"; C4_PID=$NODE_PID
+start_node c4 localhost:9102 localhost:4602 "$W/auth/node-upg.json" "$W/cdata4" "$W/c4.log"; C4_PID=$NODE_PID
 wait_log "$W/c4.log" "successfully joined cluster" 75
 
 # Kill whichever old node is the leader the moment its log shows
@@ -453,14 +449,14 @@ if grep -q "transition marker appended" "$W/$KILLED.log"; then
   exit 1
 fi
 
-wait_config localhost:4801 450 localhost:4802 localhost:9102
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:4801 query "SELECT note FROM c_probe WHERE id = 1")
+wait_config "$W/cdata3" 450 localhost:4802 localhost:9102
+out=$("$W/e2e-dbclient" \
+  -socket "$W/cdata3/db.sock" query "SELECT note FROM c_probe WHERE id = 1")
 case "$out" in
   *before-kill*) ;;
   *) echo "phase C probe row missing on the new leader: '$out'" >&2; exit 1 ;;
 esac
-if [ "$KILLED" = c1 ]; then SURVIVOR=localhost:4701; else SURVIVOR=localhost:4601; fi
+if [ "$KILLED" = c1 ]; then SURVIVOR="$W/cdata2"; else SURVIVOR="$W/cdata1"; fi
 if dbexec "$SURVIVOR" "INSERT INTO c_probe (id, note) VALUES (2, 'zombie')" 2>/dev/null; then
   echo "surviving old node accepted a write after the transition" >&2
   exit 1
@@ -473,15 +469,15 @@ echo "phase C PASS"
 # still ends up leader; no old node serves a write at any point.
 # ----------------------------------------------------------------
 echo "== phase D: leader killed after the marker =="
-start_node d1 localhost:4901 localhost:4902 "" "$W/auth/node-db.json" "$W/ddata1" "$W/d1.log"; D1_PID=$NODE_PID
+start_node d1 localhost:4902 "" "$W/auth/node-node.json" "$W/ddata1" "$W/d1.log"; D1_PID=$NODE_PID
 wait_log "$W/d1.log" "service listening on" 50
-start_node d2 localhost:5001 localhost:5002 localhost:4902 "$W/auth/node-db.json" "$W/ddata2" "$W/d2.log"; D2_PID=$NODE_PID
+start_node d2 localhost:5002 localhost:4902 "$W/auth/node-node.json" "$W/ddata2" "$W/d2.log"; D2_PID=$NODE_PID
 wait_log "$W/d2.log" "successfully joined cluster" 75
-first_write localhost:4901 "CREATE TABLE d_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:4901 "INSERT INTO d_probe (id, note) VALUES (1, 'before-marker')"
-start_node d3 localhost:5101 localhost:5102 localhost:4902 "$W/auth/node-upg.json" "$W/ddata3" "$W/d3.log"; D3_PID=$NODE_PID
+first_write "$W/ddata1" "CREATE TABLE d_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/ddata1" "INSERT INTO d_probe (id, note) VALUES (1, 'before-marker')"
+start_node d3 localhost:5102 localhost:4902 "$W/auth/node-upg.json" "$W/ddata3" "$W/d3.log"; D3_PID=$NODE_PID
 wait_log "$W/d3.log" "successfully joined cluster" 75
-start_node d4 localhost:9201 localhost:9202 localhost:4902 "$W/auth/node-upg.json" "$W/ddata4" "$W/d4.log"; D4_PID=$NODE_PID
+start_node d4 localhost:9202 localhost:4902 "$W/auth/node-upg.json" "$W/ddata4" "$W/d4.log"; D4_PID=$NODE_PID
 wait_log "$W/d4.log" "successfully joined cluster" 75
 
 KILLED=""
@@ -493,7 +489,7 @@ done
 [ -n "$KILLED" ] || { echo "marker never appeared in either old leader log" >&2; exit 1; }
 echo "phase D: leader $KILLED killed after the marker"
 
-if [ "$KILLED" = d1 ]; then SURVIVOR=localhost:5001; else SURVIVOR=localhost:4901; fi
+if [ "$KILLED" = d1 ]; then SURVIVOR="$W/ddata2"; else SURVIVOR="$W/ddata1"; fi
 # Repeated write attempts against the surviving old node all
 # fail, throughout the rest of the transition.
 for i in $(seq 1 10); do
@@ -505,14 +501,14 @@ for i in $(seq 1 10); do
 done
 echo "phase D: surviving old node refused every write"
 
-wait_config localhost:5101 450 localhost:5102 localhost:9202
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:5101 query "SELECT note FROM d_probe WHERE id = 1")
+wait_config "$W/ddata3" 450 localhost:5102 localhost:9202
+out=$("$W/e2e-dbclient" \
+  -socket "$W/ddata3/db.sock" query "SELECT note FROM d_probe WHERE id = 1")
 case "$out" in
   *before-marker*) ;;
   *) echo "phase D probe row missing on the new leader: '$out'" >&2; exit 1 ;;
 esac
-dbexec localhost:5101 "INSERT INTO d_probe (id, note) VALUES (2, 'new-leader')"
+dbexec "$W/ddata3" "INSERT INTO d_probe (id, note) VALUES (2, 'new-leader')"
 stop_pid $D1_PID; stop_pid $D2_PID; stop_pid $D3_PID; stop_pid $D4_PID
 echo "phase D PASS"
 
@@ -520,20 +516,20 @@ echo "phase D PASS"
 # Phase E: one old node, happy path.
 # ----------------------------------------------------------------
 echo "== phase E: 1 old node =="
-start_node e1 localhost:5201 localhost:5202 "" "$W/auth/node-db.json" "$W/edata1" "$W/e1.log"; E1_PID=$NODE_PID
+start_node e1 localhost:5202 "" "$W/auth/node-node.json" "$W/edata1" "$W/e1.log"; E1_PID=$NODE_PID
 wait_log "$W/e1.log" "service listening on" 50
-first_write localhost:5201 "CREATE TABLE e_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:5201 "INSERT INTO e_probe (id, note) VALUES (1, 'single-old')"
-start_node e2 localhost:5301 localhost:5302 localhost:5202 "$W/auth/node-upg.json" "$W/edata2" "$W/e2.log"; E2_PID=$NODE_PID
+first_write "$W/edata1" "CREATE TABLE e_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/edata1" "INSERT INTO e_probe (id, note) VALUES (1, 'single-old')"
+start_node e2 localhost:5302 localhost:5202 "$W/auth/node-upg.json" "$W/edata2" "$W/e2.log"; E2_PID=$NODE_PID
 wait_log "$W/e2.log" "successfully joined cluster" 75
-wait_single_member localhost:5301 localhost:5302 360
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:5301 query "SELECT note FROM e_probe WHERE id = 1")
+wait_single_member "$W/edata2" localhost:5302 360
+out=$("$W/e2e-dbclient" \
+  -socket "$W/edata2/db.sock" query "SELECT note FROM e_probe WHERE id = 1")
 case "$out" in
   *single-old*) ;;
   *) echo "phase E probe row missing on the new leader: '$out'" >&2; exit 1 ;;
 esac
-dbexec localhost:5301 "INSERT INTO e_probe (id, note) VALUES (2, 'new-leader')"
+dbexec "$W/edata2" "INSERT INTO e_probe (id, note) VALUES (2, 'new-leader')"
 stop_pid $E1_PID; stop_pid $E2_PID
 echo "phase E PASS"
 
@@ -541,28 +537,28 @@ echo "phase E PASS"
 # Phase F: three old nodes, three new nodes, happy path.
 # ----------------------------------------------------------------
 echo "== phase F: 3 old nodes, 3 new nodes =="
-start_node f1 localhost:5401 localhost:5402 "" "$W/auth/node-db.json" "$W/fdata1" "$W/f1.log"; F1_PID=$NODE_PID
+start_node f1 localhost:5402 "" "$W/auth/node-node.json" "$W/fdata1" "$W/f1.log"; F1_PID=$NODE_PID
 wait_log "$W/f1.log" "service listening on" 50
-start_node f2 localhost:5501 localhost:5502 localhost:5402 "$W/auth/node-db.json" "$W/fdata2" "$W/f2.log"; F2_PID=$NODE_PID
+start_node f2 localhost:5502 localhost:5402 "$W/auth/node-node.json" "$W/fdata2" "$W/f2.log"; F2_PID=$NODE_PID
 wait_log "$W/f2.log" "successfully joined cluster" 75
-start_node f3 localhost:5601 localhost:5602 localhost:5402 "$W/auth/node-db.json" "$W/fdata3" "$W/f3.log"; F3_PID=$NODE_PID
+start_node f3 localhost:5602 localhost:5402 "$W/auth/node-node.json" "$W/fdata3" "$W/f3.log"; F3_PID=$NODE_PID
 wait_log "$W/f3.log" "successfully joined cluster" 75
-first_write localhost:5401 "CREATE TABLE f_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:5401 "INSERT INTO f_probe (id, note) VALUES (1, 'three-old')"
-start_node f4 localhost:5701 localhost:5702 localhost:5402 "$W/auth/node-upg.json" "$W/fdata4" "$W/f4.log"; F4_PID=$NODE_PID
+first_write "$W/fdata1" "CREATE TABLE f_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/fdata1" "INSERT INTO f_probe (id, note) VALUES (1, 'three-old')"
+start_node f4 localhost:5702 localhost:5402 "$W/auth/node-upg.json" "$W/fdata4" "$W/f4.log"; F4_PID=$NODE_PID
 wait_log "$W/f4.log" "successfully joined cluster" 75
-start_node f5 localhost:9301 localhost:9302 localhost:5402 "$W/auth/node-upg.json" "$W/fdata5" "$W/f5.log"; F5_PID=$NODE_PID
+start_node f5 localhost:9302 localhost:5402 "$W/auth/node-upg.json" "$W/fdata5" "$W/f5.log"; F5_PID=$NODE_PID
 wait_log "$W/f5.log" "successfully joined cluster" 75
-start_node f6 localhost:9401 localhost:9402 localhost:5402 "$W/auth/node-upg.json" "$W/fdata6" "$W/f6.log"; F6_PID=$NODE_PID
+start_node f6 localhost:9402 localhost:5402 "$W/auth/node-upg.json" "$W/fdata6" "$W/f6.log"; F6_PID=$NODE_PID
 wait_log "$W/f6.log" "successfully joined cluster" 75
-wait_config localhost:5701 450 localhost:5702 localhost:9302 localhost:9402
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:5701 query "SELECT note FROM f_probe WHERE id = 1")
+wait_config "$W/fdata4" 450 localhost:5702 localhost:9302 localhost:9402
+out=$("$W/e2e-dbclient" \
+  -socket "$W/fdata4/db.sock" query "SELECT note FROM f_probe WHERE id = 1")
 case "$out" in
   *three-old*) ;;
   *) echo "phase F probe row missing on the new leader: '$out'" >&2; exit 1 ;;
 esac
-dbexec localhost:5701 "INSERT INTO f_probe (id, note) VALUES (2, 'new-leader')"
+dbexec "$W/fdata4" "INSERT INTO f_probe (id, note) VALUES (2, 'new-leader')"
 stop_pid $F1_PID; stop_pid $F2_PID; stop_pid $F3_PID; stop_pid $F4_PID; stop_pid $F5_PID; stop_pid $F6_PID
 echo "phase F PASS"
 
@@ -573,14 +569,14 @@ echo "phase F PASS"
 # the three new-generation voters.
 # ----------------------------------------------------------------
 echo "== phase G: 3 old -> 3 new, voter count never below 3 =="
-start_node g1 localhost:6301 localhost:6302 "" "$W/auth/node-db.json" "$W/gdata1" "$W/g1.log"; G1_PID=$NODE_PID
+start_node g1 localhost:6302 "" "$W/auth/node-node.json" "$W/gdata1" "$W/g1.log"; G1_PID=$NODE_PID
 wait_log "$W/g1.log" "service listening on" 50
-start_node g2 localhost:6401 localhost:6402 localhost:6302 "$W/auth/node-db.json" "$W/gdata2" "$W/g2.log"; G2_PID=$NODE_PID
+start_node g2 localhost:6402 localhost:6302 "$W/auth/node-node.json" "$W/gdata2" "$W/g2.log"; G2_PID=$NODE_PID
 wait_log "$W/g2.log" "successfully joined cluster" 75
-start_node g3 localhost:6501 localhost:6502 localhost:6302 "$W/auth/node-db.json" "$W/gdata3" "$W/g3.log"; G3_PID=$NODE_PID
+start_node g3 localhost:6502 localhost:6302 "$W/auth/node-node.json" "$W/gdata3" "$W/g3.log"; G3_PID=$NODE_PID
 wait_log "$W/g3.log" "successfully joined cluster" 75
-first_write localhost:6301 "CREATE TABLE g_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:6301 "INSERT INTO g_probe (id, note) VALUES (1, 'three-to-three')"
+first_write "$W/gdata1" "CREATE TABLE g_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/gdata1" "INSERT INTO g_probe (id, note) VALUES (1, 'three-to-three')"
 
 # The sampler starts once the three-voter cluster is formed:
 # the invariant it checks covers the transition arc, not the
@@ -591,8 +587,8 @@ G_SAMPLER_PIDS=""
 for s in 1 2 3; do
   (
     while [ ! -f "$W/g.stop" ]; do
-      if "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-          -servers "$DBM,$UPG" localhost:6301 get "/nodes?nonvoters&ver=2" > "$W/g-nodes-$s.txt" 2>/dev/null; then
+      if "$W/e2e-dbclient" \
+          -socket "$W/gdata1/db.sock" get "/nodes?nonvoters&ver=2" > "$W/g-nodes-$s.txt" 2>/dev/null; then
         python3 - "$W/g-nodes-$s.txt" >> "$W/g-voters.txt" <<'PYEOF' || true
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -606,23 +602,23 @@ PYEOF
   G_SAMPLER_PIDS="$G_SAMPLER_PIDS $!"
 done
 
-start_node g4 localhost:6601 localhost:6602 localhost:6302 "$W/auth/node-upg.json" "$W/gdata4" "$W/g4.log"; G4_PID=$NODE_PID
+start_node g4 localhost:6602 localhost:6302 "$W/auth/node-upg.json" "$W/gdata4" "$W/g4.log"; G4_PID=$NODE_PID
 wait_log "$W/g4.log" "successfully joined cluster" 75
-start_node g5 localhost:6701 localhost:6702 localhost:6302 "$W/auth/node-upg.json" "$W/gdata5" "$W/g5.log"; G5_PID=$NODE_PID
+start_node g5 localhost:6702 localhost:6302 "$W/auth/node-upg.json" "$W/gdata5" "$W/g5.log"; G5_PID=$NODE_PID
 wait_log "$W/g5.log" "successfully joined cluster" 75
-start_node g6 localhost:6801 localhost:6802 localhost:6302 "$W/auth/node-upg.json" "$W/gdata6" "$W/g6.log"; G6_PID=$NODE_PID
+start_node g6 localhost:6802 localhost:6302 "$W/auth/node-upg.json" "$W/gdata6" "$W/g6.log"; G6_PID=$NODE_PID
 wait_log "$W/g6.log" "successfully joined cluster" 75
-wait_config localhost:6601 450 localhost:6602 localhost:6702 localhost:6802
+wait_config "$W/gdata4" 450 localhost:6602 localhost:6702 localhost:6802
 # The printed account, on the 3-to-3 arc as well.
-grep -h "transition started on the old leader" "$W/g1.log" "$W/g2.log" "$W/g3.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition started on the old leader" "$W/g1.log" "$W/g2.log" "$W/g3.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase G: old leader's transition start line missing or names the wrong measurements" >&2
   exit 1
 }
-grep -h "transition ended on the old leader" "$W/g1.log" "$W/g2.log" "$W/g3.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition ended on the old leader" "$W/g1.log" "$W/g2.log" "$W/g3.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase G: old leader's transition end line missing or names the wrong measurements" >&2
   exit 1
 }
-grep -h "transition started on the new leader" "$W/g4.log" "$W/g5.log" "$W/g6.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition started on the new leader" "$W/g4.log" "$W/g5.log" "$W/g6.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase G: new leader's transition start line missing or names the wrong measurements" >&2
   exit 1
 }
@@ -630,7 +626,7 @@ for i in $(seq 1 50); do
   grep -q "transition complete on the new leader" "$W/g4.log" "$W/g5.log" "$W/g6.log" && break
   sleep 0.4
 done
-grep -h "transition complete on the new leader" "$W/g4.log" "$W/g5.log" "$W/g6.log" | grep -q "old measurement $DBM, new measurement $UPG" || {
+grep -h "transition complete on the new leader" "$W/g4.log" "$W/g5.log" "$W/g6.log" | grep -q "old measurement $M, new measurement $UPG" || {
   echo "phase G: new leader's transition end line missing or names the wrong measurements" >&2
   exit 1
 }
@@ -648,13 +644,13 @@ if min(samples) < 3:
     sys.exit(1)
 print(f"phase G: {len(samples)} samples, voter count min {min(samples)}, max {max(samples)}")
 PYEOF
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:6601 query "SELECT note FROM g_probe WHERE id = 1")
+out=$("$W/e2e-dbclient" \
+  -socket "$W/gdata4/db.sock" query "SELECT note FROM g_probe WHERE id = 1")
 case "$out" in
   *three-to-three*) ;;
   *) echo "phase G probe row missing on the new leader: '$out'" >&2; exit 1 ;;
 esac
-dbexec localhost:6601 "INSERT INTO g_probe (id, note) VALUES (2, 'new-leader')"
+dbexec "$W/gdata4" "INSERT INTO g_probe (id, note) VALUES (2, 'new-leader')"
 stop_pid $G1_PID; stop_pid $G2_PID; stop_pid $G3_PID; stop_pid $G4_PID; stop_pid $G5_PID; stop_pid $G6_PID
 echo "phase G PASS"
 
@@ -665,22 +661,22 @@ echo "phase G PASS"
 # nothing is retired.
 # ----------------------------------------------------------------
 below_count_phase() {
-  # tag oldhttp1 oldhttp2 oldhttp3 newhttp...
+  # tag oldraft1 oldraft2 oldraft3 newraft...
   local tag=$1; shift
   local o1=$1 o2=$2 o3=$3; shift 3
   echo "== phase $tag: 3 old, $# new (below the count) =="
-  start_node ${tag}1 localhost:$o1 localhost:$((o1+1)) "" "$W/auth/node-db.json" "$W/${tag}data1" "$W/$tag-1.log"; local p1=$NODE_PID
+  start_node ${tag}1 localhost:$o1 "" "$W/auth/node-node.json" "$W/${tag}data1" "$W/$tag-1.log"; local p1=$NODE_PID
   wait_log "$W/$tag-1.log" "service listening on" 50
-  start_node ${tag}2 localhost:$o2 localhost:$((o2+1)) localhost:$((o1+1)) "$W/auth/node-db.json" "$W/${tag}data2" "$W/$tag-2.log"; local p2=$NODE_PID
+  start_node ${tag}2 localhost:$o2 localhost:$o1 "$W/auth/node-node.json" "$W/${tag}data2" "$W/$tag-2.log"; local p2=$NODE_PID
   wait_log "$W/$tag-2.log" "successfully joined cluster" 75
-  start_node ${tag}3 localhost:$o3 localhost:$((o3+1)) localhost:$((o1+1)) "$W/auth/node-db.json" "$W/${tag}data3" "$W/$tag-3.log"; local p3=$NODE_PID
+  start_node ${tag}3 localhost:$o3 localhost:$o1 "$W/auth/node-node.json" "$W/${tag}data3" "$W/$tag-3.log"; local p3=$NODE_PID
   wait_log "$W/$tag-3.log" "successfully joined cluster" 75
-  first_write localhost:$o1 "CREATE TABLE ${tag}_probe (id INTEGER PRIMARY KEY, note TEXT)"
-  dbexec localhost:$o1 "INSERT INTO ${tag}_probe (id, note) VALUES (1, 'below-count')"
+  first_write "$W/${tag}data1" "CREATE TABLE ${tag}_probe (id INTEGER PRIMARY KEY, note TEXT)"
+  dbexec "$W/${tag}data1" "INSERT INTO ${tag}_probe (id, note) VALUES (1, 'below-count')"
   local newpids=()
-  local n=4 nh
-  for nh in "$@"; do
-    start_node ${tag}$n localhost:$nh localhost:$((nh+1)) localhost:$((o1+1)) "$W/auth/node-upg.json" "$W/${tag}data$n" "$W/$tag-$n.log"
+  local n=4 nr
+  for nr in "$@"; do
+    start_node ${tag}$n localhost:$nr localhost:$o1 "$W/auth/node-upg.json" "$W/${tag}data$n" "$W/$tag-$n.log"
     newpids+=($NODE_PID)
     wait_log "$W/$tag-$n.log" "successfully joined cluster" 75
     n=$((n+1))
@@ -691,7 +687,7 @@ below_count_phase() {
   local i lf
   for i in $(seq 1 8); do
     sleep 5
-    dbexec localhost:$o1 "INSERT INTO ${tag}_probe (id, note) VALUES ($((100+i)), 'still-writable')"
+    dbexec "$W/${tag}data1" "INSERT INTO ${tag}_probe (id, note) VALUES ($((100+i)), 'still-writable')"
     for lf in "$W/$tag-1.log" "$W/$tag-2.log" "$W/$tag-3.log"; do
       if grep -q "transition marker appended" "$lf"; then
         echo "phase $tag: marker appended below the successor count" >&2
@@ -703,15 +699,13 @@ below_count_phase() {
       fi
     done
   done
-  "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-    -servers "$DBM,$UPG" localhost:$o1 get "/nodes?nonvoters&ver=2" > "$W/$tag-nodes.txt"
-  python3 - "$W/$tag-nodes.txt" $((o1+1)) $((o2+1)) $((o3+1)) "$@" <<'PYEOF'
+  "$W/e2e-dbclient" -socket "$W/${tag}data1/db.sock" get "/nodes?nonvoters&ver=2" > "$W/$tag-nodes.txt"
+  python3 - "$W/$tag-nodes.txt" $o1 $o2 $o3 "$@" <<'PYEOF'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
 nodes = json.loads(lines[1])["nodes"]
 got = {n["addr"] for n in nodes}
-want = {f"localhost:{p}" for p in sys.argv[2:5]}
-want |= {f"localhost:{int(h)+1}" for h in sys.argv[5:]}
+want = {f"localhost:{p}" for p in sys.argv[2:]}
 if not want <= got:
     print(f"configuration lost members below the successor count: missing {sorted(want - got)}", file=sys.stderr)
     sys.exit(1)
@@ -721,8 +715,8 @@ PYEOF
   for pid in "${newpids[@]}"; do stop_pid $pid; done
   echo "phase $tag PASS"
 }
-below_count_phase H 6901 7001 7101 7201
-below_count_phase I 7301 7401 7501 7601 7701
+below_count_phase H 6902 7002 7102 7202
+below_count_phase I 7302 7402 7502 7602 7702
 
 # ----------------------------------------------------------------
 # Phase J: the last-but-one old node is killed during the
@@ -731,19 +725,19 @@ below_count_phase I 7301 7401 7501 7601 7701
 # point after the kill.
 # ----------------------------------------------------------------
 echo "== phase J: old node killed during removals =="
-start_node j1 localhost:7801 localhost:7802 "" "$W/auth/node-db.json" "$W/jdata1" "$W/j1.log"; J1_PID=$NODE_PID
+start_node j1 localhost:7802 "" "$W/auth/node-node.json" "$W/jdata1" "$W/j1.log"; J1_PID=$NODE_PID
 wait_log "$W/j1.log" "service listening on" 50
-start_node j2 localhost:7901 localhost:7902 localhost:7802 "$W/auth/node-db.json" "$W/jdata2" "$W/j2.log"; J2_PID=$NODE_PID
+start_node j2 localhost:7902 localhost:7802 "$W/auth/node-node.json" "$W/jdata2" "$W/j2.log"; J2_PID=$NODE_PID
 wait_log "$W/j2.log" "successfully joined cluster" 75
-start_node j3 localhost:8001 localhost:8002 localhost:7802 "$W/auth/node-db.json" "$W/jdata3" "$W/j3.log"; J3_PID=$NODE_PID
+start_node j3 localhost:8002 localhost:7802 "$W/auth/node-node.json" "$W/jdata3" "$W/j3.log"; J3_PID=$NODE_PID
 wait_log "$W/j3.log" "successfully joined cluster" 75
-first_write localhost:7801 "CREATE TABLE j_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:7801 "INSERT INTO j_probe (id, note) VALUES (1, 'kill-during-removal')"
-start_node j4 localhost:8101 localhost:8102 localhost:7802 "$W/auth/node-upg.json" "$W/jdata4" "$W/j4.log"; J4_PID=$NODE_PID
+first_write "$W/jdata1" "CREATE TABLE j_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/jdata1" "INSERT INTO j_probe (id, note) VALUES (1, 'kill-during-removal')"
+start_node j4 localhost:8102 localhost:7802 "$W/auth/node-upg.json" "$W/jdata4" "$W/j4.log"; J4_PID=$NODE_PID
 wait_log "$W/j4.log" "successfully joined cluster" 75
-start_node j5 localhost:8201 localhost:8202 localhost:7802 "$W/auth/node-upg.json" "$W/jdata5" "$W/j5.log"; J5_PID=$NODE_PID
+start_node j5 localhost:8202 localhost:7802 "$W/auth/node-upg.json" "$W/jdata5" "$W/j5.log"; J5_PID=$NODE_PID
 wait_log "$W/j5.log" "successfully joined cluster" 75
-start_node j6 localhost:8301 localhost:8302 localhost:7802 "$W/auth/node-upg.json" "$W/jdata6" "$W/j6.log"; J6_PID=$NODE_PID
+start_node j6 localhost:8302 localhost:7802 "$W/auth/node-upg.json" "$W/jdata6" "$W/j6.log"; J6_PID=$NODE_PID
 wait_log "$W/j6.log" "successfully joined cluster" 75
 
 # The moment the first removal is observed, kill one old node
@@ -751,8 +745,8 @@ wait_log "$W/j6.log" "successfully joined cluster" 75
 J_KILLED=""
 for i in $(seq 1 1500); do
   if grep -q "removed old node" "$W/j4.log" "$W/j5.log" "$W/j6.log" 2>/dev/null; then
-    if "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-        -servers "$DBM,$UPG" localhost:8101 get "/nodes?nonvoters&ver=2" > "$W/j-nodes.txt" 2>/dev/null; then
+    if "$W/e2e-dbclient" \
+        -socket "$W/jdata4/db.sock" get "/nodes?nonvoters&ver=2" > "$W/j-nodes.txt" 2>/dev/null; then
       J_VICTIM=$(python3 - "$W/j-nodes.txt" <<'PYEOF'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -782,15 +776,15 @@ J_N=200
 J_DONE=""
 for i in $(seq 1 360); do
   J_N=$((J_N+1))
-  if dbexec_any "INSERT INTO j_probe (id, note) VALUES ($J_N, 'post-kill')" localhost:8101 localhost:8201 localhost:8301; then
+  if dbexec_any "INSERT INTO j_probe (id, note) VALUES ($J_N, 'post-kill')" "$W/jdata4" "$W/jdata5" "$W/jdata6"; then
     J_LAST_OK=$(date +%s)
   fi
   if [ $(( $(date +%s) - J_LAST_OK )) -gt 20 ]; then
     echo "phase J: no write committed for over 20s after the kill" >&2
     exit 1
   fi
-  if "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-      -servers "$DBM,$UPG" localhost:8101 get "/nodes?nonvoters&ver=2" > "$W/j-nodes.txt" 2>/dev/null; then
+  if "$W/e2e-dbclient" \
+      -socket "$W/jdata4/db.sock" get "/nodes?nonvoters&ver=2" > "$W/j-nodes.txt" 2>/dev/null; then
     if python3 - "$W/j-nodes.txt" <<'PYEOF'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -806,8 +800,8 @@ PYEOF
   sleep 0.5
 done
 [ -n "$J_DONE" ] || { echo "phase J: the sequence did not complete after the kill" >&2; exit 1; }
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:8101 query "SELECT note FROM j_probe WHERE id = 1")
+out=$("$W/e2e-dbclient" \
+  -socket "$W/jdata4/db.sock" query "SELECT note FROM j_probe WHERE id = 1")
 case "$out" in
   *kill-during-removal*) ;;
   *) echo "phase J probe row missing on the new leader: '$out'" >&2; exit 1 ;;
@@ -827,19 +821,19 @@ echo "phase J PASS"
 # the removals resume and complete.
 # ----------------------------------------------------------------
 echo "== phase K: new node killed before removals finish =="
-start_node k1 localhost:8401 localhost:8402 "" "$W/auth/node-db.json" "$W/kdata1" "$W/k1.log"; K1_PID=$NODE_PID
+start_node k1 localhost:8402 "" "$W/auth/node-node.json" "$W/kdata1" "$W/k1.log"; K1_PID=$NODE_PID
 wait_log "$W/k1.log" "service listening on" 50
-start_node k2 localhost:8501 localhost:8502 localhost:8402 "$W/auth/node-db.json" "$W/kdata2" "$W/k2.log"; K2_PID=$NODE_PID
+start_node k2 localhost:8502 localhost:8402 "$W/auth/node-node.json" "$W/kdata2" "$W/k2.log"; K2_PID=$NODE_PID
 wait_log "$W/k2.log" "successfully joined cluster" 75
-start_node k3 localhost:8601 localhost:8602 localhost:8402 "$W/auth/node-db.json" "$W/kdata3" "$W/k3.log"; K3_PID=$NODE_PID
+start_node k3 localhost:8602 localhost:8402 "$W/auth/node-node.json" "$W/kdata3" "$W/k3.log"; K3_PID=$NODE_PID
 wait_log "$W/k3.log" "successfully joined cluster" 75
-first_write localhost:8401 "CREATE TABLE k_probe (id INTEGER PRIMARY KEY, note TEXT)"
-dbexec localhost:8401 "INSERT INTO k_probe (id, note) VALUES (1, 'retirement-count-check')"
-start_node k4 localhost:8701 localhost:8702 localhost:8402 "$W/auth/node-upg.json" "$W/kdata4" "$W/k4.log"; K4_PID=$NODE_PID
+first_write "$W/kdata1" "CREATE TABLE k_probe (id INTEGER PRIMARY KEY, note TEXT)"
+dbexec "$W/kdata1" "INSERT INTO k_probe (id, note) VALUES (1, 'retirement-count-check')"
+start_node k4 localhost:8702 localhost:8402 "$W/auth/node-upg.json" "$W/kdata4" "$W/k4.log"; K4_PID=$NODE_PID
 wait_log "$W/k4.log" "successfully joined cluster" 75
-start_node k5 localhost:8801 localhost:8802 localhost:8402 "$W/auth/node-upg.json" "$W/kdata5" "$W/k5.log"; K5_PID=$NODE_PID
+start_node k5 localhost:8802 localhost:8402 "$W/auth/node-upg.json" "$W/kdata5" "$W/k5.log"; K5_PID=$NODE_PID
 wait_log "$W/k5.log" "successfully joined cluster" 75
-start_node k6 localhost:8901 localhost:8902 localhost:8402 "$W/auth/node-upg.json" "$W/kdata6" "$W/k6.log"; K6_PID=$NODE_PID
+start_node k6 localhost:8902 localhost:8402 "$W/auth/node-upg.json" "$W/kdata6" "$W/k6.log"; K6_PID=$NODE_PID
 wait_log "$W/k6.log" "successfully joined cluster" 75
 
 # Kill the last new node the moment the completion judgement is
@@ -863,8 +857,8 @@ echo "phase K: new node k6 killed at the start of the removal phase"
 # in the configuration. At most one removal may have slipped
 # through before the kill, so at least two must remain.
 sleep 5
-"$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:8701 get "/nodes?nonvoters&ver=2" > "$W/k-nodes.txt"
+"$W/e2e-dbclient" \
+  -socket "$W/kdata4/db.sock" get "/nodes?nonvoters&ver=2" > "$W/k-nodes.txt"
 K_SNAPSHOT=$(python3 - "$W/k-nodes.txt" <<'PYEOF'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -887,12 +881,12 @@ K_N=200
 for i in $(seq 1 15); do
   sleep 5
   K_N=$((K_N+1))
-  dbexec_any "INSERT INTO k_probe (id, note) VALUES ($K_N, 'during-halt')" localhost:8701 localhost:8801 || {
+  dbexec_any "INSERT INTO k_probe (id, note) VALUES ($K_N, 'during-halt')" "$W/kdata4" "$W/kdata5" || {
     echo "phase K: writes stopped committing while the removals were halted" >&2
     exit 1
   }
-  "$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-    -servers "$DBM,$UPG" localhost:8701 get "/nodes?nonvoters&ver=2" > "$W/k-nodes.txt"
+  "$W/e2e-dbclient" \
+    -socket "$W/kdata4/db.sock" get "/nodes?nonvoters&ver=2" > "$W/k-nodes.txt"
   python3 - "$W/k-nodes.txt" "$K_SNAPSHOT" <<'PYEOF'
 import json, sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -920,10 +914,10 @@ echo "phase K: halt reported with the successor count check"
 
 # The killed node returns with its data: the count is restored,
 # the removals resume and complete.
-start_node k6 localhost:8901 localhost:8902 localhost:8402 "$W/auth/node-upg.json" "$W/kdata6" "$W/k6-restart.log"; K6R_PID=$NODE_PID
-wait_config localhost:8701 450 localhost:8702 localhost:8802 localhost:8902
-out=$("$W/e2e-dbclient" -soft "$W/auth/node-host.json" -registry "$W/registry.json" \
-  -servers "$DBM,$UPG" localhost:8701 query "SELECT note FROM k_probe WHERE id = 1")
+start_node k6 localhost:8902 localhost:8402 "$W/auth/node-upg.json" "$W/kdata6" "$W/k6-restart.log"; K6R_PID=$NODE_PID
+wait_config "$W/kdata4" 450 localhost:8702 localhost:8802 localhost:8902
+out=$("$W/e2e-dbclient" \
+  -socket "$W/kdata4/db.sock" query "SELECT note FROM k_probe WHERE id = 1")
 case "$out" in
   *retirement-count-check*) ;;
   *) echo "phase K probe row missing on the new leader: '$out'" >&2; exit 1 ;;

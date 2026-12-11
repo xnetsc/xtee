@@ -30,7 +30,6 @@ type fakeContract struct {
 	collat    string
 	version   uint64
 	db        [][32]byte
-	clients   [][32]byte
 	upgrade   [32]byte
 	hasUp     bool
 	successor common.Address
@@ -161,16 +160,11 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 			return m.Outputs.Pack(c.successor)
 		case "configVersion":
 			return m.Outputs.Pack(new(big.Int).SetUint64(c.version))
-		case "dbMeasurements":
+		case "nodeMeasurements":
 			if c.failLists {
 				return nil, fmt.Errorf("list read failed")
 			}
 			return m.Outputs.Pack(c.db)
-		case "clientMeasurements":
-			if c.failLists {
-				return nil, fmt.Errorf("list read failed")
-			}
-			return m.Outputs.Pack(c.clients)
 		case "upgradeTarget":
 			return m.Outputs.Pack(c.upgrade)
 		}
@@ -219,7 +213,7 @@ func TestFollowCollateralURL(t *testing.T) {
 
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 1, collat: "http://127.0.0.1:19001",
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -234,7 +228,7 @@ func TestFollowCollateralURL(t *testing.T) {
 
 	chain2 := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 1,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv2 := httptest.NewServer(chain2)
 	defer srv2.Close()
@@ -249,9 +243,9 @@ func TestFollowCollateralURL(t *testing.T) {
 func TestFollowStallSettlesOnLastAdoptedLevel(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 4,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrC},
+			db: [][32]byte{meas(0xb1)}, successor: addrC},
 		addrC: {noCode: true},
 	})
 	srv := httptest.NewServer(chain)
@@ -280,12 +274,12 @@ func TestFollowStallSettlesOnLastAdoptedLevel(t *testing.T) {
 	if sink.saved == nil || sink.saved.Contract != addrB || sink.saved.Version != 4 {
 		t.Fatalf("sink holds %+v, want B at version 4", sink.saved)
 	}
-	list, err := f.DBMeasurements(ctx)
+	list, err := f.NodeMeasurements(ctx)
 	if err != nil {
-		t.Fatalf("DBMeasurements: %v", err)
+		t.Fatalf("NodeMeasurements: %v", err)
 	}
 	if len(list) != 1 || list[0] != meas(0xb1) {
-		t.Fatalf("DBMeasurements = %v, want B's list", list)
+		t.Fatalf("NodeMeasurements = %v, want B's list", list)
 	}
 }
 
@@ -300,9 +294,9 @@ func TestFollowDeadDeclaredRPCSettlesOnReadState(t *testing.T) {
 
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 3, rpc: deadURL,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -335,7 +329,7 @@ func TestFollowDeadDeclaredRPCSettlesOnReadState(t *testing.T) {
 func TestFollowWorkingDeclaredRPCAdopted(t *testing.T) {
 	bState := func(rpc string) *fakeContract {
 		return &fakeContract{chainID: 31337, hasChain: true, version: 3, rpc: rpc,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}}
+			db: [][32]byte{meas(0xb1)}}
 	}
 	srv2 := httptest.NewServer(newFakeChain(31337, map[common.Address]*fakeContract{}))
 	defer srv2.Close()
@@ -344,7 +338,7 @@ func TestFollowWorkingDeclaredRPCAdopted(t *testing.T) {
 
 	srv1 := httptest.NewServer(newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: bState(srv2.URL),
 	}))
 	defer srv1.Close()
@@ -372,9 +366,9 @@ func TestFollowWorkingDeclaredRPCAdopted(t *testing.T) {
 func TestFollowRollbackLevelNotAdopted(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -406,9 +400,9 @@ func TestFollowRollbackLevelNotAdopted(t *testing.T) {
 func TestFollowUnreadableListsLevelNotAdopted(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 4, failLists: true,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -442,15 +436,14 @@ func TestFollowUnreadableListsLevelNotAdopted(t *testing.T) {
 func TestFollowPersistedHigherVersionWins(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
-		DBMeasurements:     []string{FormatMeasurement(meas(0x51))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x52))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0x51))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -466,8 +459,8 @@ func TestFollowPersistedHigherVersionWins(t *testing.T) {
 	if cfg.Contract != addrA || cfg.Version != 5 {
 		t.Fatalf("resolved = %s version %d, want the persisted A version 5", cfg.Contract, cfg.Version)
 	}
-	if len(cfg.DBMeasurements) != 1 || cfg.DBMeasurements[0] != FormatMeasurement(meas(0x51)) {
-		t.Fatalf("resolved DB list = %v, want the persisted record's list", cfg.DBMeasurements)
+	if len(cfg.NodeMeasurements) != 1 || cfg.NodeMeasurements[0] != FormatMeasurement(meas(0x51)) {
+		t.Fatalf("resolved DB list = %v, want the persisted record's list", cfg.NodeMeasurements)
 	}
 	if sink.saved == nil || sink.saved.Version != 5 {
 		t.Fatalf("sink holds %+v, want the version 5 record untouched", sink.saved)
@@ -486,15 +479,14 @@ func TestFollowPersistedHigherVersionWins(t *testing.T) {
 func TestFollowContractHigherVersionOverwrites(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 3,
-		DBMeasurements:     []string{FormatMeasurement(meas(0x31))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x32))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0x31))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -513,8 +505,8 @@ func TestFollowContractHigherVersionOverwrites(t *testing.T) {
 	if sink.saved == nil || sink.saved.Version != 5 {
 		t.Fatalf("sink holds %+v, want the version 5 record written over version 3", sink.saved)
 	}
-	if len(sink.saved.DBMeasurements) != 1 || sink.saved.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
-		t.Fatalf("sink DB list = %v, want the contract's list", sink.saved.DBMeasurements)
+	if len(sink.saved.NodeMeasurements) != 1 || sink.saved.NodeMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("sink DB list = %v, want the contract's list", sink.saved.NodeMeasurements)
 	}
 	if sink.saves != 1 {
 		t.Fatalf("sink Save called %d times, want exactly 1", sink.saves)
@@ -534,17 +526,16 @@ func TestFollowContractHigherVersionOverwrites(t *testing.T) {
 func TestFollowMigrationSeededVersions(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 6,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 6,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xa1))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -582,9 +573,9 @@ func TestFollowMigrationSeededVersions(t *testing.T) {
 func TestFollowPersistedRecordRepointsResolution(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 		addrB: {chainID: 31337, hasChain: true, version: 7,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -604,8 +595,7 @@ func TestFollowPersistedRecordRepointsResolution(t *testing.T) {
 	// The database now holds a newer record naming B.
 	sink.saved = &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrB, Version: 7,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xb1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xb2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xb1))},
 	}
 	// Force the next ensure to re-resolve.
 	f.mu.Lock()
@@ -624,12 +614,12 @@ func TestFollowPersistedRecordRepointsResolution(t *testing.T) {
 	if f.maxVersion != 7 {
 		t.Fatalf("maxVersion = %d, want 7", f.maxVersion)
 	}
-	list, err := f.DBMeasurements(ctx)
+	list, err := f.NodeMeasurements(ctx)
 	if err != nil {
-		t.Fatalf("DBMeasurements: %v", err)
+		t.Fatalf("NodeMeasurements: %v", err)
 	}
 	if len(list) != 1 || list[0] != meas(0xb1) {
-		t.Fatalf("DBMeasurements = %v, want B's list", list)
+		t.Fatalf("NodeMeasurements = %v, want B's list", list)
 	}
 }
 
@@ -646,8 +636,7 @@ func TestFollowUnreadableContractWithCacheNotAdopted(t *testing.T) {
 
 	saved := &ResolvedConfig{
 		RPC: deadURL, ChainID: 31337, Contract: addrB, Version: 7,
-		DBMeasurements:     []string{FormatMeasurement(meas(0x71))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x72))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0x71))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(deadURL, 31337, addrA)
@@ -693,15 +682,14 @@ func TestFollowFirstLevelUnreadable(t *testing.T) {
 func TestFollowEqualVersionDifferentContent(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
-		DBMeasurements:     []string{FormatMeasurement(meas(0x51))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x52))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0x51))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -714,18 +702,18 @@ func TestFollowEqualVersionDifferentContent(t *testing.T) {
 	if !ok {
 		t.Fatal("no resolved configuration")
 	}
-	if len(cfg.DBMeasurements) != 1 || cfg.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
-		t.Fatalf("resolved DB list = %v, want the contract's list (contract wins at equal version)", cfg.DBMeasurements)
+	if len(cfg.NodeMeasurements) != 1 || cfg.NodeMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("resolved DB list = %v, want the contract's list (contract wins at equal version)", cfg.NodeMeasurements)
 	}
 	if sink.saves != 1 {
 		t.Fatalf("sink Save called %d times, want exactly 1 (the winner written back)", sink.saves)
 	}
-	if sink.saved == nil || len(sink.saved.DBMeasurements) != 1 || sink.saved.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+	if sink.saved == nil || len(sink.saved.NodeMeasurements) != 1 || sink.saved.NodeMeasurements[0] != FormatMeasurement(meas(0xa1)) {
 		t.Fatalf("sink holds %+v, want the contract's record", sink.saved)
 	}
-	list, err := f.DBMeasurements(ctx)
+	list, err := f.NodeMeasurements(ctx)
 	if err != nil || len(list) != 1 || list[0] != meas(0xa1) {
-		t.Fatalf("DBMeasurements = %v, %v; want the contract's list", list, err)
+		t.Fatalf("NodeMeasurements = %v, %v; want the contract's list", list, err)
 	}
 }
 
@@ -735,17 +723,16 @@ func TestFollowEqualVersionDifferentContent(t *testing.T) {
 func TestFollowCachePointsAtPredecessor(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 4,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 6,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 4,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xa1))},
 	}
 	sink := &memSink{saved: saved}
 	// The manifest (bootstrap) pointer names B directly.
@@ -771,21 +758,20 @@ func TestFollowCachePointsAtPredecessor(t *testing.T) {
 func TestFollowCachePointsAtUnrelatedContract(t *testing.T) {
 	manifestChain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srvM := httptest.NewServer(manifestChain)
 	defer srvM.Close()
 	cacheChain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrB: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srvC := httptest.NewServer(cacheChain)
 	defer srvC.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srvC.URL, ChainID: 31337, Contract: addrB, Version: 3,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xb1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xb2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xb1))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srvM.URL, 31337, addrA)
@@ -818,7 +804,7 @@ func TestFollowDeadManifestRPCDeclaredRPCAdopted(t *testing.T) {
 	srvD := httptest.NewServer(declaredChain)
 	defer srvD.Close()
 	state := &fakeContract{chainID: 31337, hasChain: true, version: 3, rpc: srvD.URL,
-		db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}}
+		db: [][32]byte{meas(0xa1)}}
 	declaredChain.contracts[addrA] = state
 	servingChain := newFakeChain(31337, map[common.Address]*fakeContract{addrA: state})
 	srvS := httptest.NewServer(servingChain)
@@ -826,8 +812,7 @@ func TestFollowDeadManifestRPCDeclaredRPCAdopted(t *testing.T) {
 
 	saved := &ResolvedConfig{
 		RPC: srvS.URL, ChainID: 31337, Contract: addrA, Version: 3,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xa1))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(deadURL, 31337, addrA)
@@ -849,11 +834,11 @@ func TestFollowDeadManifestRPCDeclaredRPCAdopted(t *testing.T) {
 func TestFollowChainABCAllLive(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 4,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrC},
+			db: [][32]byte{meas(0xb1)}, successor: addrC},
 		addrC: {chainID: 31337, hasChain: true, version: 6,
-			db: [][32]byte{meas(0xc1)}, clients: [][32]byte{meas(0xc2)}},
+			db: [][32]byte{meas(0xc1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -872,9 +857,9 @@ func TestFollowChainABCAllLive(t *testing.T) {
 	if sink.saved == nil || sink.saved.Contract != addrC || sink.saved.Version != 6 {
 		t.Fatalf("sink holds %+v, want C version 6", sink.saved)
 	}
-	list, err := f.DBMeasurements(ctx)
+	list, err := f.NodeMeasurements(ctx)
 	if err != nil || len(list) != 1 || list[0] != meas(0xc1) {
-		t.Fatalf("DBMeasurements = %v, %v; want C's list", list, err)
+		t.Fatalf("NodeMeasurements = %v, %v; want C's list", list, err)
 	}
 }
 
@@ -885,17 +870,16 @@ func TestFollowChainABCAllLive(t *testing.T) {
 func TestFollowWronglySeededSuccessorStaysIneffective(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 6,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+			db: [][32]byte{meas(0xa1)}, successor: addrB},
 		addrB: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+			db: [][32]byte{meas(0xb1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
-		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0xa1))},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -922,7 +906,7 @@ func TestFollowWronglySeededSuccessorStaysIneffective(t *testing.T) {
 func TestFollowRepeatedResolutionsNoExtraSaves(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -957,7 +941,7 @@ func TestFollowRepeatedResolutionsNoExtraSaves(t *testing.T) {
 func TestFollowRestartNeverDecreases(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -991,7 +975,7 @@ func TestFollowZeroChainIDEntryRejected(t *testing.T) {
 	raw := make([]byte, 32) // chain id 0
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainIDRaw: raw, version: 1,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -1015,7 +999,7 @@ func TestFollowZeroChainIDEntryRejected(t *testing.T) {
 // effect through any side path.
 func TestFollowMalformedChainIDKeepsPreviousState(t *testing.T) {
 	contract := &fakeContract{chainID: 31337, hasChain: true, version: 2,
-		db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}}
+		db: [][32]byte{meas(0xa1)}}
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{addrA: contract})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -1047,7 +1031,7 @@ func TestFollowMalformedChainIDKeepsPreviousState(t *testing.T) {
 func TestFollowMalformedNodesEntryErrors(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 1, nodesRaw: []byte("{not json"),
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -1068,8 +1052,7 @@ func TestFollowMalformedSavedListsFailLoudly(t *testing.T) {
 
 	saved := &ResolvedConfig{
 		RPC: deadURL, ChainID: 31337, Contract: addrA, Version: 4,
-		DBMeasurements:     []string{"not-a-measurement"},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x42))},
+		NodeMeasurements: []string{"not-a-measurement"},
 	}
 	f := NewFollowingRegistry(deadURL, 31337, addrA)
 	f.SetConfigSink(&memSink{saved: saved})
@@ -1091,15 +1074,14 @@ func TestFollowMalformedSavedListsFailLoudly(t *testing.T) {
 func TestFollowMalformedSavedListsRescuedByContract(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 6,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 
 	saved := &ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 4,
-		DBMeasurements:     []string{"not-a-measurement"},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x42))},
+		NodeMeasurements: []string{"not-a-measurement"},
 	}
 	sink := &memSink{saved: saved}
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
@@ -1111,8 +1093,8 @@ func TestFollowMalformedSavedListsRescuedByContract(t *testing.T) {
 	if !ok || cfg.Version != 6 {
 		t.Fatalf("resolved = %+v, %v; want the contract's version 6", cfg, ok)
 	}
-	if sink.saved == nil || sink.saved.Version != 6 || len(sink.saved.DBMeasurements) != 1 ||
-		sink.saved.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+	if sink.saved == nil || sink.saved.Version != 6 || len(sink.saved.NodeMeasurements) != 1 ||
+		sink.saved.NodeMeasurements[0] != FormatMeasurement(meas(0xa1)) {
 		t.Fatalf("sink holds %+v, want the contract's record written over the malformed cache", sink.saved)
 	}
 }
@@ -1122,7 +1104,7 @@ func TestFollowMalformedSavedListsRescuedByContract(t *testing.T) {
 func TestBootFirstBootDialsManifest(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -1152,7 +1134,7 @@ func TestBootFirstBootDialsManifest(t *testing.T) {
 func TestBootChainHigherOverwritesCacheFile(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 5,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -1180,7 +1162,7 @@ func TestBootChainHigherOverwritesCacheFile(t *testing.T) {
 func TestBootCacheHigherLeavesFileByteIdentical(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 3,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
@@ -1190,8 +1172,7 @@ func TestBootCacheHigherLeavesFileByteIdentical(t *testing.T) {
 	sink := NewFileConfigSink(path)
 	saved := ResolvedConfig{
 		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
-		DBMeasurements:     []string{FormatMeasurement(meas(0x51))},
-		ClientMeasurements: []string{FormatMeasurement(meas(0x52))},
+		NodeMeasurements: []string{FormatMeasurement(meas(0x51))},
 	}
 	if err := sink.Save(ctx, saved); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -1229,7 +1210,7 @@ func TestBootCacheChainDownManifestNotDialed(t *testing.T) {
 
 	manifestChain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 2,
-			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+			db: [][32]byte{meas(0xa1)}},
 	})
 	srvM := httptest.NewServer(manifestChain)
 	defer srvM.Close()

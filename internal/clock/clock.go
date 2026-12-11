@@ -1,4 +1,5 @@
-// Package clock provides the coordinated clock both services use
+// Package clock provides the coordinated clock the node's
+// programs use
 // for every absolute-time decision: session expiry, token expiry,
 // certificate validity windows, and every other expiry judgement.
 //

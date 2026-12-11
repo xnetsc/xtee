@@ -1,11 +1,10 @@
 // Command perf-db benchmarks the database service through its HTTP
 // API: single-statement writes, batched transactional writes, and
-// linearizable reads, at several concurrency levels. It runs either
-// against an RA-TLS cluster (default: identity and TLS configuration
-// from a software-quote node file and a file registry, node list
-// spread with the same round-robin-plus-failover policy as the
-// shipped client) or, with -plain, against a plain rqlite cluster
-// as a no-RA-TLS baseline.
+// linearizable reads, at several concurrency levels. By default it
+// runs against a combined node's database API over the
+// enclave-internal Unix socket (the shipped appgw client, exactly
+// the hop the node's gateway uses); with -plain it runs against a
+// plain rqlite cluster as a baseline.
 //
 // Used by scripts/perf-db.sh only; not part of any deployment.
 package main
@@ -27,20 +26,19 @@ import (
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
-	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
 )
 
-// dbAPI is the surface the benchmarks use. In RA-TLS mode it is the
+// dbAPI is the surface the benchmarks use. In socket mode it is the
 // shipped appgw.HTTPDBClient; in plain mode it is the local
-// plainClient below, which mirrors its request policy over HTTP.
+// plainClient below.
 type dbAPI interface {
 	Execute(ctx context.Context, sql string, params ...any) error
 	ExecuteMany(ctx context.Context, stmts [][]any) error
 	Query(ctx context.Context, sql string, params ...any) ([]string, [][]any, error)
 }
 
-// plainClient speaks plain HTTP to rqlite nodes with the same
-// round-robin start and failover walk as appgw.HTTPDBClient.
+// plainClient speaks plain HTTP to rqlite nodes, spreading requests
+// over the given addresses with failover.
 type plainClient struct {
 	bases   []string
 	http    *http.Client
@@ -182,21 +180,27 @@ func firstErr(errs []error) error {
 
 func main() {
 	var (
-		basesFlag    = flag.String("bases", "", "comma-separated database node addresses (bare host:port)")
-		plain        = flag.Bool("plain", false, "talk plain HTTP to a non-RA-TLS cluster (baseline)")
-		softNodeFile = flag.String("soft-node-file", "", "software-quote node file (client measurement) for RA-TLS mode")
-		registryFile = flag.String("registry-file", "", "file registry for RA-TLS mode")
-		writes       = flag.Int("writes", 2000, "single-statement writes per concurrency level")
-		batchReqs    = flag.Int("batch-requests", 400, "batch write requests per concurrency level")
-		batchSize    = flag.Int("batch-size", 50, "statements per batch write request")
-		reads        = flag.Int("reads", 5000, "linearizable reads per concurrency level")
-		concFlag     = flag.String("concurrency", "1,8,32", "comma-separated concurrency levels")
+		basesFlag = flag.String("bases", "", "comma-separated database node addresses (bare host:port), plain mode only")
+		plain     = flag.Bool("plain", false, "talk plain HTTP to a plain rqlite cluster (baseline)")
+		socket    = flag.String("socket", "", "Unix socket of the node's database HTTP API (socket mode)")
+		writes    = flag.Int("writes", 2000, "single-statement writes per concurrency level")
+		batchReqs = flag.Int("batch-requests", 400, "batch write requests per concurrency level")
+		batchSize = flag.Int("batch-size", 50, "statements per batch write request")
+		reads     = flag.Int("reads", 5000, "linearizable reads per concurrency level")
+		concFlag  = flag.String("concurrency", "1,8,32", "comma-separated concurrency levels")
 	)
 	flag.Parse()
 
-	bases := strings.Split(*basesFlag, ",")
-	if len(bases) == 0 || bases[0] == "" {
-		fmt.Println("-bases is required")
+	var bases []string
+	if *basesFlag != "" {
+		bases = strings.Split(*basesFlag, ",")
+	}
+	if *plain && len(bases) == 0 {
+		fmt.Println("-bases is required in plain mode")
+		os.Exit(2)
+	}
+	if !*plain && *socket == "" {
+		fmt.Println("-socket is required in socket mode")
 		os.Exit(2)
 	}
 	var concs []int
@@ -211,26 +215,14 @@ func main() {
 
 	ctx := context.Background()
 	var db dbAPI
-	mode := "ratls"
+	mode := "socket"
+	target := *socket
 	if *plain {
 		mode = "plain"
+		target = *basesFlag
 		db = &plainClient{bases: bases, http: &http.Client{Timeout: 60 * time.Second}}
 	} else {
-		boot, err := ratlsboot.Setup(ctx, ratlsboot.Params{
-			SoftNodeFile: *softNodeFile,
-			RegistryFile: *registryFile,
-		})
-		if err != nil {
-			fmt.Println("RA-TLS setup:", err)
-			os.Exit(1)
-		}
-		db = appgw.NewHTTPDBClient(bases, &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig:     boot.DBClientConfig(),
-				MaxIdleConnsPerHost: 64,
-			},
-		})
+		db = appgw.NewUnixDBClient(*socket)
 	}
 
 	if err := db.Execute(ctx, `CREATE TABLE IF NOT EXISTS perf_items (
@@ -244,7 +236,7 @@ func main() {
 	}
 
 	var idCounter atomic.Int64
-	fmt.Printf("== perf-db mode=%s nodes=%s ==\n", mode, *basesFlag)
+	fmt.Printf("== perf-db mode=%s target=%s ==\n", mode, target)
 	for _, conc := range concs {
 		bench(mode, "write single", *writes, conc, func(i int) error {
 			id := idCounter.Add(1)
