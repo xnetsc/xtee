@@ -77,8 +77,12 @@ type NodeTransport struct {
 	// responses: for each peer, the highest log index the peer has
 	// acknowledged. Because the Raft log is a prefix, a peer that
 	// has acknowledged index N holds every entry up to N.
-	progMu   sync.Mutex
-	progress map[raft.ServerID]uint64
+	// progressAt records when each peer last acknowledged
+	// anything (a heartbeat response suffices), which is the
+	// first-hand liveness signal for that peer.
+	progMu     sync.Mutex
+	progress   map[raft.ServerID]uint64
+	progressAt map[raft.ServerID]time.Time
 
 	lastAppendEntriesRxTime rsync.AtomicTime
 	commandCommitIndex      atomic.Uint64
@@ -102,6 +106,7 @@ func NewNodeTransport(transport *raft.NetworkTransport, compressSnap bool) *Node
 		done:             make(chan struct{}),
 		logger:           log.New(os.Stderr, "[transport] ", log.LstdFlags),
 		progress:         make(map[raft.ServerID]uint64),
+		progressAt:       make(map[raft.ServerID]time.Time),
 	}
 
 	n.consume(n.dstCh, n.srcCh, n.done)
@@ -184,9 +189,23 @@ func (n *NodeTransport) PeerProgress(id raft.ServerID) (uint64, bool) {
 	return idx, ok
 }
 
+// PeerProgressAt returns the peer's acknowledged log index, the
+// time of its most recent acknowledgement of anything (a
+// heartbeat response refreshes it), and whether any
+// acknowledgement has been recorded. The timestamp is the
+// liveness signal: a peer that has stopped acknowledging stops
+// being live once the timestamp ages out.
+func (n *NodeTransport) PeerProgressAt(id raft.ServerID) (uint64, time.Time, bool) {
+	n.progMu.Lock()
+	defer n.progMu.Unlock()
+	at, ok := n.progressAt[id]
+	return n.progress[id], at, ok
+}
+
 func (n *NodeTransport) recordProgress(id raft.ServerID, idx uint64) {
 	n.progMu.Lock()
 	defer n.progMu.Unlock()
+	n.progressAt[id] = time.Now()
 	if idx > n.progress[id] {
 		n.progress[id] = idx
 	}

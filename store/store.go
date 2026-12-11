@@ -1533,6 +1533,17 @@ func (s *Store) PeerProgress(id string) (uint64, bool) {
 	return s.raftTn.PeerProgress(raft.ServerID(id))
 }
 
+// PeerProgressAt returns the peer's acknowledged log index and
+// the time of its most recent acknowledgement, learned first-hand
+// by this node's transport from AppendEntries and InstallSnapshot
+// responses. The timestamp is the peer's liveness signal.
+func (s *Store) PeerProgressAt(id string) (uint64, time.Time, bool) {
+	if s.raftTn == nil {
+		return 0, time.Time{}, false
+	}
+	return s.raftTn.PeerProgressAt(raft.ServerID(id))
+}
+
 // SetVotePolicy installs the vote gate on the node transport:
 // vote and pre-vote requests from candidates the policy refuses
 // are answered with the vote withheld and never reach the Raft

@@ -34,8 +34,9 @@ type Server struct {
 	mux       *http.ServeMux
 	srv       *http.Server
 
-	mu     sync.Mutex
-	layers map[string]*Layer
+	mu         sync.Mutex
+	layers     map[string]*Layer
+	onDialPeer func(address string, state *tls.ConnectionState)
 }
 
 // NewServer listens on addr (TCP) and prepares a WSS server using
@@ -59,6 +60,19 @@ func NewServer(addr string, serverCfg, clientCfg *tls.Config, onPeer func(string
 	return s, nil
 }
 
+// SetDialPeerCallback installs the callback invoked for every
+// connection the Layers dial, with the address that was dialed
+// (the peer's advertised address, exactly as it appears in the
+// Raft configuration) and the verified TLS state of the
+// connection. It is the dial-side counterpart of the onPeer
+// callback for accepted connections: a node that dials a peer
+// learns who it is talking to under the address it dialed.
+func (s *Server) SetDialPeerCallback(fn func(address string, state *tls.ConnectionState)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onDialPeer = fn
+}
+
 // Layer returns the Layer for an endpoint path, registering the
 // endpoint on first use. The same Layer accepts connections and
 // dials peers at the same path.
@@ -72,7 +86,14 @@ func (s *Server) Layer(path string) *Layer {
 		addr:   s.ln.Addr(),
 		conns:  make(chan net.Conn, 16),
 		closed: make(chan struct{}),
-		dialer: &Dialer{TLSConfig: s.clientCfg, Path: path},
+		dialer: &Dialer{TLSConfig: s.clientCfg, Path: path, OnPeer: func(address string, state *tls.ConnectionState) {
+			s.mu.Lock()
+			fn := s.onDialPeer
+			s.mu.Unlock()
+			if fn != nil {
+				fn(address, state)
+			}
+		}},
 	}
 	s.layers[path] = l
 	s.mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +175,13 @@ func (l *Layer) Dial(address string, timeout time.Duration) (net.Conn, error) {
 type Dialer struct {
 	TLSConfig *tls.Config
 	Path      string
+	// OnPeer, if set, is called after each successful TLS
+	// handshake with the address that was dialed and the
+	// connection's verified TLS state. The dial is performed
+	// through a DialTLSContext so the state of the exact
+	// connection that will carry the WebSocket is what is
+	// reported, under the exact address that was dialed.
+	OnPeer func(address string, state *tls.ConnectionState)
 }
 
 // NewDialer returns a Dialer for an endpoint path.
@@ -170,12 +198,36 @@ func (d *Dialer) Dial(address string, timeout time.Duration) (net.Conn, error) {
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	hc := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:     d.TLSConfig,
-			TLSHandshakeTimeout: timeout,
-		},
+	tr := &http.Transport{
+		TLSHandshakeTimeout: timeout,
 	}
+	if d.OnPeer != nil {
+		// Dial the TLS connection directly so the verified state
+		// of this exact connection can be reported under the
+		// dialed address before the WebSocket upgrade runs over
+		// it. The handshake runs the configured verification
+		// (for RA-TLS, the quote-based VerifyPeerCertificate),
+		// so a state is only ever reported for a peer that
+		// passed it.
+		tr.DialTLSContext = func(hctx context.Context, network, _ string) (net.Conn, error) {
+			var nd net.Dialer
+			raw, err := nd.DialContext(hctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			tc := tls.Client(raw, d.TLSConfig)
+			if err := tc.HandshakeContext(hctx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			state := tc.ConnectionState()
+			d.OnPeer(address, &state)
+			return tc, nil
+		}
+	} else {
+		tr.TLSClientConfig = d.TLSConfig
+	}
+	hc := &http.Client{Transport: tr}
 	c, _, err := websocket.Dial(ctx, "wss://"+address+d.Path, &websocket.DialOptions{
 		HTTPClient: hc,
 	})

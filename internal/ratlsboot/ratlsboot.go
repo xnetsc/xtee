@@ -322,7 +322,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 			return id.Measurement
 		}
 		return [32]byte{}
-	})
+	}, b.Peers)
 	if b.follower != nil {
 		if p.ConfigCachePath != "" {
 			b.follower.SetConfigSink(registry.NewFileConfigSink(p.ConfigCachePath))
@@ -637,6 +637,27 @@ func (b *Boot) WSPeerCallback() func(string, *tls.ConnectionState) {
 		}
 		if m, err := b.Verifier.VerifyLeaf(state.PeerCertificates[0]); err == nil {
 			b.Peers.Set(remoteAddr, m)
+		}
+	}
+}
+
+// WSDialPeerCallback returns the callback that records WSS
+// connections this node dials into the peer table, for
+// wstransport.Server.SetDialPeerCallback. Unlike accepted
+// connections (keyed by ephemeral remote address), a dialed
+// connection is recorded under the address that was dialed —
+// the peer's advertised Raft address, exactly as it appears in
+// the cluster configuration — so a node that dials its
+// configuration members (a leader replicating to its followers)
+// holds a first-hand address-to-measurement record for each of
+// them, refreshed on every dial.
+func (b *Boot) WSDialPeerCallback() func(string, *tls.ConnectionState) {
+	return func(dialedAddr string, state *tls.ConnectionState) {
+		if state == nil || len(state.PeerCertificates) == 0 {
+			return
+		}
+		if m, err := b.Verifier.VerifyLeaf(state.PeerCertificates[0]); err == nil {
+			b.Peers.Set(dialedAddr, m)
 		}
 	}
 }

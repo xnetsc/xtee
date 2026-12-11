@@ -145,6 +145,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to start WSS node server: %s", err.Error())
 		}
+		wsSrv.SetDialPeerCallback(ratlsBoot.WSDialPeerCallback())
 		raftTn = wsSrv.Layer("/raft")
 		clusterLn = wsSrv.Layer("/cluster")
 		wsClusterDialer = wstransport.NewDialer(ratlsBoot.NodeClientConfig(), "/cluster")
