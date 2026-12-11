@@ -5,14 +5,16 @@
 // contract owner after deployment.
 //
 // Actions (env ACTION):
-//   deploy    Deploy a fresh MeasurementRegistry. Prints ADDR=.
+//   deploy    Deploy a fresh MeasurementRegistry, its
+//             configuration version starting at 0. Prints ADDR=.
 //   setup     Populate the contract at env CONTRACT: register the
 //             DBM and CLM measurements and write the rpc, chainId,
 //             nodes and tcbPolicy configuration entries in one
-//             setConfig call. Env BUMP repeats the setConfig call
-//             that many extra times, raising configVersion.
-//   migrate   Deploy a successor, populate it like setup (with
-//             BUMP), then point the contract at env OLD to it with
+//             setConfig call.
+//   migrate   Deploy a successor seeded with the current
+//             configuration version of the contract at env OLD, so
+//             the version sequence continues across the migration;
+//             populate it like setup, then point OLD at it with
 //             setSuccessor. Prints ADDR= of the successor.
 //   set-successor
 //             Point the contract at env CONTRACT to the address
@@ -42,6 +44,17 @@ function configEntries() {
     ethers.toUtf8Bytes(process.env.NODES_JSON),
     ethers.toUtf8Bytes(process.env.TCB_POLICY_JSON),
   ];
+  // The NTP server list and the collateral endpoint are ordinary
+  // configuration entries under the same rules; they are written
+  // when the caller supplies them.
+  if (process.env.NTP_SERVERS_JSON) {
+    keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.ntpServers")));
+    values.push(ethers.toUtf8Bytes(process.env.NTP_SERVERS_JSON));
+  }
+  if (process.env.COLLATERAL_URL) {
+    keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.collateralUrl")));
+    values.push(ethers.toUtf8Bytes(process.env.COLLATERAL_URL));
+  }
   return { keys, values };
 }
 
@@ -49,10 +62,7 @@ async function setup(contract) {
   const { keys, values } = configEntries();
   await (await contract.addDBMeasurements([process.env.DBM])).wait();
   await (await contract.addClientMeasurements([process.env.CLM])).wait();
-  const bump = parseInt(process.env.BUMP || "0", 10);
-  for (let i = 0; i <= bump; i++) {
-    await (await contract.setConfig(keys, values)).wait();
-  }
+  await (await contract.setConfig(keys, values)).wait();
   const version = await contract.configVersion();
   console.log(`SETUP_DONE version=${version}`);
 }
@@ -61,18 +71,24 @@ async function main() {
   const action = process.env.ACTION;
   const factory = await ethers.getContractFactory("MeasurementRegistry");
   if (action === "deploy") {
-    const c = await factory.deploy();
+    const c = await factory.deploy(0);
     await c.waitForDeployment();
     console.log(`ADDR=${await c.getAddress()}`);
   } else if (action === "setup") {
     const c = factory.attach(process.env.CONTRACT);
     await setup(c);
   } else if (action === "migrate") {
-    const c = await factory.deploy();
+    const old = factory.attach(process.env.OLD);
+    // Seed the successor with the predecessor's current
+    // configuration version: the version is one continuous
+    // sequence across the migration chain, so the successor
+    // continues from where the predecessor stands instead of
+    // restarting at zero.
+    const seed = await old.configVersion();
+    const c = await factory.deploy(seed);
     await c.waitForDeployment();
     const addr = await c.getAddress();
     await setup(c);
-    const old = factory.attach(process.env.OLD);
     await (await old.setSuccessor(addr)).wait();
     console.log(`ADDR=${addr}`);
   } else if (action === "set-successor") {

@@ -219,10 +219,9 @@ func testIdentityWithConfig(t *testing.T, auth *SoftAuthority, mr, cfg [32]byte)
 // The configuration identity binds a certificate to the resolved
 // configuration: a verifier that has resolved a configuration
 // accepts only peers carrying the same identity. A peer carrying a
-// different identity is rejected; a peer carrying none is rejected
-// too, unless the verifier is the database HTTP listener's
-// (AcceptMissingConfigID), which must let a host read the cached
-// configuration before it can adopt it.
+// different identity is rejected, and a peer carrying none is
+// rejected too, on every listener: there is no relaxation for a
+// peer that has not adopted a configuration yet.
 func TestConfigIdentityEnforcement(t *testing.T) {
 	auth, err := NewSoftAuthority()
 	if err != nil {
@@ -230,12 +229,11 @@ func TestConfigIdentityEnforcement(t *testing.T) {
 	}
 	cfgA := [32]byte{0xA}
 	cfgB := [32]byte{0xB}
-	expecting := func(cfg [32]byte, acceptMissing bool) *Verifier {
+	expecting := func(cfg [32]byte) *Verifier {
 		v := softVerifier(t, auth)
 		v.ExpectedConfigID = func() ([32]byte, bool) {
 			return cfg, true
 		}
-		v.AcceptMissingConfigID = acceptMissing
 		return v
 	}
 	verify := func(v *Verifier, id *Identity) error {
@@ -253,24 +251,18 @@ func TestConfigIdentityEnforcement(t *testing.T) {
 	} else if got, present := ExtractConfigID(leaf); !present || got != cfgA {
 		t.Fatalf("ExtractConfigID = %x, %v; want %x, true", got, present, cfgA)
 	}
-	if err := verify(expecting(cfgA, false), same); err != nil {
+	if err := verify(expecting(cfgA), same); err != nil {
 		t.Fatalf("matching configuration identity rejected: %v", err)
 	}
 
 	other := testIdentityWithConfig(t, auth, [32]byte{1}, cfgB)
-	if err := verify(expecting(cfgA, false), other); err == nil {
+	if err := verify(expecting(cfgA), other); err == nil {
 		t.Fatal("different configuration identity accepted")
-	}
-	if err := verify(expecting(cfgA, true), other); err == nil {
-		t.Fatal("different configuration identity accepted by the missing-tolerant verifier")
 	}
 
 	none := testIdentityWithConfig(t, auth, [32]byte{1}, [32]byte{})
-	if err := verify(expecting(cfgA, false), none); err == nil {
-		t.Fatal("missing configuration identity accepted by the strict verifier")
-	}
-	if err := verify(expecting(cfgA, true), none); err != nil {
-		t.Fatalf("missing configuration identity rejected by the missing-tolerant verifier: %v", err)
+	if err := verify(expecting(cfgA), none); err == nil {
+		t.Fatal("missing configuration identity accepted")
 	}
 
 	// A verifier that has not resolved a configuration yet imposes

@@ -34,18 +34,10 @@ type Verifier struct {
 	// peer's certificate to carry the same configuration identity:
 	// both sides must have resolved the same configuration from the
 	// contract (the highest trust anchor) before they may connect.
+	// A peer carrying no configuration identity, or a different
+	// one, is rejected: there is no relaxation for a peer that has
+	// not adopted a configuration yet, on any listener.
 	ExpectedConfigID func() ([32]byte, bool)
-	// AcceptMissingConfigID relaxes the configuration identity
-	// check in one direction only: a peer certificate carrying no
-	// configuration identity is accepted (the peer policy still
-	// applies), while a certificate carrying one must still match.
-	// Only the database HTTP listener uses this: a framework host
-	// that has not yet adopted the configuration cached in the
-	// database must be able to read that cache before it can carry
-	// the identity. Node-to-node listeners never set it, so a node
-	// that has not synced with the contract still cannot connect
-	// to updated nodes.
-	AcceptMissingConfigID bool
 	// Collateral supplies DCAP collateral (TCB info and QE
 	// identity) from the configured PCS endpoint. It is required:
 	// collateral is fetched and evaluated on every verification,
@@ -216,9 +208,7 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 		if want, ok := v.ExpectedConfigID(); ok {
 			got, present := ExtractConfigID(leaf)
 			if !present {
-				if !v.AcceptMissingConfigID {
-					return zero, errors.New("ratls: peer certificate carries no configuration identity")
-				}
+				return zero, errors.New("ratls: peer certificate carries no configuration identity")
 			} else if got != want {
 				return zero, errors.New("ratls: peer configuration identity does not match this node's")
 			}

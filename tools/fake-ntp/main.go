@@ -1,6 +1,7 @@
 // Command fake-ntp is a test helper: a minimal SNTP server whose
 // clock is the system clock plus a fixed offset. It exists for
-// scripts/e2e-ntp.sh and answers RFC 5905 client queries on UDP.
+// scripts/e2e-ntp.sh and scripts/e2e-ntp-reinit.sh and answers
+// RFC 5905 client queries on UDP.
 // The listener is opened with SO_REUSEPORT and every reply is sent
 // through a connected UDP socket bound to the same local address,
 // so the reply carries the server's own address and port as its
@@ -44,6 +45,7 @@ func putTimestamp(b []byte, t time.Time) {
 func main() {
 	addr := flag.String("addr", "127.0.0.1:11230", "UDP listen address")
 	offset := flag.Duration("offset", 2*time.Second, "offset added to the system clock in replies")
+	delay := flag.Duration("delay", 0, "delay before each reply is sent (stretches a client's sync round)")
 	flag.Parse()
 
 	lc := net.ListenConfig{Control: reusePortControl}
@@ -66,6 +68,9 @@ func main() {
 			continue
 		}
 		req := buf[:n]
+		if *delay > 0 {
+			time.Sleep(*delay)
+		}
 		var resp [packetSize]byte
 		resp[0] = 0x24 // LI 0, version 4, server mode 4
 		resp[1] = 1    // stratum 1

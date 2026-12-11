@@ -7,11 +7,15 @@
 // address) come from the caller's configuration, which in deployment
 // is written in the Gramine manifest; any item the caller did not
 // set is taken from the environment. Those values only locate the
-// first contract read. Once the contract has been read, its data is
-// the only configuration used from then on: the reader follows
-// contract migration, persists the resolved configuration to the
-// local database service (see SetConfigSink), and starts from that
-// persisted state on later runs.
+// first contract read. From then on the resolved configuration is
+// the version maximum of the contract chain and the configuration
+// persisted in the local database service (see SetConfigSink): the
+// reader follows contract migration, compares what the contracts
+// present with what the database holds on every resolution, adopts
+// the higher, and writes the higher back over the lower. Resources
+// built from the configuration (connections, policies, the
+// coordinated clock's server set, the collateral endpoint) are
+// rebuilt from the accepted configuration whenever it changes.
 package ratlsboot
 
 import (
@@ -27,6 +31,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -86,19 +91,13 @@ type Boot struct {
 	// comes from it, never from the system wall clock directly.
 	Clock *clock.Clock
 
-	// httpVerifier is the verifier for the database HTTP listener:
-	// identical to Verifier except that it accepts client
-	// certificates carrying no configuration identity yet, so a
-	// framework host can read the cached configuration from the
-	// database before it has adopted it (see
-	// ratls.Verifier.AcceptMissingConfigID).
-	httpVerifier *ratls.Verifier
-	// configLoadVerifier verifies peers for the configuration
-	// cache connection only: quote chains are fully verified, but
-	// neither list membership nor configuration identity can be
-	// checked before the cached configuration has been read, by
-	// construction. It is never used for session or business data.
-	configLoadVerifier *ratls.Verifier
+	// ntpApplied is the NTP server set the coordinated clock was
+	// last initialised (or re-initialised) with. The background
+	// refresher compares the accepted configuration's set against
+	// it and re-initialises the clock when they differ. Written by
+	// Setup before the refresher starts, and by the refresher
+	// alone afterwards.
+	ntpApplied []string
 
 	// Software reports whether quotes come from the software source.
 	// HardwareErr is the error the hardware attempt produced.
@@ -301,6 +300,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	}
 	clk.Start(ctx)
 	b.Clock = clk
+	b.ntpApplied = append([]string(nil), ntpServers...)
 
 	source := &ratls.HardwareFirstSource{
 		Hardware: ratls.GramineQuoteSource{},
@@ -335,6 +335,20 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		cancel()
 	}
 	collateral := ratls.NewHTTPCollateralProvider(collateralURL)
+	// The provider consults the follower for the endpoint in force
+	// on every fetch, so a contract change to the collateral URL
+	// re-points it (and drops its cached documents) as soon as the
+	// new configuration is accepted, not at the next restart.
+	collateral.BaseURLSource = func() string {
+		if b.follower != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			if u, ok, err := b.follower.CollateralURL(ctx); err == nil && ok {
+				return u
+			}
+		}
+		return p.CollateralBaseURL
+	}
 	var bootstrapPolicy *ratls.TCBPolicy
 	if p.TCBPolicyJSON != "" {
 		var bp ratls.TCBPolicy
@@ -357,8 +371,6 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		return ratls.TCBPolicy{}, false
 	}
 	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
-	b.httpVerifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, AcceptMissingConfigID: true, Now: clk.Now}
-	b.configLoadVerifier = &ratls.Verifier{AnchorHook: anchorHook, Collateral: collateral, Policy: policyFn, Now: clk.Now}
 	b.Classifier = &registry.NodeClassifier{Own: id.Measurement, Holder: b.Holder}
 
 	period := p.RefreshPeriod
@@ -376,6 +388,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 				if err := b.Holder.Refresh(ctx); err == nil {
 					b.RegistryErr = nil
 					b.maybeRotate(ctx)
+					b.reinitClockIfChanged(ctx)
 				} else {
 					b.RegistryErr = err
 				}
@@ -427,6 +440,36 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	}
 }
 
+// reinitClockIfChanged re-initialises the coordinated clock when
+// the accepted configuration's NTP server set differs from the set
+// the clock is currently running with. Re-initialisation follows
+// the initialisation logic, not a silent list swap: the clock
+// returns to uninitialized for the duration of the re-sync (the
+// framework host's clock gate closes and refuses app requests,
+// exactly as before the first initialisation), re-anchors on
+// success, and a set that fails on every server is fatal with the
+// same wording as the startup failure. A contract carrying no NTP
+// entry leaves the bootstrap set in force.
+func (b *Boot) reinitClockIfChanged(ctx context.Context) {
+	if b.follower == nil || b.Clock == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	list, ok, err := b.follower.NTPServers(rctx)
+	cancel()
+	if err != nil || !ok {
+		return
+	}
+	if slices.Equal(list, b.ntpApplied) {
+		return
+	}
+	if err := b.Clock.Reinitialize(list); err != nil {
+		log.Fatalf("NTP coordinated clock initialisation failed: %v", err)
+	}
+	b.ntpApplied = append([]string(nil), list...)
+	log.Printf("coordinated clock re-initialised with the accepted configuration's NTP server set (%s)", strings.Join(list, ", "))
+}
+
 // NodeServerConfig is the RA-TLS configuration for node-to-node
 // listeners: full peers and the contract's upgrade target may
 // connect.
@@ -441,21 +484,15 @@ func (b *Boot) NodeClientConfig() *tls.Config {
 }
 
 // HTTPServerConfig is the RA-TLS configuration for the database HTTP
-// listener: only clients in the contract whitelist may connect.
+// listener: only clients in the contract whitelist may connect, and
+// a client must carry the configuration identity of the
+// configuration this node has resolved, like every other
+// connection. There is no relaxation for a client that has not
+// adopted a configuration yet: a framework host connects to the
+// contract first and to the database only once it holds a
+// configuration, so no listener needs one.
 func (b *Boot) HTTPServerConfig() *tls.Config {
-	return b.httpVerifier.ServerConfigDynamic(b.Identity, b.Holder.ClientPolicy())
-}
-
-// ConfigLoadConfig is the RA-TLS configuration for the connection
-// that reads and writes the cached configuration row in the
-// database (the registry.ConfigSink transport) before the
-// configuration has been adopted. Quote verification is complete;
-// list membership and configuration identity are not checked,
-// because both are exactly what the cached row provides. Callers
-// must use it for the configuration row only, never for session or
-// business data: those use DBClientConfig, which is strict.
-func (b *Boot) ConfigLoadConfig() *tls.Config {
-	return b.configLoadVerifier.ClientConfigDynamic(b.Identity, nil)
+	return b.Verifier.ServerConfigDynamic(b.Identity, b.Holder.ClientPolicy())
 }
 
 // DBClientConfig is the RA-TLS configuration for connecting to a

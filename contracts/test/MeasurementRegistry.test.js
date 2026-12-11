@@ -44,9 +44,20 @@ describe("MeasurementRegistry", function () {
   beforeEach(async function () {
     [owner, other, client1, client2, relayer] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("MeasurementRegistry");
-    contract = await Factory.deploy();
+    contract = await Factory.deploy(0);
     passkey = makePasskey();
     await contract.setPasskey(passkey.x, passkey.y);
+  });
+
+  it("a deployment seeded with an initial version continues the sequence from there", async function () {
+    const Factory = await ethers.getContractFactory("MeasurementRegistry");
+    const seeded = await Factory.deploy(7);
+    expect(await seeded.configVersion()).to.equal(7n);
+    const key = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.rpc"));
+    await seeded.setConfig([key], [ethers.toUtf8Bytes("http://127.0.0.1:8545")]);
+    expect(await seeded.configVersion()).to.equal(8n);
+    await seeded.setSuccessor(other.address);
+    expect(await seeded.configVersion()).to.equal(9n);
   });
 
   it("owner manages database measurements directly", async function () {

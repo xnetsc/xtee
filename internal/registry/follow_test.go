@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -412,6 +413,236 @@ func TestFollowUnreadableListsLevelNotAdopted(t *testing.T) {
 	}
 	if f.maxVersion != 2 {
 		t.Fatalf("maxVersion = %d, want 2 (B must not move it)", f.maxVersion)
+	}
+}
+
+// Restart case A: the persisted record names version 5 of the
+// same contract, but the contract now presents version 3. The
+// persisted state is the resolved configuration, and the lower
+// contract state is never written over the persisted record.
+func TestFollowPersistedHigherVersionWins(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 3,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
+		DBMeasurements:     []string{FormatMeasurement(meas(0x51))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x52))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrA || cfg.Version != 5 {
+		t.Fatalf("resolved = %s version %d, want the persisted A version 5", cfg.Contract, cfg.Version)
+	}
+	if len(cfg.DBMeasurements) != 1 || cfg.DBMeasurements[0] != FormatMeasurement(meas(0x51)) {
+		t.Fatalf("resolved DB list = %v, want the persisted record's list", cfg.DBMeasurements)
+	}
+	if sink.saved == nil || sink.saved.Version != 5 {
+		t.Fatalf("sink holds %+v, want the version 5 record untouched", sink.saved)
+	}
+	if sink.saves != 0 {
+		t.Fatalf("sink Save called %d times, want 0 (the lower contract state must not overwrite the persisted record)", sink.saves)
+	}
+	if f.maxVersion != 5 {
+		t.Fatalf("maxVersion = %d, want 5 (the floor ends at the adopted version)", f.maxVersion)
+	}
+}
+
+// Restart case B: the persisted record names version 3 and the
+// contract presents version 5. The contract side wins and is
+// written back over the lower persisted record.
+func TestFollowContractHigherVersionOverwrites(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 3,
+		DBMeasurements:     []string{FormatMeasurement(meas(0x31))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x32))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrA || cfg.Version != 5 {
+		t.Fatalf("resolved = %s version %d, want A version 5 from the contract", cfg.Contract, cfg.Version)
+	}
+	if sink.saved == nil || sink.saved.Version != 5 {
+		t.Fatalf("sink holds %+v, want the version 5 record written over version 3", sink.saved)
+	}
+	if len(sink.saved.DBMeasurements) != 1 || sink.saved.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("sink DB list = %v, want the contract's list", sink.saved.DBMeasurements)
+	}
+	if sink.saves != 1 {
+		t.Fatalf("sink Save called %d times, want exactly 1", sink.saves)
+	}
+	if f.maxVersion != 5 {
+		t.Fatalf("maxVersion = %d, want 5", f.maxVersion)
+	}
+}
+
+// Migration with seeded versions: the persisted record is the
+// predecessor A at version 5. A has since set its successor
+// (A is at version 6); the successor B was deployed seeded at
+// A's then-current version 5 and the owner has written its
+// configuration (B is at version 6). The follower settles on
+// B's version 6 configuration, never on a version below the
+// persisted one, and the sink ends holding B's record.
+func TestFollowMigrationSeededVersions(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 6,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 6,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
+		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrB || cfg.Version != 6 {
+		t.Fatalf("resolved = %s version %d, want successor B version 6", cfg.Contract, cfg.Version)
+	}
+	if cfg.Version < saved.Version {
+		t.Fatalf("resolved version %d is below the persisted version %d", cfg.Version, saved.Version)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrB || sink.saved.Version != 6 {
+		t.Fatalf("sink holds %+v, want B's version 6 record", sink.saved)
+	}
+	if f.maxVersion != 6 {
+		t.Fatalf("maxVersion = %d, want 6", f.maxVersion)
+	}
+}
+
+// The persisted record is replaced (by a database cluster that
+// followed a migration this reader has not seen) with a record
+// pointing at a different contract B at a higher version, while
+// the contract this reader is pointed at (A, version 5) is still
+// perfectly readable. The next resolution must not stop at A:
+// it adopts the persisted record and immediately re-resolves
+// from B's pointer, ending at B's configuration, without any
+// contract-unreadable episode in between.
+func TestFollowPersistedRecordRepointsResolution(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+		addrB: {chainID: 31337, hasChain: true, version: 7,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure (initial): %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Contract != addrA || cfg.Version != 5 {
+		t.Fatalf("initial resolved = %+v, %v; want A version 5", cfg, ok)
+	}
+
+	// The database now holds a newer record naming B.
+	sink.saved = &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrB, Version: 7,
+		DBMeasurements:     []string{FormatMeasurement(meas(0xb1))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0xb2))},
+	}
+	// Force the next ensure to re-resolve.
+	f.mu.Lock()
+	f.resolvedAt = time.Now().Add(-time.Minute)
+	f.mu.Unlock()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure (after the record was replaced): %v", err)
+	}
+	cfg, ok = f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrB || cfg.Version != 7 {
+		t.Fatalf("resolved = %s version %d, want B version 7 (the persisted record re-points resolution)", cfg.Contract, cfg.Version)
+	}
+	if f.maxVersion != 7 {
+		t.Fatalf("maxVersion = %d, want 7", f.maxVersion)
+	}
+	list, err := f.DBMeasurements(ctx)
+	if err != nil {
+		t.Fatalf("DBMeasurements: %v", err)
+	}
+	if len(list) != 1 || list[0] != meas(0xb1) {
+		t.Fatalf("DBMeasurements = %v, want B's list", list)
+	}
+}
+
+// The contract cannot be read at all (the RPC endpoint is dead)
+// and a persisted record exists: the persisted configuration is
+// adopted as the fallback, unchanged.
+func TestFollowUnreadableContractFallsBackToPersisted(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	saved := &ResolvedConfig{
+		RPC: deadURL, ChainID: 31337, Contract: addrB, Version: 7,
+		DBMeasurements:     []string{FormatMeasurement(meas(0x71))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x72))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(deadURL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.Contract != addrB || cfg.Version != 7 {
+		t.Fatalf("resolved = %s version %d, want the persisted B version 7", cfg.Contract, cfg.Version)
+	}
+	if f.maxVersion != 7 {
+		t.Fatalf("maxVersion = %d, want 7", f.maxVersion)
 	}
 }
 

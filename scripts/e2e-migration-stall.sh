@@ -9,7 +9,7 @@
 #
 # Chain state built by the script:
 #   A: populated, config version 2, successor B
-#   B: populated with a higher configuration (version 4) and its
+#   B: populated with a higher configuration (version 3) and its
 #      own node list, successor C
 #   C: an address with no contract code; every read against it
 #      fails, so the walk stalls after B.
@@ -71,8 +71,8 @@ curl -s --max-time 2 -X POST -H 'content-type: application/json' \
 
 # ---------------------------------------------------------------------------
 # Build the A -> B -> C chain. Versions: A ends at 2 (one setup
-# setConfig, one setSuccessor), B ends at 4 (three setup setConfig
-# calls via BUMP=2, one setSuccessor).
+# setConfig, one setSuccessor), B ends at 3 (deployed seeded at
+# A's version 1, one setup setConfig, one setSuccessor).
 # ---------------------------------------------------------------------------
 A=$(ACTION=deploy admin | grep '^ADDR=' | cut -d= -f2)
 RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
@@ -81,7 +81,7 @@ grep -q SETUP_DONE "$W/setup-a.log"
 echo "contract A: $A"
 
 B=$(RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
-  DBM="$DBM" CLM="$CLM" BUMP=2 ACTION=migrate OLD="$A" admin | grep '^ADDR=' | cut -d= -f2)
+  DBM="$DBM" CLM="$CLM" ACTION=migrate OLD="$A" admin | grep '^ADDR=' | cut -d= -f2)
 echo "contract B: $B"
 
 ACTION=set-successor CONTRACT="$B" SUCCESSOR="$C_ADDR" admin > "$W/set-successor.log" 2>&1
@@ -115,11 +115,11 @@ echo "$ROW" | tr 'A-F' 'a-f' | grep -q "\"contract\":\"0x$B_HEX\"" || {
   echo "STALL SETTLE FAILED: cached configuration does not name B: $ROW"
   exit 1
 }
-echo "$ROW" | grep -q '"version":4' || {
-  echo "STALL SETTLE FAILED: cached configuration is not B's version 4: $ROW"
+echo "$ROW" | grep -q '"version":3' || {
+  echo "STALL SETTLE FAILED: cached configuration is not B's version 3: $ROW"
   exit 1
 }
-echo "stall settle: cached configuration names B at version 4 (not A, not failure)"
+echo "stall settle: cached configuration names B at version 3 (not A, not failure)"
 
 # ---------------------------------------------------------------------------
 # The framework host also bootstraps at A only; the full app flow

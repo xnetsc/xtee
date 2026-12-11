@@ -176,6 +176,56 @@ func TestInitialized(t *testing.T) {
 	}
 }
 
+// TestReinitialize: replacing the server set re-runs
+// initialisation. A working new set re-anchors the clock and the
+// initialised state returns; a new set whose servers all fail
+// returns the sync error and leaves the clock uninitialised (the
+// gate stays closed, exactly as before the first synchronisation);
+// an empty set returns the clock to its no-server mode.
+func TestReinitialize(t *testing.T) {
+	a := startFakeNTPServer(t, 0)
+	b := startFakeNTPServer(t, 2*time.Second)
+	clk := New([]string{a.addr()}, nil)
+	clk.queryTimeout = 300 * time.Millisecond
+	if err := clk.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if !clk.Initialized() {
+		t.Fatal("clock must be initialised after the first sync")
+	}
+
+	if err := clk.Reinitialize([]string{b.addr()}); err != nil {
+		t.Fatalf("Reinitialize to a working set: %v", err)
+	}
+	if !clk.Initialized() {
+		t.Fatal("a successful re-initialisation must initialise the clock again")
+	}
+	if got := clk.Servers(); len(got) != 1 || got[0] != b.addr() {
+		t.Fatalf("Servers = %v, want the replacement set", got)
+	}
+	if d := clk.Now().Sub(time.Now()); d < 1500*time.Millisecond || d > 2500*time.Millisecond {
+		t.Fatalf("coordinated offset after re-initialisation = %v, want about +2s (the new set's offset)", d)
+	}
+
+	err := clk.Reinitialize([]string{closedAddr(t)})
+	if err == nil {
+		t.Fatal("Reinitialize to an unreachable set succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "configured NTP servers failed") {
+		t.Fatalf("error does not name the NTP failure: %v", err)
+	}
+	if clk.Initialized() {
+		t.Fatal("a failed re-initialisation must leave the clock uninitialised")
+	}
+
+	if err := clk.Reinitialize(nil); err != nil {
+		t.Fatalf("Reinitialize to an empty set: %v", err)
+	}
+	if !clk.Initialized() {
+		t.Fatal("re-initialisation to an empty set must leave the clock initialised (no-server mode)")
+	}
+}
+
 func TestNowNeverMovesBackward(t *testing.T) {
 	s := startFakeNTPServer(t, 10*time.Second)
 	clk := New([]string{s.addr()}, nil)

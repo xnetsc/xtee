@@ -167,6 +167,15 @@ const DefaultCollateralBaseURL = "https://api.trustedservices.intel.com"
 type HTTPCollateralProvider struct {
 	BaseURL string
 	Client  *http.Client
+	// BaseURLSource, when set, is consulted on every fetch for the
+	// base URL currently in force, so a configuration change that
+	// re-points the PCS endpoint takes effect on the next fetch
+	// without rebuilding the provider. An empty result means the
+	// default Intel PCS endpoint. When the effective URL differs
+	// from the one the cached documents were fetched under, the
+	// caches are dropped: documents from a superseded endpoint are
+	// never served.
+	BaseURLSource func() string
 
 	mu      sync.Mutex
 	tcbInfo map[[6]byte]*collateralDoc
@@ -221,9 +230,33 @@ func (p *HTTPCollateralProvider) fetch(ctx context.Context, path string, chainHe
 	return &collateralDoc{json: body, chain: chain}, nil
 }
 
+// effectiveBaseURL returns the base URL currently in force: the
+// BaseURLSource result when a source is installed, the static
+// BaseURL otherwise. When the source's answer changes the URL,
+// the document caches are dropped under the new URL.
+func (p *HTTPCollateralProvider) effectiveBaseURL() string {
+	if p.BaseURLSource == nil {
+		return p.BaseURL
+	}
+	u := strings.TrimSuffix(p.BaseURLSource(), "/")
+	if u == "" {
+		u = DefaultCollateralBaseURL
+	}
+	p.mu.Lock()
+	if u != p.BaseURL {
+		p.BaseURL = u
+		p.tcbInfo = make(map[[6]byte]*collateralDoc)
+		p.qeID = nil
+		p.rootCRL = nil
+		p.pckCRLs = make(map[string][]byte)
+	}
+	p.mu.Unlock()
+	return u
+}
+
 // fetchBody retrieves a collateral response body on its own.
 func (p *HTTPCollateralProvider) fetchBody(ctx context.Context, path string) ([]byte, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.BaseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.effectiveBaseURL()+path, nil)
 	if err != nil {
 		return nil, nil, err
 	}

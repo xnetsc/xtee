@@ -9,9 +9,14 @@
 #   2. db1 bootstrapping and db2 joining through the contract node
 #      list, the framework host configured from the contract only,
 #      and the full app client flow;
-#   3. fallback: with the chain stopped, a restarted framework host
-#      still serves the app flow from the configuration cached in
-#      the database (ratls_config);
+#   3. outage: with the chain stopped, a restarted framework host
+#      holds no configuration and serves nothing (it connects to
+#      the contract first and to the database only once it holds a
+#      configuration; there is no pre-configuration database
+#      connection). The database nodes keep their persisted
+#      configuration. When the chain returns with the contract
+#      restored to the persisted version, the host resolves and
+#      serves again;
 #   4. migration: a successor contract is deployed and pointed to,
 #      and the running services follow it (the cached configuration
 #      row names the successor, and the app flow still succeeds);
@@ -111,7 +116,7 @@ deploy_and_setup() {
   echo "$addr"
 }
 
-start_host() {
+start_host_nowait() {
   RATLS_HOST_PORT=3000 \
   RATLS_HOST_PLUGIN="$W/business.so" \
   RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
@@ -124,6 +129,10 @@ start_host() {
   RATLS_GOOGLE_JWKS_URL="http://127.0.0.1:18080/jwks.json" \
   "$W/ratls-host" > "$1" 2>&1 &
   HOST_PID=$!
+}
+
+start_host() {
+  start_host_nowait "$1"
   for i in $(seq 1 100); do
     grep -q "serving app clients" "$1" && break || sleep 0.4
   done
@@ -190,24 +199,44 @@ run_app "hello-from-contract-e2e"
 echo "app flow: OK against contract configuration"
 
 # ---------------------------------------------------------------------------
-# 3. Fallback: chain down, host restarted, app flow still succeeds
-#    from the configuration cached in the database.
+# 3. Outage: chain down, host restarted. The host connects to the
+#    contract first and holds no configuration while the chain is
+#    down, so it serves nothing; the database nodes keep running
+#    on their persisted configuration.
 # ---------------------------------------------------------------------------
 stop_chain
 kill "$HOST_PID" 2>/dev/null || true
 wait "$HOST_PID" 2>/dev/null || true
-start_host "$W/host2.log"
-echo "host: restarted with the chain down"
-run_app "hello-after-chain-outage"
-echo "app flow: OK from the cached configuration (chain down)"
+start_host_nowait "$W/host2.log"
+sleep 6
+if grep -q "serving app clients" "$W/host2.log"; then
+  echo "OUTAGE PROOF FAILED: the host served without a resolved configuration"
+  exit 1
+fi
+if run_app "hello-during-chain-outage" 2>/dev/null; then
+  echo "OUTAGE PROOF FAILED: the app flow succeeded while the host held no configuration"
+  exit 1
+fi
+echo "host: restarted with the chain down, holds no configuration and serves nothing"
 
 # The chain comes back as a fresh node; redeploying the same
-# contract from the same account reproduces the same address and
-# state, and the services carry on.
+# contract from the same account reproduces the same address. The
+# configuration is written twice, as it was before the outage, so
+# the restored contract stands at version 2, the version the
+# database holds persisted: versions only ever move upward, and a
+# redeployed contract at a lower version would be a rollback the
+# database side refuses to follow.
 start_chain
 C1_AGAIN=$(deploy_and_setup "$NODES_FULL")
 [ "$C1_AGAIN" = "$C1" ] || { echo "redeployed contract address $C1_AGAIN != $C1"; exit 1; }
-echo "contract: redeployed identically at $C1"
+RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES_FULL" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
+  DBM="$DBM" CLM="$CLM" ACTION=setup CONTRACT="$C1" admin > "$W/setup3.log" 2>&1
+grep -q "SETUP_DONE version=2" "$W/setup3.log"
+echo "contract: redeployed identically at $C1, restored to version 2"
+for i in $(seq 1 60); do
+  grep -q "serving app clients" "$W/host2.log" && break || sleep 1
+done
+grep -q "serving app clients" "$W/host2.log"
 run_app "hello-after-chain-return"
 echo "app flow: OK after the chain returned"
 
@@ -215,7 +244,7 @@ echo "app flow: OK after the chain returned"
 # 4. Migration to a successor contract.
 # ---------------------------------------------------------------------------
 C2=$(RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES_FULL" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
-  DBM="$DBM" CLM="$CLM" BUMP=2 ACTION=migrate OLD="$C1" admin | grep '^ADDR=' | cut -d= -f2)
+  DBM="$DBM" CLM="$CLM" ACTION=migrate OLD="$C1" admin | grep '^ADDR=' | cut -d= -f2)
 echo "successor contract: $C2"
 C2_HEX=$(echo "${C2#0x}" | tr 'A-F' 'a-f')
 ROW=""

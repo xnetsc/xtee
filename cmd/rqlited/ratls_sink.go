@@ -12,12 +12,15 @@ import (
 // the shared configuration table in this node's own database. All
 // nodes and framework hosts use the same single-row table.
 //
-// The table is only a local fallback cache: configuration is read
-// from the contract, and the table is consulted only when the
-// contract cannot be read. A database node never depends on the
-// table to start: before its store is open or has a leader, every
-// operation here simply fails, which the registry follower treats
-// as "no saved configuration". It implements registry.ConfigSink.
+// The table holds the persisted configuration record. It takes
+// part in every resolution: the follower compares the contract
+// chain's configuration with this record by version and adopts
+// the higher of the two, writing the higher back over the lower;
+// when the contract cannot be read at all, this record is the
+// fallback. A database node never depends on the table to start:
+// before its store is open or has a leader, every operation here
+// simply fails, which the registry follower treats as
+// "no saved configuration". It implements registry.ConfigSink.
 type storeConfigSink struct {
 	str *store.Store
 }

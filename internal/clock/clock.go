@@ -123,7 +123,34 @@ func (c *Clock) Initialized() bool {
 
 // Servers returns the configured NTP server addresses.
 func (c *Clock) Servers() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return append([]string(nil), c.servers...)
+}
+
+// Reinitialize re-runs the clock's initialisation against a new
+// server set, with the same semantics as the initial
+// synchronisation at startup: while the re-sync runs, the clock
+// is uninitialized again (Initialized reports false, exactly as
+// before the first synchronisation, so every consumer gating on
+// it refuses work the same way), and on success the clock
+// re-anchors to the new set's median offset and Initialized
+// reports true again. An empty set re-adopts the current anchor
+// with no network discipline, as at construction with no servers.
+// When the new set is non-empty and every server fails,
+// Reinitialize returns the sync error and the clock stays
+// uninitialized; the caller treats that exactly like the startup
+// failure (the services exit, naming NTP).
+func (c *Clock) Reinitialize(servers []string) error {
+	c.mu.Lock()
+	c.servers = append([]string(nil), servers...)
+	if len(c.servers) > 0 {
+		c.initialized = false
+	} else {
+		c.initialized = true
+	}
+	c.mu.Unlock()
+	return c.Sync()
 }
 
 // Now returns the current coordinated time: the anchored wall time
@@ -156,15 +183,18 @@ func (c *Clock) setAnchor(wall, mono time.Time) {
 // an error naming the servers; the caller decides whether that is
 // fatal (at startup it is).
 func (c *Clock) Sync() error {
-	if len(c.servers) == 0 {
+	c.mu.Lock()
+	servers := append([]string(nil), c.servers...)
+	c.mu.Unlock()
+	if len(servers) == 0 {
 		return nil
 	}
 	type result struct {
 		off time.Duration
 		err error
 	}
-	results := make(chan result, len(c.servers))
-	for _, addr := range c.servers {
+	results := make(chan result, len(servers))
+	for _, addr := range servers {
 		go func(addr string) {
 			off, err := queryServer(addr, c.queryTimeout)
 			results <- result{off, err}
@@ -172,7 +202,7 @@ func (c *Clock) Sync() error {
 	}
 	var offsets []time.Duration
 	var lastErr error
-	for range c.servers {
+	for range servers {
 		r := <-results
 		if r.err != nil {
 			lastErr = r.err
@@ -182,7 +212,7 @@ func (c *Clock) Sync() error {
 	}
 	if len(offsets) == 0 {
 		return fmt.Errorf("all %d configured NTP servers failed (%s): %w",
-			len(c.servers), strings.Join(c.servers, ", "), lastErr)
+			len(servers), strings.Join(servers, ", "), lastErr)
 	}
 	offset := median(offsets)
 	mono := time.Now()
@@ -202,19 +232,23 @@ func (c *Clock) Start(ctx context.Context) {
 func (c *Clock) run(ctx context.Context) {
 	watch := time.NewTicker(c.watchdogInterval)
 	defer watch.Stop()
-	var resyncC <-chan time.Time
-	if len(c.servers) > 0 {
-		resync := time.NewTicker(c.resyncInterval)
-		defer resync.Stop()
-		resyncC = resync.C
-	}
+	// The resync ticker runs unconditionally: the server set can
+	// be replaced by Reinitialize after Start, in either direction
+	// (a clock built with no servers can gain a set, and a
+	// disciplined clock can lose it), and the loop must follow the
+	// set currently in force.
+	resync := time.NewTicker(c.resyncInterval)
+	defer resync.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-watch.C:
 			c.checkDivergence()
-		case <-resyncC:
+		case <-resync.C:
+			if len(c.Servers()) == 0 {
+				continue
+			}
 			if err := c.Sync(); err != nil {
 				c.fatal(err)
 				return

@@ -38,10 +38,14 @@ contract MeasurementRegistry {
     address public successor;
 
     // Configuration version. It increases on every configuration
-    // change (setConfig, setSuccessor) and never decreases. Readers
-    // adopt a resolved configuration only if its version is at
-    // least the highest they have ever seen, which prevents
-    // configuration rollback.
+    // change (setConfig, setSuccessor) and never decreases. The
+    // version is one continuous sequence across a migration chain:
+    // a successor contract is deployed with the predecessor's
+    // current version as its initial version (see the constructor),
+    // so the sequence continues across contracts instead of
+    // restarting at zero on each one. Readers adopt a resolved
+    // configuration only if its version is at least the highest
+    // they have ever seen, which prevents configuration rollback.
     uint256 public configVersion;
 
     // Deployment configuration held by the contract itself (RPC
@@ -81,8 +85,14 @@ contract MeasurementRegistry {
     event SuccessorSet(address indexed successor);
     event ConfigSet(bytes32 indexed key);
 
-    constructor() {
+    /// @param initialConfigVersion The configuration version this
+    /// deployment starts from. A first deployment passes 0. A
+    /// successor deployment passes the predecessor's current
+    /// configVersion, so the version sequence continues across the
+    /// migration chain.
+    constructor(uint256 initialConfigVersion) {
         owner = msg.sender;
+        configVersion = initialConfigVersion;
     }
 
     modifier onlyOwner() {

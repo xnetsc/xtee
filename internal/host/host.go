@@ -62,8 +62,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
@@ -199,37 +201,36 @@ func Run(ctx context.Context, cfg *Config) error {
 		log.Printf("framework host measurement %x, hardware quote source", boot.Identity().Measurement)
 	}
 
-	if nodes := boot.Nodes(); len(nodes) > 0 {
-		addrs := make([]string, 0, len(nodes))
-		for _, n := range nodes {
-			if n.HTTP != "" {
-				addrs = append(addrs, n.HTTP)
-			}
-		}
-		if len(addrs) > 0 {
-			log.Printf("using database node list from contract: %v", addrs)
-			cfg.DBAddrs = addrs
-		}
+	// Connection sequence: the contract comes first. The host
+	// makes no database connection of any kind until its first
+	// configuration has been resolved from the contract; only then
+	// does it connect to the database, through the ordinary
+	// policy-checked database client, and only then is the
+	// configuration sink installed. Installing the sink lets the
+	// follower compare the contract configuration with the record
+	// persisted in the database, and re-resolve from the persisted
+	// record when that record is the higher one.
+	if err := waitForFirstResolution(ctx, boot); err != nil {
+		return err
 	}
-	dbClient := appgw.NewHTTPDBClient(cfg.DBAddrs, &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: boot.DBClientConfig(),
-		},
-	})
-	// The configuration sink has its own client: reading the cached
-	// configuration out of the database is what makes the strict
-	// client usable at all, so the sink connection runs under the
-	// configuration-load configuration (see
-	// ratlsboot.Boot.ConfigLoadConfig) and touches nothing but the
-	// configuration row.
-	sinkClient := appgw.NewHTTPDBClient(cfg.DBAddrs, &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: boot.ConfigLoadConfig(),
-		},
-	})
-	boot.SetConfigSink(ctx, newDBConfigSink(sinkClient))
+
+	newDBClient := func(addrs []string) *appgw.HTTPDBClient {
+		return appgw.NewHTTPDBClient(addrs, &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: boot.DBClientConfig(),
+			},
+		})
+	}
+	dbClient := newDynamicDBClient(contractDBAddrs(boot, cfg.DBAddrs), newDBClient)
+	boot.SetConfigSink(ctx, newDBConfigSink(dbClient))
+	// The sink installation triggers a resolution that may have
+	// re-pointed the follower (the persisted record can name a
+	// different contract with a different node list): re-point the
+	// database client at the accepted configuration's list, and
+	// keep re-pointing it whenever that list changes.
+	dbClient.repoint(contractDBAddrs(boot, cfg.DBAddrs))
+	go watchDBAddrs(ctx, boot, dbClient, cfg.DBAddrs)
 	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL, Now: boot.Clock.Now}
 	// The database cluster may still be electing a leader when the
 	// host starts; retry schema creation for a while.
@@ -298,6 +299,112 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	return nil
+}
+
+// waitForFirstResolution blocks until the boot has resolved its
+// first configuration from the contract. Until then the host holds
+// no configuration and makes no database connection: there is no
+// configuration to connect under. The background refresher in
+// ratlsboot keeps retrying the contract read; this loop only
+// nudges it and watches for the result.
+func waitForFirstResolution(ctx context.Context, boot *ratlsboot.Boot) error {
+	for {
+		if _, ok := boot.ConfigID(); ok {
+			return nil
+		}
+		_ = boot.Refresh(ctx)
+		if _, ok := boot.ConfigID(); ok {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the first contract resolution: %w", ctx.Err())
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+// contractDBAddrs returns the database HTTP addresses of the
+// accepted configuration's node list, or fallback (the bootstrap
+// addresses) when the accepted configuration carries no node list.
+func contractDBAddrs(boot *ratlsboot.Boot, fallback []string) []string {
+	nodes := boot.Nodes()
+	if len(nodes) == 0 {
+		return fallback
+	}
+	addrs := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if n.HTTP != "" {
+			addrs = append(addrs, n.HTTP)
+		}
+	}
+	if len(addrs) == 0 {
+		return fallback
+	}
+	return addrs
+}
+
+// dynamicDBClient is a database client whose node addresses follow
+// the accepted configuration: when the configuration's node list
+// changes, the client is rebuilt against the new addresses and
+// swapped in. The RA-TLS configuration is rebuilt with it, and its
+// peer policy is consulted from the registry state on every
+// handshake in any case, so a swapped-in client never carries a
+// superseded policy either.
+type dynamicDBClient struct {
+	build func(addrs []string) *appgw.HTTPDBClient
+
+	mu    sync.RWMutex
+	inner *appgw.HTTPDBClient
+	addrs []string
+}
+
+func newDynamicDBClient(addrs []string, build func([]string) *appgw.HTTPDBClient) *dynamicDBClient {
+	return &dynamicDBClient{build: build, inner: build(addrs), addrs: append([]string(nil), addrs...)}
+}
+
+func (d *dynamicDBClient) current() *appgw.HTTPDBClient {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.inner
+}
+
+// repoint rebuilds the client against addrs when they differ from
+// the addresses currently in force.
+func (d *dynamicDBClient) repoint(addrs []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if slices.Equal(addrs, d.addrs) {
+		return
+	}
+	d.inner = d.build(addrs)
+	d.addrs = append([]string(nil), addrs...)
+	log.Printf("database client re-pointed at the accepted configuration's node list: %v", addrs)
+}
+
+// Execute implements appgw.DBClient.
+func (d *dynamicDBClient) Execute(ctx context.Context, sql string, params ...any) error {
+	return d.current().Execute(ctx, sql, params...)
+}
+
+// Query implements appgw.DBClient.
+func (d *dynamicDBClient) Query(ctx context.Context, sql string, params ...any) ([]string, [][]any, error) {
+	return d.current().Query(ctx, sql, params...)
+}
+
+// watchDBAddrs keeps the database client's addresses following the
+// accepted configuration's node list for the life of the process.
+func watchDBAddrs(ctx context.Context, boot *ratlsboot.Boot, client *dynamicDBClient, fallback []string) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			client.repoint(contractDBAddrs(boot, fallback))
+		}
+	}
 }
 
 func waitForSocket(ctx context.Context, addr string, timeout time.Duration) error {

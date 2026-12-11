@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -246,6 +247,17 @@ func (c ResolvedConfig) sameCoreAs(o ResolvedConfig) bool {
 	return c.RPC == o.RPC && c.ChainID == o.ChainID && c.Contract == o.Contract && c.Version == o.Version
 }
 
+// sameRecordAs reports whether two resolved configurations are the
+// same record in full: the identity fields and the persisted
+// measurement lists and upgrade target.
+func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
+	return c.sameCoreAs(o) &&
+		slices.Equal(c.DBMeasurements, o.DBMeasurements) &&
+		slices.Equal(c.ClientMeasurements, o.ClientMeasurements) &&
+		c.UpgradeTarget == o.UpgradeTarget &&
+		c.HasUpgradeTarget == o.HasUpgradeTarget
+}
+
 func hexMeasurements(ms [][32]byte) []string {
 	if len(ms) == 0 {
 		return nil
@@ -358,8 +370,16 @@ type ConfigSink interface {
 //
 // The bootstrap RPC, chain id, and contract address are only a
 // starting point (from the manifest, or from the environment where
-// the manifest has no entry). Once contract data has been read, it
-// is the only source used from then on.
+// the manifest has no entry). Once the contract is readable, the
+// contract-side configuration and the configuration persisted in
+// the database are compared, and the one with the higher version
+// is the resolved configuration: when the contract side is higher
+// (or the two are equal), the contract side is adopted and, where
+// it differs from the persisted record, written back over it; when
+// the persisted record is higher, the persisted state is adopted
+// and the lower contract state is never written over it. When the
+// contract cannot be read at all, the persisted configuration is
+// the fallback.
 type FollowingRegistry struct {
 	bootstrapRPC      string
 	bootstrapChainID  uint64
@@ -458,18 +478,28 @@ func (f *FollowingRegistry) ensure(ctx context.Context) (*EthRegistry, error) {
 	return f.active, nil
 }
 
-// adoptSavedLocked adopts the configuration stored in the database
-// as the resolved configuration. It is used only when the contract
-// cannot be read. It reports whether a saved configuration existed.
-func (f *FollowingRegistry) adoptSavedLocked(ctx context.Context) bool {
+// loadSavedLocked loads the configuration persisted in the
+// database through the sink, when a sink is installed. A sink that
+// cannot be read is treated as holding no record (the
+// chicken-and-egg rule: the database copy is a cache, never a
+// prerequisite), so load and parse failures both yield nil.
+func (f *FollowingRegistry) loadSavedLocked(ctx context.Context) *ResolvedConfig {
 	h := f.sink.Load()
 	if h == nil {
-		return false
+		return nil
 	}
 	saved, err := h.sink.Load(ctx)
 	if err != nil || saved == nil {
-		return false
+		return nil
 	}
+	return saved
+}
+
+// adoptSavedStateLocked installs a persisted configuration record
+// as the resolved configuration, raising the anti-rollback floor
+// to its version. The sink already holds exactly this state, so
+// nothing is saved. It reports whether the record was installed.
+func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) bool {
 	if saved.Version > f.maxVersion {
 		f.maxVersion = saved.Version
 	}
@@ -490,6 +520,18 @@ func (f *FollowingRegistry) adoptSavedLocked(ctx context.Context) bool {
 		f.cached = c
 	}
 	return true
+}
+
+// adoptSavedLocked adopts the configuration stored in the database
+// as the resolved configuration. It is the fallback for when the
+// contract cannot be read. It reports whether a saved
+// configuration existed and was adopted.
+func (f *FollowingRegistry) adoptSavedLocked(ctx context.Context) bool {
+	saved := f.loadSavedLocked(ctx)
+	if saved == nil {
+		return false
+	}
+	return f.adoptSavedStateLocked(saved)
 }
 
 // levelState is one contract level whose complete state has been
@@ -582,10 +624,14 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 // adoptLevel installs a completely read level as the resolved
 // configuration: the active contract binding, the resolved record
 // and the cached lists move to the level, and the record is
-// persisted through the sink when it changed, or when an earlier
-// save is still outstanding. Callers must hold f.mu and must have
+// persisted through the sink when it differs from the record the
+// sink already holds, or when an earlier save is still
+// outstanding. A level older than the persisted record (saved,
+// loaded at the start of this resolution) is never persisted over
+// it: the version only ever moves from low to high, in memory and
+// in the database alike. Callers must hold f.mu and must have
 // checked the level's version against f.maxVersion.
-func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState) {
+func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, saved *ResolvedConfig) {
 	resolved := ResolvedConfig{RPC: lvl.rpc, ChainID: lvl.chainID, Contract: lvl.contract, Version: lvl.version}
 	listsChanged := !lvl.lists.equal(f.cached)
 	f.cached = lvl.lists
@@ -594,24 +640,104 @@ func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState) {
 	f.active = lvl.reg
 	f.resolved = &resolved
 	f.resolvedAt = time.Now()
-	f.maxVersion = lvl.version
-	if changed || !f.savedOK {
+	if lvl.version > f.maxVersion {
+		f.maxVersion = lvl.version
+	}
+	needSave := false
+	switch {
+	case saved != nil && resolved.Version < saved.Version:
+		// The persisted record is newer than this level: never
+		// write the older state over it. Once the walk settles,
+		// resolveLocked compares the walk's result with the
+		// persisted record and adopts the persisted state.
+		needSave = false
+	case saved != nil:
+		needSave = !resolved.sameRecordAs(*saved)
+	default:
+		needSave = changed || !f.savedOK
+	}
+	if needSave {
 		if h := f.sink.Load(); h != nil {
 			if err := h.sink.Save(ctx, resolved); err == nil {
 				f.savedOK = true
+			} else {
+				f.savedOK = false // retried on the next resolution
 			}
 		} else {
 			f.savedOK = true // no sink: nothing to persist
 		}
+	} else if saved != nil && resolved.sameRecordAs(*saved) {
+		f.savedOK = true // the sink already holds exactly this state
 	}
 }
 
+// samePointerAs reports whether two resolved configurations point
+// at the same contract on the same chain. The RPC string is not
+// part of the comparison: one contract can be read through more
+// than one endpoint, and only a different contract (or chain) is a
+// different resolution target.
+func (c ResolvedConfig) samePointerAs(o ResolvedConfig) bool {
+	return c.ChainID == o.ChainID && c.Contract == o.Contract
+}
+
+// resolveLocked resolves the configuration once. When a sink is
+// installed, the persisted record is loaded first and takes part
+// in the resolution: the walk reads the contract chain, and once
+// it settles, its resulting configuration is compared with the
+// persisted record by version. The higher version wins. A walk
+// result higher than the persisted record has already been
+// written back over it during the walk (see adoptLevel); a walk
+// result lower than the persisted record is replaced by the
+// persisted state, and the database keeps the higher record
+// untouched.
+//
+// When the higher persisted record points at a different contract
+// than the one just read, adopting it is not the end: resolution
+// immediately continues from the persisted record's pointer,
+// because the contract it names may hold an even newer
+// configuration. The comparison repeats until the two sides agree
+// or a full pass adopts nothing higher; the number of passes is
+// bounded by maxMigrationHops. The final adopted state is the
+// version maximum across both sources.
+//
+// When the contract cannot be read at all, the persisted record
+// is the fallback (adoptSavedLocked, via ensure).
 func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
-	// Normal path: read from the contract, starting from the last
-	// resolved location, or from the bootstrap location on first
-	// use. The configuration stored in the database is only a
-	// fallback for when the contract cannot be read at all; see
-	// adoptSavedLocked.
+	for pass := 0; ; pass++ {
+		saved := f.loadSavedLocked(ctx)
+		if err := f.resolveWalkLocked(ctx, saved); err != nil {
+			return err
+		}
+		if saved == nil || f.resolved == nil || saved.Version <= f.resolved.Version {
+			return nil
+		}
+		// The persisted record is newer than the configuration
+		// the walk settled on. Adopting it ends the resolution
+		// when it names the contract just read, or when the
+		// re-resolution budget is spent: it is the highest state
+		// seen. If installing it fails, the walk's result stays
+		// in force for this round and the comparison runs again
+		// on the next resolution; the persisted record was never
+		// overwritten with the older state.
+		if saved.samePointerAs(*f.resolved) || pass >= maxMigrationHops {
+			f.adoptSavedStateLocked(saved)
+			return nil
+		}
+		// The persisted record names a different contract:
+		// adopt it and immediately resolve again from its
+		// pointer.
+		if !f.adoptSavedStateLocked(saved) {
+			return nil
+		}
+	}
+}
+
+// resolveWalkLocked performs one contract walk: it reads the
+// contract chain starting from the last resolved location, or
+// from the bootstrap location on first use, adopting each level
+// that passes the adoption checks. saved is the persisted record
+// loaded by resolveLocked, or nil.
+func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *ResolvedConfig) error {
 	rpcURL := f.bootstrapRPC
 	chainID := f.bootstrapChainID
 	contract := f.bootstrapContract
@@ -621,7 +747,7 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 
 	client, err := ethclient.Dial(rpcURL)
 	if err != nil {
-		if f.adoptSavedLocked(ctx) {
+		if saved != nil && f.adoptSavedStateLocked(saved) {
 			return nil
 		}
 		return err
@@ -678,7 +804,7 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 				}
 				return fmt.Errorf("configuration rollback: contract version %d is below already-seen version %d", l.version, f.maxVersion)
 			}
-			f.adoptLevel(ctx, l)
+			f.adoptLevel(ctx, l, saved)
 			adopted = true
 			lvl = l
 			if l.declaredRPC == "" || l.declaredRPC == rpcURL {
