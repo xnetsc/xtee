@@ -1,58 +1,65 @@
-// Command ratls-node is the entrypoint of the combined node: the
-// single program the enclave manifest names. It starts the node's
-// two programs, rqlited and ratls-host, in that order: the host is
-// started once the database's Unix socket accepts connections,
-// which is after rqlited's startup gate (contract reachable,
-// configuration resolved) has passed, so the node serves app
-// clients only when the whole node is up. If either program
-// exits, the other is stopped and the node exits with the first
-// program's status.
+// Command ratls-node is the combined node: the single process
+// the enclave manifest names as its entrypoint. It assembles the
+// node's two halves in this one process: the rqlite database
+// (rqlitedsvc.Run) and the framework host (host.Run). The
+// gateway reaches the database only over the enclave-internal
+// Unix socket the database serves its HTTP API on, exactly as
+// when the two halves ran as separate programs; no child
+// process is created anywhere.
 //
-// The command line is rqlited's, passed through unchanged; the
-// host is configured through its environment, as the manifest
-// provides it. RATLS_NODE_DB_BIN and RATLS_NODE_HOST_BIN override
-// the program paths (defaults /app/rqlited and /app/ratls-host).
+// The command line is rqlited's, passed through unchanged (the
+// manifest's loader.argv); the gateway is configured through
+// its environment (the manifest's loader.env), exactly as when
+// the two halves ran as separate programs. The database half
+// starts first; the gateway starts once the database socket
+// accepts connections, which is after the database's startup
+// gate (contract reachable, configuration resolved) has passed,
+// so the node serves app clients only when the whole node is
+// up. A fatal failure in either half ends the process, as it
+// did under the former supervisor.
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"net"
 	"os"
-	"os/exec"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/host"
+	"github.com/rqlite/rqlite/v10/internal/rqlitedsvc"
 )
 
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+func main() {
+	hostCfg, err := host.ConfigFromEnv()
+	if err != nil {
+		log.Fatalf("ratls-node: configuration: %v", err)
 	}
-	return def
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go rqlitedsvc.Run(ctx, os.Args[1:])
+
+	if err := waitForSocket(ctx, hostCfg.DBSocket); err != nil {
+		log.Fatalf("ratls-node: %v", err)
+	}
+	log.Printf("ratls-node: database is up, starting the gateway")
+	if err := host.Run(ctx, hostCfg); err != nil {
+		log.Fatalf("ratls-node: framework host: %v", err)
+	}
 }
 
-func start(name string, args ...string) (*exec.Cmd, chan error, error) {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return nil, nil, err
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	return cmd, done, nil
-}
-
-// waitSocket waits until path accepts a Unix connection or the
-// database process exits.
-func waitSocket(path string, dbDone chan error) error {
+// waitForSocket waits until the database's Unix socket accepts
+// a connection, the context is cancelled, or ten minutes pass.
+// The database half reports its own fatal failures by exiting
+// the process, so there is no exit channel to watch here.
+func waitForSocket(ctx context.Context, path string) error {
 	deadline := time.Now().Add(10 * time.Minute)
 	for {
-		select {
-		case err := <-dbDone:
-			return fmt.Errorf("rqlited exited before its database socket was ready: %v", err)
-		default:
-		}
 		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
 			conn.Close()
 			return nil
@@ -60,65 +67,10 @@ func waitSocket(path string, dbDone chan error) error {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("database socket %s did not become ready", path)
 		}
-		time.Sleep(200 * time.Millisecond)
-	}
-}
-
-func stop(cmd *exec.Cmd) {
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-	}
-}
-
-func main() {
-	dbBin := envOr("RATLS_NODE_DB_BIN", "/app/rqlited")
-	hostBin := envOr("RATLS_NODE_HOST_BIN", "/app/ratls-host")
-	socket := os.Getenv("RATLS_HOST_DB_SOCKET")
-	if socket == "" {
-		fmt.Fprintln(os.Stderr, "ratls-node: RATLS_HOST_DB_SOCKET is not set")
-		os.Exit(1)
-	}
-
-	sigs := make(chan os.Signal, 2)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
-
-	db, dbDone, err := start(dbBin, os.Args[1:]...)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ratls-node: start rqlited: %v\n", err)
-		os.Exit(1)
-	}
-	fmt.Println("ratls-node: rqlited started, waiting for the database socket")
-	if err := waitSocket(socket, dbDone); err != nil {
-		fmt.Fprintf(os.Stderr, "ratls-node: %v\n", err)
-		stop(db)
-		os.Exit(1)
-	}
-	fmt.Println("ratls-node: database is up, starting ratls-host")
-	host, hostDone, err := start(hostBin)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ratls-node: start ratls-host: %v\n", err)
-		stop(db)
-		os.Exit(1)
-	}
-
-	code := 0
-	select {
-	case err := <-dbDone:
-		fmt.Fprintf(os.Stderr, "ratls-node: rqlited exited: %v\n", err)
-		stop(host)
-		if err != nil {
-			code = 1
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
 		}
-	case err := <-hostDone:
-		fmt.Fprintf(os.Stderr, "ratls-node: ratls-host exited: %v\n", err)
-		stop(db)
-		if err != nil {
-			code = 1
-		}
-	case sig := <-sigs:
-		fmt.Fprintf(os.Stderr, "ratls-node: received %v, stopping the node\n", sig)
-		stop(db)
-		stop(host)
 	}
-	os.Exit(code)
 }

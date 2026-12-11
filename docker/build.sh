@@ -72,6 +72,8 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg APPLE_IDS="${APPLE_IDS:-}"
       --build-arg TCB_POLICY="${TCB_POLICY:-}"
       --build-arg COLLATERAL_URL="${COLLATERAL_URL:-}"
+      --build-arg GOOGLE_JWKS_URL="${GOOGLE_JWKS_URL:-}"
+      --build-arg APPLE_JWKS_URL="${APPLE_JWKS_URL:-}"
       --build-arg NTP_SERVERS="${NTP_SERVERS:-}"
       --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
       --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}")

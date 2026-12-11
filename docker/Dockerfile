@@ -67,6 +67,8 @@ ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
 ARG COLLATERAL_URL=
+ARG GOOGLE_JWKS_URL=
+ARG APPLE_JWKS_URL=
 ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
@@ -74,7 +76,8 @@ ARG PLUGIN_DEPS=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     NODE_ID=$NODE_ID RAFT_ADV=$RAFT_ADV \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
-    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL NTP_SERVERS=$NTP_SERVERS
+    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL NTP_SERVERS=$NTP_SERVERS \
+    GOOGLE_JWKS_URL=$GOOGLE_JWKS_URL APPLE_JWKS_URL=$APPLE_JWKS_URL
 WORKDIR /app
 COPY --from=go-build /out/ratls-node /app/ratls-node
 COPY --from=go-build /out/rqlited /app/rqlited
@@ -115,6 +118,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
+      -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_trusted="$(cat /tmp/plugin_trusted.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/node.manifest.template /app/node.manifest
@@ -175,6 +179,8 @@ ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
 ARG COLLATERAL_URL=
+ARG GOOGLE_JWKS_URL=
+ARG APPLE_JWKS_URL=
 ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
@@ -222,6 +228,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
+      -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_trusted="$(cat /tmp/plugin_trusted.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/node.manifest.template node.manifest \

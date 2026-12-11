@@ -1,6 +1,7 @@
 # Gramine manifest template for the combined node: one enclave
-# running the node's two programs, rqlited and ratls-host, under
-# the ratls-node entrypoint, which starts the gateway once the
+# running exactly one process, the ratls-node entrypoint, which
+# assembles the node's two halves (the database and the gateway)
+# in that single process and starts the gateway once the
 # database is up.
 #
 # Filesystem layout, per the deployment rules:
@@ -71,6 +72,8 @@ loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
 loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
 loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
+loader.env.RATLS_GOOGLE_JWKS_URL = "{{ google_jwks_url }}"
+loader.env.RATLS_APPLE_JWKS_URL = "{{ apple_jwks_url }}"
 {% if env.get('DIRECT') == '1' %}
 loader.env.RATLS_SOFT_NODE_FILE = "/app/node.json"
 {% endif %}
@@ -99,6 +102,19 @@ sgx.trusted_files = [
   "file:/app/ratls-host",
   "file:{{ plugin }}",
 {{ plugin_trusted }}
+]
+
+# The container runtime's resolver configuration must be
+# readable inside the enclave: it is mounted above, and SGX
+# additionally requires every openable file to be listed here
+# or in trusted_files. Without this entry the file cannot be
+# opened, name resolution silently falls back to default
+# nameservers ([::1]:53), and the node's NTP synchronisation
+# and contract access fail. The file is passed through
+# unmeasured on purpose: which resolver the deployment uses is
+# a property of the container runtime, not of the node.
+sgx.allowed_files = [
+  "file:/etc/resolv.conf",
 ]
 
 sgx.enclave_size = "1024G"
