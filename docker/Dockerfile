@@ -156,6 +156,43 @@ EXPOSE 3000
 ENTRYPOINT ["/app/run.sh"]
 
 # ---------------------------------------------------------------------------
+# Plugin load check. The checker is compiled against this image's
+# own libraries, then run in a stage derived from the finished host
+# image, so the check executes with the target image's dynamic
+# loader and system libraries, never with the build host's. The
+# checker repeats the framework host's load sequence for the
+# packaged business library set and audits the set's full
+# dependency closure against the rendered manifest's trusted
+# files. The same stages audit the two framework binaries: the
+# DT_NEEDED closure of ratls-host against the host manifest's
+# trusted files, and of rqlited against the database manifest's
+# trusted files. docker/build.sh builds these targets on every
+# run (plain and finalize alike) and the build fails here, with
+# the loader's or the audit's specific reason, when the packaged
+# set cannot be loaded or any of the three programs pulls in a
+# library its manifest does not trust. The checker exists only
+# in these stages; the shipped images (the db and host targets
+# above) never contain it.
+# ---------------------------------------------------------------------------
+FROM gramine-base AS loadcheck-build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY tools/plugin-loadcheck/main.c /src/main.c
+RUN mkdir -p /out && gcc -O2 -Wall -Wextra -o /out/plugin-loadcheck /src/main.c -ldl
+
+FROM host AS host-loadcheck
+ARG PLUGIN=/app/business.so
+ARG PLUGIN_DEPS=
+COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadcheck
+RUN set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
+    /usr/local/bin/plugin-loadcheck --manifest /app/ratls-host.manifest "$PLUGIN" "$@"
+RUN /usr/local/bin/plugin-loadcheck --manifest /app/ratls-host.manifest --audit-only /app/ratls-host
+
+FROM db AS db-loadcheck
+COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadcheck
+RUN /usr/local/bin/plugin-loadcheck --manifest /app/rqlited.manifest --audit-only /app/rqlited
+
+# ---------------------------------------------------------------------------
 # Artifacts: signed SGX manifests and measurements for both services,
 # plus the deployable contract. Extracted by docker/build.sh.
 # ---------------------------------------------------------------------------

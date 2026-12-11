@@ -99,9 +99,31 @@ cp contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.jso
 $B bud --isolation chroot --network host -f docker/Dockerfile \
   "${SECRET_FLAGS[@]}" \
   --target db "${ARGS[@]}" -t ratls-db:latest .
+# Gate the database image on its framework binary: in a stage
+# derived from the database image itself, audit rqlited's
+# dependency closure against the rendered database manifest's
+# trusted files. A closure member that cannot be resolved, or
+# resolves outside the trusted files, fails the build here with
+# the audit's specific reason.
+$B bud --isolation chroot --network host -f docker/Dockerfile \
+  --target db-loadcheck "${ARGS[@]}" -t ratls-db-loadcheck:tmp .
+echo "database binary check passed: the dependency closure of rqlited is in the database manifest trusted files"
 $B bud --isolation chroot --network host -f docker/Dockerfile \
   "${SECRET_FLAGS[@]}" \
   --target host "${ARGS[@]}" -t ratls-host:latest .
+# Gate the host image on its packaged business library set and
+# its framework binary: in a stage derived from the host image
+# itself (its own loader and system libraries), simulate the
+# host's load of the library, audit the library's dependency
+# closure against the rendered manifest's trusted files, and
+# audit ratls-host's dependency closure the same way. If the
+# packaged set cannot be loaded, or a dependency resolves
+# outside the trusted files, this step fails and aborts the
+# build with the specific reason.
+$B bud --isolation chroot --network host -f docker/Dockerfile \
+  --target host-loadcheck "${ARGS[@]}" -t ratls-host-loadcheck:tmp .
+echo "plugin load check passed: the packaged business library set loads and its dependency closure is in the manifest trusted files"
+echo "host binary check passed: the dependency closure of ratls-host is in the host manifest trusted files"
 rm -f "$DIST/ratls-db.tar"
 $B push ratls-db:latest "docker-archive:$DIST/ratls-db.tar:ratls-db:latest"
 rm -f "$DIST/ratls-host.tar"
