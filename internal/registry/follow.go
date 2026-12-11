@@ -36,9 +36,9 @@ var (
 	// configuration: node-to-node synchronisation is always WSS
 	// and the database HTTP API is always HTTPS, both supplied by
 	// the programs. Like every configuration entry it
-	// follows the same resolution rules: manifest or environment at
-	// bootstrap, the contract once read, the database table only as
-	// a fallback cache.
+	// follows the same resolution rules: the manifest at bootstrap,
+	// the contract once read, the local cache file as the persisted
+	// record.
 	KeyNodes = crypto.Keccak256Hash([]byte("ratls.config.nodes"))
 	// KeyTCBPolicy holds the TCB policy for DCAP collateral
 	// verification (UTF-8 JSON, the ratls.TCBPolicy shape). It is
@@ -53,8 +53,8 @@ var (
 	// clock (UTF-8 JSON): an array of server address strings, each
 	// a host or host:port with the host allowed to be a domain
 	// name. It follows the same resolution rules as every other
-	// entry: manifest or environment at bootstrap, the contract
-	// once read, the database table only as a fallback cache.
+	// entry: the manifest at bootstrap, the contract once read, the
+	// local cache file as the persisted record.
 	KeyNTPServers = crypto.Keccak256Hash([]byte("ratls.config.ntpServers"))
 	// KeyCollateralURL holds the base URL of the PCS endpoint
 	// DCAP collateral is fetched from (UTF-8 string), for example
@@ -217,9 +217,9 @@ func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, er
 
 // ResolvedConfig is the configuration a reader has resolved from the
 // contract: where the active contract is, and how to reach its
-// chain. It is persisted to the local database service, so a
-// restarted reader starts from the contract state it last saw
-// instead of from its manifest or environment again.
+// chain. It is persisted to the service's local cache file, so a
+// restarted reader dials the contract state it last saw first
+// instead of its manifest pointer.
 type ResolvedConfig struct {
 	RPC      string         `json:"rpc"`
 	ChainID  uint64         `json:"chainId"`
@@ -228,10 +228,9 @@ type ResolvedConfig struct {
 	// this configuration was resolved. Versions only ever increase.
 	Version uint64 `json:"version"`
 	// The measurement lists and upgrade target from the same
-	// contract read, persisted with the configuration so the
-	// database fallback cache holds everything a restarted reader
-	// needs to populate its peer policies while the contract is
-	// unreachable. They are not part of the configuration identity
+	// contract read, persisted with the configuration so the cache
+	// record holds everything the version comparison needs. They
+	// are not part of the configuration identity
 	// (see ID): the identity binds where the configuration came
 	// from and its version, and the lists are read from that same
 	// contract state.
@@ -282,7 +281,7 @@ func parseHexMeasurements(ss []string) ([][32]byte, error) {
 }
 
 // listCache is the last known copy of the measurement lists, from a
-// successful contract read or from the persisted fallback state.
+// successful contract read or from the persisted record.
 type listCache struct {
 	db      [][32]byte
 	clients [][32]byte
@@ -354,8 +353,9 @@ func (c ResolvedConfig) ID() [32]byte {
 	return sha256.Sum256([]byte(canon))
 }
 
-// ConfigSink persists the resolved configuration to the local
-// database service.
+// ConfigSink persists the resolved configuration record. The
+// production sink is a local file in the service's own encrypted
+// directory (see FileConfigSink).
 type ConfigSink interface {
 	Save(ctx context.Context, cfg ResolvedConfig) error
 	Load(ctx context.Context) (*ResolvedConfig, error)
@@ -387,6 +387,13 @@ type FollowingRegistry struct {
 
 	sink atomic.Pointer[configSinkHolder]
 
+	// liveResolved is set only when a configuration has been
+	// adopted from a live contract read. Adopting a persisted
+	// record never sets it: the cache is a first-dial pointer and
+	// a version comparison party, never a substitute for a live
+	// contract connection.
+	liveResolved atomic.Bool
+
 	mu         sync.Mutex
 	active     *EthRegistry
 	resolved   *ResolvedConfig
@@ -417,7 +424,7 @@ func NewFollowingRegistry(rpcURL string, chainID uint64, addr common.Address) *F
 }
 
 // SetConfigSink sets the persistence sink. It may be called after
-// construction, once the local database service is reachable. A
+// construction. A
 // state adopted before the sink was installed has not been
 // persisted through it (adoptions without a sink mark the state
 // as saved, there being nothing to save to), so installing a sink
@@ -428,6 +435,23 @@ func (f *FollowingRegistry) SetConfigSink(s ConfigSink) {
 	f.mu.Lock()
 	f.savedOK = false
 	f.mu.Unlock()
+}
+
+// LiveResolved reports whether a configuration has been adopted
+// from a live contract read in this process. It is the startup
+// gate's success condition: a process may connect to databases
+// and serve only once this is true.
+func (f *FollowingRegistry) LiveResolved() bool { return f.liveResolved.Load() }
+
+// Resolve performs one full first-resolution try against the
+// current boot pointer (the cache record's pointer when a cache
+// record exists, the last resolved location once one exists, else
+// the manifest bootstrap pointer), bypassing the resolution
+// interval cache. It is the startup gate's single attempt.
+func (f *FollowingRegistry) Resolve(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resolveLocked(ctx)
 }
 
 // Resolved returns the current resolved configuration, if a contract
@@ -465,73 +489,75 @@ func (f *FollowingRegistry) ensure(ctx context.Context) (*EthRegistry, error) {
 	if err := f.resolveLocked(ctx); err != nil {
 		if f.active != nil {
 			// Keep serving from the last contract state rather than
-			// falling back to bootstrap configuration.
+			// falling back to bootstrap configuration. This is the
+			// mid-run outage rule: an adopted state stays in force
+			// while resolution keeps retrying.
 			return f.active, nil
 		}
-		// The contract could not be read: fall back to the
-		// configuration stored in the database, if any.
-		if f.adoptSavedLocked(ctx) {
-			return f.active, nil
-		}
+		// No state has been adopted and the contract cannot be
+		// read: there is no fallback adoption. The persisted cache
+		// never substitutes for a live contract connection, so the
+		// failure is returned and startup (the only caller in this
+		// state) exits on it after its retries.
 		return nil, err
 	}
 	return f.active, nil
 }
 
-// loadSavedLocked loads the configuration persisted in the
-// database through the sink, when a sink is installed. A sink that
-// cannot be read is treated as holding no record (the
-// chicken-and-egg rule: the database copy is a cache, never a
-// prerequisite), so load and parse failures both yield nil.
-func (f *FollowingRegistry) loadSavedLocked(ctx context.Context) *ResolvedConfig {
+// loadSavedLocked loads the persisted configuration record
+// through the sink, when a sink is installed. The sink is a local
+// cache file, so a read or parse failure is a distinct, named
+// failure: it is returned as an error, never silently treated as
+// "no saved configuration". A resolution that reads the contract
+// successfully proceeds without the record (and overwrites the
+// cache with the winner); a resolution that cannot read the
+// contract surfaces the load error.
+func (f *FollowingRegistry) loadSavedLocked(ctx context.Context) (*ResolvedConfig, error) {
 	h := f.sink.Load()
 	if h == nil {
-		return nil
+		return nil, nil
 	}
 	saved, err := h.sink.Load(ctx)
-	if err != nil || saved == nil {
-		return nil
+	if err != nil {
+		return nil, fmt.Errorf("load persisted configuration: %w", err)
 	}
-	return saved
+	return saved, nil
 }
 
 // adoptSavedStateLocked installs a persisted configuration record
 // as the resolved configuration, raising the anti-rollback floor
 // to its version. The sink already holds exactly this state, so
-// nothing is saved. It reports whether the record was installed.
-func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) bool {
+// nothing is saved. It is only ever called after a live contract
+// read in the same resolution (the record takes part as the
+// version comparison party); it is never a substitute for reading
+// the contract. A record whose persisted measurement lists do not
+// parse is a loud failure, not a partial adoption: the error is
+// returned and nothing is installed.
+func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) (bool, error) {
+	c, err := listCacheFrom(saved)
+	if err != nil {
+		return false, fmt.Errorf("persisted configuration has malformed measurement lists: %w", err)
+	}
 	if saved.Version > f.maxVersion {
 		f.maxVersion = saved.Version
 	}
 	client, err := ethclient.Dial(saved.RPC)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	reg, err := NewEthRegistryWithClient(client, saved.Contract)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	f.active = reg
 	cp := *saved
 	f.resolved = &cp
 	f.resolvedAt = time.Now()
 	f.savedOK = true // the sink already holds exactly this state
-	if c, err := listCacheFrom(saved); err == nil && c != nil {
+	if c != nil {
 		f.cached = c
 	}
-	return true
-}
-
-// adoptSavedLocked adopts the configuration stored in the database
-// as the resolved configuration. It is the fallback for when the
-// contract cannot be read. It reports whether a saved
-// configuration existed and was adopted.
-func (f *FollowingRegistry) adoptSavedLocked(ctx context.Context) bool {
-	saved := f.loadSavedLocked(ctx)
-	if saved == nil {
-		return false
-	}
-	return f.adoptSavedStateLocked(saved)
+	return true, nil
 }
 
 // levelState is one contract level whose complete state has been
@@ -574,14 +600,18 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 		}
 		chainID = binary.BigEndian.Uint64(b[24:])
 	}
-	if chainID != 0 {
-		actual, err := client.ChainID(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if actual.Uint64() != chainID {
-			return nil, fmt.Errorf("chain id mismatch: configuration says %d, RPC serves %d", chainID, actual.Uint64())
-		}
+	// In contract mode there is always a chain configuration: a
+	// chain id of 0 is a defect, never a "no chain check" mode.
+	// The check against the RPC endpoint is unconditional.
+	if chainID == 0 {
+		return nil, fmt.Errorf("chain id is 0: the chain configuration is missing or malformed")
+	}
+	actual, err := client.ChainID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if actual.Uint64() != chainID {
+		return nil, fmt.Errorf("chain id mismatch: configuration says %d, RPC serves %d", chainID, actual.Uint64())
 	}
 	declaredRPC := ""
 	if b, err := reg.GetConfig(ctx, KeyRPC); err != nil {
@@ -640,6 +670,7 @@ func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, sav
 	f.active = lvl.reg
 	f.resolved = &resolved
 	f.resolvedAt = time.Now()
+	f.liveResolved.Store(true)
 	if lvl.version > f.maxVersion {
 		f.maxVersion = lvl.version
 	}
@@ -700,13 +731,42 @@ func (c ResolvedConfig) samePointerAs(o ResolvedConfig) bool {
 // bounded by maxMigrationHops. The final adopted state is the
 // version maximum across both sources.
 //
-// When the contract cannot be read at all, the persisted record
-// is the fallback (adoptSavedLocked, via ensure).
+// When the contract cannot be read at all, resolution fails: the
+// persisted record is never adopted as a substitute for a live
+// contract read.
 func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 	for pass := 0; ; pass++ {
-		saved := f.loadSavedLocked(ctx)
+		saved, loadErr := f.loadSavedLocked(ctx)
+		if loadErr != nil {
+			// The cache could not be read or parsed. A live
+			// contract read rescues the situation: the walk
+			// proceeds without the record and the winner is
+			// written back over the unreadable cache. Only when
+			// the walk also fails is the load error surfaced.
+			saved = nil
+		}
+		if saved != nil {
+			if _, err := listCacheFrom(saved); err != nil {
+				// A record whose measurement lists do not parse
+				// is a loud failure when it would take part in
+				// the resolution. As with a load error, a live
+				// contract read rescues it by overwriting the
+				// cache with the winner.
+				loadErr = fmt.Errorf("persisted configuration has malformed measurement lists: %w", err)
+				saved = nil
+			}
+		}
 		if err := f.resolveWalkLocked(ctx, saved); err != nil {
+			if loadErr != nil {
+				return loadErr
+			}
 			return err
+		}
+		if loadErr != nil {
+			// The walk succeeded: the malformed or unreadable
+			// cache played no part, and the winner has been
+			// written back over it.
+			return nil
 		}
 		if saved == nil || f.resolved == nil || saved.Version <= f.resolved.Version {
 			return nil
@@ -720,13 +780,17 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 		// on the next resolution; the persisted record was never
 		// overwritten with the older state.
 		if saved.samePointerAs(*f.resolved) || pass >= maxMigrationHops {
-			f.adoptSavedStateLocked(saved)
-			return nil
+			_, err := f.adoptSavedStateLocked(saved)
+			return err
 		}
 		// The persisted record names a different contract:
 		// adopt it and immediately resolve again from its
 		// pointer.
-		if !f.adoptSavedStateLocked(saved) {
+		ok, err := f.adoptSavedStateLocked(saved)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return nil
 		}
 	}
@@ -738,18 +802,24 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 // that passes the adoption checks. saved is the persisted record
 // loaded by resolveLocked, or nil.
 func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *ResolvedConfig) error {
+	// Boot order: a persisted cache record, when one exists, is
+	// the first dial — its chain pointer (RPC, chain id, contract)
+	// is where resolution starts. The manifest bootstrap pointer
+	// is used only when there is no cache record, and is never a
+	// bypass around an existing cache. Once a configuration has
+	// been resolved in this process, the walk continues from it.
 	rpcURL := f.bootstrapRPC
 	chainID := f.bootstrapChainID
 	contract := f.bootstrapContract
+	if saved != nil {
+		rpcURL, chainID, contract = saved.RPC, saved.ChainID, saved.Contract
+	}
 	if f.resolved != nil {
 		rpcURL, chainID, contract = f.resolved.RPC, f.resolved.ChainID, f.resolved.Contract
 	}
 
 	client, err := ethclient.Dial(rpcURL)
 	if err != nil {
-		if saved != nil && f.adoptSavedStateLocked(saved) {
-			return nil
-		}
 		return err
 	}
 
@@ -841,7 +911,7 @@ func (f *FollowingRegistry) storeCachedLists(c *listCache) {
 
 // DBMeasurements implements Registry. When the contract cannot be
 // read, the last known list (from a successful read, or from the
-// persisted fallback state) is served instead.
+// persisted record) is served instead.
 func (f *FollowingRegistry) DBMeasurements(ctx context.Context) ([][32]byte, error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {

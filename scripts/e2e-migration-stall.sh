@@ -40,7 +40,6 @@ go build -o "$W/ratls-host" ./cmd/ratls-host
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
-go build -o "$W/e2e-configdump" ./tools/e2e-configdump
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
@@ -102,7 +101,7 @@ done
 grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "db1: up, bootstrapped at A only"
 
 config_row() {
-  "$W/e2e-configdump" "$RPC" "$A" "$CHAIN_ID" "$W/auth/node-host.json" "localhost:4001" 2>/dev/null || true
+  cat "$W/dbdata/ratls-config.json" 2>/dev/null || true
 }
 
 B_HEX=$(echo "${B#0x}" | tr 'A-F' 'a-f')
@@ -132,6 +131,7 @@ RATLS_HOST_PORT=3000 \
 RATLS_HOST_PLUGIN="$W/business.so" \
 RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
 RATLS_HOST_DB_ADDRS="localhost:4001" \
+RATLS_HOST_CONFIG_CACHE="$W/hostdata/ratls-config.json" \
 RATLS_SOFT_NODE_FILE="$W/auth/node-host.json" \
 RATLS_REGISTRY_RPC="$RPC" \
 RATLS_CONTRACT_ADDR="$A" \

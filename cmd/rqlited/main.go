@@ -115,6 +115,9 @@ func main() {
 			TCBPolicyJSON:     cfg.RATLSTCBPolicy,
 			CollateralBaseURL: cfg.RATLSCollateralURL,
 			NTPServers:        ratlsboot.SplitList(cfg.RATLSNTPServers),
+			// The configuration cache is a JSON file in this
+			// node's own encrypted data directory.
+			ConfigCachePath: filepath.Join(cfg.DataPath, "ratls-config.json"),
 		})
 		if err != nil {
 			log.Fatalf("failed to set up RA-TLS: %s", err.Error())
@@ -208,12 +211,11 @@ func main() {
 		log.Fatalf("failed to create store: %s", err.Error())
 	}
 	if cfg.RATLSEnable {
-		// The database's own configuration table is the local
-		// fallback cache for the resolved contract configuration,
-		// under the same rules as the framework host: contract
-		// first, table only when the contract cannot be read, and
-		// never required for startup.
-		ratlsBoot.SetConfigSink(mainCtx, storeConfigSink{str})
+		// The upgrade flow's write gate: once this node has
+		// applied the transition marker it refuses writes
+		// permanently. The gate is installed before the store
+		// opens; the driver itself starts after Open.
+		str.WriteGate = ratlsBoot.WriteGate
 	}
 
 	// Install the auto-restore data, if necessary.
@@ -290,6 +292,13 @@ func main() {
 	// Now, open store. How long this takes does depend on how much data is being stored by rqlite.
 	if err := str.Open(); err != nil {
 		log.Fatalf("failed to open store: %s", err.Error())
+	}
+	if cfg.RATLSEnable {
+		// Start the upgrade driver. Its first marker refresh is
+		// synchronous, so a node restarted after the transition
+		// marker has its gate closed and its vote policy
+		// installed before it serves.
+		ratlsBoot.StartUpgrade(mainCtx, str)
 	}
 
 	// Register remaining status providers.
@@ -695,6 +704,7 @@ func clusterService(cfg *Config, ln net.Listener, db cluster.Database, mgr clust
 				// The contract's upgrade target joins for full data
 				// synchronisation only: it must not become a voter.
 				jr.Voter = false
+				ratlsBoot.NoteUpgradePeer(jr.Id, jr.Address)
 				log.Printf("RA-TLS: upgrade target %x joining as non-voter", m)
 			}
 		})

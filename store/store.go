@@ -421,6 +421,13 @@ type Store struct {
 	bootstrapped    bool
 	notifyingNodes  map[string]*Server
 
+	// WriteGate, when set, is consulted before any write is
+	// applied to the Raft log through Execute, Request, or Load.
+	// A non-nil error refuses the write. It is the hook the
+	// upgrade flow uses to close writes on old-generation nodes
+	// once the transition marker has been applied.
+	WriteGate func() error
+
 	ShutdownOnRemove         bool
 	NoSnapshotOnClose        bool
 	SnapshotThreshold        uint64
@@ -1489,6 +1496,53 @@ func (s *Store) Stats() (map[string]any, error) {
 	return status, nil
 }
 
+// checkWriteGate returns the installed write gate's refusal, if
+// any.
+func (s *Store) checkWriteGate() error {
+	if s.WriteGate != nil {
+		return s.WriteGate()
+	}
+	return nil
+}
+
+// LastIndex returns the index of the last entry in this node's
+// Raft log, or 0 when the Store is not open.
+func (s *Store) LastIndex() uint64 {
+	if !s.open.Is() {
+		return 0
+	}
+	return s.raft.LastIndex()
+}
+
+// CurrentTerm returns this node's current Raft term, or 0 when
+// the Store is not open.
+func (s *Store) CurrentTerm() uint64 {
+	if !s.open.Is() || s.raft == nil {
+		return 0
+	}
+	return s.raft.CurrentTerm()
+}
+
+// PeerProgress returns the highest log index the given peer has
+// acknowledged to this node, as recorded by the node transport
+// from AppendEntries and InstallSnapshot responses.
+func (s *Store) PeerProgress(id string) (uint64, bool) {
+	if s.raftTn == nil {
+		return 0, false
+	}
+	return s.raftTn.PeerProgress(raft.ServerID(id))
+}
+
+// SetVotePolicy installs the vote gate on the node transport:
+// vote and pre-vote requests from candidates the policy refuses
+// are answered with the vote withheld and never reach the Raft
+// library. It must be called after Open.
+func (s *Store) SetVotePolicy(policy func(candidateID string) bool) {
+	if s.raftTn != nil {
+		s.raftTn.SetVotePolicy(policy, s.CurrentTerm)
+	}
+}
+
 // Execute executes queries that return no rows, but do modify the database.
 func (s *Store) Execute(ctx context.Context, ex *proto.ExecuteRequest) ([]*proto.ExecuteQueryResponse, uint64, error) {
 	s.throttler.Delay(ctx)
@@ -1504,6 +1558,10 @@ func (s *Store) Execute(ctx context.Context, ex *proto.ExecuteRequest) ([]*proto
 
 	// Check if context is already canceled
 	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	if err := s.checkWriteGate(); err != nil {
 		return nil, 0, err
 	}
 
@@ -1720,6 +1778,11 @@ func (s *Store) Request(ctx context.Context, eqr *proto.ExecuteQueryRequest) ([]
 
 	// At least one write in the request, or STRONG consistency requested, so
 	// we need to go through consensus. Check that we can do that.
+	if nRW > 0 {
+		if err := s.checkWriteGate(); err != nil {
+			return nil, 0, 0, err
+		}
+	}
 	if !isLeader {
 		return nil, 0, 0, ErrNotLeader
 	}
@@ -1957,6 +2020,10 @@ func (s *Store) Backup(ctx context.Context, br *proto.BackupRequest, dst io.Writ
 func (s *Store) Load(ctx context.Context, lr *proto.LoadRequest) error {
 	if !s.open.Is() {
 		return ErrNotOpen
+	}
+
+	if err := s.checkWriteGate(); err != nil {
+		return err
 	}
 
 	// Check if context is already canceled

@@ -23,7 +23,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     [ "$f" = "$PLUGIN_FILE" ] && continue
     printf '%s,' "$(basename "$f")"
   done)
-  DIRECT=1 gramine-manifest \
+  DIRECT=1 DATA_KEY_MODE=plain gramine-manifest \
     -Ddb_addrs="${DB_ADDRS:-localhost:4001}" \
     -Dregistry_rpc="${REGISTRY_RPC:-http://127.0.0.1:8545}" \
     -Dcontract_addr="${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}" \

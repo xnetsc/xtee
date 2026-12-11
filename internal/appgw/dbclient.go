@@ -60,6 +60,13 @@ type rqliteResult struct {
 		Values  [][]any  `json:"values"`
 		Error   string   `json:"error"`
 	} `json:"results"`
+	// Error is the response-level error: the database HTTP
+	// service reports store-level failures (not leader, write
+	// gate refusals, not ready) this way, with an empty results
+	// list and HTTP 200. It must be checked: an unchecked
+	// response-level error reads exactly like a successful
+	// execution of zero statements.
+	Error string `json:"error"`
 }
 
 func (c *HTTPDBClient) post(ctx context.Context, path string, stmts [][]any) (*rqliteResult, error) {
@@ -99,6 +106,10 @@ func (c *HTTPDBClient) post(ctx context.Context, path string, stmts [][]any) (*r
 		var rr rqliteResult
 		if err := json.Unmarshal(b, &rr); err != nil {
 			return nil, fmt.Errorf("decode database response: %w", err)
+		}
+		if rr.Error != "" {
+			lastErr = fmt.Errorf("database error: %s", rr.Error)
+			continue
 		}
 		for _, r := range rr.Results {
 			if r.Error != "" {

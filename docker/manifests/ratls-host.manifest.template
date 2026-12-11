@@ -2,9 +2,11 @@
 # (the HTTP service).
 #
 # Filesystem layout, per the deployment rules:
-#   - the service has no writable path at all and no encrypted path,
-#   - every file it uses is integrity-protected by the manifest
-#     (sgx.trusted_files below),
+#   - the service has exactly one writable path: /data, an
+#     encrypted mount holding only the host's configuration cache
+#     JSON, sealed with the MRENCLAVE key,
+#   - every other file it uses is integrity-protected by the
+#     manifest (sgx.trusted_files below),
 #   - the business library talks to the host over an abstract Unix
 #     socket, which needs no filesystem path.
 #
@@ -20,7 +22,8 @@
 # libraries packaged next to it).
 # When rendered with DIRECT=1 in the environment,
 # the software quote source variable is added (used only when no
-# SGX hardware is present).
+# SGX hardware is present) and, with DATA_KEY_MODE=plain, /data is
+# a plain mount for direct-mode runs.
 
 libos.entrypoint = "/app/ratls-host"
 loader.log_level = "warning"
@@ -37,6 +40,7 @@ loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
 loader.env.RATLS_TCB_POLICY = '{{ tcb_policy }}'
 loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
 loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
+loader.env.RATLS_HOST_CONFIG_CACHE = "/data/ratls-config.json"
 loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
 {% if env.get('DIRECT') == '1' %}
@@ -50,6 +54,11 @@ fs.mounts = [
   { path = "/usr/lib", uri = "file:/usr/lib" },
   { path = "/app", uri = "file:/app" },
   { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/data", uri = "file:/data" },
+{% else %}
+  { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
 ]
 
 sgx.trusted_files = [

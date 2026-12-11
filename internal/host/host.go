@@ -31,6 +31,10 @@
 //	                             a leading @ is an abstract socket, so
 //	                             the host needs no writable path)
 //	RATLS_HOST_DB_ADDRS          comma-separated database node addresses (bare host:port)
+//	RATLS_HOST_CONFIG_CACHE      path of the host's configuration
+//	                             cache JSON, in the host's own
+//	                             encrypted directory (the host's
+//	                             one writable path)
 //	RATLS_SOFT_NODE_FILE         software quote source file
 //	RATLS_REGISTRY_FILE          measurement lists JSON file
 //	RATLS_REGISTRY_RPC           registry contract JSON-RPC URL
@@ -85,6 +89,7 @@ type Config struct {
 	RegistryRPC     string
 	ContractAddr    string
 	ChainID         uint64
+	ConfigCachePath string
 	TCBPolicy       string
 	CollateralURL   string
 	NTPServers      []string
@@ -112,19 +117,20 @@ func splitCSV(s string) []string {
 // ConfigFromEnv reads the configuration from the environment.
 func ConfigFromEnv() (*Config, error) {
 	c := &Config{
-		Port:           3000,
-		Plugin:         os.Getenv("RATLS_HOST_PLUGIN"),
-		PluginsAllowed: splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
-		PluginDeps:     splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
-		SocketAddr:     os.Getenv("RATLS_HOST_SOCKET"),
-		DBAddrs:        splitCSV(os.Getenv("RATLS_HOST_DB_ADDRS")),
-		SoftNodeFile:   os.Getenv("RATLS_SOFT_NODE_FILE"),
-		RegistryFile:   os.Getenv("RATLS_REGISTRY_FILE"),
-		RegistryRPC:    os.Getenv("RATLS_REGISTRY_RPC"),
-		ContractAddr:   os.Getenv("RATLS_CONTRACT_ADDR"),
-		TCBPolicy:      os.Getenv("RATLS_TCB_POLICY"),
-		CollateralURL:  os.Getenv("RATLS_COLLATERAL_URL"),
-		NTPServers:     splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
+		Port:            3000,
+		Plugin:          os.Getenv("RATLS_HOST_PLUGIN"),
+		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
+		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
+		SocketAddr:      os.Getenv("RATLS_HOST_SOCKET"),
+		DBAddrs:         splitCSV(os.Getenv("RATLS_HOST_DB_ADDRS")),
+		SoftNodeFile:    os.Getenv("RATLS_SOFT_NODE_FILE"),
+		RegistryFile:    os.Getenv("RATLS_REGISTRY_FILE"),
+		RegistryRPC:     os.Getenv("RATLS_REGISTRY_RPC"),
+		ContractAddr:    os.Getenv("RATLS_CONTRACT_ADDR"),
+		ConfigCachePath: os.Getenv("RATLS_HOST_CONFIG_CACHE"),
+		TCBPolicy:       os.Getenv("RATLS_TCB_POLICY"),
+		CollateralURL:   os.Getenv("RATLS_COLLATERAL_URL"),
+		NTPServers:      splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -190,6 +196,7 @@ func Run(ctx context.Context, cfg *Config) error {
 		TCBPolicyJSON:     cfg.TCBPolicy,
 		CollateralBaseURL: cfg.CollateralURL,
 		NTPServers:        cfg.NTPServers,
+		ConfigCachePath:   cfg.ConfigCachePath,
 	})
 	if err != nil {
 		return fmt.Errorf("RA-TLS setup: %w", err)
@@ -201,19 +208,15 @@ func Run(ctx context.Context, cfg *Config) error {
 		log.Printf("framework host measurement %x, hardware quote source", boot.Identity().Measurement)
 	}
 
-	// Connection sequence: the contract comes first. The host
-	// makes no database connection of any kind until its first
-	// configuration has been resolved from the contract; only then
-	// does it connect to the database, through the ordinary
-	// policy-checked database client, and only then is the
-	// configuration sink installed. Installing the sink lets the
-	// follower compare the contract configuration with the record
-	// persisted in the database, and re-resolve from the persisted
-	// record when that record is the higher one.
-	if err := waitForFirstResolution(ctx, boot); err != nil {
-		return err
-	}
-
+	// Connection sequence: the contract comes first. Setup's
+	// startup gate has already resolved the first configuration
+	// from a live contract read (with retries, exiting on
+	// failure) before this process connected to anything: the
+	// host's own cache file supplied only the first-dial pointer
+	// and the version comparison. Only now does the host connect
+	// to the database, through the ordinary policy-checked
+	// database client, pointed at the accepted configuration's
+	// node list and re-pointed whenever that list changes.
 	newDBClient := func(addrs []string) *appgw.HTTPDBClient {
 		return appgw.NewHTTPDBClient(addrs, &http.Client{
 			Timeout: 30 * time.Second,
@@ -223,13 +226,6 @@ func Run(ctx context.Context, cfg *Config) error {
 		})
 	}
 	dbClient := newDynamicDBClient(contractDBAddrs(boot, cfg.DBAddrs), newDBClient)
-	boot.SetConfigSink(ctx, newDBConfigSink(dbClient))
-	// The sink installation triggers a resolution that may have
-	// re-pointed the follower (the persisted record can name a
-	// different contract with a different node list): re-point the
-	// database client at the accepted configuration's list, and
-	// keep re-pointing it whenever that list changes.
-	dbClient.repoint(contractDBAddrs(boot, cfg.DBAddrs))
 	go watchDBAddrs(ctx, boot, dbClient, cfg.DBAddrs)
 	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL, Now: boot.Clock.Now}
 	// The database cluster may still be electing a leader when the
@@ -299,29 +295,6 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	return nil
-}
-
-// waitForFirstResolution blocks until the boot has resolved its
-// first configuration from the contract. Until then the host holds
-// no configuration and makes no database connection: there is no
-// configuration to connect under. The background refresher in
-// ratlsboot keeps retrying the contract read; this loop only
-// nudges it and watches for the result.
-func waitForFirstResolution(ctx context.Context, boot *ratlsboot.Boot) error {
-	for {
-		if _, ok := boot.ConfigID(); ok {
-			return nil
-		}
-		_ = boot.Refresh(ctx)
-		if _, ok := boot.ConfigID(); ok {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for the first contract resolution: %w", ctx.Err())
-		case <-time.After(time.Second):
-		}
-	}
 }
 
 // contractDBAddrs returns the database HTTP addresses of the

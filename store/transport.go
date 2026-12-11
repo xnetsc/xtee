@@ -63,6 +63,23 @@ type NodeTransport struct {
 	appendEntriesTxHandler func(req *raft.AppendEntriesRequest) error
 	appendEntriesRxHandler func(req *raft.AppendEntriesRequest) error
 
+	// Vote gate: when a policy is installed, vote and pre-vote
+	// requests from candidates the policy refuses are answered
+	// directly by the transport with the vote withheld, and are
+	// never handed to the Raft library. A nil policy passes every
+	// request through, exactly as before.
+	voteMu     sync.RWMutex
+	votePolicy func(candidateID string) bool
+	voteTerm   func() uint64
+
+	// Replication progress per server, learned first-hand from
+	// this node's own successful AppendEntries and InstallSnapshot
+	// responses: for each peer, the highest log index the peer has
+	// acknowledged. Because the Raft log is a prefix, a peer that
+	// has acknowledged index N holds every entry up to N.
+	progMu   sync.Mutex
+	progress map[raft.ServerID]uint64
+
 	lastAppendEntriesRxTime rsync.AtomicTime
 	commandCommitIndex      atomic.Uint64
 	leaderCommitIndex       atomic.Uint64
@@ -84,6 +101,7 @@ func NewNodeTransport(transport *raft.NetworkTransport, compressSnap bool) *Node
 		srcCh:            transport.Consumer(),
 		done:             make(chan struct{}),
 		logger:           log.New(os.Stderr, "[transport] ", log.LstdFlags),
+		progress:         make(map[raft.ServerID]uint64),
 	}
 
 	n.consume(n.dstCh, n.srcCh, n.done)
@@ -127,6 +145,53 @@ func (n *NodeTransport) SetAppendEntriesRxHandler(cb func(req *raft.AppendEntrie
 	n.appendEntriesRxHandler = cb
 }
 
+// SetVotePolicy installs the vote gate. policy is consulted for
+// every incoming vote and pre-vote request with the candidate's
+// server ID; when it returns false the transport answers the
+// request itself with the vote withheld (carrying the term from
+// termFn) and does not forward the request to the Raft library.
+// A nil policy removes the gate.
+func (n *NodeTransport) SetVotePolicy(policy func(candidateID string) bool, termFn func() uint64) {
+	n.voteMu.Lock()
+	defer n.voteMu.Unlock()
+	n.votePolicy = policy
+	n.voteTerm = termFn
+}
+
+// voteRefused reports whether the installed vote policy refuses
+// the given candidate, and the term to answer with.
+func (n *NodeTransport) voteRefused(candidateID string) (bool, uint64) {
+	n.voteMu.RLock()
+	defer n.voteMu.RUnlock()
+	if n.votePolicy == nil || n.votePolicy(candidateID) {
+		return false, 0
+	}
+	var term uint64
+	if n.voteTerm != nil {
+		term = n.voteTerm()
+	}
+	return true, term
+}
+
+// PeerProgress returns the highest log index the given peer has
+// acknowledged to this node through AppendEntries or
+// InstallSnapshot responses, and whether any acknowledgement has
+// been recorded.
+func (n *NodeTransport) PeerProgress(id raft.ServerID) (uint64, bool) {
+	n.progMu.Lock()
+	defer n.progMu.Unlock()
+	idx, ok := n.progress[id]
+	return idx, ok
+}
+
+func (n *NodeTransport) recordProgress(id raft.ServerID, idx uint64) {
+	n.progMu.Lock()
+	defer n.progMu.Unlock()
+	if idx > n.progress[id] {
+		n.progress[id] = idx
+	}
+}
+
 // Close closes the transport
 func (n *NodeTransport) Close() error {
 	var err error
@@ -154,7 +219,11 @@ func (n *NodeTransport) InstallSnapshot(id raft.ServerID, target raft.ServerAddr
 		r = zstdData
 		defer zstdData.Close()
 	}
-	return n.NetworkTransport.InstallSnapshot(id, target, args, resp, r)
+	err := n.NetworkTransport.InstallSnapshot(id, target, args, resp, r)
+	if err == nil && resp.Success {
+		n.recordProgress(id, args.LastLogIndex)
+	}
+	return err
 }
 
 // AppendEntries sends the appropriate RPC to the target node.
@@ -166,8 +235,48 @@ func (n *NodeTransport) AppendEntries(id raft.ServerID, target raft.ServerAddres
 			return err
 		}
 	}
-	return n.NetworkTransport.AppendEntries(id, target, args, resp)
+	err := n.NetworkTransport.AppendEntries(id, target, args, resp)
+	if err == nil && resp.Success {
+		n.recordProgress(id, args.PrevLogEntry+uint64(len(args.Entries)))
+	}
+	return err
 }
+
+// AppendEntriesPipeline wraps the network transport's pipeline
+// so replication progress is recorded from pipeline responses
+// too: once a follower is synchronised, Raft replicates through
+// the pipeline and the synchronous AppendEntries path stops
+// being used, so progress must be learned here as well.
+func (n *NodeTransport) AppendEntriesPipeline(id raft.ServerID, target raft.ServerAddress) (raft.AppendPipeline, error) {
+	p, err := n.NetworkTransport.AppendEntriesPipeline(id, target)
+	if err != nil {
+		return nil, err
+	}
+	w := &progressPipeline{AppendPipeline: p, ch: make(chan raft.AppendFuture)}
+	go func() {
+		defer close(w.ch)
+		for f := range p.Consumer() {
+			if f.Error() == nil {
+				if resp, req := f.Response(), f.Request(); resp != nil && resp.Success && req != nil {
+					n.recordProgress(id, req.PrevLogEntry+uint64(len(req.Entries)))
+				}
+			}
+			w.ch <- f
+		}
+	}()
+	return w, nil
+}
+
+// progressPipeline is an AppendPipeline whose consumer channel
+// passes through the recording goroutine in AppendEntriesPipeline.
+type progressPipeline struct {
+	raft.AppendPipeline
+	ch chan raft.AppendFuture
+}
+
+// Consumer returns the channel of response futures, with
+// replication progress recorded as each future passes.
+func (p *progressPipeline) Consumer() <-chan raft.AppendFuture { return p.ch }
 
 // Consumer returns a channel of RPC requests to be consumed.
 func (n *NodeTransport) Consumer() <-chan raft.RPC {
@@ -192,6 +301,18 @@ func (n *NodeTransport) consume(dstCh chan raft.RPC, srcCh <-chan raft.RPC, done
 				return
 			case rpc := <-srcCh:
 				switch cmd := rpc.Command.(type) {
+				case *raft.RequestVoteRequest:
+					if refused, term := n.voteRefused(string(cmd.ID)); refused {
+						n.logger.Printf("vote refused for candidate %s by installed vote policy", cmd.ID)
+						rpc.Respond(&raft.RequestVoteResponse{Term: term, Granted: false}, nil)
+						continue
+					}
+				case *raft.RequestPreVoteRequest:
+					if refused, term := n.voteRefused(string(cmd.ID)); refused {
+						n.logger.Printf("pre-vote refused for candidate %s by installed vote policy", cmd.ID)
+						rpc.Respond(&raft.RequestPreVoteResponse{Term: term, Granted: false}, nil)
+						continue
+					}
 				case *raft.InstallSnapshotRequest:
 					if rpc.Reader != nil && n.compressSnap {
 						rpc.Reader = zstd.NewDecompressor(rpc.Reader)

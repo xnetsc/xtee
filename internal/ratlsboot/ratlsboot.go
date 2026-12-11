@@ -7,15 +7,22 @@
 // address) come from the caller's configuration, which in deployment
 // is written in the Gramine manifest; any item the caller did not
 // set is taken from the environment. Those values only locate the
-// first contract read. From then on the resolved configuration is
-// the version maximum of the contract chain and the configuration
-// persisted in the local database service (see SetConfigSink): the
-// reader follows contract migration, compares what the contracts
-// present with what the database holds on every resolution, adopts
-// the higher, and writes the higher back over the lower. Resources
-// built from the configuration (connections, policies, the
-// coordinated clock's server set, the collateral endpoint) are
-// rebuilt from the accepted configuration whenever it changes.
+// first contract read. The persisted configuration lives in the
+// service's own local cache file (see Params.ConfigCachePath): its
+// chain pointer is the first dial when a cache exists, and after
+// the contract connects it takes part as the version comparison
+// party and anti-rollback floor. The cache never substitutes for
+// a live contract connection: Setup's first resolution must
+// succeed (with retries) before the process connects to any
+// database or serves anything. From then on the resolved
+// configuration is the version maximum of the contract chain and
+// the cache record: the reader follows contract migration,
+// compares what the contracts present with what the cache holds
+// on every resolution, adopts the higher, and writes the higher
+// back over the lower. Resources built from the configuration
+// (connections, policies, the coordinated clock's server set, the
+// collateral endpoint) are rebuilt from the accepted
+// configuration whenever it changes.
 package ratlsboot
 
 import (
@@ -77,7 +84,20 @@ type Params struct {
 	// discipline: the clock anchors to the system time at startup
 	// and runs on monotonic progression.
 	NTPServers []string
+	// ConfigCachePath is the path of this service's configuration
+	// cache file, inside its own encrypted directory. In contract
+	// mode the follower's file-backed sink is installed on it
+	// before the first resolution. Empty leaves the follower
+	// sink-less (non-enclave development runs).
+	ConfigCachePath string
 }
+
+// Startup contract resolution: the first connection is tried
+// this many times before Setup fails and the process exits.
+const (
+	startupResolveAttempts   = 3
+	startupResolveRetryDelay = 2 * time.Second
+)
 
 // Boot is the assembled RA-TLS state for one process.
 type Boot struct {
@@ -113,6 +133,7 @@ type Boot struct {
 	follower *registry.FollowingRegistry
 	filePath string
 	params   Params
+	upgrade  *UpgradeDriver
 }
 
 type configIDValue struct{ id [32]byte }
@@ -131,14 +152,33 @@ func (b *Boot) ConfigID() ([32]byte, bool) {
 	return v.id, true
 }
 
-// SetConfigSink sets the sink persisting the resolved configuration
-// to the local database service, and refreshes so the current state
-// is persisted.
-func (b *Boot) SetConfigSink(ctx context.Context, sink registry.ConfigSink) {
-	if b.follower != nil {
-		b.follower.SetConfigSink(sink)
-		_ = b.Holder.Refresh(ctx)
-		b.maybeRotate(ctx)
+// WriteGate is the store write gate driven by the upgrade flow:
+// it refuses writes on this node once the upgrade transition
+// marker has been applied locally. It is nil-safe to install on a
+// store before the upgrade driver starts.
+func (b *Boot) WriteGate() error {
+	if b.upgrade == nil {
+		return nil
+	}
+	return b.upgrade.Gate()
+}
+
+// NoteUpgradePeer records the Raft identity of a node that joined
+// as the contract's upgrade target, so the upgrade driver knows
+// the successor it is handing over to.
+func (b *Boot) NoteUpgradePeer(id, addr string) {
+	if b.upgrade != nil {
+		b.upgrade.NotePeer(id, addr)
+	}
+}
+
+// StartUpgrade starts the upgrade driver against the opened
+// store. It first refreshes the marker state synchronously, so a
+// node restarted after the marker has its write gate closed and
+// its vote policy installed before it can serve.
+func (b *Boot) StartUpgrade(ctx context.Context, st upgradeStore) {
+	if b.upgrade != nil {
+		b.upgrade.Start(ctx, st)
 	}
 }
 
@@ -158,7 +198,7 @@ func (b *Boot) Nodes() []registry.NodeEntry {
 // Refresh re-reads the registry lists.
 func (b *Boot) Refresh(ctx context.Context) error { return b.Holder.Refresh(ctx) }
 
-func envFallback(p *Params) {
+func envFallback(p *Params) error {
 	if p.RegistryRPC == "" {
 		p.RegistryRPC = os.Getenv("RATLS_REGISTRY_RPC")
 	}
@@ -167,9 +207,13 @@ func envFallback(p *Params) {
 	}
 	if p.ChainID == 0 {
 		if v := os.Getenv("RATLS_CHAIN_ID"); v != "" {
-			if n, err := strconv.ParseUint(v, 10, 64); err == nil {
-				p.ChainID = n
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				// A malformed chain id is a defect, never a
+				// silent degradation to 0 ("no chain check").
+				return fmt.Errorf("RATLS_CHAIN_ID %q is not a valid chain id: %w", v, err)
 			}
+			p.ChainID = n
 		}
 	}
 	if p.TCBPolicyJSON == "" {
@@ -181,6 +225,7 @@ func envFallback(p *Params) {
 	if len(p.NTPServers) == 0 {
 		p.NTPServers = SplitList(os.Getenv("RATLS_NTP_SERVERS"))
 	}
+	return nil
 }
 
 // SplitList splits a comma-separated configuration value into its
@@ -210,7 +255,9 @@ func (b *Boot) now() time.Time {
 // resolved configuration changes, the identity is re-issued so that
 // new connections carry and require the new configuration identity.
 func Setup(ctx context.Context, p Params) (*Boot, error) {
-	envFallback(&p)
+	if err := envFallback(&p); err != nil {
+		return nil, err
+	}
 
 	var soft ratls.QuoteSource
 	// The verifier's anchor hook is installed only in software
@@ -249,22 +296,71 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	case p.RegistryFile != "":
 		reg = &registry.FileRegistry{Path: p.RegistryFile}
 	case p.RegistryRPC != "" && p.ContractAddr != "":
-		b.follower = registry.NewFollowingRegistry(p.RegistryRPC, p.ChainID, common.HexToAddress(p.ContractAddr))
+		// Contract mode: there is always a chain configuration
+		// (it comes from the manifest). An empty RPC, a chain id
+		// of 0, or a missing/zero contract address is a defect,
+		// never a legitimate working state, and fails Setup
+		// loudly here.
+		if !common.IsHexAddress(p.ContractAddr) {
+			return nil, fmt.Errorf("contract address %q is not a valid address", p.ContractAddr)
+		}
+		addr := common.HexToAddress(p.ContractAddr)
+		if addr == (common.Address{}) {
+			return nil, fmt.Errorf("contract address is the zero address: the chain configuration is missing")
+		}
+		if p.ChainID == 0 {
+			return nil, fmt.Errorf("chain id is 0: the chain configuration is missing or malformed")
+		}
+		b.follower = registry.NewFollowingRegistry(p.RegistryRPC, p.ChainID, addr)
 		reg = b.follower
 	default:
 		return nil, fmt.Errorf("no measurement registry configured: set a registry file or contract RPC and address")
 	}
 	b.Holder = registry.NewHolder(reg)
-	// A process that has not read the contract yet holds only its
-	// local (manifest or environment) configuration. Until its first
-	// successful contract read it cannot connect to any peer that
-	// has already synced with the contract: the measurement lists
-	// are empty, so every peer is rejected, and its own certificate
-	// carries no configuration identity, so updated peers reject it.
-	// That state is not fatal: the background refresher keeps
-	// reading the contract, and the identity is re-issued as soon as
-	// the resolved configuration is known. Only then does the
-	// database table become usable as the local fallback cache.
+	b.upgrade = NewUpgradeDriver(b.Holder, func() [32]byte {
+		if id := b.Identity(); id != nil {
+			return id.Measurement
+		}
+		return [32]byte{}
+	})
+	if b.follower != nil {
+		if p.ConfigCachePath != "" {
+			b.follower.SetConfigSink(registry.NewFileConfigSink(p.ConfigCachePath))
+		}
+		// Startup gate: connecting to databases and serving
+		// externally are preconditioned on the contract being
+		// reachable. The FIRST contract resolution must succeed
+		// before anything else in this process connects or
+		// serves. It is tried up to startupResolveAttempts
+		// times, each failure logged; after the last failure
+		// Setup returns the error and the process exits. The
+		// cache never substitutes for this connection: it only
+		// supplied the first-dial pointer and, once the contract
+		// is read, the version comparison. Mid-run outages are
+		// not covered by this gate: the background refresher
+		// keeps the adopted state and keeps polling.
+		var lastErr error
+		for attempt := 1; attempt <= startupResolveAttempts; attempt++ {
+			lastErr = b.follower.Resolve(ctx)
+			if lastErr == nil && b.follower.LiveResolved() {
+				break
+			}
+			if lastErr == nil {
+				lastErr = fmt.Errorf("contract resolution adopted no live configuration")
+			}
+			log.Printf("RA-TLS: startup contract resolution attempt %d of %d failed: %v", attempt, startupResolveAttempts, lastErr)
+			if attempt < startupResolveAttempts {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(startupResolveRetryDelay):
+				}
+			}
+		}
+		if !b.follower.LiveResolved() {
+			return nil, fmt.Errorf("startup contract resolution failed after %d attempts: %w", startupResolveAttempts, lastErr)
+		}
+	}
 	if err := b.Holder.Refresh(ctx); err != nil {
 		b.RegistryErr = err
 	} else if err := b.updateConfigID(); err != nil {

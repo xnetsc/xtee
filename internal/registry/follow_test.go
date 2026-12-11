@@ -8,7 +8,10 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +35,12 @@ type fakeContract struct {
 	hasUp     bool
 	successor common.Address
 	failLists bool
+	// chainIDRaw, when set, is served verbatim as the chainId
+	// config entry (to construct malformed entries).
+	chainIDRaw []byte
+	// nodesRaw, when set, is served verbatim as the nodes config
+	// entry (to construct malformed entries).
+	nodesRaw []byte
 }
 
 // fakeChain is a minimal JSON-RPC endpoint answering the calls
@@ -41,6 +50,9 @@ type fakeChain struct {
 	chainID   uint64
 	parsed    abi.ABI
 	contracts map[common.Address]*fakeContract
+	// hits counts every JSON-RPC request this endpoint served,
+	// so tests can assert which endpoint was dialed.
+	hits atomic.Int64
 }
 
 func newFakeChain(chainID uint64, contracts map[common.Address]*fakeContract) *fakeChain {
@@ -58,6 +70,7 @@ type rpcRequest struct {
 }
 
 func (fc *fakeChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	fc.hits.Add(1)
 	var req rpcRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
@@ -128,9 +141,15 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 					val = []byte(c.rpc)
 				}
 			case KeyChainID:
-				if c.hasChain {
+				if c.chainIDRaw != nil {
+					val = c.chainIDRaw
+				} else if c.hasChain {
 					val = make([]byte, 32)
 					binary.BigEndian.PutUint64(val[24:], c.chainID)
+				}
+			case KeyNodes:
+				if c.nodesRaw != nil {
+					val = c.nodesRaw
 				}
 			case KeyCollateralURL:
 				if c.collat != "" {
@@ -615,9 +634,12 @@ func TestFollowPersistedRecordRepointsResolution(t *testing.T) {
 }
 
 // The contract cannot be read at all (the RPC endpoint is dead)
-// and a persisted record exists: the persisted configuration is
-// adopted as the fallback, unchanged.
-func TestFollowUnreadableContractFallsBackToPersisted(t *testing.T) {
+// and a persisted record exists: the record is NOT adopted. The
+// cache never substitutes for a live contract connection — its
+// roles are the first-dial pointer and the version comparison
+// party after the contract connects. Resolution fails, nothing
+// is resolved, and the process-level startup gate exits on this.
+func TestFollowUnreadableContractWithCacheNotAdopted(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	deadURL := dead.URL
 	dead.Close()
@@ -631,18 +653,17 @@ func TestFollowUnreadableContractFallsBackToPersisted(t *testing.T) {
 	f := NewFollowingRegistry(deadURL, 31337, addrA)
 	f.SetConfigSink(sink)
 	ctx := context.Background()
-	if _, err := f.ensure(ctx); err != nil {
-		t.Fatalf("ensure: %v", err)
+	if _, err := f.ensure(ctx); err == nil {
+		t.Fatal("ensure succeeded with the chain down and only a cache record, want error")
 	}
-	cfg, ok := f.Resolved()
-	if !ok {
-		t.Fatal("no resolved configuration")
+	if _, ok := f.Resolved(); ok {
+		t.Fatal("a configuration was resolved from the cache alone, want none")
 	}
-	if cfg.Contract != addrB || cfg.Version != 7 {
-		t.Fatalf("resolved = %s version %d, want the persisted B version 7", cfg.Contract, cfg.Version)
+	if f.LiveResolved() {
+		t.Fatal("LiveResolved is true without a live contract read")
 	}
-	if f.maxVersion != 7 {
-		t.Fatalf("maxVersion = %d, want 7", f.maxVersion)
+	if sink.saves != 0 {
+		t.Fatalf("sink Save called %d times, want 0", sink.saves)
 	}
 }
 
@@ -662,5 +683,572 @@ func TestFollowFirstLevelUnreadable(t *testing.T) {
 	}
 	if _, ok := f.Resolved(); ok {
 		t.Fatal("resolved configuration exists after a failed first read")
+	}
+}
+
+// Equal version, different content: the contract side wins at
+// equal version (the comparison is not ">" on the cache side),
+// the sink is overwritten with the contract's record, and the
+// cache's differing lists are never in effect afterwards.
+func TestFollowEqualVersionDifferentContent(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
+		DBMeasurements:     []string{FormatMeasurement(meas(0x51))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x52))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if len(cfg.DBMeasurements) != 1 || cfg.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("resolved DB list = %v, want the contract's list (contract wins at equal version)", cfg.DBMeasurements)
+	}
+	if sink.saves != 1 {
+		t.Fatalf("sink Save called %d times, want exactly 1 (the winner written back)", sink.saves)
+	}
+	if sink.saved == nil || len(sink.saved.DBMeasurements) != 1 || sink.saved.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("sink holds %+v, want the contract's record", sink.saved)
+	}
+	list, err := f.DBMeasurements(ctx)
+	if err != nil || len(list) != 1 || list[0] != meas(0xa1) {
+		t.Fatalf("DBMeasurements = %v, %v; want the contract's list", list, err)
+	}
+}
+
+// The cache points at the predecessor A while the manifest names
+// the successor B: the first dial is the cache's pointer (A), and
+// the walk follows A -> B from there.
+func TestFollowCachePointsAtPredecessor(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 4,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 6,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 4,
+		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+	}
+	sink := &memSink{saved: saved}
+	// The manifest (bootstrap) pointer names B directly.
+	f := NewFollowingRegistry(srv.URL, 31337, addrB)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Contract != addrB || cfg.Version != 6 {
+		t.Fatalf("resolved = %+v, %v; want B version 6 reached through A", cfg, ok)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrB || sink.saved.Version != 6 {
+		t.Fatalf("sink holds %+v, want B version 6", sink.saved)
+	}
+}
+
+// The cache points at a contract on a second endpoint, unrelated
+// to the manifest pointer: the manifest endpoint receives zero
+// requests — while a cache exists it is never dialed, not even as
+// a probe.
+func TestFollowCachePointsAtUnrelatedContract(t *testing.T) {
+	manifestChain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srvM := httptest.NewServer(manifestChain)
+	defer srvM.Close()
+	cacheChain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrB: {chainID: 31337, hasChain: true, version: 3,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srvC := httptest.NewServer(cacheChain)
+	defer srvC.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srvC.URL, ChainID: 31337, Contract: addrB, Version: 3,
+		DBMeasurements:     []string{FormatMeasurement(meas(0xb1))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0xb2))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srvM.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Contract != addrB || cfg.Version != 3 {
+		t.Fatalf("resolved = %+v, %v; want the cache's contract B version 3", cfg, ok)
+	}
+	if n := manifestChain.hits.Load(); n != 0 {
+		t.Fatalf("manifest endpoint received %d requests, want 0 (a cache exists, so it is never dialed)", n)
+	}
+	if n := cacheChain.hits.Load(); n == 0 {
+		t.Fatal("cache endpoint received no requests, want the first dial to go there")
+	}
+}
+
+// The manifest RPC endpoint is dead, but a cache exists pointing
+// at a live endpoint whose contract declares a second, live RPC:
+// the cache pointer is dialed (never the dead manifest pointer),
+// and the adopted record names the declared RPC.
+func TestFollowDeadManifestRPCDeclaredRPCAdopted(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	declaredChain := newFakeChain(31337, map[common.Address]*fakeContract{})
+	srvD := httptest.NewServer(declaredChain)
+	defer srvD.Close()
+	state := &fakeContract{chainID: 31337, hasChain: true, version: 3, rpc: srvD.URL,
+		db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}}
+	declaredChain.contracts[addrA] = state
+	servingChain := newFakeChain(31337, map[common.Address]*fakeContract{addrA: state})
+	srvS := httptest.NewServer(servingChain)
+	defer srvS.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srvS.URL, ChainID: 31337, Contract: addrA, Version: 3,
+		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(deadURL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if cfg.RPC != srvD.URL {
+		t.Fatalf("resolved RPC = %q, want the declared endpoint %q", cfg.RPC, srvD.URL)
+	}
+}
+
+// A -> B -> C with every level live and versions increasing: the
+// walk settles on C, and the sink ends holding C's record.
+func TestFollowChainABCAllLive(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 4,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}, successor: addrC},
+		addrC: {chainID: 31337, hasChain: true, version: 6,
+			db: [][32]byte{meas(0xc1)}, clients: [][32]byte{meas(0xc2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Contract != addrC || cfg.Version != 6 {
+		t.Fatalf("resolved = %+v, %v; want C version 6", cfg, ok)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrC || sink.saved.Version != 6 {
+		t.Fatalf("sink holds %+v, want C version 6", sink.saved)
+	}
+	list, err := f.DBMeasurements(ctx)
+	if err != nil || len(list) != 1 || list[0] != meas(0xc1) {
+		t.Fatalf("DBMeasurements = %v, %v; want C's list", list, err)
+	}
+}
+
+// A wrongly-seeded successor: B was deployed below its
+// predecessor's final version. With a persisted A record in
+// place, B never takes effect: resolution settles on A's current
+// state and the sink never holds B's record.
+func TestFollowWronglySeededSuccessorStaysIneffective(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 6,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}, successor: addrB},
+		addrB: {chainID: 31337, hasChain: true, version: 3,
+			db: [][32]byte{meas(0xb1)}, clients: [][32]byte{meas(0xb2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
+		DBMeasurements:     []string{FormatMeasurement(meas(0xa1))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0xa2))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Contract != addrA || cfg.Version != 6 {
+		t.Fatalf("resolved = %+v, %v; want A version 6 (B below the floor stays ineffective)", cfg, ok)
+	}
+	if sink.saved == nil || sink.saved.Contract != addrA || sink.saved.Version != 6 {
+		t.Fatalf("sink holds %+v, want A's version 6 record only", sink.saved)
+	}
+	if f.maxVersion != 6 {
+		t.Fatalf("maxVersion = %d, want 6", f.maxVersion)
+	}
+}
+
+// Repeated resolutions with no change cause no repeated sink
+// writes: the winner is written back only when it differs from
+// what is stored.
+func TestFollowRepeatedResolutionsNoExtraSaves(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	ctx := context.Background()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if sink.saves != 1 {
+		t.Fatalf("sink Save called %d times after the first resolution, want 1", sink.saves)
+	}
+	for i := 0; i < 3; i++ {
+		f.mu.Lock()
+		f.resolvedAt = time.Now().Add(-time.Minute)
+		f.mu.Unlock()
+		if _, err := f.ensure(ctx); err != nil {
+			t.Fatalf("ensure (repeat %d): %v", i, err)
+		}
+	}
+	if sink.saves != 1 {
+		t.Fatalf("sink Save called %d times after repeated resolutions, want still 1", sink.saves)
+	}
+}
+
+// Restart monotonicity across two follower instances over one
+// sink: the first resolves version 5; the chain is then replaced
+// by a state presenting version 3; the restarted follower still
+// resolves version 5 — the adopted version never decreases.
+func TestFollowRestartNeverDecreases(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	ctx := context.Background()
+
+	sink := &memSink{}
+	f1 := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f1.SetConfigSink(sink)
+	if _, err := f1.ensure(ctx); err != nil {
+		t.Fatalf("ensure (first): %v", err)
+	}
+	chain.contracts[addrA].version = 3
+	f2 := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f2.SetConfigSink(sink)
+	if _, err := f2.ensure(ctx); err != nil {
+		t.Fatalf("ensure (restart): %v", err)
+	}
+	cfg, ok := f2.Resolved()
+	if !ok || cfg.Version != 5 {
+		t.Fatalf("resolved after restart = %+v, %v; want version 5 (never decreases)", cfg, ok)
+	}
+	if sink.saved == nil || sink.saved.Version != 5 {
+		t.Fatalf("sink holds %+v, want the version 5 record untouched", sink.saved)
+	}
+}
+
+// A malformed chainId entry (zero) on a fresh read is a loud
+// defect, not a "no chain check" mode: resolution fails and
+// nothing is adopted.
+func TestFollowZeroChainIDEntryRejected(t *testing.T) {
+	raw := make([]byte, 32) // chain id 0
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainIDRaw: raw, version: 1,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	_, err := f.ensure(context.Background())
+	if err == nil {
+		t.Fatal("ensure succeeded with a zero chainId entry, want error")
+	}
+	if !strings.Contains(err.Error(), "chain id is 0") {
+		t.Fatalf("ensure error = %v, want it to name the zero chain id", err)
+	}
+	if _, ok := f.Resolved(); ok {
+		t.Fatal("a configuration was adopted from a zero-chain-id contract")
+	}
+}
+
+// A chainId entry that goes malformed (mismatched) after a good
+// adoption leaves the previous adopted state in force: the bad
+// level is never adopted and no older or partial state takes
+// effect through any side path.
+func TestFollowMalformedChainIDKeepsPreviousState(t *testing.T) {
+	contract := &fakeContract{chainID: 31337, hasChain: true, version: 2,
+		db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}}
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{addrA: contract})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	ctx := context.Background()
+
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure (good): %v", err)
+	}
+	before, _ := f.Resolved()
+	raw := make([]byte, 32)
+	binary.BigEndian.PutUint64(raw[24:], 999)
+	contract.chainIDRaw = raw
+	f.mu.Lock()
+	f.resolvedAt = time.Now().Add(-time.Minute)
+	f.mu.Unlock()
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure (malformed): %v", err)
+	}
+	after, ok := f.Resolved()
+	if !ok || !after.sameRecordAs(before) {
+		t.Fatalf("resolved after malformed entry = %+v, want the previous state %+v", after, before)
+	}
+}
+
+// A malformed nodes entry makes the Nodes getter fail loudly
+// rather than serving a partial or stale list as if it were the
+// contract's.
+func TestFollowMalformedNodesEntryErrors(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1, nodesRaw: []byte("{not json"),
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	if _, err := f.Nodes(context.Background()); err == nil {
+		t.Fatal("Nodes succeeded with a malformed nodes entry, want error")
+	}
+}
+
+// A cache record whose measurement lists do not parse, with its
+// chain down, fails loudly naming the malformation; nothing is
+// adopted from it.
+func TestFollowMalformedSavedListsFailLoudly(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	saved := &ResolvedConfig{
+		RPC: deadURL, ChainID: 31337, Contract: addrA, Version: 4,
+		DBMeasurements:     []string{"not-a-measurement"},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x42))},
+	}
+	f := NewFollowingRegistry(deadURL, 31337, addrA)
+	f.SetConfigSink(&memSink{saved: saved})
+	_, err := f.ensure(context.Background())
+	if err == nil {
+		t.Fatal("ensure succeeded with malformed saved lists and the chain down, want error")
+	}
+	if !strings.Contains(err.Error(), "malformed measurement lists") {
+		t.Fatalf("ensure error = %v, want it to name the malformed lists", err)
+	}
+	if _, ok := f.Resolved(); ok {
+		t.Fatal("a configuration was adopted from the malformed cache record")
+	}
+}
+
+// The same malformed cache record is rescued by a live contract
+// read: the contract's higher state is adopted and written back
+// over the malformed cache.
+func TestFollowMalformedSavedListsRescuedByContract(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 6,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	saved := &ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 4,
+		DBMeasurements:     []string{"not-a-measurement"},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x42))},
+	}
+	sink := &memSink{saved: saved}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Version != 6 {
+		t.Fatalf("resolved = %+v, %v; want the contract's version 6", cfg, ok)
+	}
+	if sink.saved == nil || sink.saved.Version != 6 || len(sink.saved.DBMeasurements) != 1 ||
+		sink.saved.DBMeasurements[0] != FormatMeasurement(meas(0xa1)) {
+		t.Fatalf("sink holds %+v, want the contract's record written over the malformed cache", sink.saved)
+	}
+}
+
+// Boot order, first boot: no cache file exists, so the manifest
+// pointer is the first (and only) dial.
+func TestBootFirstBootDialsManifest(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "ratls-config.json")
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(NewFileConfigSink(path))
+	if _, err := f.ensure(context.Background()); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	if chain.hits.Load() == 0 {
+		t.Fatal("manifest endpoint received no requests on first boot")
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Contract != addrA || cfg.Version != 2 {
+		t.Fatalf("resolved = %+v, %v; want A version 2", cfg, ok)
+	}
+	// The winner was written back into the cache file.
+	stored, err := NewFileConfigSink(path).Load(context.Background())
+	if err != nil || stored == nil || stored.Version != 2 {
+		t.Fatalf("cache file holds %+v, %v; want version 2", stored, err)
+	}
+}
+
+// Boot order, chain higher: the winner is written back into the
+// cache file over the lower stored record.
+func TestBootChainHigherOverwritesCacheFile(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 5,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	ctx := context.Background()
+
+	path := filepath.Join(t.TempDir(), "ratls-config.json")
+	sink := NewFileConfigSink(path)
+	if err := sink.Save(ctx, ResolvedConfig{RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 3}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	stored, err := sink.Load(ctx)
+	if err != nil || stored == nil || stored.Version != 5 {
+		t.Fatalf("cache file holds %+v, %v; want the version 5 winner", stored, err)
+	}
+}
+
+// Boot order, cache higher: the cache record is the winner and
+// the file is left byte-identical (no write-back of the lower
+// contract state, no rewrite of the winner).
+func TestBootCacheHigherLeavesFileByteIdentical(t *testing.T) {
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 3,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	ctx := context.Background()
+
+	path := filepath.Join(t.TempDir(), "ratls-config.json")
+	sink := NewFileConfigSink(path)
+	saved := ResolvedConfig{
+		RPC: srv.URL, ChainID: 31337, Contract: addrA, Version: 5,
+		DBMeasurements:     []string{FormatMeasurement(meas(0x51))},
+		ClientMeasurements: []string{FormatMeasurement(meas(0x52))},
+	}
+	if err := sink.Save(ctx, saved); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	cfg, ok := f.Resolved()
+	if !ok || cfg.Version != 5 {
+		t.Fatalf("resolved = %+v, %v; want the cache's version 5", cfg, ok)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("cache file changed:\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+// Boot order, cache present with its chain down at startup:
+// resolution fails (the startup gate exits on this) and the
+// manifest pointer is NOT tried as a bypass — the live manifest
+// endpoint receives zero requests.
+func TestBootCacheChainDownManifestNotDialed(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+
+	manifestChain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 2,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srvM := httptest.NewServer(manifestChain)
+	defer srvM.Close()
+	ctx := context.Background()
+
+	path := filepath.Join(t.TempDir(), "ratls-config.json")
+	sink := NewFileConfigSink(path)
+	if err := sink.Save(ctx, ResolvedConfig{RPC: deadURL, ChainID: 31337, Contract: addrB, Version: 7}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	f := NewFollowingRegistry(srvM.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(ctx); err == nil {
+		t.Fatal("ensure succeeded with the cache's chain down, want error (startup exits)")
+	}
+	if _, ok := f.Resolved(); ok {
+		t.Fatal("a configuration was adopted with the cache's chain down")
+	}
+	if n := manifestChain.hits.Load(); n != 0 {
+		t.Fatalf("manifest endpoint received %d requests, want 0 (no bypass around the cache)", n)
 	}
 }
