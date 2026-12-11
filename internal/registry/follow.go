@@ -405,6 +405,12 @@ type FollowingRegistry struct {
 	// cached holds the last known measurement lists, served when
 	// the contract cannot be read.
 	cached *listCache
+	// cycle holds the successor cycle that terminated a walk
+	// during the most recent resolution, in walk order with the
+	// first address repeated at the end to close the loop, or
+	// nil when the last resolution met no cycle. See
+	// DetectedCycle.
+	cycle []common.Address
 	// savedOK records whether the current resolved state has been
 	// persisted through the sink; a failed save is retried on the
 	// next resolution even when nothing changed.
@@ -463,6 +469,27 @@ func (f *FollowingRegistry) Resolved() (ResolvedConfig, bool) {
 		return ResolvedConfig{}, false
 	}
 	return *f.resolved, true
+}
+
+// DetectedCycle returns the successor cycle that terminated a
+// walk during the most recent resolution: the addresses of the
+// loop in the order the walk visited them, with the first
+// address repeated at the end to close the loop (for example
+// [A, B, A] when A's successor is B and B's successor is A). A
+// cyclic chain is a misconfiguration an operator must fix; the
+// walk itself settles on the last adopted level and the
+// resolution otherwise proceeds normally, so this record is how
+// the cycle is surfaced. It returns nil when the most recent
+// resolution met no cycle.
+func (f *FollowingRegistry) DetectedCycle() []common.Address {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.cycle) == 0 {
+		return nil
+	}
+	out := make([]common.Address, len(f.cycle))
+	copy(out, f.cycle)
+	return out
 }
 
 // ConfigID returns the identity of the currently resolved
@@ -727,14 +754,21 @@ func (c ResolvedConfig) samePointerAs(o ResolvedConfig) bool {
 // immediately continues from the persisted record's pointer,
 // because the contract it names may hold an even newer
 // configuration. The comparison repeats until the two sides agree
-// or a full pass adopts nothing higher; the number of passes is
-// bounded by maxMigrationHops. The final adopted state is the
-// version maximum across both sources.
+// or a full pass adopts nothing higher. This fixpoint cannot
+// oscillate: a pass continues the loop only when the persisted
+// record is strictly newer than the walk's result, and adopting
+// it raises the resolved version to the record's, so a further
+// pass needs a still newer record; and regardless of how the
+// record changes between passes, the pass counter forces the
+// adopt-and-return branch once pass reaches maxMigrationHops, so
+// a resolution runs at most maxMigrationHops+1 passes. The final
+// adopted state is the version maximum across both sources.
 //
 // When the contract cannot be read at all, resolution fails: the
 // persisted record is never adopted as a substitute for a live
 // contract read.
 func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
+	f.cycle = nil
 	for pass := 0; ; pass++ {
 		saved, loadErr := f.loadSavedLocked(ctx)
 		if loadErr != nil {
@@ -835,9 +869,27 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 	// record from before the walk is never revived over an
 	// adopted level. When no level in the walk is adopted, the
 	// previously adopted state simply remains in force.
+	//
+	// The walk cannot spin forever on a cyclic successor chain:
+	// it tracks the contract addresses it has visited, and a
+	// successor pointing back at a visited address ends the walk
+	// at that point, with the same stall semantics as any other
+	// stall: the last adopted level stands, the resolution is not
+	// failed, and the loop is recorded (see DetectedCycle) so an
+	// operator can see the chain is cyclic and which contracts
+	// form the loop. A contract naming itself as its successor
+	// is not a cycle: it is the normal end of a chain. The hop
+	// counter remains as a backstop for pathological chains that
+	// never repeat an address.
 	adopted := false
 	hops := 0
+	visited := make(map[common.Address]bool)
+	var visitOrder []common.Address
 	for {
+		if !visited[contract] {
+			visited[contract] = true
+			visitOrder = append(visitOrder, contract)
+		}
 		// Read and adopt the level at contract. When the level
 		// declares a different RPC endpoint for its chain, the
 		// level is adopted as read through the serving endpoint
@@ -887,7 +939,33 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 			client, rpcURL, chainID = nc, l.declaredRPC, l.chainID
 		}
 		if lvl.successor == (common.Address{}) || lvl.successor == contract {
-			// Settled: this is the active contract.
+			// Settled: this is the active contract. A zero
+			// successor and a self-successor are the normal end
+			// of a chain, not a cycle.
+			return nil
+		}
+		if visited[lvl.successor] {
+			// The chain loops back to a contract this walk has
+			// already read: following it would repeat the same
+			// levels forever. The walk cannot proceed past this
+			// point, so it settles on the last adopted level,
+			// exactly as for any other stall, and records the
+			// loop for the operator. Reaching this point means
+			// the level just read was adopted (an unadopted
+			// level returns from inside the read loop above and
+			// its successor is never followed), so there is
+			// always an adopted level to settle on.
+			start := 0
+			for i, a := range visitOrder {
+				if a == lvl.successor {
+					start = i
+					break
+				}
+			}
+			cycle := make([]common.Address, 0, len(visitOrder)-start+1)
+			cycle = append(cycle, visitOrder[start:]...)
+			cycle = append(cycle, lvl.successor)
+			f.cycle = cycle
 			return nil
 		}
 		contract = lvl.successor
