@@ -30,6 +30,13 @@ go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+
+# The authority's constructed collateral documents are served at
+# the collateral URL every process in this run is configured with,
+# so collateral is fetched and evaluated throughout the run.
+python3 scripts/collateral-server.py "$W/auth/collateral" 18091 "$W/collateral.log" &
+export RATLS_COLLATERAL_URL="http://127.0.0.1:18091"
+sleep 0.5
 cat > "$W/registry.json" <<EOF
 {"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"]}
 EOF
@@ -81,4 +88,9 @@ grep -q "business library" "$W/host.log" && echo "host: business library started
   -expect "$CLM" \
   -user user-123 \
   -note "hello-from-e2e"
+
+# The collateral documents were actually fetched during the run:
+# the serving log records every request the verifiers made.
+grep -q "/sgx/certification/v4/tcb" "$W/collateral.log" && echo "collateral: TCB info fetched"
+grep -q "/sgx/certification/v4/qe/identity" "$W/collateral.log" && echo "collateral: QE identity fetched"
 echo "E2E PASS"

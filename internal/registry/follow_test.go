@@ -23,6 +23,7 @@ type fakeContract struct {
 	chainID   uint64
 	hasChain  bool
 	rpc       string
+	collat    string
 	version   uint64
 	db        [][32]byte
 	clients   [][32]byte
@@ -130,6 +131,10 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 					val = make([]byte, 32)
 					binary.BigEndian.PutUint64(val[24:], c.chainID)
 				}
+			case KeyCollateralURL:
+				if c.collat != "" {
+					val = []byte(c.collat)
+				}
 			}
 			return m.Outputs.Pack(val)
 		case "successor":
@@ -185,6 +190,39 @@ var (
 	addrB = common.HexToAddress("0x00000000000000000000000000000000000000b2")
 	addrC = common.HexToAddress("0x00000000000000000000000000000000000000c3")
 )
+
+// The collateral URL is an ordinary contract configuration entry:
+// the follower's getter returns the value the adopted contract
+// carries, and reports absence when the contract carries none.
+func TestFollowCollateralURL(t *testing.T) {
+	ctx := context.Background()
+
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1, collat: "http://127.0.0.1:19001",
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	u, ok, err := f.CollateralURL(ctx)
+	if err != nil {
+		t.Fatalf("CollateralURL: %v", err)
+	}
+	if !ok || u != "http://127.0.0.1:19001" {
+		t.Fatalf("CollateralURL = %q, %v; want the contract value, true", u, ok)
+	}
+
+	chain2 := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1,
+			db: [][32]byte{meas(0xa1)}, clients: [][32]byte{meas(0xa2)}},
+	})
+	srv2 := httptest.NewServer(chain2)
+	defer srv2.Close()
+	f2 := NewFollowingRegistry(srv2.URL, 31337, addrA)
+	if _, ok, err := f2.CollateralURL(ctx); err != nil || ok {
+		t.Fatalf("CollateralURL without an entry = %v, %v; want false, nil", ok, err)
+	}
+}
 
 // A -> B -> C, where C is an address with no contract code: the
 // walk adopts A, adopts B, stalls at C, and settles on B.

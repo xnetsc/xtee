@@ -11,11 +11,19 @@ import (
 	"time"
 )
 
-// softVerifier returns a verifier whose anchor hook accepts the
-// software authority's root as the Intel anchor: the one
-// substitution the software chain needs.
-func softVerifier(auth *SoftAuthority) *Verifier {
-	return &Verifier{AnchorHook: func() *x509.Certificate { return auth.RootCert }}
+// softVerifier returns a verifier for the software chain: its
+// anchor hook accepts the software authority's root as the Intel
+// anchor (the one substitution in verification), and its
+// collateral provider serves the document set the authority
+// constructed for the default software platform, so collateral is
+// fetched and evaluated on the software path exactly as on the
+// hardware path.
+func softVerifier(t *testing.T, auth *SoftAuthority) *Verifier {
+	t.Helper()
+	return &Verifier{
+		AnchorHook: func() *x509.Certificate { return auth.RootCert },
+		Collateral: softProvider(t, auth),
+	}
 }
 
 func testIdentity(t *testing.T, auth *SoftAuthority, mr [32]byte) *Identity {
@@ -40,7 +48,7 @@ func TestQuoteChainVerifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := testIdentity(t, auth, [32]byte{1})
-	v := softVerifier(auth)
+	v := softVerifier(t, auth)
 	leaf, err := id.Leaf()
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +84,7 @@ func TestAnchorSeamRequiredForSoftwareChain(t *testing.T) {
 		t.Fatalf("software chain accepted without the anchor hook, or rejected for another reason: %v", err)
 	}
 
-	if _, err := softVerifier(auth).VerifyLeaf(leaf); err != nil {
+	if _, err := softVerifier(t, auth).VerifyLeaf(leaf); err != nil {
 		t.Fatalf("software chain rejected with its anchor hook installed: %v", err)
 	}
 
@@ -105,11 +113,11 @@ func TestTamperedQuoteFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyQuoteSignatureChain(quote, softVerifier(auth)); err != nil {
+	if err := VerifyQuoteSignatureChain(quote, softVerifier(t, auth)); err != nil {
 		t.Fatalf("untampered quote failed: %v", err)
 	}
 	quote[100] ^= 0xff // inside the report body, covered by the quote signature
-	if err := VerifyQuoteSignatureChain(quote, softVerifier(auth)); err == nil {
+	if err := VerifyQuoteSignatureChain(quote, softVerifier(t, auth)); err == nil {
 		t.Fatal("tampered quote verified successfully")
 	}
 }
@@ -163,7 +171,7 @@ func TestMutualHandshakeSameMeasurement(t *testing.T) {
 	mr := [32]byte{7}
 	a := testIdentity(t, auth, mr)
 	b := testIdentity(t, auth, mr)
-	v := softVerifier(auth)
+	v := softVerifier(t, auth)
 	same := func(m [32]byte) error {
 		if m != mr {
 			return errors.New("wrong measurement")
@@ -182,7 +190,7 @@ func TestMutualHandshakeDifferentMeasurementRejected(t *testing.T) {
 	}
 	a := testIdentity(t, auth, [32]byte{1})
 	b := testIdentity(t, auth, [32]byte{2})
-	v := softVerifier(auth)
+	v := softVerifier(t, auth)
 	onlyOne := func(m [32]byte) error {
 		if m != ([32]byte{1}) {
 			return errors.New("wrong measurement")
@@ -223,7 +231,7 @@ func TestConfigIdentityEnforcement(t *testing.T) {
 	cfgA := [32]byte{0xA}
 	cfgB := [32]byte{0xB}
 	expecting := func(cfg [32]byte, acceptMissing bool) *Verifier {
-		v := softVerifier(auth)
+		v := softVerifier(t, auth)
 		v.ExpectedConfigID = func() ([32]byte, bool) {
 			return cfg, true
 		}
@@ -267,7 +275,7 @@ func TestConfigIdentityEnforcement(t *testing.T) {
 
 	// A verifier that has not resolved a configuration yet imposes
 	// no configuration identity check.
-	unresolved := softVerifier(auth)
+	unresolved := softVerifier(t, auth)
 	unresolved.ExpectedConfigID = func() ([32]byte, bool) {
 		return [32]byte{}, false
 	}

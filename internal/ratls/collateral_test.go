@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -32,7 +31,7 @@ import (
 // signed by a test chain rooted in the same software authority that
 // issued the quote.
 
-type fakeCollateralProvider struct {
+type stubCollateralProvider struct {
 	tcbJSON   []byte
 	tcbChain  []byte
 	qeJSON    []byte
@@ -43,12 +42,12 @@ type fakeCollateralProvider struct {
 	qeIDCalls int
 }
 
-func (f *fakeCollateralProvider) TCBInfo(ctx context.Context, fmspc [6]byte) ([]byte, []byte, error) {
+func (f *stubCollateralProvider) TCBInfo(ctx context.Context, fmspc [6]byte) ([]byte, []byte, error) {
 	f.tcbCalls++
 	return f.tcbJSON, f.tcbChain, nil
 }
 
-func (f *fakeCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte, error) {
+func (f *stubCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte, error) {
 	f.qeIDCalls++
 	return f.qeJSON, f.qeChain, nil
 }
@@ -56,7 +55,7 @@ func (f *fakeCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte
 // RootCACRL returns the fixture's root CA CRL, or an error when
 // none is set, which the revocation checks treat as unavailable
 // and skip.
-func (f *fakeCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) {
+func (f *stubCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) {
 	if f.rootCRL == nil {
 		return nil, fmt.Errorf("no root CA CRL in fixture")
 	}
@@ -65,91 +64,49 @@ func (f *fakeCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) 
 
 // PCKCRL returns the fixture's CRL for one PCK CA, or an error
 // when none is set.
-func (f *fakeCollateralProvider) PCKCRL(ctx context.Context, ca string) ([]byte, error) {
+func (f *stubCollateralProvider) PCKCRL(ctx context.Context, ca string) ([]byte, error) {
 	if f.pckCRLs == nil || f.pckCRLs[ca] == nil {
 		return nil, fmt.Errorf("no %s PCK CRL in fixture", ca)
 	}
 	return f.pckCRLs[ca], nil
 }
 
-// collateralSigner creates a collateral signing key and certificate
-// under the authority's intermediate, plus the PEM issuer chain
-// (leaf, then intermediate) a provider would return.
-func collateralSigner(t *testing.T, auth *SoftAuthority) (*ecdsa.PrivateKey, []byte) {
+// softProvider returns the in-process collateral provider
+// serving the document set the authority constructed for the
+// default software platform, revocation lists included, so every
+// verification section runs on the software path.
+func softProvider(t *testing.T, auth *SoftAuthority) *stubCollateralProvider {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	docs, err := auth.Collateral(defaultSoftSpec, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(77),
-		Subject:               pkix.Name{CommonName: "SGX TCB Signing"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		KeyUsage:              x509.KeyUsageDigitalSignature,
-		BasicConstraintsValid: true,
+	return &stubCollateralProvider{
+		tcbJSON:  docs.TCBInfoJSON,
+		tcbChain: docs.IssuerChainPEM,
+		qeJSON:   docs.QEIdentityJSON,
+		qeChain:  docs.IssuerChainPEM,
+		rootCRL:  docs.RootCACRL,
+		pckCRLs:  map[string][]byte{"processor": docs.PCKCRL, "platform": docs.PCKCRL},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, auth.interCert, &key.PublicKey, auth.interKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	chain := append(
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: auth.interCert.Raw})...,
-	)
-	return key, chain
 }
 
-// signCollateral signs a collateral document's signed content
-// (the inner JSON object) and returns the full document in the
-// shape Intel PCS serves: the content under its member name next
-// to the signature member, the signature computed over the content
-// bytes exactly as they appear.
-func signCollateral(t *testing.T, key *ecdsa.PrivateKey, member, content string) []byte {
-	t.Helper()
-	h := sha256.Sum256([]byte(content))
-	sig, err := rawECDSASign(key, h[:])
-	if err != nil {
-		t.Fatal(err)
+// fixtureDocSpec returns the platform profile the fixture's
+// constructed documents describe: the platform family's current
+// TCB level (all sixteen components and the PCESVN at 16), with
+// the FMSPC and the QE identity of the spec under test. Quotes
+// issued under lower specs land on the document ladder's lower
+// levels, or below all of them.
+func fixtureDocSpec(spec SoftSpec) SoftSpec {
+	doc := spec
+	for i := range doc.TCBComponents {
+		doc.TCBComponents[i] = 16
 	}
-	if !strings.HasPrefix(content, "{") || !strings.HasSuffix(content, "}") {
-		t.Fatal("collateral content must be a JSON object")
+	doc.PCESVN = 16
+	if len(doc.FMSPC) != 6 {
+		doc.FMSPC = defaultSoftSpec.FMSPC
 	}
-	return []byte(`{"` + member + `":` + content + `,"signature":"` + hex.EncodeToString(sig) + `"}`)
-}
-
-func repeatSVN(svn, n int) string {
-	parts := make([]string, n)
-	for i := range parts {
-		parts[i] = fmt.Sprintf(`{"svn":%d}`, svn)
-	}
-	return strings.Join(parts, ",")
-}
-
-// tcbInfoBody builds the signed content of a TCB Info document
-// (the tcbInfo member's value) with two levels: a top level at
-// component SVN 16 / PCESVN 16 with status UpToDate, and a lower
-// level at SVN 8 with status SWHardeningNeeded.
-func tcbInfoBody(fmspc [6]byte) string {
-	return fmt.Sprintf(`{"id":"SGX","version":3,"issueDate":"2026-01-01T00:00:00Z","nextUpdate":"2026-02-01T00:00:00Z","fmspc":"%X","pceId":"0000","tcbType":0,"tcbLevels":[`+
-		`{"tcb":{"sgxtcbcomponents":[%s],"pcesvn":16},"tcbDate":"2026-01-01T00:00:00Z","tcbStatus":"UpToDate","advisoryIDs":[]},`+
-		`{"tcb":{"sgxtcbcomponents":[%s],"pcesvn":8},"tcbDate":"2025-06-01T00:00:00Z","tcbStatus":"SWHardeningNeeded","advisoryIDs":[]}]}`,
-		fmspc, repeatSVN(16, 16), repeatSVN(8, 16))
-}
-
-// qeIdentityBody builds the signed content of a QE Identity
-// document (the enclaveIdentity member's value) for the QE
-// described by spec: same MRSIGNER and product id, all attributes
-// significant under an all-ones mask, and two TCB levels, the top
-// one at the spec's own ISVSVN.
-func qeIdentityBody(spec SoftSpec) string {
-	attrs := strings.ToUpper(hex.EncodeToString(spec.QEAttributes[:]))
-	return fmt.Sprintf(`{"id":"QE","version":2,"issueDate":"2026-01-01T00:00:00Z","nextUpdate":"2026-02-01T00:00:00Z",`+
-		`"miscselect":"%08X","miscselectMask":"FFFFFFFF","attributes":"%s","attributesMask":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",`+
-		`"mrsigner":"%X","isvprodid":%d,"tcbLevels":[`+
-		`{"tcb":{"isvsvn":%d},"tcbDate":"2026-01-01T00:00:00Z","tcbStatus":"UpToDate"},`+
-		`{"tcb":{"isvsvn":1},"tcbDate":"2025-01-01T00:00:00Z","tcbStatus":"OutOfDate"}]}`,
-		spec.QEMiscSelect, attrs, spec.QEMRSigner, spec.QEISVProdID, spec.QEISVSVN)
+	return doc
 }
 
 func hwSpec(svn int) SoftSpec {
@@ -167,11 +124,10 @@ func hwSpec(svn int) SoftSpec {
 }
 
 type collateralFixture struct {
-	auth        *SoftAuthority
-	provider    *fakeCollateralProvider
-	spec        SoftSpec
-	signerKey   *ecdsa.PrivateKey
-	signerChain []byte
+	auth     *SoftAuthority
+	provider *stubCollateralProvider
+	docs     *SoftCollateral
+	spec     SoftSpec
 }
 
 func newCollateralFixture(t *testing.T, spec SoftSpec) *collateralFixture {
@@ -180,26 +136,29 @@ func newCollateralFixture(t *testing.T, spec SoftSpec) *collateralFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signerKey, chain := collateralSigner(t, auth)
-	var fmspc [6]byte
-	copy(fmspc[:], spec.FMSPC)
-	provider := &fakeCollateralProvider{
-		tcbJSON:  signCollateral(t, signerKey, "tcbInfo", tcbInfoBody(fmspc)),
-		tcbChain: chain,
-		qeJSON:   signCollateral(t, signerKey, "enclaveIdentity", qeIdentityBody(spec)),
-		qeChain:  chain,
+	docs, err := auth.Collateral(fixtureDocSpec(spec), false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return &collateralFixture{auth: auth, provider: provider, spec: spec, signerKey: signerKey, signerChain: chain}
+	provider := &stubCollateralProvider{
+		tcbJSON:  docs.TCBInfoJSON,
+		tcbChain: docs.IssuerChainPEM,
+		qeJSON:   docs.QEIdentityJSON,
+		qeChain:  docs.IssuerChainPEM,
+	}
+	return &collateralFixture{auth: auth, provider: provider, docs: docs, spec: spec}
 }
 
 // verifier returns a verifier for the fixture: the anchor hook
 // accepts the fixture authority's root as the Intel anchor, and
-// the fixture's fake PCS is the collateral provider, so every
-// verification section runs on the software chain.
+// the fixture's provider serves the authority's constructed
+// documents, so every verification section runs on the software
+// chain.
 func (f *collateralFixture) verifier() *Verifier {
-	v := softVerifier(f.auth)
-	v.Collateral = f.provider
-	return v
+	return &Verifier{
+		AnchorHook: func() *x509.Certificate { return f.auth.RootCert },
+		Collateral: f.provider,
+	}
 }
 
 func (f *collateralFixture) identity(t *testing.T) *Identity {
@@ -281,16 +240,19 @@ func TestCollateralLowerLevelNeedsPolicy(t *testing.T) {
 func TestCollateralQEIdentityMismatchRejected(t *testing.T) {
 	spec := hwSpec(16)
 	fx := newCollateralFixture(t, spec)
-	// Rebuild the QE identity with a different MRSIGNER, properly
-	// signed: the signature verifies, the identity check must not.
-	auth := fx.auth
-	signerKey, chain := collateralSigner(t, auth)
+	// Rebuild the document set with a different QE MRSIGNER,
+	// properly constructed and signed under the same authority:
+	// the signature verifies, the identity check must not.
 	bad := spec
 	bad.QEMRSigner = [32]byte{0x77}
-	fx.provider.qeJSON = signCollateral(t, signerKey, "enclaveIdentity", qeIdentityBody(bad))
-	fx.provider.qeChain = chain
+	docs, err := fx.auth.Collateral(fixtureDocSpec(bad), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.provider.qeJSON = docs.QEIdentityJSON
+	fx.provider.qeChain = docs.IssuerChainPEM
 	v := fx.verifier()
-	err := fx.verify(t, v)
+	err = fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "MRSIGNER") {
 		t.Fatalf("expected QE MRSIGNER mismatch rejection, got %v", err)
 	}
@@ -348,11 +310,12 @@ func extensionLessSource(t *testing.T, auth *SoftAuthority) *SoftQuoteSource {
 	}
 }
 
-// TestCollateralMissingExtensionsRejected: with a collateral
-// provider configured, a PCK certificate without SGX extensions
-// cannot be evaluated, and that is a verification failure, not a
-// skip. Without a provider the same quote verifies: the gate is
-// the provider, and it applies to every quote alike.
+// TestCollateralMissingExtensionsRejected: a PCK certificate
+// without SGX extensions cannot be evaluated, and that is a
+// verification failure, not a skip. A verifier with no collateral
+// provider at all fails even a complete quote the same way:
+// collateral evaluation runs on every verification, in every
+// configuration.
 func TestCollateralMissingExtensionsRejected(t *testing.T) {
 	auth, err := NewSoftAuthority()
 	if err != nil {
@@ -367,21 +330,27 @@ func TestCollateralMissingExtensionsRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := softVerifier(auth)
-	v.Collateral = &fakeCollateralProvider{}
+	v := softVerifier(t, auth)
 	if _, err := v.VerifyLeaf(leaf); err == nil || !strings.Contains(err.Error(), "no SGX extensions") {
-		t.Fatalf("expected missing-extensions rejection with a provider configured, got %v", err)
+		t.Fatalf("expected missing-extensions rejection, got %v", err)
 	}
-	if _, err := softVerifier(auth).VerifyLeaf(leaf); err != nil {
-		t.Fatalf("extension-less quote rejected without a provider: %v", err)
+
+	good := testIdentity(t, auth, [32]byte{1})
+	goodLeaf, err := good.Leaf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare := &Verifier{AnchorHook: func() *x509.Certificate { return auth.RootCert }}
+	if _, err := bare.VerifyLeaf(goodLeaf); err == nil || !strings.Contains(err.Error(), "no collateral provider") {
+		t.Fatalf("expected no-provider rejection of a complete quote, got %v", err)
 	}
 }
 
 // TestCollateralRunsForDefaultSoftwareQuote: a software quote
 // with the default platform profile carries the full platform
-// description, so with a provider configured the collateral
-// evaluation runs on it end to end (revocation, TCB info, QE
-// identity) and the up to date platform is accepted.
+// description, so the collateral evaluation runs on it end to end
+// (revocation, TCB info, QE identity) and the up to date platform
+// is accepted.
 func TestCollateralRunsForDefaultSoftwareQuote(t *testing.T) {
 	fx := newCollateralFixture(t, defaultSoftSpec)
 	if err := fx.verify(t, fx.verifier()); err != nil {
@@ -392,24 +361,13 @@ func TestCollateralRunsForDefaultSoftwareQuote(t *testing.T) {
 	}
 }
 
-// tcbInfoBodyOutOfDate builds the signed content of a TCB Info
-// document whose top level sits above the default software
-// platform (component SVN 24) and whose level at the platform's
-// own SVN (16) is OutOfDate, so the default platform's status
-// under it is OutOfDate.
-func tcbInfoBodyOutOfDate(fmspc [6]byte) string {
-	return fmt.Sprintf(`{"id":"SGX","version":3,"issueDate":"2026-01-01T00:00:00Z","nextUpdate":"2026-02-01T00:00:00Z","fmspc":"%X","pceId":"0000","tcbType":0,"tcbLevels":[`+
-		`{"tcb":{"sgxtcbcomponents":[%s],"pcesvn":24},"tcbDate":"2026-01-01T00:00:00Z","tcbStatus":"UpToDate","advisoryIDs":[]},`+
-		`{"tcb":{"sgxtcbcomponents":[%s],"pcesvn":16},"tcbDate":"2025-06-01T00:00:00Z","tcbStatus":"OutOfDate","advisoryIDs":[]}]}`,
-		fmspc, repeatSVN(24, 16), repeatSVN(16, 16))
-}
-
 // TestCollateralOutOfDateHandshakeRefused: at handshake level on
 // default-profile software quotes, the control handshake passes
-// with the fixture's collateral, and when the fake PCS marks the
-// software platform OutOfDate the handshake is refused under the
-// default policy. The collateral section provably runs on the
-// test path: nothing about the software quote exempts it.
+// with the fixture's constructed documents, and when the
+// constructed TCB info marks the software platform OutOfDate the
+// handshake is refused under the default policy. The collateral
+// section provably runs on the test path: nothing about the
+// software quote exempts it.
 func TestCollateralOutOfDateHandshakeRefused(t *testing.T) {
 	fx := newCollateralFixture(t, defaultSoftSpec)
 	id := fx.identity(t)
@@ -422,16 +380,69 @@ func TestCollateralOutOfDateHandshakeRefused(t *testing.T) {
 		t.Fatalf("control handshake on the default software platform failed: client %v, server %v", clientErr, serverErr)
 	}
 
-	var fmspc [6]byte
-	copy(fmspc[:], defaultSoftSpec.FMSPC)
-	fx.provider.tcbJSON = signCollateral(t, fx.signerKey, "tcbInfo", tcbInfoBodyOutOfDate(fmspc))
-	fx.provider.tcbChain = fx.signerChain
+	docs, err := fx.auth.Collateral(fixtureDocSpec(fx.spec), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.provider.tcbJSON = docs.TCBInfoJSON
+	fx.provider.tcbChain = docs.IssuerChainPEM
 
 	clientErr, _ = handshakeBoth(t,
 		newVerifier().ServerConfig(id, nil),
 		newVerifier().ClientConfig(id, nil))
 	if clientErr == nil || !strings.Contains(clientErr.Error(), "OutOfDate") {
 		t.Fatalf("client accepted a server whose platform the collateral marks OutOfDate: %v", clientErr)
+	}
+}
+
+// TestCollateralTamperedDocumentHandshakeRefused: the
+// discriminating pair for the collateral path on the software
+// chain. The control handshake passes with the authority's
+// constructed documents. A TCB info whose content was altered
+// after signing, so its signature no longer matches, refuses the
+// handshake, and so does a document set constructed by a
+// different authority, whose issuer chain does not lead to the
+// software root the anchor hook accepts. The documents are
+// verified through the same anchored path as the PCK chain
+// before anything in them is acted on; they are never taken on
+// trust from where they were fetched.
+func TestCollateralTamperedDocumentHandshakeRefused(t *testing.T) {
+	fx := newCollateralFixture(t, defaultSoftSpec)
+	id := fx.identity(t)
+	newVerifier := func() *Verifier { return fx.verifier() }
+
+	clientErr, serverErr := handshakeBoth(t,
+		newVerifier().ServerConfig(id, nil),
+		newVerifier().ClientConfig(id, nil))
+	if clientErr != nil || serverErr != nil {
+		t.Fatalf("control handshake with the constructed documents failed: client %v, server %v", clientErr, serverErr)
+	}
+
+	orig := fx.provider.tcbJSON
+	fx.provider.tcbJSON = []byte(strings.Replace(string(orig), `"UpToDate"`, `"UpToDatX"`, 1))
+	clientErr, _ = handshakeBoth(t,
+		newVerifier().ServerConfig(id, nil),
+		newVerifier().ClientConfig(id, nil))
+	if clientErr == nil || !strings.Contains(clientErr.Error(), "signature") {
+		t.Fatalf("client accepted a TCB info whose signature does not match its content: %v", clientErr)
+	}
+	fx.provider.tcbJSON = orig
+
+	other, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := other.Collateral(defaultSoftSpec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.provider.tcbJSON = docs.TCBInfoJSON
+	fx.provider.tcbChain = docs.IssuerChainPEM
+	clientErr, _ = handshakeBoth(t,
+		newVerifier().ServerConfig(id, nil),
+		newVerifier().ClientConfig(id, nil))
+	if clientErr == nil || !strings.Contains(clientErr.Error(), "does not anchor") {
+		t.Fatalf("client accepted collateral documents whose issuer chain does not lead to the software root: %v", clientErr)
 	}
 }
 
@@ -619,14 +630,24 @@ func TestCollateralNoMatchingTCBLevelRejected(t *testing.T) {
 func TestCollateralFutureIssueDateRejected(t *testing.T) {
 	spec := hwSpec(16)
 	fx := newCollateralFixture(t, spec)
-	signerKey, chain := collateralSigner(t, fx.auth)
-	var fmspc [6]byte
-	copy(fmspc[:], spec.FMSPC)
-	body := strings.Replace(tcbInfoBody(fmspc), `"issueDate":"2026-01-01T00:00:00Z"`, `"issueDate":"2027-06-01T00:00:00Z"`, 1)
-	fx.provider.tcbJSON = signCollateral(t, signerKey, "tcbInfo", body)
+	// A document constructed with an issue date still in the
+	// future, properly signed: the signature verifies, the
+	// freshness check must not.
+	key, chain, err := softCollateralSigner(fx.auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := softTCBInfoContent(fixtureDocSpec(spec), false,
+		time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2027, 7, 1, 0, 0, 0, 0, time.UTC))
+	doc, err := signCollateralDoc(key, "tcbInfo", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.provider.tcbJSON = doc
 	fx.provider.tcbChain = chain
 	v := fx.verifier()
-	err := fx.verify(t, v)
+	err = fx.verify(t, v)
 	if err == nil || !strings.Contains(err.Error(), "not yet valid") {
 		t.Fatalf("expected not-yet-valid rejection, got %v", err)
 	}
@@ -834,7 +855,7 @@ func TestEnclaveAttributesEnforced(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		v := softVerifier(auth)
+		v := softVerifier(t, auth)
 		_, err = v.VerifyLeaf(leaf)
 		return err
 	}
@@ -900,8 +921,10 @@ func TestCollateralOverHTTP(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	provider := NewHTTPCollateralProvider(srv.URL)
-	v := softVerifier(fx.auth)
-	v.Collateral = provider
+	v := &Verifier{
+		AnchorHook: func() *x509.Certificate { return fx.auth.RootCert },
+		Collateral: provider,
+	}
 	if err := fx.verify(t, v); err != nil {
 		t.Fatalf("quote rejected through the HTTP collateral provider: %v", err)
 	}

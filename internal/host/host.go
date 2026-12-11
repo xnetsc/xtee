@@ -38,11 +38,12 @@
 //	RATLS_TCB_POLICY             bootstrap TCB policy JSON for DCAP
 //	                             collateral verification; the contract
 //	                             value replaces it once read
-//	RATLS_COLLATERAL_URL         collateral service base URL (empty
-//	                             means the default Intel PCS
-//	                             endpoint; in the software test
-//	                             configuration, no collateral
-//	                             provider)
+//	RATLS_COLLATERAL_URL         PCS endpoint base URL that DCAP
+//	                             collateral is fetched from and
+//	                             always evaluated against; the
+//	                             contract value replaces it once
+//	                             read (empty means the default
+//	                             Intel PCS endpoint)
 //	RATLS_NTP_SERVERS            bootstrap NTP server list for the
 //	                             coordinated clock, comma-separated
 //	                             host or host:port; the contract

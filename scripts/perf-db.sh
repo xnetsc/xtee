@@ -23,6 +23,13 @@ go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/perf-db" ./tools/perf-db
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host
+
+# The authority's constructed collateral documents are served at
+# the collateral URL every process in this run is configured with,
+# so collateral is fetched and evaluated throughout the run.
+python3 scripts/collateral-server.py "$W/auth/collateral" 18102 "$W/collateral.log" &
+export RATLS_COLLATERAL_URL="http://127.0.0.1:18102"
+sleep 0.5
 cat > "$W/registry.json" <<EOF
 {"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"]}
 EOF

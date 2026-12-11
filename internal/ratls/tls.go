@@ -46,10 +46,11 @@ type Verifier struct {
 	// that has not synced with the contract still cannot connect
 	// to updated nodes.
 	AcceptMissingConfigID bool
-	// Collateral, when set, supplies DCAP collateral (TCB info and
-	// QE identity). When a provider is set, collateral evaluation
-	// is mandatory for every verified quote; when none is set, it
-	// does not run. See checkCollateral.
+	// Collateral supplies DCAP collateral (TCB info and QE
+	// identity) from the configured PCS endpoint. It is required:
+	// collateral is fetched and evaluated on every verification,
+	// and a verifier without a provider fails every quote. See
+	// checkCollateral.
 	Collateral CollateralProvider
 	// Policy, when set and returning true, supplies the TCB policy
 	// for collateral evaluation. When it is unset, or returns
@@ -145,8 +146,9 @@ func (v *Verifier) verifyAnchored(leaf *x509.Certificate, intermediates *x509.Ce
 //  4. the enclave attributes in the quote's report body are
 //     acceptable (initialized, 64-bit, not a debug enclave);
 //  5. the quote's report data binds the certificate's public key;
-//  6. when a collateral provider is configured, the DCAP
-//     collateral evaluation passes;
+//  6. the DCAP collateral evaluation passes (the documents are
+//     fetched from the configured PCS endpoint and evaluated in
+//     full);
 //  7. the policy accepts the quote's measurement.
 func (v *Verifier) VerifyPeerCertificate(policy PeerPolicy) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {

@@ -38,6 +38,13 @@ go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 # clients, so the second host starts and serves normally: the
 # only gate under test is the app client's expected set.
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM,$CLM2" -names db,host,host2
+
+# The authority's constructed collateral documents are served at
+# the collateral URL every process in this run is configured with,
+# so collateral is fetched and evaluated throughout the run.
+python3 scripts/collateral-server.py "$W/auth/collateral" 18093 "$W/collateral.log" &
+export RATLS_COLLATERAL_URL="http://127.0.0.1:18093"
+sleep 0.5
 cat > "$W/registry.json" <<EOF
 {"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM", "$CLM2"]}
 EOF

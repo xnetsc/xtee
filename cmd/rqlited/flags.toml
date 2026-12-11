@@ -286,7 +286,7 @@ name = "RATLSCollateralURL"
 cli = "ratls-collateral-url"
 section = "RA-TLS"
 type = "string"
-short_help = "Base URL of the collateral service for DCAP collateral verification (empty means the default Intel PCS endpoint; in the software test configuration, no collateral provider)"
+short_help = "Base URL of the PCS endpoint DCAP collateral is fetched from and always evaluated against (the contract value replaces it once read; empty means the default Intel PCS endpoint)"
 default = ""
 
 [[flags]]

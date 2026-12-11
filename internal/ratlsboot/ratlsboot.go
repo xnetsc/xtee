@@ -55,12 +55,14 @@ type Params struct {
 	// it, under the same resolution rules as every other
 	// configuration item.
 	TCBPolicyJSON string
-	// CollateralBaseURL is the base URL of the collateral service
-	// (Intel PCS). Empty means no collateral provider is
-	// configured and collateral is not evaluated: whether a
-	// provider is configured is a deployment configuration
-	// dimension, and it applies identically to hardware and
-	// software quotes.
+	// CollateralBaseURL is the bootstrap base URL of the PCS
+	// endpoint DCAP collateral is fetched from (Intel PCS in
+	// production). Collateral is always fetched and always
+	// evaluated; this value only names the endpoint. Like every
+	// other bootstrap value it only stands until the contract has
+	// been read: the contract's collateral URL entry replaces it,
+	// under the same resolution rules. Empty everywhere leaves
+	// the provider on the default Intel PCS endpoint.
 	CollateralBaseURL string
 	// NTPServers is the bootstrap NTP server list for the
 	// coordinated clock (host or host:port entries). Like every
@@ -313,20 +315,26 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	b.identity.Store(id)
 	b.Software, b.HardwareErr = source.UsedSoftware()
 
-	// DCAP collateral: the provider is the Intel PCS HTTP client,
-	// and an empty base URL leaves it on the default Intel PCS
-	// endpoint. In the software test configuration the provider is
-	// created only when a collateral service is configured, so a
-	// test deployment evaluates collateral only against a service
-	// set up for the software chain. The policy getter follows the
-	// same rules as every other configuration item: the contract's
-	// policy when the follower has one, then the bootstrap value,
-	// then (signalled by returning false) the strict default in
-	// the verifier.
-	var collateral ratls.CollateralProvider
-	if p.CollateralBaseURL != "" || p.SoftNodeFile == "" {
-		collateral = ratls.NewHTTPCollateralProvider(p.CollateralBaseURL)
+	// DCAP collateral: the provider is created unconditionally.
+	// Collateral is fetched from the configured PCS endpoint and
+	// evaluated on every verification; there is no configuration
+	// without a provider. The base URL resolves like every other
+	// configuration item: the contract's collateral URL entry
+	// when the follower has read one, then the bootstrap value,
+	// then (inside the provider, for an empty URL) the default
+	// Intel PCS endpoint. The policy getter follows the same
+	// rules: the contract's policy when the follower has one,
+	// then the bootstrap value, then (signalled by returning
+	// false) the strict default in the verifier.
+	collateralURL := p.CollateralBaseURL
+	if b.follower != nil {
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		if u, ok, err := b.follower.CollateralURL(rctx); err == nil && ok {
+			collateralURL = u
+		}
+		cancel()
 	}
+	collateral := ratls.NewHTTPCollateralProvider(collateralURL)
 	var bootstrapPolicy *ratls.TCBPolicy
 	if p.TCBPolicyJSON != "" {
 		var bp ratls.TCBPolicy

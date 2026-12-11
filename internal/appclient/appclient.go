@@ -112,8 +112,11 @@ type AuthResponse struct {
 //     certificate: self-signed, carrying a quote whose signature
 //     chain verifies and anchors at the Intel SGX Root CA (in
 //     tests, at the software authority's root, accepted through
-//     the verifier's anchor hook when extraRootPEM names it), and
-//     whose report data binds the certificate's public key
+//     the verifier's anchor hook when extraRootPEM names it),
+//     whose report data binds the certificate's public key, and
+//     whose DCAP collateral, fetched from the PCS endpoint at
+//     collateralURL (the default Intel PCS endpoint when empty)
+//     and evaluated in full, passes
 //     (ratls.Verifier.VerifyLeaf);
 //  2. the certificate's measurement is in the expected set;
 //  3. the authenticated user id is the expected one;
@@ -126,7 +129,7 @@ type AuthResponse struct {
 // TEE knows the session password, so traffic that decrypts under
 // it is thereby proven to come from the TEE (and the reverse for
 // requests).
-func (r *AuthResponse) Verify(extraRootPEM []byte, expected []string, wantUserID string) error {
+func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string) error {
 	certDER, err := base64.StdEncoding.DecodeString(r.HostCertificate)
 	if err != nil {
 		return fmt.Errorf("host certificate is not base64: %w", err)
@@ -139,7 +142,7 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, expected []string, wantUserID
 	if err != nil {
 		return fmt.Errorf("parse host certificate: %w", err)
 	}
-	v := &ratls.Verifier{}
+	v := &ratls.Verifier{Collateral: ratls.NewHTTPCollateralProvider(collateralURL)}
 	if len(extraRootPEM) > 0 {
 		block, _ := pem.Decode(extraRootPEM)
 		if block == nil {

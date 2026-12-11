@@ -637,18 +637,20 @@ func (v *Verifier) checkRevocation(ctx context.Context, chain []*x509.Certificat
 }
 
 // checkCollateral evaluates DCAP collateral for a verified quote.
-// It runs when a collateral provider is configured, and then it is
-// mandatory for every quote: a PCK certificate without SGX TCB
-// extensions cannot be evaluated and fails verification. When it
-// runs, the PCK chain must survive the revocation checks, and the
-// platform TCB status and the QE TCB status must both be allowed
-// by the effective policy (the configured policy, or
-// DefaultTCBPolicy when none is configured). Whether a provider
-// is configured is a deployment configuration dimension; it
-// applies identically to hardware and software quotes.
+// It runs on every verification, without exception: the documents
+// are fetched from the configured PCS endpoint and evaluated in
+// full (issuer chain anchoring, document signatures, revocation,
+// platform TCB status, QE identity and status). A verifier
+// without a collateral provider fails every quote: that state is
+// a construction error, not a mode, because there is no
+// configuration in which collateral is not evaluated. A PCK
+// certificate without SGX TCB extensions cannot be evaluated and
+// fails verification. The platform TCB status and the QE TCB
+// status must both be allowed by the effective policy (the
+// configured policy, or DefaultTCBPolicy when none is configured).
 func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate, pckChain []*x509.Certificate) error {
 	if v.Collateral == nil {
-		return nil
+		return errors.New("ratls: no collateral provider is configured, so collateral cannot be evaluated")
 	}
 	ext, ok := ParsePCKExtensions(pckLeaf)
 	if !ok {

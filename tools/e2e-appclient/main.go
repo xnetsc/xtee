@@ -51,6 +51,7 @@ func run() error {
 		mint   = flag.String("mint", "", "token endpoint of the OAuth provider (test minter), e.g. http://127.0.0.1:18080/token")
 		prov   = flag.String("provider", "google", "OAuth provider the token is for: google or apple")
 		root   = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
+		collat = flag.String("collateral", os.Getenv("RATLS_COLLATERAL_URL"), "base URL of the PCS endpoint collateral is fetched from (default: the RATLS_COLLATERAL_URL environment variable, or the Intel PCS endpoint when both are empty)")
 		expect = flag.String("expect", "", "comma-separated expected host measurements (hex)")
 		user   = flag.String("user", "", "expected authenticated user id (the token subject)")
 		note   = flag.String("note", "", "note text to store")
@@ -103,7 +104,7 @@ func run() error {
 	// Attestation is verified at session establishment, before
 	// anything in the response is used. Subsequent traffic is
 	// authenticated by the session password alone.
-	if err := auth.Verify(rootPEM, expected, *user); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)

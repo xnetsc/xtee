@@ -35,6 +35,13 @@ go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-dbclient" ./tools/e2e-dbclient
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM,$UPG,$ROGUE" -names db,host,upg,rogue
+
+# The authority's constructed collateral documents are served at
+# the collateral URL every process in this run is configured with,
+# so collateral is fetched and evaluated throughout the run.
+python3 scripts/collateral-server.py "$W/auth/collateral" 18095 "$W/collateral.log" &
+export RATLS_COLLATERAL_URL="http://127.0.0.1:18095"
+sleep 0.5
 cat > "$W/registry.json" <<EOF
 {"dbMeasurements": ["$DBM"], "clientMeasurements": ["$CLM"], "upgradeTarget": "$UPG"}
 EOF

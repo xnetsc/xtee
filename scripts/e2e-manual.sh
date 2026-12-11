@@ -11,6 +11,13 @@ go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
 DBM=0x1111111111111111111111111111111111111111111111111111111111111111
 CLM=0x2222222222222222222222222222222222222222222222222222222222222222
 "$W/ratls-softauth" -out "$W/auth" -measurements "$DBM,$CLM" -names db,host >/dev/null
+
+# The authority's constructed collateral documents are served at
+# the collateral URL every process in this run is configured with,
+# so collateral is fetched and evaluated throughout the run.
+python3 scripts/collateral-server.py "$W/auth/collateral" 18104 "$W/collateral.log" &
+export RATLS_COLLATERAL_URL="http://127.0.0.1:18104"
+sleep 0.5
 printf '{"dbMeasurements": ["%s"], "clientMeasurements": ["%s"]}' "$DBM" "$CLM" > "$W/registry.json"
 nohup "$W/rqlited" -node-id db1 -http-addr localhost:4001 -raft-addr localhost:4002 \
   -ratls -ratls-soft-node-file "$W/auth/node-db.json" \

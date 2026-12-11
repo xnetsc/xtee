@@ -47,10 +47,11 @@ var client = &http.Client{
 // verification root, the expected host measurements, and the
 // expected authenticated user id.
 var authConfig struct {
-	mint     string
-	rootPEM  []byte
-	expected []string
-	user     string
+	mint          string
+	rootPEM       []byte
+	collateralURL string
+	expected      []string
+	user          string
 }
 
 type session struct {
@@ -90,7 +91,7 @@ func authenticate(base, _ string) (*session, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return nil, err
 	}
-	if err := auth.Verify(authConfig.rootPEM, authConfig.expected, authConfig.user); err != nil {
+	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user); err != nil {
 		return nil, fmt.Errorf("auth response verification: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
@@ -202,6 +203,7 @@ func main() {
 		base     = flag.String("base", "", "framework host base URL, e.g. http://127.0.0.1:3000")
 		mint     = flag.String("mint", "", "token endpoint of the test minter, e.g. http://127.0.0.1:18080/token")
 		root     = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
+		collat   = flag.String("collateral", os.Getenv("RATLS_COLLATERAL_URL"), "base URL of the PCS endpoint collateral is fetched from (default: the RATLS_COLLATERAL_URL environment variable, or the Intel PCS endpoint when both are empty)")
 		expect   = flag.String("expect", "", "comma-separated expected host measurements (hex)")
 		user     = flag.String("user", "", "expected authenticated user id (the token subject)")
 		authOps  = flag.Int("auth-ops", 300, "/auth operations per concurrency level")
@@ -215,6 +217,7 @@ func main() {
 		os.Exit(2)
 	}
 	authConfig.mint = *mint
+	authConfig.collateralURL = *collat
 	authConfig.expected = strings.Split(*expect, ",")
 	authConfig.user = *user
 	if *root != "" {

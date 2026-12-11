@@ -55,6 +55,14 @@ var (
 	// entry: manifest or environment at bootstrap, the contract
 	// once read, the database table only as a fallback cache.
 	KeyNTPServers = crypto.Keccak256Hash([]byte("ratls.config.ntpServers"))
+	// KeyCollateralURL holds the base URL of the PCS endpoint
+	// DCAP collateral is fetched from (UTF-8 string), for example
+	// the Intel PCS endpoint. It is an ordinary configuration
+	// entry, resolved exactly like the RPC entry: manifest or
+	// environment at bootstrap, the contract once read. Collateral
+	// is always fetched and evaluated; this entry only names the
+	// endpoint it is fetched from.
+	KeyCollateralURL = crypto.Keccak256Hash([]byte("ratls.config.collateralUrl"))
 )
 
 // NodeEntry is one entry of the contract's node list. Both fields
@@ -169,6 +177,41 @@ func (f *FollowingRegistry) NTPServers(ctx context.Context) ([]string, bool, err
 		return nil, false, err
 	}
 	return servers, true, nil
+}
+
+// ParseCollateralURL parses a contract collateral URL value: a
+// single base URL string. Whitespace anywhere in the value is
+// rejected: a malformed entry must fail loudly rather than send
+// collateral fetches to the wrong endpoint.
+func ParseCollateralURL(b []byte) (string, error) {
+	s := string(b)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("parse contract collateral URL: invalid value %q", s)
+	}
+	return s, nil
+}
+
+// CollateralURL returns the PCS endpoint base URL from the
+// active contract's configuration. The second result is false
+// when the contract carries no collateral URL entry, in which
+// case the caller keeps its bootstrap value.
+func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, error) {
+	reg, err := f.ensure(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	b, err := reg.GetConfig(ctx, KeyCollateralURL)
+	if err != nil {
+		return "", false, err
+	}
+	if len(b) == 0 {
+		return "", false, nil
+	}
+	u, err := ParseCollateralURL(b)
+	if err != nil {
+		return "", false, err
+	}
+	return u, true, nil
 }
 
 // ResolvedConfig is the configuration a reader has resolved from the
