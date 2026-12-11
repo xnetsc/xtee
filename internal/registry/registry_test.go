@@ -24,7 +24,7 @@ func TestMemoryRegistryAndClassifier(t *testing.T) {
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	c := &NodeClassifier{Own: m(1), Holder: h}
+	c := NewNodeClassifier(m(1), h)
 	if got := c.Classify(m(1)); got != RolePeer {
 		t.Fatalf("own measurement role = %v", got)
 	}
@@ -122,15 +122,25 @@ func TestParseTCBPolicy(t *testing.T) {
 }
 
 func TestResolvedConfigListsRoundTrip(t *testing.T) {
-	// The persisted fallback state carries the measurement list;
-	// the configuration identity must not depend on it.
+	// The persisted fallback state carries the measurement list.
 	base := ResolvedConfig{RPC: "http://127.0.0.1:8545", ChainID: 31337, Contract: common.HexToAddress("0x1000000000000000000000000000000000000001"), Version: 3}
 	withLists := base
 	withLists.NodeMeasurements = []string{FormatMeasurement(m(1))}
 	withLists.UpgradeTarget = FormatMeasurement(m(3))
 	withLists.HasUpgradeTarget = true
-	if base.ID() != withLists.ID() {
-		t.Fatal("configuration ID depends on the cached list")
+	// The configuration identity covers the node list and the
+	// upgrade target: the same chain, contract and version with
+	// different lists is a different configuration.
+	if base.ID() == withLists.ID() {
+		t.Fatal("configuration ID does not depend on the list and target")
+	}
+	// The identity does not depend on the RPC endpoint string:
+	// the same contract state read through a different endpoint
+	// spelling is the same configuration.
+	otherRPC := withLists
+	otherRPC.RPC = "http://localhost:8545/"
+	if otherRPC.ID() != withLists.ID() {
+		t.Fatal("configuration ID depends on the RPC endpoint string")
 	}
 	text, err := MarshalResolved(withLists)
 	if err != nil {
@@ -188,7 +198,7 @@ func TestClassifierUpgradeTargetSide(t *testing.T) {
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	c := &NodeClassifier{Own: m(3), Holder: h}
+	c := NewNodeClassifier(m(3), h)
 	if got := c.Classify(m(3)); got != RolePeer {
 		t.Fatalf("own measurement role = %v", got)
 	}
@@ -215,7 +225,7 @@ func TestClassifierUpgradeTargetSide(t *testing.T) {
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	c2 := &NodeClassifier{Own: m(3), Holder: h}
+	c2 := NewNodeClassifier(m(3), h)
 	if got := c2.Classify(m(1)); got != RoleRejected {
 		t.Fatalf("node measurement with no upgrade in progress role = %v, want RoleRejected", got)
 	}

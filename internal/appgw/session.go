@@ -191,9 +191,16 @@ const replayWindowSeconds = 60
 // is driven by request arrivals, so the state the database holds
 // per session is the watermark plus one window of records.
 //
-// An insert conflict on the sequence record means a concurrent
-// request recorded the same sequence first; that is a replay, not
-// an error.
+// One judgement's writes are ONE transaction (the eviction, the
+// watermark raise, and — on acceptance — the sequence insert):
+// they commit together or not at all, so two gateways judging
+// concurrently against the same replicated database cannot
+// interleave them into a state neither judge saw. The watermark
+// upsert itself is monotonic (MAX), so it never writes a lower
+// value than the stored one, whatever the judges read. An insert
+// conflict on the sequence record means a concurrent request
+// recorded the same sequence first; that is a replay, not an
+// error.
 func (s *SessionStore) RecordSequence(ctx context.Context, sessionID string, seq uint64) (bool, error) {
 	now := s.now().Unix()
 	cutoff := now - replayWindowSeconds
@@ -226,41 +233,70 @@ func (s *SessionStore) RecordSequence(ctx context.Context, sessionID string, seq
 			inWindow[uint64(rseq)] = struct{}{}
 		}
 	}
+	var writes [][]any
 	if evicted {
-		// Persist the raised watermark before deleting the rows:
-		// if the delete then fails, the rows are still there to be
-		// evicted again on the next request, while a deleted row
-		// with a stale watermark would let a slid-out sequence be
-		// accepted a second time.
-		if err := s.DB.Execute(ctx,
-			`INSERT INTO app_session_replay (session_id, watermark) VALUES (?, ?)
-			 ON CONFLICT(session_id) DO UPDATE SET watermark = excluded.watermark`,
-			sessionID, int64(watermark)); err != nil {
-			return false, err
-		}
-		if err := s.DB.Execute(ctx,
-			`DELETE FROM app_session_sequences WHERE session_id = ? AND arrived_at <= ?`,
-			sessionID, cutoff); err != nil {
-			return false, err
-		}
+		writes = append(writes,
+			[]any{`INSERT INTO app_session_replay (session_id, watermark) VALUES (?, ?)
+			 ON CONFLICT(session_id) DO UPDATE SET watermark = MAX(watermark, excluded.watermark)`,
+				sessionID, int64(watermark)},
+			[]any{`DELETE FROM app_session_sequences WHERE session_id = ? AND arrived_at <= ?`,
+				sessionID, cutoff})
 	}
-	if seq <= watermark {
+	_, dup := inWindow[seq]
+	if seq <= watermark || dup {
+		// Rejected. The eviction writes still commit, so the
+		// watermark and the window state stay current.
+		if len(writes) > 0 {
+			if err := s.DB.ExecuteMany(ctx, writes); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
-	if _, dup := inWindow[seq]; dup {
-		return false, nil
-	}
-	err = s.DB.Execute(ctx,
-		`INSERT INTO app_session_sequences (session_id, seq, arrived_at) VALUES (?, ?, ?)`,
-		sessionID, int64(seq), now)
-	if err != nil {
+	writes = append(writes,
+		[]any{`INSERT INTO app_session_sequences (session_id, seq, arrived_at) VALUES (?, ?, ?)`,
+			sessionID, int64(seq), now})
+	if err := s.DB.ExecuteMany(ctx, writes); err != nil {
 		if strings.Contains(err.Error(), "constraint") {
+			// A concurrent judge recorded this sequence first;
+			// the whole judgement rolled back, watermark
+			// included.
 			return false, nil
 		}
 		return false, err
 	}
 	return true, nil
 }
+
+// DeleteExpired deletes every session whose expiry has passed,
+// together with its replay state, and returns how many sessions
+// were removed. The gateway runs it periodically (see
+// SessionSweepInterval): expiry is otherwise judged lazily on
+// lookups, so sessions nobody ever looks up again — abandoned
+// sessions — would otherwise accumulate forever.
+func (s *SessionStore) DeleteExpired(ctx context.Context) (int, error) {
+	_, rows, err := s.DB.Query(ctx,
+		`SELECT session_id FROM app_sessions WHERE expires_at <= ?`, s.now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, r := range rows {
+		id, _ := r[0].(string)
+		if id == "" {
+			continue
+		}
+		if err := s.Delete(ctx, id); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
+}
+
+// SessionSweepInterval is how often the gateway sweeps expired
+// sessions out of the database.
+const SessionSweepInterval = time.Minute
 
 // sequenceWatermark loads a session's replay watermark, or zero
 // when the session has no replay row yet.
@@ -330,6 +366,46 @@ func sequenceAD(seq uint64) []byte {
 // Seal encrypts plaintext into an Envelope under the given
 // sequence number.
 func Seal(key []byte, seq uint64, plaintext []byte) (*Envelope, error) {
+	return sealWithAD(key, seq, plaintext, sequenceAD(seq))
+}
+
+// Open decrypts an Envelope. The sequence number carried in the
+// envelope is part of the authentication: an envelope whose
+// sequence field was altered after sealing does not open.
+func Open(key []byte, env *Envelope) ([]byte, error) {
+	return openWithAD(key, env, sequenceAD(env.Seq))
+}
+
+// requestAD is the GCM additional data for a REQUEST envelope:
+// the sequence number and the request's method and target (path
+// plus query, exactly as they appear in the request line). The
+// binding is the point: an envelope proves possession of the
+// session key FOR THIS REQUEST, so a captured envelope
+// resubmitted against a different path or method — under the
+// victim's session identity, which the envelope alone used to
+// authorise — does not open.
+func requestAD(seq uint64, method, target string) []byte {
+	ad := sequenceAD(seq)
+	ad = append(ad, 0)
+	ad = append(ad, method...)
+	ad = append(ad, 0)
+	ad = append(ad, target...)
+	return ad
+}
+
+// SealRequest seals one request payload into an Envelope bound
+// to the request's sequence, method, and target.
+func SealRequest(key []byte, seq uint64, method, target string, plaintext []byte) (*Envelope, error) {
+	return sealWithAD(key, seq, plaintext, requestAD(seq, method, target))
+}
+
+// OpenRequest opens a request Envelope, requiring the method and
+// target it was sealed for.
+func OpenRequest(key []byte, env *Envelope, method, target string) ([]byte, error) {
+	return openWithAD(key, env, requestAD(env.Seq, method, target))
+}
+
+func sealWithAD(key []byte, seq uint64, plaintext, ad []byte) (*Envelope, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
 		return nil, err
@@ -338,7 +414,7 @@ func Seal(key []byte, seq uint64, plaintext []byte) (*Envelope, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct := gcm.Seal(nil, nonce, plaintext, sequenceAD(seq))
+	ct := gcm.Seal(nil, nonce, plaintext, ad)
 	return &Envelope{
 		Seq:   seq,
 		Nonce: base64.StdEncoding.EncodeToString(nonce),
@@ -346,10 +422,7 @@ func Seal(key []byte, seq uint64, plaintext []byte) (*Envelope, error) {
 	}, nil
 }
 
-// Open decrypts an Envelope. The sequence number carried in the
-// envelope is part of the authentication: an envelope whose
-// sequence field was altered after sealing does not open.
-func Open(key []byte, env *Envelope) ([]byte, error) {
+func openWithAD(key []byte, env *Envelope, ad []byte) ([]byte, error) {
 	gcm, err := newGCM(key)
 	if err != nil {
 		return nil, err
@@ -362,7 +435,34 @@ func Open(key []byte, env *Envelope) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gcm.Open(nil, nonce, ct, sequenceAD(env.Seq))
+	return gcm.Open(nil, nonce, ct, ad)
+}
+
+// SealResponse seals a business response into an Envelope under
+// the request's sequence. The authenticated payload is the
+// plugin's status code (two bytes, big-endian) followed by the
+// response body: the status travels INSIDE the authenticated
+// payload, so it cannot be rewritten in transit without failing
+// decryption — previously the status was written in the clear
+// next to the envelope and only the body was authenticated.
+func SealResponse(key []byte, seq uint64, status int, body []byte) (*Envelope, error) {
+	payload := make([]byte, 2, len(body)+2)
+	binary.BigEndian.PutUint16(payload, uint16(status))
+	payload = append(payload, body...)
+	return Seal(key, seq, payload)
+}
+
+// OpenResponse opens a response Envelope sealed by SealResponse
+// and returns the authenticated status code and body.
+func OpenResponse(key []byte, env *Envelope) (int, []byte, error) {
+	plain, err := Open(key, env)
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(plain) < 2 {
+		return 0, nil, fmt.Errorf("appgw: response payload of %d bytes carries no status code", len(plain))
+	}
+	return int(binary.BigEndian.Uint16(plain[:2])), plain[2:], nil
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {

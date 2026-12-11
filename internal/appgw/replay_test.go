@@ -258,7 +258,7 @@ func TestForwardRejectsReplayedSequence(t *testing.T) {
 
 	post := func(sessionID string, seq uint64) (int, []byte) {
 		t.Helper()
-		env, err := Seal(key, seq, []byte(`{"body":"x"}`))
+		env, err := SealRequest(key, seq, http.MethodPost, "/notes", []byte(`{"body":"x"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -285,8 +285,12 @@ func TestForwardRejectsReplayedSequence(t *testing.T) {
 	if respEnv.Seq != 1 {
 		t.Fatalf("response sequence = %d, want the request's 1", respEnv.Seq)
 	}
-	if _, err := Open(key, respEnv); err != nil {
+	sealedStatus, sealedBody, err := OpenResponse(key, respEnv)
+	if err != nil {
 		t.Fatalf("response envelope does not open: %v", err)
+	}
+	if sealedStatus != http.StatusCreated || string(sealedBody) != `{"stored":true}` {
+		t.Fatalf("sealed response = (%d, %s), want (201, stored)", sealedStatus, sealedBody)
 	}
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("business handler invoked %d times, want 1", n)

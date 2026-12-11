@@ -22,6 +22,11 @@ import (
 // SQL statements use ? placeholders; params are bound by the server.
 type DBClient interface {
 	Execute(ctx context.Context, sql string, params ...any) error
+	// ExecuteMany runs several write statements inside a single
+	// transaction: either all of them commit or none does. Each
+	// statement is a slice whose first element is the SQL text,
+	// followed by its bound parameters.
+	ExecuteMany(ctx context.Context, stmts [][]any) error
 	Query(ctx context.Context, sql string, params ...any) (columns []string, rows [][]any, err error)
 }
 

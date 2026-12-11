@@ -91,7 +91,7 @@ func authenticate(base, _ string) (*session, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return nil, err
 	}
-	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user); err != nil {
+	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, dk.EncapsulationKey().Bytes()); err != nil {
 		return nil, fmt.Errorf("auth response verification: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
@@ -112,7 +112,7 @@ func authenticate(base, _ string) (*session, error) {
 // call performs one envelope-sealed request in the session channel.
 func (s *session) call(base, method, path string, payload []byte) (int, []byte, error) {
 	seq := s.seqs.Next()
-	body, err := appclient.SealRequest(s.key, seq, payload)
+	body, err := appclient.SealRequest(s.key, seq, method, path, payload)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -134,11 +134,11 @@ func (s *session) call(base, method, path string, payload []byte) (int, []byte, 
 	if len(b) == 0 {
 		return resp.StatusCode, nil, nil
 	}
-	plain, err := appclient.OpenResponse(s.key, seq, b)
+	status, plain, err := appclient.OpenResponse(s.key, seq, b)
 	if err != nil {
 		return resp.StatusCode, nil, err
 	}
-	return resp.StatusCode, plain, nil
+	return status, plain, nil
 }
 
 // bench runs total operations across conc workers and prints one

@@ -345,15 +345,38 @@ stop_pid $DB1_PID
 dbexec "$W/dbdata3" "INSERT INTO upgrade_probe (id, note) VALUES (2, 'after-transition')"
 echo "phase A: writes succeed on the new leader after the old processes stopped"
 
-# A restarted old node cannot return as a writer.
+# A restarted old node cannot return as a writer — and the
+# refusal must hold from the moment its database socket accepts,
+# not only once the node has settled: the write gate and vote
+# policy are installed before the store serves anything, so
+# writes fired in a tight loop starting the instant the socket
+# exists are ALL refused. (Before that ordering fix, the gate
+# was installed by a driver started after the HTTP service, and
+# a write in this window could land.)
 start_node db1 localhost:4002 "" "$W/auth/node-node.json" "$W/dbdata1" "$W/db1-restart.log"; DB1R_PID=$NODE_PID
-sleep 8
-if dbexec "$W/dbdata1" "INSERT INTO upgrade_probe (id, note) VALUES (3, 'zombie')" 2>/dev/null; then
-  echo "restarted old node accepted a write" >&2
+rw_attempts=0
+rw_accepted=0
+rw_deadline=$((SECONDS + 30))
+while [ $SECONDS -lt $rw_deadline ] && [ $rw_attempts -lt 5 ]; do
+  if [ -S "$W/dbdata1/db.sock" ]; then
+    rw_attempts=$((rw_attempts + 1))
+    if timeout 10 dbexec "$W/dbdata1" "INSERT INTO upgrade_probe (id, note) VALUES (3, 'zombie')" 2>/dev/null; then
+      rw_accepted=$((rw_accepted + 1))
+    fi
+  else
+    sleep 0.1
+  fi
+done
+if [ $rw_attempts -eq 0 ]; then
+  echo "restart-window probe never reached the restarted node's socket" >&2
+  exit 1
+fi
+if [ $rw_accepted -gt 0 ]; then
+  echo "restarted old node accepted $rw_accepted of $rw_attempts writes in the restart window" >&2
   exit 1
 fi
 stop_pid $DB1R_PID
-echo "phase A: restarted old node refused as a writer"
+echo "phase A: restarted old node refused every write from socket-up (restart window closed)"
 
 # A node with an unrelated measurement is refused by the final
 # cluster: it never joins and never appears in the configuration.

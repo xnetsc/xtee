@@ -244,14 +244,15 @@ grep -q "business library" "$W/host.log" && echo "node1 gateway: up, contract mo
 run_app 3000 "hello-from-contract-e2e"
 echo "app flow: OK against the one-node list"
 
-# Grow the contract node list to three nodes (version 2). Node1
-# adopts it; its cache file proves it.
+# Grow the contract node list to three nodes (version 4: each
+# setup run is two version increments, addNodeMeasurements and
+# setConfig). Node1 adopts it; its cache file proves it.
 setup_again
 for i in $(seq 1 40); do
   ROW=$(config_row)
-  echo "$ROW" | grep -q '"version":2' && break || sleep 3
+  echo "$ROW" | grep -q '"version":4' && break || sleep 3
 done
-echo "$ROW" | grep -q '"version":2' && echo "node1: adopted node list configuration (version 2)"
+echo "$ROW" | grep -q '"version":4' && echo "node1: adopted node list configuration (version 4)"
 
 start_db db2 localhost:4102 "$W/dbdata2" "$W/rqlited2.log"
 DB2_PID=$!
@@ -305,14 +306,14 @@ echo "mid-run outage: the nodes stayed up and kept serving on the adopted state"
 start_chain
 C1_AGAIN=$(deploy_and_setup "$NODES_FULL")
 [ "$C1_AGAIN" = "$C1" ] || { echo "redeployed contract address $C1_AGAIN != $C1"; exit 1; }
-setup_again  # restored to version 2
-setup_again  # bumped to version 3
-echo "contract: redeployed identically at $C1 and bumped to version 3"
+setup_again  # restored to version 4, the adopted state
+setup_again  # bumped to version 6
+echo "contract: redeployed identically at $C1 and bumped to version 6"
 for i in $(seq 1 40); do
   ROW=$(config_row)
-  echo "$ROW" | grep -q '"version":3' && break || sleep 3
+  echo "$ROW" | grep -q '"version":6' && break || sleep 3
 done
-echo "$ROW" | grep -q '"version":3' || { echo "node1 did not adopt version 3 without a restart: $ROW"; exit 1; }
+echo "$ROW" | grep -q '"version":6' || { echo "node1 did not adopt version 6 without a restart: $ROW"; exit 1; }
 run_app 3000 "hello-after-bump"
 echo "mid-run: bumped configuration adopted without a restart"
 
@@ -355,8 +356,8 @@ assert_startup_exit "$W/rqlited8.log" "database node with no cache, chain down" 
 start_chain
 C1_AGAIN=$(deploy_and_setup "$NODES_FULL")
 [ "$C1_AGAIN" = "$C1" ] || { echo "redeployed contract address $C1_AGAIN != $C1"; exit 1; }
-setup_again  # version 2
-setup_again  # version 3, matching the adopted state
+setup_again  # version 4
+setup_again  # version 6, matching the adopted state
 cat > "$W/proxy.py" <<'PYEOF'
 import http.client, http.server, os, sys
 

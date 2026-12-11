@@ -3,6 +3,7 @@ module github.com/rqlite/rqlite/v10
 go 1.27.0
 
 require (
+	filippo.io/mldsa v1.0.0
 	github.com/aws/aws-sdk-go-v2 v1.49.1
 	github.com/aws/aws-sdk-go-v2/config v1.33.28
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.9

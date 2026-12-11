@@ -2,10 +2,12 @@ package ratlsboot
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	commandproto "github.com/rqlite/rqlite/v10/command/proto"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 	"github.com/rqlite/rqlite/v10/store"
 )
@@ -39,6 +41,7 @@ type fakeUpgradeStore struct {
 	removed    []string
 	executes   int
 	markerIdx  uint64
+	lastExec   *commandproto.ExecuteRequest
 }
 
 func newFakeUpgradeStore(id string) *fakeUpgradeStore {
@@ -54,8 +57,9 @@ func (f *fakeUpgradeStore) IsLeader() bool { return f.leader }
 func (f *fakeUpgradeStore) Nodes() ([]*store.Server, error) {
 	return f.nodes, nil
 }
-func (f *fakeUpgradeStore) Execute(context.Context, *commandproto.ExecuteRequest) ([]*commandproto.ExecuteQueryResponse, uint64, error) {
+func (f *fakeUpgradeStore) Execute(_ context.Context, req *commandproto.ExecuteRequest) ([]*commandproto.ExecuteQueryResponse, uint64, error) {
 	f.executes++
+	f.lastExec = req
 	return nil, f.markerIdx, nil
 }
 func (f *fakeUpgradeStore) Query(context.Context, *commandproto.QueryRequest) ([]*commandproto.QueryRows, commandproto.ConsistencyLevel, uint64, error) {
@@ -121,20 +125,25 @@ func meas32(b byte) [32]byte {
 }
 
 func newTestDriver(own [32]byte, target [32]byte) *UpgradeDriver {
+	return newTestDriverPeers(own, target, nil)
+}
+
+func newTestDriverPeers(own [32]byte, target [32]byte, peers *ratls.PeerTable) *UpgradeDriver {
 	h := registry.NewHolder(&fakeUpgradeRegistry{
 		db: [][32]byte{meas32(0x11)}, upgrade: target, hasUp: true,
 	})
 	if err := h.Refresh(context.Background()); err != nil {
 		panic(err)
 	}
-	return NewUpgradeDriver(h, func() [32]byte { return own }, nil)
+	return NewUpgradeDriver(h, func() [32]byte { return own }, peers)
 }
 
 func bindAll(d *UpgradeDriver, ids ...string) {
+	target, _ := d.targetMeasurement()
 	d.boundMu.Lock()
 	defer d.boundMu.Unlock()
 	for _, id := range ids {
-		d.bound[id] = ""
+		d.bound[id] = boundPeer{measurement: target}
 	}
 }
 
@@ -468,5 +477,73 @@ func TestUpgradeRemovalVerification(t *testing.T) {
 	d.removalStep(context.Background())
 	if len(st.removed) != 1 || st.removed[0] != "old1" {
 		t.Fatalf("removed = %v, want [old1]", st.removed)
+	}
+}
+
+// TestUpgradeBoundIDReusedByOldGenerationNotCounted: a binding
+// records the measurement a node was bound with, and counting a
+// bound voter toward the successor set requires its CURRENT
+// dial-verified measurement to equal the bound measurement and
+// the target. A successor is retired; an old-generation node
+// rejoins reusing its Raft ID. The stale binding must not make
+// it a successor: with it excluded, the successor count falls
+// short and no marker is appended. The control — the same
+// binding with the target measurement currently verified at the
+// address — counts, and the marker names the full set.
+func TestUpgradeBoundIDReusedByOldGenerationNotCounted(t *testing.T) {
+	old := meas32(0x11)
+	upg := meas32(0x33)
+	peers := ratls.NewPeerTable()
+	d := newTestDriverPeers(old, upg, peers)
+	st := newFakeUpgradeStore("old1")
+	st.leader = true
+	st.commit = 10
+	st.nodes = []*store.Server{
+		voter("old1"), voter("old2"), voter("old3"),
+		{ID: "db4", Addr: "n4:9001", Suffrage: commandproto.Suffrage_VOTER},
+		{ID: "db5", Addr: "n5:9001", Suffrage: commandproto.Suffrage_VOTER},
+		{ID: "db6", Addr: "n6:9001", Suffrage: commandproto.Suffrage_VOTER},
+	}
+	for _, id := range []string{"db4", "db5", "db6"} {
+		st.syncPeer(id, 10)
+	}
+	d.st = st
+	// All three successors were bound while running the target
+	// measurement.
+	d.boundMu.Lock()
+	for _, id := range []string{"db4", "db5", "db6"} {
+		d.bound[id] = boundPeer{addr: "n" + id[2:] + ":9001", measurement: upg}
+	}
+	d.boundMu.Unlock()
+	peers.Set("n5:9001", upg)
+	peers.Set("n6:9001", upg)
+
+	// db4's ID is now reused by an old-generation node: its
+	// current verified measurement is the old one.
+	peers.Set("n4:9001", old)
+	d.leaderStep(context.Background(), upg)
+	if st.executes != 0 {
+		t.Fatalf("marker appended (executes = %d) counting a reused ID whose current measurement is the old generation", st.executes)
+	}
+
+	// Control: the target measurement currently verified at
+	// db4's address makes the same bound voter count.
+	peers.Set("n4:9001", upg)
+	d.leaderStep(context.Background(), upg)
+	if st.executes == 0 || st.lastExec == nil {
+		t.Fatal("marker not appended with all bound voters currently verified as the target")
+	}
+	var setJSON string
+	for _, stmt := range st.lastExec.Request.Statements {
+		for _, p := range stmt.Parameters {
+			if s := p.GetS(); strings.Contains(s, "db4") {
+				setJSON = s
+			}
+		}
+	}
+	for _, id := range []string{"db4", "db5", "db6"} {
+		if !strings.Contains(setJSON, `"`+id+`"`) {
+			t.Fatalf("marker successor set %s does not name %s", setJSON, id)
+		}
 	}
 }

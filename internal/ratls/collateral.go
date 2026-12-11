@@ -149,8 +149,8 @@ func parseTCBSequence(v asn1.RawValue) ([]int, error) {
 // signed each of them, and the certificate revocation lists (the
 // root CA CRL and the per-CA PCK CRLs). A CRL method returns an
 // error when the list cannot be fetched; revocation checking then
-// skips that list, while a fetched list is always verified and
-// enforced.
+// FAILS the verification: a revocation state that could not be
+// obtained proves nothing about the chain, so it is never skipped.
 type CollateralProvider interface {
 	TCBInfo(ctx context.Context, fmspc [6]byte) (infoJSON, issuerChainPEM []byte, err error)
 	QEIdentity(ctx context.Context) (identityJSON, issuerChainPEM []byte, err error)
@@ -163,30 +163,74 @@ type CollateralProvider interface {
 const DefaultCollateralBaseURL = "https://api.trustedservices.intel.com"
 
 // HTTPCollateralProvider fetches collateral from Intel PCS (API v4)
-// and caches it in memory.
+// and caches it in memory. A cached document is served only within
+// the lifetime the document itself declares (its nextUpdate): once
+// that passes, the document is refetched, and a failed refetch
+// fails the verification rather than serving the stale document —
+// a revocation or a TCB status change published after the cached
+// copy was fetched must take effect.
 type HTTPCollateralProvider struct {
 	BaseURL string
 	Client  *http.Client
-	// BaseURLSource, when set, is consulted on every fetch for the
-	// base URL currently in force, so a configuration change that
-	// re-points the PCS endpoint takes effect on the next fetch
-	// without rebuilding the provider. An empty result means the
-	// default Intel PCS endpoint. When the effective URL differs
-	// from the one the cached documents were fetched under, the
-	// caches are dropped: documents from a superseded endpoint are
-	// never served.
+	// BaseURLSource, when set, is consulted on every verification
+	// (each provider method call), so a configuration change that
+	// re-points the PCS endpoint takes effect immediately, without
+	// rebuilding the provider and without waiting for a cache
+	// miss. An empty result means the default Intel PCS endpoint.
+	// When the effective URL differs from the one the cached
+	// documents were fetched under, the caches are dropped:
+	// documents from a superseded endpoint are never served.
 	BaseURLSource func() string
+	// Now, when set, supplies the time document lifetimes are
+	// judged against (the coordinated clock in the services).
+	// When unset, time.Now is used.
+	Now func() time.Time
 
 	mu      sync.Mutex
 	tcbInfo map[[6]byte]*collateralDoc
 	qeID    *collateralDoc
-	rootCRL []byte
-	pckCRLs map[string][]byte
+	rootCRL *cachedCRL
+	pckCRLs map[string]*cachedCRL
 }
 
+// collateralDoc is one cached collateral document (TCB info or QE
+// identity) with the lifetime the document itself declares.
 type collateralDoc struct {
 	json  []byte
 	chain []byte
+	// nextUpdate is the document's own nextUpdate; hasNextUpdate
+	// is false when the document carries none, in which case the
+	// document has no declared lifetime and is served from cache.
+	nextUpdate    time.Time
+	hasNextUpdate bool
+}
+
+// cachedCRL is one cached revocation list with the lifetime the
+// list itself declares.
+type cachedCRL struct {
+	raw           []byte
+	nextUpdate    time.Time
+	hasNextUpdate bool
+}
+
+// now returns the time document lifetimes are judged against.
+func (p *HTTPCollateralProvider) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
+// freshDoc reports whether a cached document is still within the
+// lifetime it declares.
+func (p *HTTPCollateralProvider) freshDoc(d *collateralDoc) bool {
+	return d != nil && (!d.hasNextUpdate || !p.now().After(d.nextUpdate))
+}
+
+// freshCRL reports whether a cached revocation list is still
+// within the lifetime it declares.
+func (p *HTTPCollateralProvider) freshCRL(c *cachedCRL) bool {
+	return c != nil && (!c.hasNextUpdate || !p.now().After(c.nextUpdate))
 }
 
 // NewHTTPCollateralProvider creates a provider against baseURL, or
@@ -199,7 +243,7 @@ func NewHTTPCollateralProvider(baseURL string) *HTTPCollateralProvider {
 		BaseURL: strings.TrimSuffix(baseURL, "/"),
 		Client:  &http.Client{Timeout: 30 * time.Second},
 		tcbInfo: make(map[[6]byte]*collateralDoc),
-		pckCRLs: make(map[string][]byte),
+		pckCRLs: make(map[string]*cachedCRL),
 	}
 }
 
@@ -227,7 +271,49 @@ func (p *HTTPCollateralProvider) fetch(ctx context.Context, path string, chainHe
 	if err != nil {
 		return nil, fmt.Errorf("collateral issuer chain header %s: %w", chainHeader, err)
 	}
-	return &collateralDoc{json: body, chain: chain}, nil
+	doc := &collateralDoc{json: body, chain: chain}
+	switch next, ok, err := collateralDocNextUpdate(body); {
+	case err != nil:
+		// The document declares a lifetime that cannot be read:
+		// treat it as already expired, so it is refetched on
+		// every verification instead of being served stale.
+		doc.hasNextUpdate = true
+	case ok:
+		doc.nextUpdate, doc.hasNextUpdate = next, true
+	}
+	return doc, nil
+}
+
+// collateralDocNextUpdate extracts the nextUpdate a collateral
+// document declares for itself, from whichever signed member the
+// document carries (tcbInfo or enclaveIdentity).
+func collateralDocNextUpdate(body []byte) (time.Time, bool, error) {
+	var probe struct {
+		TCBInfo *struct {
+			NextUpdate string `json:"nextUpdate"`
+		} `json:"tcbInfo"`
+		QEIdentity *struct {
+			NextUpdate string `json:"nextUpdate"`
+		} `json:"enclaveIdentity"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return time.Time{}, false, err
+	}
+	var s string
+	switch {
+	case probe.TCBInfo != nil:
+		s = probe.TCBInfo.NextUpdate
+	case probe.QEIdentity != nil:
+		s = probe.QEIdentity.NextUpdate
+	}
+	if s == "" {
+		return time.Time{}, false, nil
+	}
+	next, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("parse collateral nextUpdate %q: %w", s, err)
+	}
+	return next, true, nil
 }
 
 // effectiveBaseURL returns the base URL currently in force: the
@@ -248,7 +334,7 @@ func (p *HTTPCollateralProvider) effectiveBaseURL() string {
 		p.tcbInfo = make(map[[6]byte]*collateralDoc)
 		p.qeID = nil
 		p.rootCRL = nil
-		p.pckCRLs = make(map[string][]byte)
+		p.pckCRLs = make(map[string]*cachedCRL)
 	}
 	p.mu.Unlock()
 	return u
@@ -292,12 +378,13 @@ func unescapeChainHeader(v string) ([]byte, error) {
 
 // TCBInfo implements CollateralProvider.
 func (p *HTTPCollateralProvider) TCBInfo(ctx context.Context, fmspc [6]byte) ([]byte, []byte, error) {
+	p.effectiveBaseURL() // consult the source on every verification; drops caches on a URL change
 	p.mu.Lock()
-	if d, ok := p.tcbInfo[fmspc]; ok {
-		p.mu.Unlock()
+	d, ok := p.tcbInfo[fmspc]
+	p.mu.Unlock()
+	if ok && p.freshDoc(d) {
 		return d.json, d.chain, nil
 	}
-	p.mu.Unlock()
 	d, err := p.fetch(ctx, fmt.Sprintf("/sgx/certification/v4/tcb?fmspc=%X", fmspc),
 		[]string{"SGX-TCB-Info-Issuer-Chain", "TCB-Info-Issuer-Chain"})
 	if err != nil {
@@ -311,13 +398,13 @@ func (p *HTTPCollateralProvider) TCBInfo(ctx context.Context, fmspc [6]byte) ([]
 
 // QEIdentity implements CollateralProvider.
 func (p *HTTPCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte, error) {
+	p.effectiveBaseURL() // consult the source on every verification; drops caches on a URL change
 	p.mu.Lock()
-	if p.qeID != nil {
-		d := p.qeID
-		p.mu.Unlock()
+	d := p.qeID
+	p.mu.Unlock()
+	if p.freshDoc(d) {
 		return d.json, d.chain, nil
 	}
-	p.mu.Unlock()
 	d, err := p.fetch(ctx, "/sgx/certification/v4/qe/identity",
 		[]string{"SGX-QE-Identity-Issuer-Chain", "SGX-Enclave-Identity-Issuer-Chain"})
 	if err != nil {
@@ -331,39 +418,49 @@ func (p *HTTPCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte
 
 // RootCACRL implements CollateralProvider.
 func (p *HTTPCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) {
-	p.mu.Lock()
-	if p.rootCRL != nil {
-		d := p.rootCRL
-		p.mu.Unlock()
-		return d, nil
-	}
-	p.mu.Unlock()
-	body, _, err := p.fetchBody(ctx, "/sgx/certification/v4/rootcacrl")
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	p.rootCRL = body
-	p.mu.Unlock()
-	return body, nil
+	return p.fetchCRL(ctx, "/sgx/certification/v4/rootcacrl", func() *cachedCRL {
+		return p.rootCRL
+	}, func(c *cachedCRL) {
+		p.rootCRL = c
+	})
 }
 
 // PCKCRL implements CollateralProvider. The ca argument is the
 // PCK CA selector Intel PCS uses: "processor" or "platform".
 func (p *HTTPCollateralProvider) PCKCRL(ctx context.Context, ca string) ([]byte, error) {
+	return p.fetchCRL(ctx, "/sgx/certification/v4/pckcrl?ca="+url.QueryEscape(ca), func() *cachedCRL {
+		return p.pckCRLs[ca]
+	}, func(c *cachedCRL) {
+		p.pckCRLs[ca] = c
+	})
+}
+
+// fetchCRL serves one revocation list: the cached list while it
+// is within the lifetime it declares, a fresh fetch otherwise. A
+// failed fetch is an error: the caller fails the verification
+// rather than enforcing a stale list or skipping the check.
+func (p *HTTPCollateralProvider) fetchCRL(ctx context.Context, path string, get func() *cachedCRL, put func(*cachedCRL)) ([]byte, error) {
+	p.effectiveBaseURL() // consult the source on every verification; drops caches on a URL change
 	p.mu.Lock()
-	if d, ok := p.pckCRLs[ca]; ok {
-		p.mu.Unlock()
-		return d, nil
-	}
+	c := get()
 	p.mu.Unlock()
-	body, _, err := p.fetchBody(ctx, "/sgx/certification/v4/pckcrl?ca="+url.QueryEscape(ca))
+	if p.freshCRL(c) {
+		return c.raw, nil
+	}
+	body, _, err := p.fetchBody(ctx, path)
 	if err != nil {
 		return nil, err
 	}
-	p.mu.Lock()
-	p.pckCRLs[ca] = body
-	p.mu.Unlock()
+	entry := &cachedCRL{raw: body}
+	if crl, err := parseCollateralCRL(body); err == nil {
+		// Cache only a list whose lifetime can be read; an
+		// unparseable list is returned uncached, and the
+		// revocation check itself reports the parse failure.
+		entry.nextUpdate, entry.hasNextUpdate = crl.NextUpdate, true
+		p.mu.Lock()
+		put(entry)
+		p.mu.Unlock()
+	}
 	return body, nil
 }
 
@@ -604,67 +701,110 @@ func parseCollateralCRL(raw []byte) (*x509.RevocationList, error) {
 	return nil, fmt.Errorf("parse CRL: %w", err)
 }
 
-// checkRevocation runs the revocation checks over the quote's PCK
-// certificate chain. A CRL that cannot be fetched is skipped; a
-// fetched CRL is verified and enforced:
+// checkCRLFreshness applies the validity window a revocation
+// list declares for itself: a list whose thisUpdate is still in
+// the future is not yet valid, and a list whose nextUpdate has
+// passed is stale; either fails the verification.
+func (v *Verifier) checkCRLFreshness(kind string, crl *x509.RevocationList) error {
+	now := v.now()
+	if now.Before(crl.ThisUpdate) {
+		return fmt.Errorf("ratls: %s CRL is not yet valid (this update %s)", kind, crl.ThisUpdate)
+	}
+	if !crl.NextUpdate.IsZero() && now.After(crl.NextUpdate) {
+		return fmt.Errorf("ratls: %s CRL is stale (next update %s has passed)", kind, crl.NextUpdate)
+	}
+	return nil
+}
+
+// checkRevocation runs the revocation checks over the VERIFIED
+// PCK certificate chain (leaf first, as chain building produced
+// it — never the order the quote presenter chose). Every list the
+// checks need must be obtained: a list that cannot be fetched
+// fails the verification, because an unexamined revocation state
+// proves nothing. A fetched list is verified and enforced:
 //
-//   - the root CA CRL must carry a valid signature from the chain
-//     certificate that issued it (the root), must not predate its
-//     own thisUpdate, and no certificate in the chain may appear
-//     in it;
-//   - each PCK CRL (processor and platform) whose issuer is the
-//     chain's PCK CA must carry that CA's valid signature, and
-//     the PCK leaf may not appear in it.
+//   - the root CA CRL must be fetched, must carry a valid
+//     signature from the chain certificate that issued it (the
+//     root), must be within its own validity window, and no
+//     certificate in the chain may appear in it;
+//   - the PCK CRL applied to the leaf is the one issued by the
+//     CA that issued the leaf in the verified chain (the second
+//     certificate), whose signature verifies with that CA's key;
+//     it must be within its own validity window, and the leaf
+//     may not appear in it. If neither fetched PCK CRL is that
+//     CA's list, the relevant list could not be obtained and the
+//     verification fails.
 func (v *Verifier) checkRevocation(ctx context.Context, chain []*x509.Certificate) error {
-	if raw, err := v.Collateral.RootCACRL(ctx); err == nil && len(raw) > 0 {
-		crl, err := parseCollateralCRL(raw)
-		if err != nil {
-			return fmt.Errorf("ratls: root CA CRL: %w", err)
+	raw, err := v.Collateral.RootCACRL(ctx)
+	if err != nil {
+		return fmt.Errorf("ratls: fetch root CA CRL: %w", err)
+	}
+	if len(raw) == 0 {
+		return errors.New("ratls: root CA CRL is empty")
+	}
+	crl, err := parseCollateralCRL(raw)
+	if err != nil {
+		return fmt.Errorf("ratls: root CA CRL: %w", err)
+	}
+	verified := false
+	for _, cert := range chain {
+		if bytes.Equal(cert.RawSubject, crl.RawIssuer) && crl.CheckSignatureFrom(cert) == nil {
+			verified = true
+			break
 		}
-		verified := false
-		for _, cert := range chain {
-			if bytes.Equal(cert.RawSubject, crl.RawIssuer) && crl.CheckSignatureFrom(cert) == nil {
-				verified = true
-				break
-			}
-		}
-		if !verified {
-			return errors.New("ratls: root CA CRL signature verification failed")
-		}
-		if v.now().Before(crl.ThisUpdate) {
-			return fmt.Errorf("ratls: root CA CRL is not yet valid (this update %s)", crl.ThisUpdate)
-		}
-		for _, cert := range chain {
-			for _, entry := range crl.RevokedCertificateEntries {
-				if entry.SerialNumber.Cmp(cert.SerialNumber) == 0 {
-					return fmt.Errorf("ratls: certificate with serial %s is revoked by the root CA CRL", cert.SerialNumber)
-				}
+	}
+	if !verified {
+		return errors.New("ratls: root CA CRL signature verification failed")
+	}
+	if err := v.checkCRLFreshness("root CA", crl); err != nil {
+		return err
+	}
+	for _, cert := range chain {
+		for _, entry := range crl.RevokedCertificateEntries {
+			if entry.SerialNumber.Cmp(cert.SerialNumber) == 0 {
+				return fmt.Errorf("ratls: certificate with serial %s is revoked by the root CA CRL", cert.SerialNumber)
 			}
 		}
 	}
-	if len(chain) >= 2 {
-		leaf, ca := chain[0], chain[1]
-		for _, name := range []string{"processor", "platform"} {
-			raw, err := v.Collateral.PCKCRL(ctx, name)
-			if err != nil || len(raw) == 0 {
-				continue
-			}
-			crl, err := parseCollateralCRL(raw)
-			if err != nil {
-				return fmt.Errorf("ratls: %s PCK CRL: %w", name, err)
-			}
-			if !bytes.Equal(crl.RawIssuer, ca.RawSubject) {
-				continue // this CRL belongs to the other PCK CA
-			}
-			if err := crl.CheckSignatureFrom(ca); err != nil {
-				return fmt.Errorf("ratls: %s PCK CRL signature verification failed: %w", name, err)
-			}
-			for _, entry := range crl.RevokedCertificateEntries {
-				if entry.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
-					return fmt.Errorf("ratls: PCK certificate with serial %s is revoked by the %s PCK CRL", leaf.SerialNumber, name)
-				}
+
+	if len(chain) < 2 {
+		return errors.New("ratls: verified PCK chain has no issuing CA, so PCK revocation cannot be checked")
+	}
+	leaf, ca := chain[0], chain[1]
+	matched := false
+	var missed []string
+	for _, name := range []string{"processor", "platform"} {
+		raw, err := v.Collateral.PCKCRL(ctx, name)
+		if err != nil || len(raw) == 0 {
+			// This list could not be fetched. That is
+			// tolerated only while the relevant list (the one
+			// the leaf's CA issued) is still obtained and
+			// enforced below; if it is not, the check fails.
+			missed = append(missed, name)
+			continue
+		}
+		crl, err := parseCollateralCRL(raw)
+		if err != nil {
+			return fmt.Errorf("ratls: %s PCK CRL: %w", name, err)
+		}
+		if !bytes.Equal(crl.RawIssuer, ca.RawSubject) {
+			continue // this CRL belongs to the other PCK CA
+		}
+		matched = true
+		if err := crl.CheckSignatureFrom(ca); err != nil {
+			return fmt.Errorf("ratls: %s PCK CRL signature verification failed: %w", name, err)
+		}
+		if err := v.checkCRLFreshness(name+" PCK", crl); err != nil {
+			return err
+		}
+		for _, entry := range crl.RevokedCertificateEntries {
+			if entry.SerialNumber.Cmp(leaf.SerialNumber) == 0 {
+				return fmt.Errorf("ratls: PCK certificate with serial %s is revoked by the %s PCK CRL", leaf.SerialNumber, name)
 			}
 		}
+	}
+	if !matched {
+		return fmt.Errorf("ratls: the PCK CRL issued by the CA that issued the PCK leaf could not be obtained (unfetchable lists: %s), so PCK revocation cannot be checked", strings.Join(missed, ", "))
 	}
 	return nil
 }

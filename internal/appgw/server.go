@@ -32,14 +32,19 @@ type AuthSigner interface {
 
 // AuthResponseDigest computes the digest the host signs over an
 // /auth response. The signed content is canonical: the session id,
-// the ML-KEM ciphertext (base64, as transmitted), the expiry, and
-// the user id the host authenticated, in a fixed textual form with
-// a domain separator. Clients recompute this digest from the
-// response fields and verify the signature under the public key of
-// the identity certificate carried in the same response.
-func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID string) []byte {
+// the ML-KEM ciphertext (base64, as transmitted), the expiry, the
+// user id the host authenticated, and the hash of the client's
+// ML-KEM encapsulation key the session was established for, in a
+// fixed textual form with a domain separator. The key hash binds
+// the response to the client's own key: a captured response
+// replayed into a later /auth exchange was signed for a different
+// key and fails the client's verification. Clients recompute this
+// digest from the response fields and their own key and verify
+// the signature under the public key of the identity certificate
+// carried in the same response.
+func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID string, kemKeyHash []byte) []byte {
 	h := sha256.New()
-	fmt.Fprintf(h, "ratls-auth-response-v1\n%s\n%s\n%d\n%s\n", sessionID, kemCiphertext, expiresAt, userID)
+	fmt.Fprintf(h, "ratls-auth-response-v1\n%s\n%s\n%d\n%s\n%x\n", sessionID, kemCiphertext, expiresAt, userID, kemKeyHash)
 	return h.Sum(nil)
 }
 
@@ -150,14 +155,31 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.Signer == nil {
+		// Fail before any session is created: a session whose
+		// response cannot be signed is unusable, and creating it
+		// anyway would leave a persisted session behind for a
+		// failed exchange.
+		http.Error(w, "auth signing is not configured", http.StatusInternalServerError)
+		return
+	}
 	var req authRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	// Every authentication failure returns the same response.
+	// The detailed reason (which check failed: signature, expiry,
+	// key binding, ...) is a forging oracle — it tells an attacker
+	// exactly how far a forged token got — so it goes to the host
+	// log only.
+	authFail := func(err error) {
+		log.Printf("appgw: authentication failed: %v", err)
+		http.Error(w, "authentication failed", http.StatusUnauthorized)
+	}
 	userID, nonce, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("authentication failed: %v", err), http.StatusUnauthorized)
+		authFail(err)
 		return
 	}
 	kemBytes, err := base64.StdEncoding.DecodeString(req.KemKey)
@@ -166,17 +188,17 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if nonce == "" {
-		http.Error(w, "authentication failed: token carries no key binding (nonce)", http.StatusUnauthorized)
+		authFail(fmt.Errorf("token carries no key binding (nonce)"))
 		return
 	}
 	nonceHash, err := base64.RawURLEncoding.DecodeString(nonce)
 	if err != nil || len(nonceHash) != sha256.Size {
-		http.Error(w, "authentication failed: token key binding (nonce) is not a SHA-256 hash", http.StatusUnauthorized)
+		authFail(fmt.Errorf("token key binding (nonce) is not a SHA-256 hash"))
 		return
 	}
 	keyHash := sha256.Sum256(kemBytes)
 	if subtle.ConstantTimeCompare(nonceHash, keyHash[:]) != 1 {
-		http.Error(w, "authentication failed: submitted key does not match the key bound in the token", http.StatusUnauthorized)
+		authFail(fmt.Errorf("submitted key does not match the key bound in the token"))
 		return
 	}
 	ek, err := mlkem.NewEncapsulationKey768(kemBytes)
@@ -206,13 +228,15 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     sess.ExpiresAt,
 		UserID:        userID,
 	}
-	if s.Signer == nil {
-		http.Error(w, "auth signing is not configured", http.StatusInternalServerError)
-		return
-	}
-	digest := AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID)
+	digest := AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID, keyHash[:])
 	sig, err := s.Signer.Sign(digest)
 	if err != nil {
+		// The exchange failed after the session was created:
+		// remove the row, so a failed /auth leaves no session
+		// behind.
+		if derr := s.Sessions.Delete(r.Context(), sess.ID); derr != nil {
+			log.Printf("appgw: delete session of a failed /auth exchange: %v", derr)
+		}
 		http.Error(w, "sign auth response failed", http.StatusInternalServerError)
 		return
 	}
@@ -245,34 +269,37 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read body failed", http.StatusBadRequest)
 		return
 	}
-	var plaintext []byte
-	var reqSeq uint64
-	if len(body) > 0 {
-		env, err := DecodeEnvelope(body)
-		if err != nil {
-			http.Error(w, "bad envelope", http.StatusBadRequest)
-			return
-		}
-		plaintext, err = Open(sess.Key, env)
-		if err != nil {
-			http.Error(w, "decrypt failed", http.StatusBadRequest)
-			return
-		}
-		reqSeq = env.Seq
-		// Replay judgement happens on the authenticated sequence,
-		// before anything is forwarded: a sequence the session has
-		// already accepted is refused here and never reaches the
-		// business logic.
-		accepted, err := s.Sessions.RecordSequence(r.Context(), sess.ID, reqSeq)
-		if err != nil {
-			http.Error(w, "sequence check failed", http.StatusInternalServerError)
-			return
-		}
-		if !accepted {
-			log.Printf("appgw: rejected replayed request sequence %d", reqSeq)
-			http.Error(w, "request sequence already used in this session", http.StatusConflict)
-			return
-		}
+	// Every forwarded request must carry a valid envelope,
+	// including an empty-bodied one: the envelope is the proof of
+	// session-key possession, bound to this request's method and
+	// target. A request presenting only the session id is never
+	// forwarded — the id alone proves nothing, and forwarding it
+	// would execute the request under the session's identity on
+	// the strength of an identifier.
+	env, err := DecodeEnvelope(body)
+	if err != nil {
+		http.Error(w, "bad envelope", http.StatusBadRequest)
+		return
+	}
+	plaintext, err := OpenRequest(sess.Key, env, r.Method, r.URL.RequestURI())
+	if err != nil {
+		http.Error(w, "decrypt failed", http.StatusBadRequest)
+		return
+	}
+	reqSeq := env.Seq
+	// Replay judgement happens on the authenticated sequence,
+	// before anything is forwarded: a sequence the session has
+	// already accepted is refused here and never reaches the
+	// business logic.
+	accepted, err := s.Sessions.RecordSequence(r.Context(), sess.ID, reqSeq)
+	if err != nil {
+		http.Error(w, "sequence check failed", http.StatusInternalServerError)
+		return
+	}
+	if !accepted {
+		log.Printf("appgw: rejected replayed request sequence %d", reqSeq)
+		http.Error(w, "request sequence already used in this session", http.StatusConflict)
+		return
 	}
 
 	fwd, err := http.NewRequestWithContext(r.Context(), r.Method, "http://business"+r.URL.RequestURI(), bytes.NewReader(plaintext))
@@ -289,6 +316,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	fwd.Header.Set("X-User-Id", sess.UserID)
+	fwd.Header.Set("X-User-Provider", sess.Provider)
 	fwd.Header.Set("X-Session-Id", sess.ID)
 	resp, err := s.httpClient.Do(fwd)
 	if err != nil {
@@ -314,8 +342,11 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// The response envelope carries the request's sequence, so
-	// the client can match the response to the request it answers.
-	env, err := Seal(sess.Key, reqSeq, respBody)
+	// the client can match the response to the request it answers,
+	// and the plugin's status code inside the authenticated
+	// payload, so the status the client acts on is the one the
+	// plugin produced, not one rewritten in transit.
+	env, err = SealResponse(sess.Key, reqSeq, resp.StatusCode, respBody)
 	if err != nil {
 		http.Error(w, "encrypt response failed", http.StatusInternalServerError)
 		return

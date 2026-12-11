@@ -49,13 +49,31 @@ type Holder struct {
 // NewHolder creates a Holder backed by reg.
 func NewHolder(reg Registry) *Holder { return &Holder{reg: reg} }
 
+// snapshotReader is implemented by registries that can produce
+// the node list and the upgrade target from one combined read,
+// so the pair in a Snapshot always coexisted at its source.
+type snapshotReader interface {
+	ReadSnapshot(ctx context.Context) (nodes [][32]byte, up [32]byte, has bool, err error)
+}
+
 // Refresh reads the list once and atomically replaces the snapshot.
+// When the registry offers a combined read it is used, so the
+// snapshot's list and target come from a single resolution; a
+// pair assembled from two sequential reads could name a
+// combination that never coexisted.
 func (h *Holder) Refresh(ctx context.Context) error {
-	nodes, err := h.reg.NodeMeasurements(ctx)
-	if err != nil {
-		return err
+	var nodes [][32]byte
+	var up [32]byte
+	var has bool
+	var err error
+	if sr, ok := h.reg.(snapshotReader); ok {
+		nodes, up, has, err = sr.ReadSnapshot(ctx)
+	} else {
+		nodes, err = h.reg.NodeMeasurements(ctx)
+		if err == nil {
+			up, has, err = h.reg.UpgradeTarget(ctx)
+		}
 	}
-	up, has, err := h.reg.UpgradeTarget(ctx)
 	if err != nil {
 		return err
 	}
@@ -101,11 +119,34 @@ const (
 	RoleUpgradeSync
 )
 
-// NodeClassifier classifies a node peer by measurement.
+// NodeClassifier classifies a node peer by measurement. The
+// node's own measurement is held atomically: identity
+// re-issuance replaces it (SetOwn) while handshakes on other
+// goroutines read it (Own, Classify), and the two must not race.
 type NodeClassifier struct {
-	Own    [32]byte
+	own    atomic.Value // [32]byte
 	Holder *Holder
 }
+
+// NewNodeClassifier creates a classifier for a node whose own
+// measurement is own, reading contract state from holder.
+func NewNodeClassifier(own [32]byte, holder *Holder) *NodeClassifier {
+	c := &NodeClassifier{Holder: holder}
+	c.own.Store(own)
+	return c
+}
+
+// Own returns the node's own measurement.
+func (c *NodeClassifier) Own() [32]byte {
+	if v := c.own.Load(); v != nil {
+		return v.([32]byte)
+	}
+	return [32]byte{}
+}
+
+// SetOwn replaces the node's own measurement, atomically with
+// respect to concurrent classification.
+func (c *NodeClassifier) SetOwn(m [32]byte) { c.own.Store(m) }
 
 // Classify returns the role for a verified peer measurement.
 //
@@ -118,7 +159,8 @@ type NodeClassifier struct {
 // replication connections, because the same policy guards both
 // dialing and listening.
 func (c *NodeClassifier) Classify(m [32]byte) NodeRole {
-	if m == c.Own {
+	own := c.Own()
+	if m == own {
 		return RolePeer
 	}
 	s := c.Holder.Get()
@@ -128,7 +170,7 @@ func (c *NodeClassifier) Classify(m [32]byte) NodeRole {
 	if s.Upgrade == m {
 		return RoleUpgradeSync
 	}
-	if s.Upgrade == c.Own && s.ContainsNode(m) {
+	if s.Upgrade == own && s.ContainsNode(m) {
 		return RoleUpgradeSync
 	}
 	return RoleRejected

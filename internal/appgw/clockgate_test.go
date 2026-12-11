@@ -88,7 +88,7 @@ func TestClockGateRefusesUntilInitialised(t *testing.T) {
 	}
 	postForward := func() int {
 		t.Helper()
-		env, err := Seal(key, 1, []byte("ping"))
+		env, err := SealRequest(key, 1, http.MethodPost, "/whoami", []byte("ping"))
 		if err != nil {
 			t.Fatal(err)
 		}

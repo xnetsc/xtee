@@ -95,7 +95,7 @@ func run() error {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return err
 	}
-	if err := auth.Verify(rootPEM, *collat, expected, *user); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user, dk.EncapsulationKey().Bytes()); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
@@ -117,7 +117,7 @@ func run() error {
 	seqs := &appclient.Sequencer{}
 	call := func(method, path string, payload []byte) (int, []byte, error) {
 		seq := seqs.Next()
-		body, err := appclient.SealRequest(key, seq, payload)
+		body, err := appclient.SealRequest(key, seq, method, path, payload)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -136,11 +136,11 @@ func run() error {
 		if len(b) == 0 {
 			return resp.StatusCode, nil, nil
 		}
-		plain, err := appclient.OpenResponse(key, seq, b)
+		status, plain, err := appclient.OpenResponse(key, seq, b)
 		if err != nil {
 			return resp.StatusCode, nil, err
 		}
-		return resp.StatusCode, plain, nil
+		return status, plain, nil
 	}
 
 	payload, _ := json.Marshal(map[string]any{"body": *note})

@@ -72,28 +72,35 @@ type Sequencer struct {
 // Next returns the session's next sequence number.
 func (s *Sequencer) Next() uint64 { return s.next.Add(1) }
 
-// SealRequest seals one request payload into the wire form of the
-// session envelope under the given sequence number.
-func SealRequest(key []byte, seq uint64, payload []byte) ([]byte, error) {
-	env, err := appgw.Seal(key, seq, payload)
+// SealRequest seals one request payload into the wire form of
+// the session envelope under the given sequence number, bound to
+// the request's method and target (path plus query): the
+// envelope proves key possession for exactly this request, and
+// the gateway refuses it for any other.
+func SealRequest(key []byte, seq uint64, method, target string, payload []byte) ([]byte, error) {
+	env, err := appgw.SealRequest(key, seq, method, target, payload)
 	if err != nil {
 		return nil, err
 	}
 	return appgw.EncodeEnvelope(env)
 }
 
-// OpenResponse decrypts a response envelope body. The response
-// must carry the sequence of the request it answers; a response
+// OpenResponse decrypts a response envelope body and returns the
+// plugin's status code and the response body. The response must
+// carry the sequence of the request it answers; a response
 // sealed under any other sequence is refused before decryption.
-func OpenResponse(key []byte, wantSeq uint64, body []byte) ([]byte, error) {
+// The status comes from inside the authenticated payload, so it
+// is the status the plugin produced, not one rewritten in
+// transit.
+func OpenResponse(key []byte, wantSeq uint64, body []byte) (int, []byte, error) {
 	env, err := appgw.DecodeEnvelope(body)
 	if err != nil {
-		return nil, fmt.Errorf("response is not an envelope: %w", err)
+		return 0, nil, fmt.Errorf("response is not an envelope: %w", err)
 	}
 	if env.Seq != wantSeq {
-		return nil, fmt.Errorf("response sequence %d does not match request sequence %d", env.Seq, wantSeq)
+		return 0, nil, fmt.Errorf("response sequence %d does not match request sequence %d", env.Seq, wantSeq)
 	}
-	return appgw.Open(key, env)
+	return appgw.OpenResponse(key, env)
 }
 
 // AuthResponse is the framework host's /auth response.
@@ -121,7 +128,11 @@ type AuthResponse struct {
 //  2. the certificate's measurement is in the expected set;
 //  3. the authenticated user id is the expected one;
 //  4. the response signature verifies under the certificate's
-//     ML-DSA public key over the canonical response digest.
+//     ML-DSA public key over the canonical response digest, which
+//     covers the hash of THIS client's encapsulation key
+//     (ownKemKey): a response signed for another client's key —
+//     for example a captured response replayed into a later
+//     exchange — fails here.
 //
 // Any failure means the response did not provably come from the
 // attested TEE the client intended to talk to, and the session
@@ -129,7 +140,7 @@ type AuthResponse struct {
 // TEE knows the session password, so traffic that decrypts under
 // it is thereby proven to come from the TEE (and the reverse for
 // requests).
-func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string) error {
+func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, ownKemKey []byte) error {
 	certDER, err := base64.StdEncoding.DecodeString(r.HostCertificate)
 	if err != nil {
 		return fmt.Errorf("host certificate is not base64: %w", err)
@@ -182,7 +193,8 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expecte
 	if !ok {
 		return fmt.Errorf("host certificate key is %T, not ML-DSA", leaf.PublicKey)
 	}
-	digest := appgw.AuthResponseDigest(r.SessionID, r.KemCiphertext, r.ExpiresAt, r.UserID)
+	kemKeyHash := sha256.Sum256(ownKemKey)
+	digest := appgw.AuthResponseDigest(r.SessionID, r.KemCiphertext, r.ExpiresAt, r.UserID, kemKeyHash[:])
 	if err := mldsa.Verify(pub, digest, sig, nil); err != nil {
 		return fmt.Errorf("auth response signature does not verify: %w", err)
 	}

@@ -56,7 +56,8 @@ describe("MeasurementRegistry", function () {
     const key = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.rpc"));
     await seeded.setConfig([key], [ethers.toUtf8Bytes("http://127.0.0.1:8545")]);
     expect(await seeded.configVersion()).to.equal(8n);
-    await seeded.setSuccessor(other.address);
+    const successor = await Factory.deploy(8);
+    await seeded.setSuccessor(await successor.getAddress());
     expect(await seeded.configVersion()).to.equal(9n);
   });
 
@@ -172,11 +173,19 @@ describe("MeasurementRegistry", function () {
   });
 
   it("owner sets a successor; passkey cannot", async function () {
-    await contract.setSuccessor(other.address);
-    expect(await contract.successor()).to.equal(other.address);
-    const [, , third] = await ethers.getSigners();
-    const data = contract.interface.encodeFunctionData("setSuccessor", [third.address]);
+    const Factory = await ethers.getContractFactory("MeasurementRegistry");
+    const successor = await Factory.deploy(0);
+    const successorAddr = await successor.getAddress();
+    await contract.setSuccessor(successorAddr);
+    expect(await contract.successor()).to.equal(successorAddr);
+    const data = contract.interface.encodeFunctionData("setSuccessor", [successorAddr]);
     await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("only owner");
+  });
+
+  it("setSuccessor rejects the zero address and an address without code", async function () {
+    await expect(contract.setSuccessor(ethers.ZeroAddress)).to.be.revertedWith("zero address");
+    await expect(contract.setSuccessor(other.address)).to.be.revertedWith("successor has no code");
+    expect(await contract.successor()).to.equal(ethers.ZeroAddress);
   });
 
   it("contract-held config is set by owner or passkey and read back", async function () {
@@ -192,15 +201,63 @@ describe("MeasurementRegistry", function () {
     expect(await contract.getConfig(key2)).to.equal(val2);
   });
 
-  it("config version only increases, on config changes", async function () {
-    expect(await contract.configVersion()).to.equal(0n);
+  it("config version increases on every configuration change", async function () {
+    // Every operation that changes state a reader's
+    // configuration identity covers bumps the version exactly
+    // once: config entries, the node list, the upgrade target,
+    // the passkey, and the successor pointer.
+    let v = await contract.configVersion();
+    const step = async (tx) => {
+      await tx;
+      v += 1n;
+      expect(await contract.configVersion()).to.equal(v);
+    };
     const key = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.rpc"));
-    await contract.setConfig([key], [ethers.toUtf8Bytes("https://rpc.example.invalid")]);
-    expect(await contract.configVersion()).to.equal(1n);
-    await contract.setSuccessor(other.address);
-    expect(await contract.configVersion()).to.equal(2n);
-    await contract.addNodeMeasurements([M(1)]);
-    expect(await contract.configVersion()).to.equal(2n);
+    await step(contract.setConfig([key], [ethers.toUtf8Bytes("https://rpc.example.invalid")]));
+    await step(contract.addNodeMeasurements([M(1)]));
+    await step(contract.removeNodeMeasurements([M(1)]));
+    await step(contract.setUpgradeTarget(M(9)));
+    await step(contract.clearUpgradeTarget());
+    const fresh = makePasskey();
+    await step(contract.setPasskey(fresh.x, fresh.y));
+    await step(contract.clearPasskey());
+    const Factory = await ethers.getContractFactory("MeasurementRegistry");
+    const successor = await Factory.deploy(0);
+    await step(contract.setSuccessor(await successor.getAddress()));
+  });
+
+  it("setPasskey validates the point and resets the nonce", async function () {
+    // Use the passkey once so its nonce has advanced.
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    await passkeyCall(contract, relayer, passkey, data);
+    expect(await contract.passkeyNonce()).to.equal(1n);
+    // Replacing the key restarts the nonce sequence.
+    const fresh = makePasskey();
+    await contract.setPasskey(fresh.x, fresh.y);
+    expect(await contract.passkeyNonce()).to.equal(0n);
+    // Clearing resets it too.
+    await passkeyCall(contract, relayer, fresh, data);
+    expect(await contract.passkeyNonce()).to.equal(1n);
+    await contract.clearPasskey();
+    expect(await contract.passkeyNonce()).to.equal(0n);
+    // Invalid points are rejected: (0,0) and (1,1) are not on
+    // the curve, and a coordinate at the field prime is out of
+    // the field.
+    await expect(contract.setPasskey(0, 0)).to.be.revertedWith("passkey point not on curve");
+    await expect(contract.setPasskey(1, 1)).to.be.revertedWith("passkey point not on curve");
+    const p = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFFn;
+    await expect(contract.setPasskey(p, 2)).to.be.revertedWith("passkey point out of field");
+    expect(await contract.passkeySet()).to.equal(false);
+  });
+
+  it("transferOwnership clears the passkey", async function () {
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    await passkeyCall(contract, relayer, passkey, data);
+    expect(await contract.passkeyNonce()).to.equal(1n);
+    await contract.transferOwnership(other.address);
+    expect(await contract.passkeySet()).to.equal(false);
+    expect(await contract.passkeyNonce()).to.equal(0n);
+    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("no passkey");
   });
 
   it("clearPasskey disables passkey execution until a new passkey is set", async function () {
@@ -232,10 +289,11 @@ describe("MeasurementRegistry", function () {
     const k1 = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.rpc"));
     const k2 = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.chainId"));
     const v = ethers.toUtf8Bytes("x");
+    const v0 = await contract.configVersion();
     await expect(contract.setConfig([k1, k2], [v])).to.be.revertedWith("length mismatch");
     await expect(contract.setConfig([k1], [v, v])).to.be.revertedWith("length mismatch");
     // A rejected call must not bump the configuration version.
-    expect(await contract.configVersion()).to.equal(0n);
+    expect(await contract.configVersion()).to.equal(v0);
   });
 
   it("executeWithPasskey rejects a malformed signature length", async function () {

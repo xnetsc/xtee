@@ -52,7 +52,15 @@ func (s *stubDB) Execute(_ context.Context, sql string, params ...any) error {
 		if s.watermarks == nil {
 			s.watermarks = map[string]int64{}
 		}
-		s.watermarks[params[0].(string)] = params[1].(int64)
+		id, wm := params[0].(string), params[1].(int64)
+		if strings.Contains(sql, "MAX(") {
+			// The monotonic upsert: never lower the stored value.
+			if cur, ok := s.watermarks[id]; !ok || wm > cur {
+				s.watermarks[id] = wm
+			}
+			return nil
+		}
+		s.watermarks[id] = wm
 		return nil
 	case strings.HasPrefix(sql, "DELETE FROM app_session_sequences"):
 		id := params[0].(string)
@@ -85,8 +93,50 @@ func (s *stubDB) Execute(_ context.Context, sql string, params ...any) error {
 	return nil
 }
 
+// ExecuteMany applies the statements in order and rolls the
+// whole batch back when one fails, mirroring the transactional
+// client.
+func (s *stubDB) ExecuteMany(_ context.Context, stmts [][]any) error {
+	sessionsBak := s.sessions
+	seqsBak := s.seqs
+	wmBak := s.watermarks
+	s.sessions = make(map[string][]any, len(sessionsBak))
+	for k, v := range sessionsBak {
+		s.sessions[k] = v
+	}
+	s.seqs = make(map[string]map[int64]int64, len(seqsBak))
+	for k, v := range seqsBak {
+		m := make(map[int64]int64, len(v))
+		for sk, sv := range v {
+			m[sk] = sv
+		}
+		s.seqs[k] = m
+	}
+	s.watermarks = make(map[string]int64, len(wmBak))
+	for k, v := range wmBak {
+		s.watermarks[k] = v
+	}
+	for _, stmt := range stmts {
+		sql, _ := stmt[0].(string)
+		if err := s.Execute(context.Background(), sql, stmt[1:]...); err != nil {
+			s.sessions, s.seqs, s.watermarks = sessionsBak, seqsBak, wmBak
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *stubDB) Query(_ context.Context, sql string, params ...any) ([]string, [][]any, error) {
 	switch {
+	case strings.HasPrefix(sql, "SELECT session_id FROM app_sessions"):
+		cutoff, _ := params[0].(int64)
+		var rows [][]any
+		for id, row := range s.sessions {
+			if exp, _ := row[3].(int64); exp <= cutoff {
+				rows = append(rows, []any{id})
+			}
+		}
+		return nil, rows, nil
 	case strings.HasPrefix(sql, "SELECT user_id, provider, session_key, expires_at FROM app_sessions"):
 		row, ok := s.sessions[params[0].(string)]
 		if !ok {
@@ -141,7 +191,7 @@ func TestForwardRoundTrip(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	env, err := Seal(key, 1, []byte(`{"body":"x"}`))
+	env, err := SealRequest(key, 1, http.MethodPost, "/notes", []byte(`{"body":"x"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,9 +211,12 @@ func TestForwardRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("response not an envelope: %v (%s)", err, raw)
 	}
-	plain, err := Open(key, respEnv)
+	sealedStatus, plain, err := OpenResponse(key, respEnv)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if sealedStatus != http.StatusCreated {
+		t.Fatalf("sealed status = %d, want the plugin's 201", sealedStatus)
 	}
 	if string(plain) != `{"stored":true}` {
 		t.Fatalf("plaintext = %q", plain)

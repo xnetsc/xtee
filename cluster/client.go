@@ -54,12 +54,6 @@ func CreateRaftDialer(cert, key, caCert, serverName string, Insecure bool) (*tcp
 	return tcp.NewDialer(MuxRaftHeader, dialerTLSConfig), nil
 }
 
-// CreateRaftDialerWithConfig creates a dialer for connecting to other
-// nodes' Raft service using the caller-supplied TLS configuration.
-func CreateRaftDialerWithConfig(cfg *tls.Config) (*tcp.Dialer, error) {
-	return tcp.NewDialer(MuxRaftHeader, cfg), nil
-}
-
 // CredentialsFor returns a Credentials instance for the given username, or nil if
 // the given CredentialsStore is nil, or the username is not found.
 func CredentialsFor(credStr *auth.CredentialsStore, username string) *proto.Credentials {

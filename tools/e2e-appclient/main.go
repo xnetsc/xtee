@@ -104,7 +104,7 @@ func run() error {
 	// Attestation is verified at session establishment, before
 	// anything in the response is used. Subsequent traffic is
 	// authenticated by the session password alone.
-	if err := auth.Verify(rootPEM, *collat, expected, *user); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user, ekBytes); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
@@ -125,7 +125,7 @@ func run() error {
 	seqs := &appclient.Sequencer{}
 	call := func(method, path string, payload []byte) (int, []byte, error) {
 		seq := seqs.Next()
-		body, err := appclient.SealRequest(key, seq, payload)
+		body, err := appclient.SealRequest(key, seq, method, path, payload)
 		if err != nil {
 			return 0, nil, err
 		}
@@ -144,11 +144,13 @@ func run() error {
 		if len(b) == 0 {
 			return resp.StatusCode, nil, nil
 		}
-		plain, err := appclient.OpenResponse(key, seq, b)
+		// The status acted on is the one inside the authenticated
+		// response payload, not the outer HTTP status.
+		status, plain, err := appclient.OpenResponse(key, seq, b)
 		if err != nil {
 			return resp.StatusCode, nil, err
 		}
-		return resp.StatusCode, plain, nil
+		return status, plain, nil
 	}
 
 	// rawCall posts already-sealed envelope bytes without opening
@@ -172,7 +174,7 @@ func run() error {
 
 	if *replay {
 		payload, _ := json.Marshal(map[string]any{"body": *note})
-		sealed, err := appclient.SealRequest(key, seqs.Next(), payload)
+		sealed, err := appclient.SealRequest(key, seqs.Next(), http.MethodPost, "/notes", payload)
 		if err != nil {
 			return err
 		}

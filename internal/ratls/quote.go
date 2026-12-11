@@ -189,8 +189,11 @@ func (v *Verifier) verifyQuoteChain(raw []byte) (*x509.Certificate, error) {
 }
 
 // verifyQuoteChainFull is verifyQuoteChain, additionally returning
-// the full PCK certificate chain from the quote (leaf first), which
-// the collateral revocation checks run against.
+// the VERIFIED PCK certificate chain (leaf first, root last) as
+// chain building produced it, which the collateral revocation
+// checks run against. The chain the quote presenter chose the
+// order of is never used for revocation: only the verified chain
+// states which CA actually issued the leaf.
 func (v *Verifier) verifyQuoteChainFull(raw []byte) (*x509.Certificate, []*x509.Certificate, error) {
 	if _, err := ParseQuote(raw); err != nil {
 		return nil, nil, err
@@ -230,11 +233,12 @@ func (v *Verifier) verifyQuoteChainFull(raw []byte) (*x509.Certificate, []*x509.
 		return nil, nil, fmt.Errorf("unsupported certification data type %d", certType)
 	}
 
-	pckLeaf, intermediates, chain, err := parsePCKChainAll(certData)
+	pckLeaf, intermediates, _, err := parsePCKChainAll(certData)
 	if err != nil {
 		return nil, nil, err
 	}
-	if _, err := v.verifyAnchored(pckLeaf, intermediates, v.now()); err != nil {
+	verified, err := v.verifyAnchored(pckLeaf, intermediates, v.now())
+	if err != nil {
 		return nil, nil, fmt.Errorf("PCK chain verification failed: %w", err)
 	}
 	pckPub, ok := pckLeaf.PublicKey.(*ecdsa.PublicKey)
@@ -270,7 +274,7 @@ func (v *Verifier) verifyQuoteChainFull(raw []byte) (*x509.Certificate, []*x509.
 	if !rawECDSAVerify(attPub, h[:], quoteSig) {
 		return nil, nil, errors.New("quote signature verification failed")
 	}
-	return pckLeaf, chain, nil
+	return pckLeaf, verified, nil
 }
 
 func parsePCKChain(data []byte) (leaf *x509.Certificate, intermediates *x509.CertPool, err error) {

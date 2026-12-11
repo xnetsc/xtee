@@ -21,6 +21,7 @@ type fakeNTPServer struct {
 	conn   *net.UDPConn
 	mu     sync.Mutex
 	offset time.Duration
+	mutate func(resp []byte)
 }
 
 func reusePortControl(network, address string, c syscall.RawConn) error {
@@ -55,6 +56,15 @@ func (s *fakeNTPServer) setOffset(d time.Duration) {
 	s.mu.Unlock()
 }
 
+// setMutate installs a response mutation applied to every reply
+// after it is built, for tests that need a malformed or forged
+// response.
+func (s *fakeNTPServer) setMutate(fn func(resp []byte)) {
+	s.mu.Lock()
+	s.mutate = fn
+	s.mu.Unlock()
+}
+
 func (s *fakeNTPServer) now() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,6 +88,12 @@ func (s *fakeNTPServer) serve() {
 		copy(resp[24:32], req[40:48])
 		putNTPTimestamp(resp[32:40], s.now())
 		putNTPTimestamp(resp[40:48], s.now())
+		s.mu.Lock()
+		mutate := s.mutate
+		s.mu.Unlock()
+		if mutate != nil {
+			mutate(resp[:])
+		}
 		d := &net.Dialer{LocalAddr: s.conn.LocalAddr(), Control: reusePortControl}
 		rc, err := d.Dial("udp", addr.String())
 		if err != nil {
@@ -85,6 +101,40 @@ func (s *fakeNTPServer) serve() {
 		}
 		_, _ = rc.Write(resp[:])
 		rc.Close()
+	}
+}
+
+// TestQueryServerResponseBinding: a response is accepted only
+// when it is bound to the request that was sent — its originate
+// timestamp echoes the request's (nonce-randomised) transmit
+// timestamp — and only when the server presents itself as
+// synchronised: leap indicator 3, a stratum outside 1..15, or a
+// version other than the request's each discard the response.
+// Without the binding, a single forged response that wins the
+// race against the real server sets the adopted offset outright.
+func TestQueryServerResponseBinding(t *testing.T) {
+	// Control: an unmutated response is accepted.
+	s := startFakeNTPServer(t, 0)
+	if _, err := queryServer(s.addr(), 2*time.Second); err != nil {
+		t.Fatalf("well-formed response rejected: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(resp []byte)
+		want   string
+	}{
+		{"wrong originate timestamp", func(resp []byte) { resp[24] ^= 0xff }, "does not echo"},
+		{"stratum 16", func(resp []byte) { resp[1] = 16 }, "stratum 16"},
+		{"leap indicator 3", func(resp []byte) { resp[0] |= 0xC0 }, "leap indicator 3"},
+		{"version 3", func(resp []byte) { resp[0] = 0x1C }, "version 3"},
+	}
+	for _, tc := range cases {
+		s := startFakeNTPServer(t, 0)
+		s.setMutate(tc.mutate)
+		if _, err := queryServer(s.addr(), 2*time.Second); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: expected rejection mentioning %q, got %v", tc.name, tc.want, err)
+		}
 	}
 }
 

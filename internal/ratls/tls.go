@@ -1,6 +1,7 @@
 package ratls
 
 import (
+	"crypto/mldsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -131,17 +132,19 @@ func (v *Verifier) verifyAnchored(leaf *x509.Certificate, intermediates *x509.Ce
 // the certificate, not from the certificate's issuer. It verifies, in
 // order:
 //
-//  1. the certificate is self-signed with its own key;
-//  2. the certificate carries a quote;
-//  3. the quote's signature chain verifies and anchors at the
+//  1. the certificate's key is ML-DSA-65 and the certificate is
+//     inside its validity window at the verifier's clock;
+//  2. the certificate is self-signed with its own key;
+//  3. the certificate carries a quote;
+//  4. the quote's signature chain verifies and anchors at the
 //     Intel SGX Root CA;
-//  4. the enclave attributes in the quote's report body are
+//  5. the enclave attributes in the quote's report body are
 //     acceptable (initialized, 64-bit, not a debug enclave);
-//  5. the quote's report data binds the certificate's public key;
-//  6. the DCAP collateral evaluation passes (the documents are
+//  6. the quote's report data binds the certificate's public key;
+//  7. the DCAP collateral evaluation passes (the documents are
 //     fetched from the configured PCS endpoint and evaluated in
 //     full);
-//  7. the policy accepts the quote's measurement.
+//  8. the policy accepts the quote's measurement.
 func (v *Verifier) VerifyPeerCertificate(policy PeerPolicy) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		_, err := v.VerifyRawCerts(rawCerts, policy)
@@ -176,6 +179,24 @@ func (v *Verifier) VerifyRawCerts(rawCerts [][]byte, policy PeerPolicy) ([32]byt
 // measurement.
 func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	var zero [32]byte
+	// The identity key is post-quantum by the system's own choice:
+	// an identity bound by a valid quote but keyed with a classical
+	// algorithm is not an identity of this system, however valid
+	// its quote is.
+	if _, ok := leaf.PublicKey.(*mldsa.PublicKey); !ok || leaf.SignatureAlgorithm != x509.MLDSA65 {
+		return zero, fmt.Errorf("ratls: identity key is %T with signature algorithm %v, not ML-DSA-65", leaf.PublicKey, leaf.SignatureAlgorithm)
+	}
+	// The certificate's validity window is judged against the
+	// verifier's clock, like every other validity judgement: a
+	// certificate outside its window proves nothing, so a leaked
+	// identity key does not impersonate its measurement forever.
+	now := v.now()
+	if now.Before(leaf.NotBefore) {
+		return zero, fmt.Errorf("ratls: identity certificate is not valid before %s", leaf.NotBefore)
+	}
+	if now.After(leaf.NotAfter) {
+		return zero, fmt.Errorf("ratls: identity certificate expired at %s", leaf.NotAfter)
+	}
 	if err := leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature); err != nil {
 		return zero, fmt.Errorf("ratls: certificate is not self-signed with its own key: %w", err)
 	}
@@ -224,13 +245,13 @@ func (v *Verifier) MeasurementFromCert(leaf *x509.Certificate) ([32]byte, error)
 	return v.VerifyLeaf(leaf)
 }
 
-// pqGroups is the TLS key-agreement preference: the hybrid post-quantum
-// group first. Key agreement itself is performed by the TLS library;
-// this configuration only states the preference.
+// pqGroups is the TLS key-agreement configuration: only the
+// hybrid post-quantum group. Key agreement itself is performed by
+// the TLS library; this configuration states that no classical
+// group is acceptable, so a peer that cannot do the hybrid group
+// cannot complete a handshake at all.
 var pqGroups = []tls.CurveID{
 	tls.X25519MLKEM768,
-	tls.X25519,
-	tls.CurveP256,
 }
 
 // ServerConfig returns the server side TLS configuration for an
@@ -246,7 +267,7 @@ func (v *Verifier) ServerConfig(id *Identity, policy PeerPolicy) *tls.Config {
 		InsecureSkipVerify:    false, // unused on the server side
 		VerifyPeerCertificate: v.VerifyPeerCertificate(policy),
 		CurvePreferences:      pqGroups,
-		MinVersion:            tls.VersionTLS12,
+		MinVersion:            tls.VersionTLS13,
 	}
 }
 
@@ -294,6 +315,6 @@ func (v *Verifier) ClientConfig(id *Identity, policy PeerPolicy) *tls.Config {
 		InsecureSkipVerify:    true, // verification is done by VerifyPeerCertificate, quote-based
 		VerifyPeerCertificate: v.VerifyPeerCertificate(policy),
 		CurvePreferences:      pqGroups,
-		MinVersion:            tls.VersionTLS12,
+		MinVersion:            tls.VersionTLS13,
 	}
 }

@@ -300,7 +300,7 @@ func TestAuthEndpointProviders(t *testing.T) {
 	defer ln.Close()
 	biz := http.NewServeMux()
 	biz.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, "user=%s", r.Header.Get("X-User-Id"))
+		_, _ = fmt.Fprintf(w, "user=%s provider=%s", r.Header.Get("X-User-Id"), r.Header.Get("X-User-Provider"))
 	})
 	go func() { _ = http.Serve(ln, biz) }()
 
@@ -339,7 +339,7 @@ func TestAuthEndpointProviders(t *testing.T) {
 					row[0], row[1], tc.wantUser, tc.provider)
 			}
 
-			env, err := Seal(sessKey, 1, []byte("ping"))
+			env, err := SealRequest(sessKey, 1, http.MethodPost, "/whoami", []byte("ping"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -359,12 +359,15 @@ func TestAuthEndpointProviders(t *testing.T) {
 			if err != nil {
 				t.Fatalf("response not an envelope: %v (%s)", err, raw)
 			}
-			plain, err := Open(sessKey, respEnv)
+			sealedStatus, plain, err := OpenResponse(sessKey, respEnv)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(plain) != "user="+tc.wantUser {
-				t.Fatalf("business logic saw %q, want user %q", plain, tc.wantUser)
+			if sealedStatus != http.StatusOK {
+				t.Fatalf("sealed status = %d, want the plugin's 200", sealedStatus)
+			}
+			if want := "user=" + tc.wantUser + " provider=" + tc.provider; string(plain) != want {
+				t.Fatalf("business logic saw %q, want %q (user id and provider forwarded)", plain, want)
 			}
 		})
 	}
@@ -582,7 +585,8 @@ func TestAuthNonceBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	digest := AuthResponseDigest(authResp.SessionID, authResp.KemCiphertext, authResp.ExpiresAt, authResp.UserID)
+	kemHash := sha256.Sum256(ekBytes)
+	digest := AuthResponseDigest(authResp.SessionID, authResp.KemCiphertext, authResp.ExpiresAt, authResp.UserID, kemHash[:])
 	pub, _ := signer.priv.Public().(*mldsa.PublicKey)
 	if err := mldsa.Verify(pub, digest, sig, nil); err != nil {
 		t.Fatalf("response signature does not verify: %v", err)

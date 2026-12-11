@@ -36,11 +36,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +48,7 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/clock"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
+	"github.com/rqlite/rqlite/v10/internal/wstransport"
 )
 
 // Params configures Setup. Empty fields fall back to the environment
@@ -134,6 +135,25 @@ type Boot struct {
 	filePath string
 	params   Params
 	upgrade  *UpgradeDriver
+
+	// The last collateral URL and TCB policy the follower
+	// actually resolved. The verifier's source getters consult
+	// the follower on every verification; when the follower
+	// errors, the last resolved value stays in force (never a
+	// silent fall back to the bootstrap value) and the failure
+	// is logged.
+	lastCollateralURL atomic.Pointer[string]
+	lastPolicy        atomic.Pointer[ratls.TCBPolicy]
+
+	// Source-error and detection logging state: a failure or a
+	// detection is logged once per distinct value, so a hot
+	// verification path cannot flood the log while nothing is
+	// silent either.
+	srcErrMu     sync.Mutex
+	srcErrLogged map[string]string
+	lastCycle    string
+	lastRollback string
+	truncLogged  bool
 }
 
 type configIDValue struct{ id [32]byte }
@@ -165,11 +185,89 @@ func (b *Boot) WriteGate() error {
 
 // NoteUpgradePeer records the Raft identity of a node that joined
 // as the contract's upgrade target, so the upgrade driver knows
-// the successor it is handing over to.
-func (b *Boot) NoteUpgradePeer(id, addr string) {
+// the successor it is handing over to. The measurement is the one
+// the joiner's verified certificate carried on this connection.
+func (b *Boot) NoteUpgradePeer(id, addr string, measurement [32]byte) {
 	if b.upgrade != nil {
-		b.upgrade.NotePeer(id, addr)
+		b.upgrade.NotePeer(id, addr, measurement)
 	}
+}
+
+// logSourceError logs a configuration-source failure once per
+// distinct error text for that source. The sources are consulted
+// on hot paths (every verification), so an unchanging failure
+// must not flood the log; it must not be silent either.
+func (b *Boot) logSourceError(kind string, err error) {
+	msg := err.Error()
+	b.srcErrMu.Lock()
+	if b.srcErrLogged == nil {
+		b.srcErrLogged = make(map[string]string)
+	}
+	changed := b.srcErrLogged[kind] != msg
+	if changed {
+		b.srcErrLogged[kind] = msg
+	}
+	b.srcErrMu.Unlock()
+	if changed {
+		log.Printf("RA-TLS: %s source failed: %v; keeping the last resolved value", kind, err)
+	}
+}
+
+// logFollowerDetections logs what the follower detected during
+// its resolutions (a migration cycle, a rollback attempt, a
+// truncated walk) once per change. Without this the follower's
+// records have no production consumer and a wedged or attacked
+// configuration chain is invisible to the operator.
+func (b *Boot) logFollowerDetections() {
+	if b.follower == nil {
+		return
+	}
+	b.srcErrMu.Lock()
+	defer b.srcErrMu.Unlock()
+	if cyc := b.follower.DetectedCycle(); len(cyc) > 0 {
+		parts := make([]string, len(cyc))
+		for i, a := range cyc {
+			parts[i] = a.Hex()
+		}
+		s := strings.Join(parts, " -> ")
+		if s != b.lastCycle {
+			b.lastCycle = s
+			log.Printf("RA-TLS: contract migration cycle detected: %s; the walk settled on the last adopted level", s)
+		}
+	}
+	if seen, floor, ok := b.follower.DetectedRollback(); ok {
+		s := fmt.Sprintf("presented version %d, adopted floor %d", seen, floor)
+		if s != b.lastRollback {
+			b.lastRollback = s
+			log.Printf("RA-TLS: contract configuration rollback detected: %s; the adopted configuration stands", s)
+		}
+	}
+	if b.follower.DetectedTruncation() {
+		if !b.truncLogged {
+			b.truncLogged = true
+			log.Printf("RA-TLS: contract migration walk exhausted its hop budget after adopting a level; the adopted level stands and the chain beyond it was not read")
+		}
+	} else {
+		b.truncLogged = false
+	}
+}
+
+// ProbePeer performs one fresh verified dial to a peer's Raft
+// endpoint, so the peer table holds a CURRENT dial-verified
+// measurement for its advertised address even when the Raft
+// transport's pooled connection has not re-dialed it within the
+// peer record's lifetime. The dial runs the full RA-TLS
+// verification (quote, measurement policy, collateral); only a
+// peer that passes it is recorded.
+func (b *Boot) ProbePeer(addr string) {
+	d := wstransport.NewDialer(b.NodeClientConfig(), "/raft")
+	d.OnPeer = b.WSDialPeerCallback()
+	conn, err := d.Dial(addr, 10*time.Second)
+	if err != nil {
+		log.Printf("RA-TLS: probe dial to peer %s failed: %v", addr, err)
+		return
+	}
+	_ = conn.Close()
 }
 
 // StartUpgrade starts the upgrade driver against the opened
@@ -178,18 +276,22 @@ func (b *Boot) NoteUpgradePeer(id, addr string) {
 // its vote policy installed before it can serve.
 func (b *Boot) StartUpgrade(ctx context.Context, st upgradeStore) {
 	if b.upgrade != nil {
+		b.upgrade.probePeer = b.ProbePeer
 		b.upgrade.Start(ctx, st)
 	}
 }
 
 // Nodes returns the node list from the contract configuration, or
-// nil when there is none (or no contract registry is in use).
+// nil when there is none (or no contract registry is in use). A
+// follower error is logged before the nil: the caller proceeds
+// with no join targets, and the reason must not be silent.
 func (b *Boot) Nodes() []registry.NodeEntry {
 	if b.follower == nil {
 		return nil
 	}
 	nodes, err := b.follower.Nodes(context.Background())
 	if err != nil {
+		log.Printf("RA-TLS: reading the contract node list failed: %v; proceeding with no join targets from the contract", err)
 		return nil
 	}
 	return nodes
@@ -260,12 +362,16 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	}
 
 	var soft ratls.QuoteSource
-	// The verifier's anchor hook is installed only in software
-	// quote mode, from the software node configuration itself:
-	// the stub arrives with the software quote source and with
-	// nothing else. In hardware mode there is no hook and every
-	// chain must anchor at the embedded Intel SGX Root CA.
-	var anchorHook func() *x509.Certificate
+	// The software authority's root is read from the software
+	// node configuration, but holding the root is not trusting
+	// it: the verifier's anchor hook is armed further below from
+	// the quote source's OBSERVED state, and answers with this
+	// root only while the node's own quotes are actually
+	// software quotes. A node whose quotes come from hardware
+	// never trusts the software root, even with a software node
+	// file configured; without one there is no hook at all and
+	// every chain must anchor at the embedded Intel SGX Root CA.
+	var softRoot *x509.Certificate
 	if p.SoftNodeFile != "" {
 		nf, err := ratls.ReadSoftNodeFile(p.SoftNodeFile)
 		if err != nil {
@@ -285,7 +391,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 			if err != nil {
 				return nil, fmt.Errorf("soft node file: parse root: %w", err)
 			}
-			anchorHook = func() *x509.Certificate { return rootCert }
+			softRoot = rootCert
 		}
 	}
 
@@ -363,8 +469,10 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	}
 	if err := b.Holder.Refresh(ctx); err != nil {
 		b.RegistryErr = err
+		log.Printf("RA-TLS: initial registry refresh failed: %v", err)
 	} else if err := b.updateConfigID(); err != nil {
 		b.RegistryErr = err
+		log.Printf("RA-TLS: initial configuration identity unavailable: %v", err)
 	}
 
 	// The coordinated clock is built after the first registry
@@ -403,6 +511,19 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		Software: soft,
 	}
 	b.source = source
+	// The anchor hook, armed from the quote source's observed
+	// state: it answers with the software authority's root only
+	// once the source has actually produced a software quote,
+	// and stops answering if a later issuance succeeds on
+	// hardware. The node's own identity is generated below,
+	// before the verifier exists, so the state the hook reads is
+	// already the node's real state when verification begins.
+	anchorHook := func() *x509.Certificate {
+		if softRoot != nil && source.LastWasSoftware() {
+			return softRoot
+		}
+		return nil
+	}
 	cfgID, _ := b.ConfigID()
 	id, err := ratls.GenerateIdentityAt(source, cfgID, clk.Now())
 	if err != nil {
@@ -425,23 +546,38 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	collateralURL := p.CollateralBaseURL
 	if b.follower != nil {
 		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		if u, ok, err := b.follower.CollateralURL(rctx); err == nil && ok {
+		u, ok, err := b.follower.CollateralURL(rctx)
+		cancel()
+		if err != nil {
+			b.logSourceError("collateral URL", err)
+		} else if ok {
 			collateralURL = u
 		}
-		cancel()
 	}
+	b.lastCollateralURL.Store(&collateralURL)
 	collateral := ratls.NewHTTPCollateralProvider(collateralURL)
+	collateral.Now = clk.Now
 	// The provider consults the follower for the endpoint in force
-	// on every fetch, so a contract change to the collateral URL
-	// re-points it (and drops its cached documents) as soon as the
-	// new configuration is accepted, not at the next restart.
+	// on every verification, so a contract change to the collateral
+	// URL re-points it (and drops its cached documents) as soon as
+	// the new configuration is accepted, not at the next restart.
+	// A follower ERROR is logged and keeps the last resolved URL
+	// in force: an outage must not silently re-point collateral
+	// fetches at the bootstrap endpoint.
 	collateral.BaseURLSource = func() string {
 		if b.follower != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if u, ok, err := b.follower.CollateralURL(ctx); err == nil && ok {
+			u, ok, err := b.follower.CollateralURL(ctx)
+			cancel()
+			if err != nil {
+				b.logSourceError("collateral URL", err)
+			} else if ok {
+				b.lastCollateralURL.Store(&u)
 				return u
 			}
+		}
+		if last := b.lastCollateralURL.Load(); last != nil {
+			return *last
 		}
 		return p.CollateralBaseURL
 	}
@@ -456,10 +592,17 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	policyFn := func() (ratls.TCBPolicy, bool) {
 		if b.follower != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			if pol, ok, err := b.follower.TCBPolicy(ctx); err == nil && ok {
+			pol, ok, err := b.follower.TCBPolicy(ctx)
+			cancel()
+			if err != nil {
+				b.logSourceError("TCB policy", err)
+			} else if ok {
+				b.lastPolicy.Store(&pol)
 				return pol, true
 			}
+		}
+		if last := b.lastPolicy.Load(); last != nil {
+			return *last, true
 		}
 		if bootstrapPolicy != nil {
 			return *bootstrapPolicy, true
@@ -467,7 +610,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		return ratls.TCBPolicy{}, false
 	}
 	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
-	b.Classifier = &registry.NodeClassifier{Own: id.Measurement, Holder: b.Holder}
+	b.Classifier = registry.NewNodeClassifier(id.Measurement, b.Holder)
 
 	period := p.RefreshPeriod
 	if period <= 0 {
@@ -483,10 +626,12 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 			case <-t.C:
 				if err := b.Holder.Refresh(ctx); err == nil {
 					b.RegistryErr = nil
+					b.logFollowerDetections()
 					b.maybeRotate(ctx)
 					b.reinitClockIfChanged(ctx)
 				} else {
 					b.RegistryErr = err
+					log.Printf("RA-TLS: registry refresh failed: %v; keeping the adopted configuration", err)
 				}
 			}
 		}
@@ -513,9 +658,13 @@ func (b *Boot) updateConfigID() error {
 }
 
 // maybeRotate re-issues the identity when the resolved configuration
-// has changed since the current identity was issued.
+// has changed since the current identity was issued. A failure is
+// logged: without the log the node keeps serving with the old
+// configuration identity while its peers require the new one, and
+// nothing explains the rejections.
 func (b *Boot) maybeRotate(ctx context.Context) {
 	if err := b.updateConfigID(); err != nil {
+		log.Printf("RA-TLS: identity re-issuance skipped, configuration identity unavailable: %v", err)
 		return
 	}
 	cfgID, ok := b.ConfigID()
@@ -528,11 +677,12 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	}
 	id, err := ratls.GenerateIdentityAt(b.source, cfgID, b.now())
 	if err != nil {
+		log.Printf("RA-TLS: identity re-issuance failed: %v; keeping the current identity", err)
 		return
 	}
 	b.identity.Store(id)
 	if b.Classifier != nil {
-		b.Classifier.Own = id.Measurement
+		b.Classifier.SetOwn(id.Measurement)
 	}
 }
 
@@ -601,12 +751,6 @@ func (b *Boot) Sign(digest []byte) ([]byte, error) {
 		return nil, errors.New("ratlsboot: no identity")
 	}
 	return id.PrivateKey.Sign(rand.Reader, digest, nil)
-}
-
-// MuxPeerCallback returns the callback that records accepted node
-// connections into the peer table, for tcp.NewTLSMuxWithConfig.
-func (b *Boot) MuxPeerCallback() func(net.Addr, tls.ConnectionState) {
-	return b.Peers.Callback(b.Verifier)
 }
 
 // WSPeerCallback returns the callback that records accepted WSS

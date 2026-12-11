@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Migration-stall end-to-end run: a three-level contract chain
-# A -> B -> C where C is an address with no contract code, against
+# A -> B -> C where C is a deployed contract whose level can
+# never be adopted (its chainId configuration entry names a
+# different chain than the endpoint serves, so the level read
+# fails its chain check), against
 # a real local chain (Hardhat node). A combined node
 # bootstrapped only at A must resolve to B: B is
 # the last level whose adoption completes before the walk stalls
@@ -8,11 +11,13 @@
 # the walk) and must not fail.
 #
 # Chain state built by the script:
-#   A: populated, config version 2, successor B
-#   B: populated with a higher configuration (version 3) and its
+#   A: populated, config version 3, successor B
+#   B: populated with a higher configuration (version 5) and its
 #      own node list, successor C
-#   C: an address with no contract code; every read against it
-#      fails, so the walk stalls after B.
+#   C: a deployed contract whose chainId entry disagrees with
+#      the chain, so its level is never adopted and the walk
+#      stalls after B. (C must be a real contract: setSuccessor
+#      rejects codeless addresses.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -31,8 +36,6 @@ CHAIN_ID=31337
 M=0x1111111111111111111111111111111111111111111111111111111111111111
 NODES="[{\"raft\":\"localhost:4002\"}]"
 TCB_POLICY_JSON='{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}'
-# An address with no contract code on the local chain.
-C_ADDR=0x000000000000000000000000000000000000dEaD
 
 go build -o "$W/rqlited" ./cmd/rqlited
 go build -o "$W/ratls-host" ./cmd/ratls-host
@@ -68,9 +71,12 @@ curl -s --max-time 2 -X POST -H 'content-type: application/json' \
   --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' "$RPC" | grep -q 0x7a69
 
 # ---------------------------------------------------------------------------
-# Build the A -> B -> C chain. Versions: A ends at 2 (one setup
-# setConfig, one setSuccessor), B ends at 3 (deployed seeded at
-# A's version 1, one setup setConfig, one setSuccessor).
+# Build the A -> B -> C chain. Versions: A ends at 3 (setup's
+# addNodeMeasurements and setConfig, then migrate's
+# setSuccessor), B ends at 5 (deployed seeded at A's version 2,
+# its population's addNodeMeasurements and setConfig, then
+# setSuccessor), C is populated with a chainId entry naming the
+# wrong chain, so no reader can ever adopt its level.
 # ---------------------------------------------------------------------------
 A=$(ACTION=deploy admin | grep '^ADDR=' | cut -d= -f2)
 RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
@@ -82,9 +88,15 @@ B=$(RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES" TCB_POLICY_JSON="$TC
   NODEM="$M" ACTION=migrate OLD="$A" admin | grep '^ADDR=' | cut -d= -f2)
 echo "contract B: $B"
 
+C_ADDR=$(ACTION=deploy admin | grep '^ADDR=' | cut -d= -f2)
+RPC_URL="$RPC" CHAIN_ID=999 NODES_JSON="$NODES" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
+  NODEM="$M" ACTION=setup CONTRACT="$C_ADDR" admin > "$W/setup-c.log" 2>&1
+grep -q SETUP_DONE "$W/setup-c.log"
+echo "contract C: $C_ADDR (deployed; its chainId entry names chain 999, so its level is unadoptable)"
+
 ACTION=set-successor CONTRACT="$B" SUCCESSOR="$C_ADDR" admin > "$W/set-successor.log" 2>&1
 grep -q SET_DONE "$W/set-successor.log"
-echo "contract B successor: $C_ADDR (no code)"
+echo "contract B successor: $C_ADDR"
 
 # ---------------------------------------------------------------------------
 # The database node bootstraps at A only.
@@ -113,11 +125,11 @@ echo "$ROW" | tr 'A-F' 'a-f' | grep -q "\"contract\":\"0x$B_HEX\"" || {
   echo "STALL SETTLE FAILED: cached configuration does not name B: $ROW"
   exit 1
 }
-echo "$ROW" | grep -q '"version":3' || {
-  echo "STALL SETTLE FAILED: cached configuration is not B's version 3: $ROW"
+echo "$ROW" | grep -q '"version":5' || {
+  echo "STALL SETTLE FAILED: cached configuration is not B's version 5: $ROW"
   exit 1
 }
-echo "stall settle: cached configuration names B at version 3 (not A, not failure)"
+echo "stall settle: cached configuration names B at version 5 (not A, not failure)"
 
 # ---------------------------------------------------------------------------
 # The node's gateway also bootstraps at A only; the full app flow

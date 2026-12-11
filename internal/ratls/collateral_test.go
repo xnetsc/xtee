@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -53,8 +54,8 @@ func (f *stubCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte
 }
 
 // RootCACRL returns the fixture's root CA CRL, or an error when
-// none is set, which the revocation checks treat as unavailable
-// and skip.
+// none is set, which fails the verification: an unobtainable
+// revocation list is never skipped.
 func (f *stubCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) {
 	if f.rootCRL == nil {
 		return nil, fmt.Errorf("no root CA CRL in fixture")
@@ -145,6 +146,8 @@ func newCollateralFixture(t *testing.T, spec SoftSpec) *collateralFixture {
 		tcbChain: docs.IssuerChainPEM,
 		qeJSON:   docs.QEIdentityJSON,
 		qeChain:  docs.IssuerChainPEM,
+		rootCRL:  docs.RootCACRL,
+		pckCRLs:  map[string][]byte{"processor": docs.PCKCRL, "platform": docs.PCKCRL},
 	}
 	return &collateralFixture{auth: auth, provider: provider, docs: docs, spec: spec}
 }
@@ -653,8 +656,15 @@ func TestCollateralFutureIssueDateRejected(t *testing.T) {
 	}
 }
 
-// makeCRL builds a signed revocation list for tests.
+// makeCRL builds a signed revocation list for tests, valid from
+// an hour ago until a day from now.
 func makeCRL(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, revoked ...*big.Int) []byte {
+	t.Helper()
+	return makeCRLAt(t, issuer, key, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour), revoked...)
+}
+
+// makeCRLAt is makeCRL with the list's validity window given.
+func makeCRLAt(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, thisUpdate, nextUpdate time.Time, revoked ...*big.Int) []byte {
 	t.Helper()
 	entries := make([]x509.RevocationListEntry, len(revoked))
 	for i, serial := range revoked {
@@ -662,8 +672,8 @@ func makeCRL(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey, revo
 	}
 	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
 		Number:                    big.NewInt(1),
-		ThisUpdate:                time.Now().Add(-time.Hour),
-		NextUpdate:                time.Now().Add(24 * time.Hour),
+		ThisUpdate:                thisUpdate,
+		NextUpdate:                nextUpdate,
 		RevokedCertificateEntries: entries,
 	}, issuer, key)
 	if err != nil {
@@ -818,9 +828,281 @@ func TestCollateralRevokedPCKLeafWhitespaceTailedCRL(t *testing.T) {
 	}
 }
 
-// TestCollateralUnparseablePCKCRLRejected: only a CRL that
-// cannot be fetched may be skipped. A fetched PCK CRL that does
-// not parse is a verification failure, not a skip.
+// rewriteQuoteSource wraps a quote source and rewrites each
+// quote it issues before returning it.
+type rewriteQuoteSource struct {
+	inner   QuoteSource
+	rewrite func([]byte) []byte
+}
+
+func (s rewriteQuoteSource) GetQuote(rd [sgxReportDataSize]byte) ([]byte, error) {
+	q, err := s.inner.GetQuote(rd)
+	if err != nil {
+		return nil, err
+	}
+	return s.rewrite(q), nil
+}
+
+// reorderQuoteCertData returns the quote with its certification
+// data's PCK chain presented in the given certificate order
+// (indexes into the originally presented chain). The quote
+// signature does not cover the certification data, so the
+// reordered quote is exactly what a presenter choosing the chain
+// order could submit.
+func reorderQuoteCertData(t *testing.T, quote []byte, order []int) []byte {
+	t.Helper()
+	out := append([]byte{}, quote...)
+	sigLen := int(binary.LittleEndian.Uint32(out[sigDataLenOff:sigDataOff]))
+	sig := out[sigDataOff : sigDataOff+sigLen]
+	off := ecdsaSigLen + ecdsaPubKeyLen + reportBodyLen + ecdsaSigLen
+	authSize := int(binary.LittleEndian.Uint16(sig[off : off+2]))
+	off += 2 + authSize
+	certSize := int(binary.LittleEndian.Uint32(sig[off+2 : off+6]))
+	certData := sig[off+6 : off+6+certSize]
+	var blocks [][]byte
+	rest := certData
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		blocks = append(blocks, pem.EncodeToMemory(block))
+	}
+	if len(blocks) != len(order) {
+		t.Fatalf("presented chain has %d certificates, order names %d", len(blocks), len(order))
+	}
+	var reordered []byte
+	for _, i := range order {
+		reordered = append(reordered, blocks[i]...)
+	}
+	if len(reordered) != certSize {
+		t.Fatalf("reordered chain is %d bytes, presented chain %d", len(reordered), certSize)
+	}
+	copy(sig[off+6:off+6+certSize], reordered)
+	return out
+}
+
+// TestCollateralReorderedChainRevokedLeafRejected is the
+// regression test for revocation running against the
+// presenter-ordered chain: a quote presenting its PCK chain as
+// [leaf, root, CA] with the leaf revoked in the CA's CRL was
+// accepted, because the checks took the second presented
+// certificate (the root) as the leaf's CA and skipped the CA's
+// CRL on the issuer mismatch. Revocation now runs against the
+// verified chain, in which the CA is the leaf's actual issuer
+// wherever the presenter put it.
+func TestCollateralReorderedChainRevokedLeafRejected(t *testing.T) {
+	fx := newCollateralFixture(t, hwSpec(16))
+	src, err := fx.auth.IssueNodeEx([32]byte{1}, [32]byte{9}, fx.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pckLeaf, _, err := parsePCKChain(src.pckChain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reordered := rewriteQuoteSource{inner: src, rewrite: func(q []byte) []byte {
+		return reorderQuoteCertData(t, q, []int{0, 2, 1})
+	}}
+	verify := func() error {
+		id, err := GenerateIdentity(reordered, [32]byte{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := id.Leaf()
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := fx.verifier()
+		_, err = v.VerifyLeaf(leaf)
+		return err
+	}
+
+	// Control: the reordered presentation verifies while the
+	// leaf is not revoked.
+	if err := verify(); err != nil {
+		t.Fatalf("reordered chain rejected without revocation: %v", err)
+	}
+
+	// The leaf is revoked by its issuing CA: rejected, wherever
+	// the presenter placed the CA in the chain.
+	fx.provider.pckCRLs = map[string][]byte{
+		"platform": makeCRL(t, fx.auth.interCert, fx.auth.interKey, pckLeaf.SerialNumber),
+	}
+	if err := verify(); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("expected PCK revocation rejection for the reordered chain, got %v", err)
+	}
+}
+
+// TestCollateralStalePCKCRLRejected: a CRL is enforced only
+// within the validity window it declares for itself. A list
+// whose nextUpdate has passed is stale, and a list whose
+// thisUpdate is still in the future is not yet valid; both fail
+// the verification.
+func TestCollateralStalePCKCRLRejected(t *testing.T) {
+	fx := newCollateralFixture(t, hwSpec(16))
+	now := time.Now()
+	fx.provider.pckCRLs = map[string][]byte{
+		"platform": makeCRLAt(t, fx.auth.interCert, fx.auth.interKey,
+			now.Add(-2*time.Hour), now.Add(-time.Hour)),
+	}
+	if err := fx.verify(t, fx.verifier()); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("expected stale PCK CRL rejection, got %v", err)
+	}
+	fx.provider.pckCRLs = map[string][]byte{
+		"platform": makeCRLAt(t, fx.auth.interCert, fx.auth.interKey,
+			now.Add(time.Hour), now.Add(25*time.Hour)),
+	}
+	if err := fx.verify(t, fx.verifier()); err == nil || !strings.Contains(err.Error(), "not yet valid") {
+		t.Fatalf("expected not-yet-valid PCK CRL rejection, got %v", err)
+	}
+}
+
+// TestCollateralMissingCRLFailsVerification: revocation is
+// fail-closed. Without the root CA CRL the verification fails,
+// and without any PCK CRL issued by the leaf's CA it fails too:
+// an unexamined revocation state proves nothing.
+func TestCollateralMissingCRLFailsVerification(t *testing.T) {
+	fx := newCollateralFixture(t, hwSpec(16))
+	fx.provider.rootCRL = nil
+	if err := fx.verify(t, fx.verifier()); err == nil || !strings.Contains(err.Error(), "root CA CRL") {
+		t.Fatalf("expected missing root CA CRL rejection, got %v", err)
+	}
+
+	fx = newCollateralFixture(t, hwSpec(16))
+	fx.provider.pckCRLs = map[string][]byte{}
+	if err := fx.verify(t, fx.verifier()); err == nil || !strings.Contains(err.Error(), "could not be obtained") {
+		t.Fatalf("expected missing PCK CRL rejection, got %v", err)
+	}
+}
+
+// TestCollateralURLChangeDropsCachedDocuments: the collateral
+// base URL source is consulted on every verification, and a URL
+// change drops every cached document before further use: after
+// the endpoint moves, the old endpoint's (permissive) documents
+// are never served again.
+func TestCollateralURLChangeDropsCachedDocuments(t *testing.T) {
+	fx := newCollateralFixture(t, hwSpec(16))
+	src, err := fx.auth.IssueNodeEx([32]byte{1}, [32]byte{9}, fx.spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pckLeaf, _, err := parsePCKChain(src.pckChain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve := func(pckCRL []byte) *httptest.Server {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/sgx/certification/v4/tcb", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("SGX-TCB-Info-Issuer-Chain", url.QueryEscape(string(fx.docs.IssuerChainPEM)))
+			_, _ = w.Write(fx.docs.TCBInfoJSON)
+		})
+		mux.HandleFunc("/sgx/certification/v4/qe/identity", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("SGX-QE-Identity-Issuer-Chain", url.QueryEscape(string(fx.docs.IssuerChainPEM)))
+			_, _ = w.Write(fx.docs.QEIdentityJSON)
+		})
+		mux.HandleFunc("/sgx/certification/v4/rootcacrl", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(fx.docs.RootCACRL)
+		})
+		mux.HandleFunc("/sgx/certification/v4/pckcrl", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(pckCRL)
+		})
+		return httptest.NewServer(mux)
+	}
+	permissive := serve(fx.docs.PCKCRL)
+	defer permissive.Close()
+	revoking := serve(makeCRL(t, fx.auth.interCert, fx.auth.interKey, pckLeaf.SerialNumber))
+	defer revoking.Close()
+
+	current := permissive.URL
+	provider := NewHTTPCollateralProvider("")
+	provider.BaseURLSource = func() string { return current }
+	v := &Verifier{
+		AnchorHook: func() *x509.Certificate { return fx.auth.RootCert },
+		Collateral: provider,
+	}
+	verify := func() error {
+		id, err := GenerateIdentity(src, [32]byte{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := id.Leaf()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = v.VerifyLeaf(leaf)
+		return err
+	}
+	if err := verify(); err != nil {
+		t.Fatalf("verification through the first endpoint failed: %v", err)
+	}
+	// The endpoint moves to one whose PCK CRL revokes the leaf.
+	// The first endpoint's cached (empty) CRL must not be served:
+	// the verification now fails.
+	current = revoking.URL
+	if err := verify(); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Fatalf("expected revocation rejection after the collateral URL change, got %v", err)
+	}
+}
+
+// TestCollateralProviderStaleDocumentRefetch: a cached TCB info
+// document is served only within the lifetime it declares. Once
+// its nextUpdate passes, the provider refetches; a failed
+// refetch is an error, never the stale document.
+func TestCollateralProviderStaleDocumentRefetch(t *testing.T) {
+	fx := newCollateralFixture(t, hwSpec(16))
+	key, _, err := softCollateralSigner(fx.auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	doc, err := signCollateralDoc(key, "tcbInfo",
+		softTCBInfoContent(fixtureDocSpec(fx.spec), false, t0.Add(-time.Hour), t0.Add(time.Hour)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	fail := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("SGX-TCB-Info-Issuer-Chain", url.QueryEscape(string(fx.docs.IssuerChainPEM)))
+		_, _ = w.Write(doc)
+	}))
+	defer srv.Close()
+
+	now := t0
+	provider := NewHTTPCollateralProvider(srv.URL)
+	provider.Now = func() time.Time { return now }
+	var fmspc [6]byte
+	copy(fmspc[:], fixtureDocSpec(fx.spec).FMSPC)
+	if _, _, err := provider.TCBInfo(context.Background(), fmspc); err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+	if _, _, err := provider.TCBInfo(context.Background(), fmspc); err != nil {
+		t.Fatalf("cached fetch: %v", err)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("cached document refetched early: %d fetches", n)
+	}
+	// Past the document's nextUpdate, with the endpoint failing:
+	// the stale document must not be served.
+	now = t0.Add(2 * time.Hour)
+	fail = true
+	if _, _, err := provider.TCBInfo(context.Background(), fmspc); err == nil {
+		t.Fatal("stale TCB info served after its nextUpdate when the refetch failed")
+	}
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("expected exactly one refetch attempt, got %d fetches", n)
+	}
+}
+
+// TestCollateralUnparseablePCKCRLRejected: a fetched PCK CRL
+// that does not parse is a verification failure, not a skip.
 func TestCollateralUnparseablePCKCRLRejected(t *testing.T) {
 	fx := newCollateralFixture(t, hwSpec(16))
 	fx.provider.pckCRLs = map[string][]byte{
@@ -904,9 +1186,10 @@ func TestParseQuoteV4(t *testing.T) {
 
 // TestCollateralOverHTTP: the HTTP provider serves the fixture's
 // documents under the PCS v4 paths, with the issuer chains in the
-// alternate header names some PCS generations use, and no CRL
-// endpoints at all (the revocation checks skip unavailable
-// lists). A hardware-shaped quote verifies end to end through it.
+// alternate header names some PCS generations use, and both CRL
+// endpoints (revocation is fail-closed: without them the
+// verification cannot succeed). A hardware-shaped quote verifies
+// end to end through it.
 func TestCollateralOverHTTP(t *testing.T) {
 	fx := newCollateralFixture(t, hwSpec(16))
 	mux := http.NewServeMux()
@@ -917,6 +1200,12 @@ func TestCollateralOverHTTP(t *testing.T) {
 	mux.HandleFunc("/sgx/certification/v4/qe/identity", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("SGX-Enclave-Identity-Issuer-Chain", url.QueryEscape(string(fx.provider.qeChain)))
 		_, _ = w.Write(fx.provider.qeJSON)
+	})
+	mux.HandleFunc("/sgx/certification/v4/rootcacrl", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(fx.provider.rootCRL)
+	})
+	mux.HandleFunc("/sgx/certification/v4/pckcrl", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(fx.docs.PCKCRL)
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()

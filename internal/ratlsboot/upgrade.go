@@ -8,6 +8,7 @@ import (
 	"log"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,9 +36,15 @@ import (
 //     new-generation node it identifies (through the join
 //     decider's classification, or through the verified
 //     measurement of a configuration member it dials) in a
-//     replicated binding table, and promotes each bound node to
-//     voter once it has replicated through the leader's commit
-//     index, while the old leader still writes.
+//     replicated binding table — Raft ID, address, and the
+//     measurement it was verified with — and promotes each
+//     bound node to voter once it has replicated through the
+//     leader's commit index, while the old leader still
+//     writes. Counting or promoting a bound node later
+//     requires its CURRENT dial-verified measurement to still
+//     equal the bound measurement and the target: a Raft ID
+//     reused by a node of another generation is neither
+//     counted nor promoted.
 //  3. Marker precondition: the leader appends the transition
 //     marker only once the successor generation holds at least
 //     as many fully-synced voters as the old generation has
@@ -91,7 +98,11 @@ import (
 // the start when it first leads with the transition in
 // progress and the end when the last old node has been removed.
 // Each line names the old and new measurements (public: they
-// are in the contract). A node that never leads logs neither.
+// are in the contract). The old generation's measurement set is
+// recorded in the marker row at append time, and all four lines
+// name that recorded set, so the account does not depend on
+// what any later leader's contract snapshot happens to hold.
+// A node that never leads logs neither.
 
 // upgradeStore is the store surface the driver runs against.
 type upgradeStore interface {
@@ -125,6 +136,10 @@ const (
 	// peer acknowledges several times inside this window; a peer
 	// that has died or fallen silent ages out of it.
 	peerLiveWindow = 3 * time.Second
+	// probeThrottle bounds how often the driver asks for a fresh
+	// probe dial of one address when a bound voter's current
+	// measurement must be re-verified (see verifiedTarget).
+	probeThrottle = 5 * time.Second
 
 	upgradeMarkerTable  = "ratls_upgrade_marker"
 	upgradeBindingTable = "ratls_upgrade_binding"
@@ -146,18 +161,31 @@ type UpgradeDriver struct {
 	st upgradeStore
 
 	// noted records the Raft identities the join decider
-	// classified as the contract's upgrade target on this node.
+	// classified as the contract's upgrade target on this node,
+	// with the address and the measurement the decider verified.
 	notedMu sync.Mutex
-	noted   map[string]string
+	noted   map[string]notedPeer
 
 	// bound is the successor binding set as read from the
-	// replicated binding table (Raft ID -> advertised address).
-	// The binding is written before any promotion: after
-	// promotion a successor is a voter like any other, and only
-	// the binding in the replicated log tells a later leader
-	// which voters are the successor generation.
+	// replicated binding table (Raft ID -> address and the
+	// measurement the node was bound with). The binding is
+	// written before any promotion: after promotion a successor
+	// is a voter like any other, and only the binding in the
+	// replicated log tells a later leader which voters are the
+	// successor generation.
 	boundMu sync.Mutex
-	bound   map[string]string
+	bound   map[string]boundPeer
+
+	// probePeer, when set, dials one peer address once so the
+	// peer table gains a fresh verified measurement for it (the
+	// boot layer wires it to a one-shot RA-TLS dial). Probes run
+	// off the driver loop (see verifiedTarget): probeLast
+	// throttles them per address and probing marks the ones in
+	// flight.
+	probePeer func(addr string)
+	probeMu   sync.Mutex
+	probeLast map[string]time.Time
+	probing   map[string]bool
 
 	// Marker state, refreshed from the local database. Once
 	// flipped is set it is never cleared: the refusal is
@@ -171,6 +199,10 @@ type UpgradeDriver struct {
 	markerIndex   atomic.Uint64
 	flipApplied   atomic.Uint64
 	flipTime      atomic.Pointer[time.Time]
+	// markerOldSet is the retiring generation's measurement set
+	// as recorded in the marker row at append time (formatted,
+	// sorted); the transition account lines name it.
+	markerOldSet atomic.Pointer[[]string]
 
 	stepdownDone   atomic.Bool
 	stepdownHalted atomic.Bool
@@ -184,6 +216,21 @@ type UpgradeDriver struct {
 	precondLog           atomic.Pointer[string]
 }
 
+// notedPeer is one join-decider classification: the address the
+// node joined from and the measurement the decider verified for
+// it.
+type notedPeer struct {
+	addr        string
+	measurement [32]byte
+}
+
+// boundPeer is one binding-table row: the address the node was
+// bound at and the measurement it was bound with.
+type boundPeer struct {
+	addr        string
+	measurement [32]byte
+}
+
 // NewUpgradeDriver creates a driver reading the contract state
 // from holder, its own measurement from own, and verified peer
 // measurements from peers (which may be nil, in which case
@@ -193,20 +240,21 @@ func NewUpgradeDriver(holder *registry.Holder, own func() [32]byte, peers *ratls
 		holder: holder,
 		own:    own,
 		peers:  peers,
-		noted:  make(map[string]string),
-		bound:  make(map[string]string),
+		noted:  make(map[string]notedPeer),
+		bound:  make(map[string]boundPeer),
 	}
 }
 
 // NotePeer records the Raft identity of a node that joined as
-// the contract's upgrade target.
-func (d *UpgradeDriver) NotePeer(id, addr string) {
+// the contract's upgrade target, with the measurement the join
+// decider verified for it.
+func (d *UpgradeDriver) NotePeer(id, addr string, measurement [32]byte) {
 	if id == "" {
 		return
 	}
 	d.notedMu.Lock()
 	defer d.notedMu.Unlock()
-	d.noted[id] = addr
+	d.noted[id] = notedPeer{addr: addr, measurement: measurement}
 }
 
 // Gate is the store write gate: it refuses every write once this
@@ -259,12 +307,12 @@ func (d *UpgradeDriver) Start(ctx context.Context, st upgradeStore) {
 	}()
 }
 
-func (d *UpgradeDriver) boundSnapshot() map[string]string {
+func (d *UpgradeDriver) boundSnapshot() map[string]boundPeer {
 	d.boundMu.Lock()
 	defer d.boundMu.Unlock()
-	out := make(map[string]string, len(d.bound))
-	for id, addr := range d.bound {
-		out[id] = addr
+	out := make(map[string]boundPeer, len(d.bound))
+	for id, bp := range d.bound {
+		out[id] = bp
 	}
 	return out
 }
@@ -276,20 +324,26 @@ func (d *UpgradeDriver) refreshBinding(ctx context.Context) {
 		return
 	}
 	rows, _, _, err := d.st.Query(ctx, &commandproto.QueryRequest{
-		Request: upgradeStmt(fmt.Sprintf("SELECT node_id, addr FROM %s", upgradeBindingTable)),
+		Request: upgradeStmt(fmt.Sprintf("SELECT node_id, addr, measurement FROM %s", upgradeBindingTable)),
 		Level:   commandproto.ConsistencyLevel_NONE,
 	})
 	if err != nil || len(rows) == 0 {
 		return
 	}
-	m := make(map[string]string)
+	m := make(map[string]boundPeer)
 	for _, v := range rows[0].Values {
-		if len(v.Parameters) < 2 {
+		if len(v.Parameters) < 3 {
 			continue
 		}
-		if id := v.Parameters[0].GetS(); id != "" {
-			m[id] = v.Parameters[1].GetS()
+		id := v.Parameters[0].GetS()
+		if id == "" {
+			continue
 		}
+		meas, err := registry.ParseMeasurement(v.Parameters[2].GetS())
+		if err != nil {
+			continue
+		}
+		m[id] = boundPeer{addr: v.Parameters[1].GetS(), measurement: meas}
 	}
 	d.boundMu.Lock()
 	d.bound = m
@@ -316,7 +370,7 @@ func (d *UpgradeDriver) refreshMarker(ctx context.Context) {
 		return
 	}
 	rows, _, _, err := d.st.Query(ctx, &commandproto.QueryRequest{
-		Request: upgradeStmt(fmt.Sprintf("SELECT target, successor_ids, required_voters FROM %s WHERE id = 1", upgradeMarkerTable)),
+		Request: upgradeStmt(fmt.Sprintf("SELECT target, successor_ids, required_voters, old_measurements FROM %s WHERE id = 1", upgradeMarkerTable)),
 		Level:   commandproto.ConsistencyLevel_NONE,
 	})
 	if err != nil || len(rows) == 0 || len(rows[0].Values) == 0 || len(rows[0].Values[0].Parameters) < 3 {
@@ -334,6 +388,13 @@ func (d *UpgradeDriver) refreshMarker(ctx context.Context) {
 		return
 	}
 	sort.Strings(set)
+	if len(params) >= 4 {
+		var olds []string
+		if err := json.Unmarshal([]byte(params[3].GetS()), &olds); err == nil && len(olds) > 0 {
+			sort.Strings(olds)
+			d.markerOldSet.Store(&olds)
+		}
+	}
 	d.successorSet.Store(&set)
 	d.requiredVotes.Store(uint64(params[2].GetI()))
 	d.markerTarget.Store(&target)
@@ -363,6 +424,71 @@ func (d *UpgradeDriver) peerMeasurementIs(addr string, target [32]byte) bool {
 	}
 	m, ok := d.peers.Get(addr)
 	return ok && m == target
+}
+
+// verifiedTarget reports whether the peer table currently holds
+// a verified measurement equal to target for addr. On a miss it
+// launches one probe dial of the address (throttled per address,
+// at most one in flight) and reports the current miss: Raft
+// pools stream connections per peer, so a member this node has
+// not dialed recently may have no usable record even though it
+// is a live successor, and the binding count must not rest on
+// that accident — nor may it rest on a stale record for a node
+// that has since been replaced. The probe runs in its own
+// goroutine: a dial takes network time, and the driver loop
+// must never wait on it, because the same loop refreshes the
+// marker state the write gate and the vote policy read — a
+// blocked loop would delay an old node's write refusal after
+// it applies the marker. A later pass sees the record the
+// probe leaves in the peer table.
+func (d *UpgradeDriver) verifiedTarget(addr string, target [32]byte) bool {
+	if d.peerMeasurementIs(addr, target) {
+		return true
+	}
+	if d.probePeer != nil {
+		d.probeMu.Lock()
+		if d.probeLast == nil {
+			d.probeLast = make(map[string]time.Time)
+			d.probing = make(map[string]bool)
+		}
+		due := time.Since(d.probeLast[addr]) >= probeThrottle && !d.probing[addr]
+		if due {
+			d.probeLast[addr] = time.Now()
+			d.probing[addr] = true
+		}
+		d.probeMu.Unlock()
+		if due {
+			go func() {
+				defer func() {
+					d.probeMu.Lock()
+					delete(d.probing, addr)
+					d.probeMu.Unlock()
+				}()
+				d.probePeer(addr)
+			}()
+		}
+	}
+	return false
+}
+
+// boundSuccessorVerified reports whether a bound node may be
+// counted or promoted as a successor: the measurement it was
+// bound with is the target AND its current dial-verified
+// measurement is the target. A Raft ID reused by a node of
+// another generation fails the current check: it is neither
+// counted into the successor set nor promoted on the strength
+// of the stale binding. With no peer table installed there is
+// nothing to verify against and classification rests on the
+// binding alone (see NewUpgradeDriver); production always
+// installs the table.
+func (d *UpgradeDriver) boundSuccessorVerified(n *store.Server, bp boundPeer, target [32]byte) bool {
+	if bp.measurement != target {
+		return false
+	}
+	if d.peers == nil {
+		return true
+	}
+	return d.verifiedTarget(n.Addr, target)
 }
 
 // tick performs one driver step. It is a single non-blocking
@@ -468,14 +594,19 @@ func (d *UpgradeDriver) leaderStep(ctx context.Context, target [32]byte) {
 	}
 	bound := d.boundSnapshot()
 
-	// Promotion: every bound non-voter that has replicated
-	// through the leader's commit index is promoted, so
-	// promoting it cannot stall commits. If any promotion is
-	// issued the marker waits for a later tick, when the new
-	// voters are observed in the configuration.
+	// Promotion: every bound non-voter whose bound measurement
+	// and current dial-verified measurement are both the target
+	// and that has replicated through the leader's commit index
+	// is promoted, so promoting it cannot stall commits. If any
+	// promotion is issued the marker waits for a later tick,
+	// when the new voters are observed in the configuration.
 	promoted := false
 	for _, n := range nodes {
-		if _, ok := bound[n.ID]; !ok || n.Suffrage == commandproto.Suffrage_VOTER {
+		bp, ok := bound[n.ID]
+		if !ok || n.Suffrage == commandproto.Suffrage_VOTER {
+			continue
+		}
+		if !d.boundSuccessorVerified(n, bp, target) {
 			continue
 		}
 		if prog, ok := d.st.PeerProgress(n.ID); ok && prog >= commit {
@@ -493,18 +624,26 @@ func (d *UpgradeDriver) leaderStep(ctx context.Context, target [32]byte) {
 
 	// The count: the old generation's voters set the requirement;
 	// the successor set is the bound voters that have replicated
-	// through the commit index. A bound voter still behind is
-	// not in the set (it remains a voter; it simply is not one
-	// of the successors the judgement will cover).
+	// through the commit index AND whose current dial-verified
+	// measurement still equals the bound measurement and the
+	// target. A bound voter still behind is not in the set (it
+	// remains a voter; it simply is not one of the successors
+	// the judgement will cover). A bound voter whose current
+	// measurement is no longer the target — its Raft ID was
+	// reused by another generation — is in neither count: it is
+	// not a successor, and it is not evidence about the old
+	// generation's size either.
 	var set []string
 	required := 0
 	for _, n := range nodes {
 		if n.Suffrage != commandproto.Suffrage_VOTER {
 			continue
 		}
-		if _, ok := bound[n.ID]; ok {
-			if prog, ok := d.st.PeerProgress(n.ID); ok && prog >= commit {
-				set = append(set, n.ID)
+		if bp, ok := bound[n.ID]; ok {
+			if d.boundSuccessorVerified(n, bp, target) {
+				if prog, ok := d.st.PeerProgress(n.ID); ok && prog >= commit {
+					set = append(set, n.ID)
+				}
 			}
 			continue
 		}
@@ -525,14 +664,65 @@ func (d *UpgradeDriver) leaderStep(ctx context.Context, target [32]byte) {
 
 	// Judgement entry: append the marker once. The Execute goes
 	// through the write gate, which is still open (the marker
-	// has not been applied anywhere yet).
-	idx, err := d.appendMarker(ctx, target, set, required)
+	// has not been applied anywhere yet). The marker records the
+	// retiring generation's measurement set as observed now, so
+	// every account line can name it from the record itself.
+	oldSet := d.retiringMeasurements(nodes, target)
+	idx, err := d.appendMarker(ctx, target, set, required, oldSet)
 	if err != nil {
 		log.Printf("upgrade: append transition marker: %v", err)
 		return
 	}
 	d.markerIndex.Store(idx)
-	log.Printf("upgrade: transition marker appended at log index %d; transition started on the old leader: old measurement %s, new measurement %s (successor set %v, required voters %d)", idx, registry.FormatMeasurement(d.own()), registry.FormatMeasurement(target), set, required)
+	d.markerOldSet.Store(&oldSet)
+	log.Printf("upgrade: transition marker appended at log index %d; transition started on the old leader: old measurement %s, new measurement %s (successor set %v, required voters %d)", idx, strings.Join(oldSet, ", "), registry.FormatMeasurement(target), set, required)
+}
+
+// retiringMeasurements computes the retiring generation's
+// measurement set at marker-append time: this node's own
+// measurement, every non-target measurement in the contract
+// snapshot's node list, and every non-target measurement the
+// peer table holds for a configuration member. Formatted and
+// sorted, so the recorded set is deterministic.
+func (d *UpgradeDriver) retiringMeasurements(nodes []*store.Server, target [32]byte) []string {
+	set := map[string]bool{}
+	add := func(m [32]byte) {
+		if m != target {
+			set[registry.FormatMeasurement(m)] = true
+		}
+	}
+	add(d.own())
+	if snap := d.holder.Get(); snap != nil {
+		for m := range snap.Nodes {
+			add(m)
+		}
+	}
+	if d.peers != nil {
+		for _, n := range nodes {
+			if m, ok := d.peers.Get(n.Addr); ok {
+				add(m)
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for s := range set {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// oldSetText names the retiring generation for an account line:
+// the set recorded in the marker row when this node has read
+// one, otherwise the snapshot-derived single measurement.
+func (d *UpgradeDriver) oldSetText(target [32]byte) (string, bool) {
+	if s := d.markerOldSet.Load(); s != nil && len(*s) > 0 {
+		return strings.Join(*s, ", "), true
+	}
+	if old, ok := d.oldMeasurement(target); ok {
+		return registry.FormatMeasurement(old), true
+	}
+	return "", false
 }
 
 // targetMeasurement returns the transition's target measurement
@@ -586,11 +776,16 @@ func (d *UpgradeDriver) logPrecondition(have, required int) {
 
 // appendMarker writes the marker row as a single Raft log entry
 // and returns the entry's log index. The row names the successor
-// set and the required voter count (the old generation's voter
+// set, the required voter count (the old generation's voter
 // count at judgement time), which the retirement phase
-// re-confirms against before every removal.
-func (d *UpgradeDriver) appendMarker(ctx context.Context, target [32]byte, set []string, required int) (uint64, error) {
+// re-confirms against before every removal, and the retiring
+// generation's measurement set, which the account lines name.
+func (d *UpgradeDriver) appendMarker(ctx context.Context, target [32]byte, set []string, required int, oldSet []string) (uint64, error) {
 	setJSON, err := json.Marshal(set)
+	if err != nil {
+		return 0, err
+	}
+	oldJSON, err := json.Marshal(oldSet)
 	if err != nil {
 		return 0, err
 	}
@@ -600,15 +795,17 @@ func (d *UpgradeDriver) appendMarker(ctx context.Context, target [32]byte, set [
 			target TEXT NOT NULL,
 			successor_ids TEXT NOT NULL,
 			required_voters INTEGER NOT NULL,
-			leader_id TEXT NOT NULL
+			leader_id TEXT NOT NULL,
+			old_measurements TEXT NOT NULL
 		)`, upgradeMarkerTable)},
 		{
-			Sql: fmt.Sprintf("INSERT OR REPLACE INTO %s (id, target, successor_ids, required_voters, leader_id) VALUES (1, ?, ?, ?, ?)", upgradeMarkerTable),
+			Sql: fmt.Sprintf("INSERT OR REPLACE INTO %s (id, target, successor_ids, required_voters, leader_id, old_measurements) VALUES (1, ?, ?, ?, ?, ?)", upgradeMarkerTable),
 			Parameters: []*commandproto.Parameter{
 				strParam(registry.FormatMeasurement(target)),
 				strParam(string(setJSON)),
 				{Value: &commandproto.Parameter_I{I: int64(required)}},
 				strParam(d.st.ID()),
+				strParam(string(oldJSON)),
 			},
 		},
 	}}
@@ -666,7 +863,11 @@ func (d *UpgradeDriver) stepdownStep() {
 	}
 	d.stepdownDone.Store(true)
 	if target, ok := d.targetMeasurement(); ok {
-		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); transition ended on the old leader: old measurement %s, new measurement %s; leadership transferred to %s", len(*set), threshold, registry.FormatMeasurement(d.own()), registry.FormatMeasurement(target), best)
+		olds, okOlds := d.oldSetText(target)
+		if !okOlds {
+			olds = registry.FormatMeasurement(d.own())
+		}
+		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); transition ended on the old leader: old measurement %s, new measurement %s; leadership transferred to %s", len(*set), threshold, olds, registry.FormatMeasurement(target), best)
 	} else {
 		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); leadership transferred to %s", len(*set), threshold, best)
 	}
@@ -688,6 +889,16 @@ func (d *UpgradeDriver) removalStep(ctx context.Context) {
 	}
 	self := d.st.ID()
 
+	// The new leader's start line is emitted the first time it
+	// leads with the transition in progress, whether or not a
+	// removal victim exists at that moment: the account of the
+	// transition does not depend on there being work left.
+	if d.newLeaderStartLogged.CompareAndSwap(false, true) {
+		if olds, ok := d.oldSetText(*target); ok {
+			log.Printf("upgrade: transition started on the new leader: old measurement %s, new measurement %s; retirement of the old generation is in progress", olds, registry.FormatMeasurement(*target))
+		}
+	}
+
 	// The victim is the first old-generation member in ID
 	// order. A member is successor generation when the marker
 	// names it, or when this leader's verified peer record
@@ -707,18 +918,13 @@ func (d *UpgradeDriver) removalStep(ctx context.Context) {
 	}
 	if victim == nil {
 		if d.completeLogged.CompareAndSwap(false, true) {
-			if old, ok := d.oldMeasurement(*target); ok {
-				log.Printf("upgrade: transition complete on the new leader: old measurement %s, new measurement %s; the configuration is entirely the successor generation (%d voters)", registry.FormatMeasurement(old), registry.FormatMeasurement(*target), voters)
+			if olds, ok := d.oldSetText(*target); ok {
+				log.Printf("upgrade: transition complete on the new leader: old measurement %s, new measurement %s; the configuration is entirely the successor generation (%d voters)", olds, registry.FormatMeasurement(*target), voters)
 			} else {
 				log.Printf("upgrade: transition complete; the configuration is entirely the successor generation (%d voters)", voters)
 			}
 		}
 		return
-	}
-	if d.newLeaderStartLogged.CompareAndSwap(false, true) {
-		if old, ok := d.oldMeasurement(*target); ok {
-			log.Printf("upgrade: transition started on the new leader: old measurement %s, new measurement %s; retirement of the old generation is in progress", registry.FormatMeasurement(old), registry.FormatMeasurement(*target))
-		}
 	}
 
 	required := d.requiredVotes.Load()
@@ -831,26 +1037,29 @@ func (d *UpgradeDriver) committableAfterRemoval(nodes []*store.Server, victimID 
 // voters are the successor generation.
 func (d *UpgradeDriver) maintainBindings(ctx context.Context, nodes []*store.Server, target [32]byte) {
 	bound := d.boundSnapshot()
-	type candidate struct{ id, addr string }
+	type candidate struct {
+		id, addr    string
+		measurement [32]byte
+	}
 	var missing []candidate
 	seen := make(map[string]bool)
-	add := func(id, addr string) {
+	add := func(id, addr string, measurement [32]byte) {
 		if id == "" || seen[id] {
 			return
 		}
 		seen[id] = true
 		if _, ok := bound[id]; !ok {
-			missing = append(missing, candidate{id, addr})
+			missing = append(missing, candidate{id, addr, measurement})
 		}
 	}
 	d.notedMu.Lock()
-	for id, addr := range d.noted {
-		add(id, addr)
+	for id, np := range d.noted {
+		add(id, np.addr, np.measurement)
 	}
 	d.notedMu.Unlock()
 	for _, n := range nodes {
 		if d.peerMeasurementIs(n.Addr, target) {
-			add(n.ID, n.Addr)
+			add(n.ID, n.Addr, target)
 		}
 	}
 	if len(missing) == 0 {
@@ -859,13 +1068,14 @@ func (d *UpgradeDriver) maintainBindings(ctx context.Context, nodes []*store.Ser
 	stmts := []*commandproto.Statement{
 		{Sql: fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 			node_id TEXT PRIMARY KEY,
-			addr TEXT NOT NULL
+			addr TEXT NOT NULL,
+			measurement TEXT NOT NULL
 		)`, upgradeBindingTable)},
 	}
 	for _, c := range missing {
 		stmts = append(stmts, &commandproto.Statement{
-			Sql:        fmt.Sprintf("INSERT OR IGNORE INTO %s (node_id, addr) VALUES (?, ?)", upgradeBindingTable),
-			Parameters: []*commandproto.Parameter{strParam(c.id), strParam(c.addr)},
+			Sql:        fmt.Sprintf("INSERT OR IGNORE INTO %s (node_id, addr, measurement) VALUES (?, ?, ?)", upgradeBindingTable),
+			Parameters: []*commandproto.Parameter{strParam(c.id), strParam(c.addr), strParam(registry.FormatMeasurement(c.measurement))},
 		})
 	}
 	if _, _, err := d.st.Execute(ctx, &commandproto.ExecuteRequest{Request: &commandproto.Request{Statements: stmts}}); err != nil {
@@ -874,7 +1084,7 @@ func (d *UpgradeDriver) maintainBindings(ctx context.Context, nodes []*store.Ser
 	}
 	d.boundMu.Lock()
 	for _, c := range missing {
-		d.bound[c.id] = c.addr
+		d.bound[c.id] = boundPeer{addr: c.addr, measurement: c.measurement}
 	}
 	d.boundMu.Unlock()
 	for _, c := range missing {

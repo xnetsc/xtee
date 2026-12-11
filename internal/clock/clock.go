@@ -31,7 +31,9 @@
 package clock
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -317,6 +319,19 @@ func queryServer(addr string, timeout time.Duration) (time.Duration, error) {
 	req[0] = 0x23 // LI 0, version 4, client mode 3
 	t1 := time.Now()
 	putNTPTimestamp(req[40:48], t1)
+	// The transmit timestamp doubles as the exchange's nonce:
+	// its low bits are randomised before sending (a sub-20µs
+	// perturbation, immaterial to the offset), and the response
+	// is accepted only if its originate timestamp echoes them
+	// exactly. Without the binding, any forged or replayed
+	// response that wins the race against the real server sets
+	// the adopted offset outright.
+	var nonce [2]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return 0, fmt.Errorf("randomise NTP transmit timestamp: %w", err)
+	}
+	copy(req[46:48], nonce[:])
+	sentTx := append([]byte(nil), req[40:48]...)
 	if _, err := conn.Write(req[:]); err != nil {
 		return 0, err
 	}
@@ -330,11 +345,20 @@ func queryServer(addr string, timeout time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("short NTP response from %s: %d bytes", addr, n)
 	}
 	resp := buf[:ntpPacketSize]
+	if li := resp[0] >> 6; li == 3 {
+		return 0, fmt.Errorf("NTP server %s reports leap indicator 3 (unsynchronised)", addr)
+	}
+	if version := (resp[0] >> 3) & 0x07; version != 4 {
+		return 0, fmt.Errorf("NTP server %s answered with version %d, want 4", addr, version)
+	}
 	if mode := resp[0] & 0x07; mode != 4 && mode != 5 {
 		return 0, fmt.Errorf("unexpected NTP mode %d from %s", mode, addr)
 	}
-	if resp[1] == 0 {
-		return 0, fmt.Errorf("NTP server %s reports stratum 0 (unsynchronised)", addr)
+	if resp[1] == 0 || resp[1] > 15 {
+		return 0, fmt.Errorf("NTP server %s reports stratum %d (unsynchronised)", addr, resp[1])
+	}
+	if !bytes.Equal(resp[24:32], sentTx) {
+		return 0, fmt.Errorf("NTP response from %s does not echo the request's transmit timestamp; discarding it", addr)
 	}
 	t2 := parseNTPTimestamp(resp[32:40]) // server receive time
 	t3 := parseNTPTimestamp(resp[40:48]) // server transmit time

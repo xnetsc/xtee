@@ -14,12 +14,18 @@
 //   migrate   Deploy a successor seeded with the current
 //             configuration version of the contract at env OLD, so
 //             the version sequence continues across the migration;
-//             populate it like setup, then point OLD at it with
+//             carry the predecessor's node list and ALL of its
+//             configuration entries into the successor
+//             (environment-supplied values overlay the carried
+//             ones; an entry the environment does not mention is
+//             carried, never dropped), then point OLD at it with
 //             setSuccessor. Prints ADDR= of the successor.
 //   set-successor
 //             Point the contract at env CONTRACT to the address
 //             at env SUCCESSOR with setSuccessor. The successor
-//             need not be a contract. Prints SET_DONE.
+//             must be a deployed contract; the contract itself
+//             rejects the zero address and codeless addresses.
+//             Prints SET_DONE.
 const { ethers } = require("hardhat");
 
 function configEntries() {
@@ -58,6 +64,52 @@ async function setup(contract) {
   console.log(`SETUP_DONE version=${version}`);
 }
 
+// The configuration entry names readers resolve. A migration
+// carries every one of them that is present on the predecessor.
+const CONFIG_ENTRY_NAMES = [
+  "ratls.config.rpc",
+  "ratls.config.chainId",
+  "ratls.config.nodes",
+  "ratls.config.tcbPolicy",
+  "ratls.config.ntpServers",
+  "ratls.config.collateralUrl",
+];
+
+// envEntries is configEntries without the requirement that the
+// base entries be supplied: each entry appears only when its
+// environment variable is set.
+function envEntries() {
+  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const out = new Map();
+  const put = (name, value) => out.set(ethers.keccak256(ethers.toUtf8Bytes(name)), value);
+  if (process.env.RPC_URL) put("ratls.config.rpc", ethers.toUtf8Bytes(process.env.RPC_URL));
+  if (process.env.CHAIN_ID) put("ratls.config.chainId", coder.encode(["uint256"], [BigInt(process.env.CHAIN_ID)]));
+  if (process.env.NODES_JSON) put("ratls.config.nodes", ethers.toUtf8Bytes(process.env.NODES_JSON));
+  if (process.env.TCB_POLICY_JSON) put("ratls.config.tcbPolicy", ethers.toUtf8Bytes(process.env.TCB_POLICY_JSON));
+  if (process.env.NTP_SERVERS_JSON) put("ratls.config.ntpServers", ethers.toUtf8Bytes(process.env.NTP_SERVERS_JSON));
+  if (process.env.COLLATERAL_URL) put("ratls.config.collateralUrl", ethers.toUtf8Bytes(process.env.COLLATERAL_URL));
+  return out;
+}
+
+// carriedEntries computes the configuration the successor of old
+// starts from: every entry present on the predecessor, overlaid
+// with the environment-supplied entries. No entry is silently
+// dropped for a missing environment variable.
+async function carriedEntries(old) {
+  const out = new Map();
+  for (const name of CONFIG_ENTRY_NAMES) {
+    const key = ethers.keccak256(ethers.toUtf8Bytes(name));
+    const val = await old.getConfig(key);
+    if (val && val !== "0x") {
+      out.set(key, val);
+    }
+  }
+  for (const [k, v] of envEntries()) {
+    out.set(k, v);
+  }
+  return { keys: [...out.keys()], values: [...out.values()] };
+}
+
 async function main() {
   const action = process.env.ACTION;
   const factory = await ethers.getContractFactory("MeasurementRegistry");
@@ -79,7 +131,21 @@ async function main() {
     const c = await factory.deploy(seed);
     await c.waitForDeployment();
     const addr = await c.getAddress();
-    await setup(c);
+    // Carry the predecessor's state over: its node list (plus
+    // env NODEM when supplied) and all of its configuration
+    // entries, so the successor serves the same configuration
+    // the predecessor served, at the continued version.
+    const nodes = new Set(await old.nodeMeasurements());
+    if (process.env.NODEM) {
+      nodes.add(process.env.NODEM);
+    }
+    if (nodes.size > 0) {
+      await (await c.addNodeMeasurements([...nodes])).wait();
+    }
+    const { keys, values } = await carriedEntries(old);
+    if (keys.length > 0) {
+      await (await c.setConfig(keys, values)).wait();
+    }
     await (await old.setSuccessor(addr)).wait();
     console.log(`ADDR=${addr}`);
   } else if (action === "set-successor") {

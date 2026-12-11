@@ -3,10 +3,11 @@ package registry
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -332,9 +333,26 @@ func (c *listCache) equal(o *listCache) bool {
 // ID is the configuration identity: two nodes may connect only
 // when the configuration they resolved from the contract is the
 // same, which is checked by comparing IDs during the RA-TLS
-// handshake.
+// handshake. The identity covers the whole accepted state a
+// peer's behaviour depends on: the chain id and contract address
+// (which instance this is), the configuration version, the node
+// measurement list, and the upgrade target. Two resolutions of
+// the same contract state therefore have the same identity even
+// at equal versions with different lists, and different lists or
+// targets at the same version are different configurations. The
+// RPC endpoint string is NOT part of the identity: the same
+// contract state read through a different endpoint spelling, or
+// a different endpoint serving the same chain, is the same
+// configuration.
 func (c ResolvedConfig) ID() [32]byte {
-	canon := fmt.Sprintf("chainId=%d;contract=%s;rpc=%s;version=%d", c.ChainID, strings.ToLower(c.Contract.Hex()), c.RPC, c.Version)
+	nodes := slices.Clone(c.NodeMeasurements)
+	sort.Strings(nodes)
+	target := ""
+	if c.HasUpgradeTarget {
+		target = strings.ToLower(c.UpgradeTarget)
+	}
+	canon := fmt.Sprintf("chainId=%d;contract=%s;version=%d;nodes=%s;upgradeTarget=%s",
+		c.ChainID, strings.ToLower(c.Contract.Hex()), c.Version, strings.Join(nodes, ","), target)
 	return sha256.Sum256([]byte(canon))
 }
 
@@ -391,11 +409,26 @@ type FollowingRegistry struct {
 	// the contract cannot be read.
 	cached *listCache
 	// cycle holds the successor cycle that terminated a walk
-	// during the most recent resolution, in walk order with the
-	// first address repeated at the end to close the loop, or
-	// nil when the last resolution met no cycle. See
-	// DetectedCycle.
+	// during the most recent COMPLETED resolution, in walk order
+	// with the first address repeated at the end to close the
+	// loop, or nil when the last completed resolution met no
+	// cycle. A failed resolution never touches it: the record of
+	// a misconfiguration an operator must fix is not erased by a
+	// later outage. See DetectedCycle.
 	cycle []common.Address
+	// rollbackSeen, rollbackFloor and rollbackOK record the most
+	// recent rollback a walk detected: a level presenting a
+	// configuration version (rollbackSeen) below the highest
+	// version this follower has adopted (rollbackFloor). See
+	// DetectedRollback.
+	rollbackSeen  uint64
+	rollbackFloor uint64
+	rollbackOK    bool
+	// truncated records that the most recent completed walk was
+	// cut short by the hop budget after having adopted a level:
+	// it settled on the adopted level, but the chain was not
+	// followed to its end. See DetectedTruncation.
+	truncated bool
 	// savedOK records whether the current resolved state has been
 	// persisted through the sink; a failed save is retried on the
 	// next resolution even when nothing changed.
@@ -465,7 +498,9 @@ func (f *FollowingRegistry) Resolved() (ResolvedConfig, bool) {
 // walk itself settles on the last adopted level and the
 // resolution otherwise proceeds normally, so this record is how
 // the cycle is surfaced. It returns nil when the most recent
-// resolution met no cycle.
+// completed resolution met no cycle. A failed or stalled
+// resolution does not clear the record: only a resolution whose
+// walk followed its chain to the end replaces it.
 func (f *FollowingRegistry) DetectedCycle() []common.Address {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -475,6 +510,32 @@ func (f *FollowingRegistry) DetectedCycle() []common.Address {
 	out := make([]common.Address, len(f.cycle))
 	copy(out, f.cycle)
 	return out
+}
+
+// DetectedRollback reports the most recent rollback a walk
+// detected: a level presenting a configuration version (seen)
+// below the highest version this follower has already adopted
+// (floor). The level was not adopted — the version only ever
+// moves from low to high — and the detection is recorded so the
+// refresh path can surface it: a chain serving an older
+// configuration than the accepted one is not indistinguishable
+// from a clean resolution. ok is false when no rollback has
+// been detected.
+func (f *FollowingRegistry) DetectedRollback() (seen, floor uint64, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rollbackSeen, f.rollbackFloor, f.rollbackOK
+}
+
+// DetectedTruncation reports whether the most recent completed
+// walk was cut short by the hop budget after having adopted a
+// level: the walk settled on the adopted level, but the chain
+// continues past what was examined, so a newer configuration
+// may exist beyond the budget.
+func (f *FollowingRegistry) DetectedTruncation() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.truncated
 }
 
 // ConfigID returns the identity of the currently resolved
@@ -489,6 +550,13 @@ func (f *FollowingRegistry) ConfigID() ([32]byte, bool) {
 
 const resolveInterval = 10 * time.Second
 const maxMigrationHops = 8
+
+// maxLevelReads bounds how many times one level may be re-read
+// through the endpoints it declares before the walk settles on
+// the form already adopted. It is not a hop: hops count distinct
+// levels. It exists so a level whose declared endpoint keeps
+// changing cannot spin the walk inside one level forever.
+const maxLevelReads = 8
 
 // ensure makes sure the active contract binding is current,
 // following migration and contract-held configuration.
@@ -603,18 +671,26 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 		return nil, err
 	}
 	// Contract-held configuration, when present, replaces the
-	// current values.
+	// current values. The entry is a uint256: a value exceeding
+	// 64 bits is malformed configuration, rejected by name —
+	// never silently truncated into a plausible chain id.
 	if b, err := reg.GetConfig(ctx, KeyChainID); err != nil {
 		return nil, err
 	} else if len(b) > 0 {
 		if len(b) != 32 {
 			return nil, fmt.Errorf("contract chainId config has %d bytes", len(b))
 		}
-		chainID = binary.BigEndian.Uint64(b[24:])
+		v := new(big.Int).SetBytes(b)
+		if !v.IsUint64() {
+			return nil, fmt.Errorf("contract chainId config value exceeds 64 bits: malformed configuration")
+		}
+		chainID = v.Uint64()
 	}
 	// In contract mode there is always a chain configuration: a
 	// chain id of 0 is a defect, never a "no chain check" mode.
-	// The check against the RPC endpoint is unconditional.
+	// The check against the RPC endpoint is unconditional, and
+	// compares full values: a served chain id beyond 64 bits
+	// cannot truncate into a match either.
 	if chainID == 0 {
 		return nil, fmt.Errorf("chain id is 0: the chain configuration is missing or malformed")
 	}
@@ -622,8 +698,8 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 	if err != nil {
 		return nil, err
 	}
-	if actual.Uint64() != chainID {
-		return nil, fmt.Errorf("chain id mismatch: configuration says %d, RPC serves %d", chainID, actual.Uint64())
+	if actual.Cmp(new(big.Int).SetUint64(chainID)) != 0 {
+		return nil, fmt.Errorf("chain id mismatch: configuration says %d, RPC serves %s", chainID, actual)
 	}
 	declaredRPC := ""
 	if b, err := reg.GetConfig(ctx, KeyRPC); err != nil {
@@ -749,7 +825,8 @@ func (c ResolvedConfig) samePointerAs(o ResolvedConfig) bool {
 // persisted record is never adopted as a substitute for a live
 // contract read.
 func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
-	f.cycle = nil
+	obs := &walkObservations{}
+	defer obs.commit(f)
 	for pass := 0; ; pass++ {
 		saved, loadErr := f.loadSavedLocked(ctx)
 		if loadErr != nil {
@@ -771,7 +848,7 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 				saved = nil
 			}
 		}
-		if err := f.resolveWalkLocked(ctx, saved); err != nil {
+		if err := f.resolveWalkLocked(ctx, saved, obs); err != nil {
 			if loadErr != nil {
 				return loadErr
 			}
@@ -811,12 +888,65 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 	}
 }
 
+// walkObservations collects what the walks of one resolution
+// observed — a successor cycle, a rollback, a hop-budget
+// truncation — for the follower to record. A resolution may run
+// several walks (the persisted-record fixpoint re-walks from an
+// adopted record's pointer), and the records describe the
+// resolution as a whole. commit applies them as documented
+// there: a failed or merely stalled resolution must not erase
+// the record of a misconfiguration an operator still has to
+// fix.
+type walkObservations struct {
+	// cycle is set by any walk of the resolution that met a
+	// successor cycle.
+	cycle []common.Address
+	// cleanSettle is set when a walk reached the end of the
+	// chain it followed (a level with no successor, or a
+	// self-successor): the followed chain, as examined, has no
+	// cycle and was not truncated.
+	cleanSettle bool
+	trunc       bool
+	rbSeen      uint64
+	rbFloor     uint64
+	rbOK        bool
+}
+
+func (o *walkObservations) commit(f *FollowingRegistry) {
+	// A rollback detection is recorded whenever it was made,
+	// even on a resolution that then failed: it never erases
+	// anything.
+	if o.rbOK {
+		f.rollbackSeen, f.rollbackFloor, f.rollbackOK = o.rbSeen, o.rbFloor, true
+	}
+	if o.cleanSettle {
+		// A walk followed its chain to the end: any earlier
+		// cycle or truncation record no longer describes the
+		// chain as it now stands.
+		f.cycle = nil
+		f.truncated = false
+		return
+	}
+	if o.cycle != nil {
+		f.cycle = o.cycle
+	}
+	if o.trunc {
+		f.truncated = true
+	}
+}
+
 // resolveWalkLocked performs one contract walk: it reads the
 // contract chain starting from the last resolved location, or
 // from the bootstrap location on first use, adopting each level
 // that passes the adoption checks. saved is the persisted record
-// loaded by resolveLocked, or nil.
-func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *ResolvedConfig) error {
+// loaded by resolveLocked, or nil. Observations are accumulated
+// into obs, which resolveLocked commits when the resolution
+// ends.
+func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *ResolvedConfig, obs *walkObservations) error {
+	return f.walkLocked(ctx, saved, obs)
+}
+
+func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfig, obs *walkObservations) error {
 	// Boot order: a persisted cache record, when one exists, is
 	// the first dial — its chain pointer (RPC, chain id, contract)
 	// is where resolution starts. The manifest bootstrap pointer
@@ -852,25 +982,45 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 	// previously adopted state simply remains in force.
 	//
 	// The walk cannot spin forever on a cyclic successor chain:
-	// it tracks the contract addresses it has visited, and a
-	// successor pointing back at a visited address ends the walk
-	// at that point, with the same stall semantics as any other
-	// stall: the last adopted level stands, the resolution is not
-	// failed, and the loop is recorded (see DetectedCycle) so an
-	// operator can see the chain is cyclic and which contracts
-	// form the loop. A contract naming itself as its successor
-	// is not a cycle: it is the normal end of a chain. The hop
-	// counter remains as a backstop for pathological chains that
-	// never repeat an address.
+	// it tracks the (chain id, contract address) pairs it has
+	// visited — the same address on a different chain is a
+	// different level — and a successor pointing back at a
+	// visited level ends the walk at that point, with the same
+	// stall semantics as any other stall: the last adopted level
+	// stands, the resolution is not failed, and the loop is
+	// recorded (see DetectedCycle) so an operator can see the
+	// chain is cyclic and which contracts form the loop. A
+	// contract naming itself as its successor is not a cycle: it
+	// is the normal end of a chain. The hop counter remains as a
+	// backstop for pathological chains that never repeat a level;
+	// it counts distinct levels, so re-reading one level through
+	// the RPC endpoint it declares is not a second hop.
 	adopted := false
 	hops := 0
-	visited := make(map[common.Address]bool)
-	var visitOrder []common.Address
+	type levelKey struct {
+		chainID uint64
+		addr    common.Address
+	}
+	visited := make(map[levelKey]bool)
+	var visitOrder []levelKey
 	for {
-		if !visited[contract] {
-			visited[contract] = true
-			visitOrder = append(visitOrder, contract)
+		key := levelKey{chainID, contract}
+		if !visited[key] {
+			visited[key] = true
+			visitOrder = append(visitOrder, key)
 		}
+		if hops >= maxMigrationHops {
+			if adopted {
+				// The budget ended a walk that had adopted:
+				// it settles on the adopted level, and the
+				// truncation is recorded — the chain continues
+				// past what was examined.
+				obs.trunc = true
+				return nil
+			}
+			return fmt.Errorf("contract migration did not settle within %d hops", maxMigrationHops)
+		}
+		hops++
 		// Read and adopt the level at contract. When the level
 		// declares a different RPC endpoint for its chain, the
 		// level is adopted as read through the serving endpoint
@@ -878,14 +1028,17 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 		// adopted again in that form; a failure during the
 		// re-read leaves the serving form adopted.
 		var lvl *levelState
+		reads := 0
 		for {
-			if hops >= maxMigrationHops {
-				if adopted {
-					return nil
-				}
-				return fmt.Errorf("contract migration did not settle within %d hops", maxMigrationHops)
+			reads++
+			if reads > maxLevelReads {
+				// The level keeps declaring further endpoints
+				// without settling: settle on the form already
+				// adopted, as for a failed re-read. (Reaching
+				// the cap means earlier reads succeeded and
+				// were adopted, so lvl is set.)
+				return nil
 			}
-			hops++
 			l, err := f.readLevelOnce(ctx, client, rpcURL, chainID, contract)
 			if err != nil {
 				if adopted {
@@ -897,7 +1050,11 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 				// Configuration rollback: this level's state is
 				// older than a configuration already adopted. It
 				// is not adopted and the walk makes no further
-				// progress.
+				// progress. The detection is recorded (see
+				// DetectedRollback): a chain serving an older
+				// configuration than the accepted one must not
+				// look like a clean resolution.
+				obs.rbSeen, obs.rbFloor, obs.rbOK = l.version, f.maxVersion, true
 				if adopted {
 					return nil
 				}
@@ -923,10 +1080,11 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 			// Settled: this is the active contract. A zero
 			// successor and a self-successor are the normal end
 			// of a chain, not a cycle.
+			obs.cleanSettle = true
 			return nil
 		}
-		if visited[lvl.successor] {
-			// The chain loops back to a contract this walk has
+		if visited[levelKey{lvl.chainID, lvl.successor}] {
+			// The chain loops back to a level this walk has
 			// already read: following it would repeat the same
 			// levels forever. The walk cannot proceed past this
 			// point, so it settles on the last adopted level,
@@ -937,16 +1095,18 @@ func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *Resolv
 			// its successor is never followed), so there is
 			// always an adopted level to settle on.
 			start := 0
-			for i, a := range visitOrder {
-				if a == lvl.successor {
+			for i, k := range visitOrder {
+				if k.addr == lvl.successor && k.chainID == lvl.chainID {
 					start = i
 					break
 				}
 			}
 			cycle := make([]common.Address, 0, len(visitOrder)-start+1)
-			cycle = append(cycle, visitOrder[start:]...)
+			for _, k := range visitOrder[start:] {
+				cycle = append(cycle, k.addr)
+			}
 			cycle = append(cycle, lvl.successor)
-			f.cycle = cycle
+			obs.cycle = cycle
 			return nil
 		}
 		contract = lvl.successor
@@ -968,59 +1128,63 @@ func (f *FollowingRegistry) storeCachedLists(c *listCache) {
 	f.cached = c
 }
 
+// readPair reads the node list and the upgrade target from one
+// contract binding as one pair. The two values are only ever
+// used together, and they are only ever cached together: a pair
+// assembled from two reads at different times could name a
+// combination that never coexisted on-chain.
+func readPair(ctx context.Context, reg *EthRegistry) ([][32]byte, [32]byte, bool, error) {
+	nodes, err := reg.NodeMeasurements(ctx)
+	if err != nil {
+		return nil, [32]byte{}, false, err
+	}
+	up, has, err := reg.UpgradeTarget(ctx)
+	if err != nil {
+		return nil, [32]byte{}, false, err
+	}
+	return nodes, up, has, nil
+}
+
+// ReadSnapshot reads the node list and the upgrade target from
+// ONE resolution: a single ensure (one locked follow of the
+// contract chain) and one paired read of the resolved contract,
+// so the pair a caller assembles a Snapshot from always
+// coexisted. It is the combined read Holder.Refresh prefers.
+// When the contract cannot be read, the last complete adopted
+// pair (from a successful paired read, an adopted level, or the
+// persisted record) is served instead — never a pair assembled
+// field by field from different reads.
+func (f *FollowingRegistry) ReadSnapshot(ctx context.Context) ([][32]byte, [32]byte, bool, error) {
+	reg, err := f.ensure(ctx)
+	if err == nil {
+		var nodes [][32]byte
+		var up [32]byte
+		var has bool
+		nodes, up, has, err = readPair(ctx, reg)
+		if err == nil {
+			f.storeCachedLists(&listCache{nodes: nodes, upgrade: up, hasUp: has})
+			return nodes, up, has, nil
+		}
+	}
+	if c := f.cachedLists(); c != nil {
+		return c.nodes, c.upgrade, c.hasUp, nil
+	}
+	return nil, [32]byte{}, false, err
+}
+
 // NodeMeasurements implements Registry. When the contract cannot be
 // read, the last known list (from a successful read, or from the
 // persisted record) is served instead.
 func (f *FollowingRegistry) NodeMeasurements(ctx context.Context) ([][32]byte, error) {
-	reg, err := f.ensure(ctx)
-	if err != nil {
-		if c := f.cachedLists(); c != nil {
-			return c.nodes, nil
-		}
-		return nil, err
-	}
-	list, err := reg.NodeMeasurements(ctx)
-	if err != nil {
-		if c := f.cachedLists(); c != nil {
-			return c.nodes, nil
-		}
-		return nil, err
-	}
-	if c := f.cachedLists(); c == nil {
-		f.storeCachedLists(&listCache{nodes: list})
-	} else {
-		nc := *c
-		nc.nodes = list
-		f.storeCachedLists(&nc)
-	}
-	return list, nil
+	nodes, _, _, err := f.ReadSnapshot(ctx)
+	return nodes, err
 }
 
 // UpgradeTarget implements Registry, with the same fallback
 // behaviour as NodeMeasurements.
 func (f *FollowingRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
-	reg, err := f.ensure(ctx)
-	if err != nil {
-		if c := f.cachedLists(); c != nil {
-			return c.upgrade, c.hasUp, nil
-		}
-		return [32]byte{}, false, err
-	}
-	up, has, err := reg.UpgradeTarget(ctx)
-	if err != nil {
-		if c := f.cachedLists(); c != nil {
-			return c.upgrade, c.hasUp, nil
-		}
-		return [32]byte{}, false, err
-	}
-	if c := f.cachedLists(); c == nil {
-		f.storeCachedLists(&listCache{upgrade: up, hasUp: has})
-	} else {
-		nc := *c
-		nc.upgrade, nc.hasUp = up, has
-		f.storeCachedLists(&nc)
-	}
-	return up, has, nil
+	_, up, has, err := f.ReadSnapshot(ctx)
+	return up, has, err
 }
 
 // MarshalResolved serialises a ResolvedConfig for storage.

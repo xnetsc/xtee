@@ -34,6 +34,9 @@ type fakeContract struct {
 	hasUp     bool
 	successor common.Address
 	failLists bool
+	// failTarget makes the upgradeTarget read fail while every
+	// other read succeeds.
+	failTarget bool
 	// chainIDRaw, when set, is served verbatim as the chainId
 	// config entry (to construct malformed entries).
 	chainIDRaw []byte
@@ -166,6 +169,9 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 			}
 			return m.Outputs.Pack(c.db)
 		case "upgradeTarget":
+			if c.failTarget {
+				return nil, fmt.Errorf("target read failed")
+			}
 			return m.Outputs.Pack(c.upgrade)
 		}
 		return nil, fmt.Errorf("unhandled method %s", name)

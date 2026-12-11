@@ -163,5 +163,12 @@ func (r *EthRegistry) ConfigVersion(ctx context.Context) (uint64, error) {
 	if len(res) != 1 {
 		return 0, fmt.Errorf("call configVersion: %d results", len(res))
 	}
-	return res[0].(*big.Int).Uint64(), nil
+	v, ok := res[0].(*big.Int)
+	if !ok {
+		return 0, fmt.Errorf("call configVersion: unexpected result type %T", res[0])
+	}
+	if !v.IsUint64() {
+		return 0, fmt.Errorf("configVersion value %s exceeds 64 bits: malformed contract state", v)
+	}
+	return v.Uint64(), nil
 }

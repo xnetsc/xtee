@@ -271,7 +271,6 @@ section = "RA-TLS"
 type = "duration"
 short_help = "How often to refresh the measurement lists"
 default = "30s"
-default = ""
 
 [[flags]]
 name = "RATLSTCBPolicy"

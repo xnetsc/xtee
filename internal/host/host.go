@@ -39,6 +39,14 @@
 //	                             only to its own database, over this
 //	                             socket; the hop never leaves the
 //	                             enclave and carries no RA-TLS.
+//	RATLS_HOST_CONFIG_CACHE      path of the node's one config
+//	                             cache file, shared with the
+//	                             database program: the host's
+//	                             follower reads the same persisted
+//	                             record and honours the same
+//	                             anti-rollback floor, so the two
+//	                             halves of the node resolve one
+//	                             configuration.
 //	RATLS_SOFT_NODE_FILE         software quote source file
 //	RATLS_REGISTRY_FILE          measurement lists JSON file
 //	RATLS_REGISTRY_RPC           registry contract JSON-RPC URL
@@ -86,6 +94,7 @@ type Config struct {
 	PluginDeps      []string
 	SocketAddr      string
 	DBSocket        string
+	ConfigCachePath string
 	SoftNodeFile    string
 	RegistryFile    string
 	RegistryRPC     string
@@ -118,19 +127,20 @@ func splitCSV(s string) []string {
 // ConfigFromEnv reads the configuration from the environment.
 func ConfigFromEnv() (*Config, error) {
 	c := &Config{
-		Port:           3000,
-		Plugin:         os.Getenv("RATLS_HOST_PLUGIN"),
-		PluginsAllowed: splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
-		PluginDeps:     splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
-		SocketAddr:     os.Getenv("RATLS_HOST_SOCKET"),
-		DBSocket:       os.Getenv("RATLS_HOST_DB_SOCKET"),
-		SoftNodeFile:   os.Getenv("RATLS_SOFT_NODE_FILE"),
-		RegistryFile:   os.Getenv("RATLS_REGISTRY_FILE"),
-		RegistryRPC:    os.Getenv("RATLS_REGISTRY_RPC"),
-		ContractAddr:   os.Getenv("RATLS_CONTRACT_ADDR"),
-		TCBPolicy:      os.Getenv("RATLS_TCB_POLICY"),
-		CollateralURL:  os.Getenv("RATLS_COLLATERAL_URL"),
-		NTPServers:     splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
+		Port:            3000,
+		Plugin:          os.Getenv("RATLS_HOST_PLUGIN"),
+		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
+		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
+		SocketAddr:      os.Getenv("RATLS_HOST_SOCKET"),
+		DBSocket:        os.Getenv("RATLS_HOST_DB_SOCKET"),
+		ConfigCachePath: os.Getenv("RATLS_HOST_CONFIG_CACHE"),
+		SoftNodeFile:    os.Getenv("RATLS_SOFT_NODE_FILE"),
+		RegistryFile:    os.Getenv("RATLS_REGISTRY_FILE"),
+		RegistryRPC:     os.Getenv("RATLS_REGISTRY_RPC"),
+		ContractAddr:    os.Getenv("RATLS_CONTRACT_ADDR"),
+		TCBPolicy:       os.Getenv("RATLS_TCB_POLICY"),
+		CollateralURL:   os.Getenv("RATLS_COLLATERAL_URL"),
+		NTPServers:      splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -190,10 +200,12 @@ func Run(ctx context.Context, cfg *Config) error {
 	// The host runs the same Setup as the database program: the
 	// node's one contract-reachability gate is in there (first
 	// resolution retried, exiting before anything serves). The
-	// host installs no configuration sink of its own: the node
-	// keeps exactly one cache file, written by the database
-	// program; the host's follower resolves live from the same
-	// bootstrap pointer.
+	// host's follower reads the node's ONE config cache file —
+	// the same persisted record the database program's follower
+	// reads and writes — so both halves of the node first-dial
+	// the same pointer, honour the same anti-rollback floor, and
+	// adopt the same accepted configuration: the node has one
+	// resolved configuration, not one per program.
 	boot, err := ratlsboot.Setup(ctx, ratlsboot.Params{
 		SoftNodeFile:      cfg.SoftNodeFile,
 		RegistryFile:      cfg.RegistryFile,
@@ -203,6 +215,7 @@ func Run(ctx context.Context, cfg *Config) error {
 		TCBPolicyJSON:     cfg.TCBPolicy,
 		CollateralBaseURL: cfg.CollateralURL,
 		NTPServers:        cfg.NTPServers,
+		ConfigCachePath:   cfg.ConfigCachePath,
 	})
 	if err != nil {
 		return fmt.Errorf("RA-TLS setup: %w", err)
@@ -237,6 +250,27 @@ func Run(ctx context.Context, cfg *Config) error {
 			return fmt.Errorf("create session table: %w", err)
 		}
 	}
+
+	// Expired sessions are swept periodically, rows and replay
+	// state together, so sessions nobody ever looks up again do
+	// not accumulate in the database.
+	go func() {
+		ticker := time.NewTicker(appgw.SessionSweepInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				n, err := sessions.DeleteExpired(ctx)
+				if err != nil {
+					log.Printf("framework host: session sweep failed: %v", err)
+				} else if n > 0 {
+					log.Printf("framework host: session sweep removed %d expired sessions", n)
+				}
+			}
+		}
+	}()
 
 	frameworkServices.db = dbClient
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}

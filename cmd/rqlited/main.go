@@ -99,7 +99,10 @@ func main() {
 		name, cmd.Version, db.DBVersion, cmd.Commit, runtime.Compiler, cmd.CompilerCommand)
 	log.Printf("%s, target architecture is %s, operating system target is %s", runtime.Version(),
 		runtime.GOARCH, runtime.GOOS)
-	log.Printf("launch command: %s", strings.Join(os.Args, " "))
+	// The launch command line is not logged: it carries flag
+	// values, and some of them (the registry RPC URL above all)
+	// routinely embed credentials such as API keys.
+	log.Printf("launch command: %s (arguments not logged)", os.Args[0])
 
 	// Start requested profiling.
 	startProfile(cfg.CPUProfile, cfg.MemProfile, cfg.TraceProfile)
@@ -280,6 +283,23 @@ func main() {
 	pxy := proxy.New(str, clstrClient)
 	pxy.SetAPIAddr(cfg.HTTPAdv)
 
+	if cfg.RATLSEnable {
+		// In RA-TLS mode the store opens and the upgrade driver
+		// starts BEFORE the HTTP service: the driver's first
+		// marker refresh is synchronous, and it installs the
+		// write gate and the vote policy. The node's gateway
+		// starts serving the moment the database socket accepts,
+		// so the gate must already be in place by then: a node
+		// restarted after the transition marker must never, in
+		// any startup window, accept a write it is required to
+		// refuse permanently or grant a vote to an
+		// old-generation candidate.
+		if err := str.Open(); err != nil {
+			log.Fatalf("failed to open store: %s", err.Error())
+		}
+		ratlsBoot.StartUpgrade(mainCtx, str)
+	}
+
 	// Create the HTTP service.
 	//
 	// We want to start the HTTP server as soon as possible, so the node is responsive and external
@@ -291,15 +311,10 @@ func main() {
 	}
 
 	// Now, open store. How long this takes does depend on how much data is being stored by rqlite.
-	if err := str.Open(); err != nil {
-		log.Fatalf("failed to open store: %s", err.Error())
-	}
-	if cfg.RATLSEnable {
-		// Start the upgrade driver. Its first marker refresh is
-		// synchronous, so a node restarted after the transition
-		// marker has its gate closed and its vote policy
-		// installed before it serves.
-		ratlsBoot.StartUpgrade(mainCtx, str)
+	if !cfg.RATLSEnable {
+		if err := str.Open(); err != nil {
+			log.Fatalf("failed to open store: %s", err.Error())
+		}
 	}
 
 	// Register remaining status providers.
@@ -672,10 +687,7 @@ func startNodeMux(cfg *Config, ln net.Listener) (*tcp.Mux, error) {
 	}
 
 	var mux *tcp.Mux
-	if cfg.RATLSEnable {
-		mux, err = tcp.NewTLSMuxWithConfig(ln, adv, ratlsBoot.NodeServerConfig(), ratlsBoot.MuxPeerCallback())
-		log.Println("enabling node-to-node RA-TLS")
-	} else if cfg.NodeX509Cert != "" {
+	if cfg.NodeX509Cert != "" {
 		var b strings.Builder
 		b.WriteString(fmt.Sprintf("enabling node-to-node encryption with cert: %s, key: %s",
 			cfg.NodeX509Cert, cfg.NodeX509Key))
@@ -721,13 +733,22 @@ func clusterService(cfg *Config, ln net.Listener, db cluster.Database, mgr clust
 		c.SetJoinDecider(func(conn net.Conn, jr *commandproto.JoinRequest) {
 			m, ok := ratlsBoot.Peers.Get(conn.RemoteAddr().String())
 			if !ok {
+				// The joiner's measurement is not on record, so
+				// it is unclassified: it joins as a non-voter
+				// until it is classified. Granting the suffrage
+				// it asked for here would let an upgrade target
+				// (or any unverified node) vote before anyone
+				// has established what it is; the upgrade driver
+				// promotes verified nodes later.
+				jr.Voter = false
+				log.Printf("RA-TLS: join from %s (node %s) has no verified peer record; forcing non-voter until classified", conn.RemoteAddr(), jr.Id)
 				return
 			}
 			if ratlsBoot.Classifier.Classify(m) == registry.RoleUpgradeSync {
 				// The contract's upgrade target joins for full data
 				// synchronisation only: it must not become a voter.
 				jr.Voter = false
-				ratlsBoot.NoteUpgradePeer(jr.Id, jr.Address)
+				ratlsBoot.NoteUpgradePeer(jr.Id, jr.Address, m)
 				log.Printf("RA-TLS: upgrade target %x joining as non-voter", m)
 			}
 		})

@@ -31,6 +31,11 @@ func (c *countingDB) Query(ctx context.Context, sql string, params ...any) ([]st
 	return c.inner.Query(ctx, sql, params...)
 }
 
+func (c *countingDB) ExecuteMany(ctx context.Context, stmts [][]any) error {
+	c.executes++
+	return c.inner.ExecuteMany(ctx, stmts)
+}
+
 func newCachedSessions(ttl time.Duration) (*CachedSessions, *SessionStore, *countingDB, *stubDB) {
 	stub := &stubDB{sessions: map[string][]any{}}
 	counting := &countingDB{inner: stub}

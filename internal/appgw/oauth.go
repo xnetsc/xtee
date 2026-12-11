@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/big"
 	"net/http"
 	"strings"
@@ -210,10 +211,10 @@ func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (
 	if k, ok := v.keys[provider+"/"+kid]; ok {
 		return k, nil
 	}
-	if last, ok := v.lastFetch[provider]; ok && time.Since(last) < v.refetchInterval() {
+	if last, ok := v.lastFetch[provider]; ok && v.now().Sub(last) < v.refetchInterval() {
 		return nil, fmt.Errorf("no JWKS key with kid %q", kid)
 	}
-	v.lastFetch[provider] = time.Now()
+	v.lastFetch[provider] = v.now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -230,11 +231,13 @@ func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (
 	if err := json.NewDecoder(resp.Body).Decode(&set); err != nil {
 		return nil, err
 	}
-	for id := range v.keys {
-		if strings.HasPrefix(id, provider+"/") {
-			delete(v.keys, id)
-		}
-	}
+	// The fetched set is validated before it is installed, as a
+	// whole: a set carrying an invalid RSA key (an even, tiny, or
+	// absurd exponent; a trivially small modulus) is not
+	// installed at all — the previously installed set stays in
+	// force — because a garbage-but-decodable response must not
+	// silently replace the provider's real keys.
+	fetched := make(map[string]*rsa.PublicKey)
 	for _, k := range set.Keys {
 		if k.Kty != "RSA" {
 			continue
@@ -247,11 +250,32 @@ func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (
 		if err != nil {
 			continue
 		}
+		if len(eb) > 4 {
+			log.Printf("appgw: JWKS set from %s not installed: key %q has an absurd exponent length %d", url, k.Kid, len(eb))
+			return nil, fmt.Errorf("JWKS key %q has an absurd exponent", k.Kid)
+		}
 		e := 0
 		for _, b := range eb {
 			e = e<<8 | int(b)
 		}
-		v.keys[provider+"/"+k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: e}
+		if e < 3 || e%2 == 0 {
+			log.Printf("appgw: JWKS set from %s not installed: key %q has invalid exponent %d", url, k.Kid, e)
+			return nil, fmt.Errorf("JWKS key %q has invalid exponent %d", k.Kid, e)
+		}
+		n := new(big.Int).SetBytes(nb)
+		if n.BitLen() < 2048 {
+			log.Printf("appgw: JWKS set from %s not installed: key %q has a trivially small modulus (%d bits)", url, k.Kid, n.BitLen())
+			return nil, fmt.Errorf("JWKS key %q has a trivially small modulus", k.Kid)
+		}
+		fetched[provider+"/"+k.Kid] = &rsa.PublicKey{N: n, E: e}
+	}
+	for id := range v.keys {
+		if strings.HasPrefix(id, provider+"/") {
+			delete(v.keys, id)
+		}
+	}
+	for id, k := range fetched {
+		v.keys[id] = k
 	}
 	if k, ok := v.keys[provider+"/"+kid]; ok {
 		return k, nil

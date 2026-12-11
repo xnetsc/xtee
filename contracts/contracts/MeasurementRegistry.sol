@@ -37,7 +37,13 @@ contract MeasurementRegistry {
     address public successor;
 
     // Configuration version. It increases on every configuration
-    // change (setConfig, setSuccessor) and never decreases. The
+    // change — setConfig, setSuccessor, the node list changes
+    // (addNodeMeasurements, removeNodeMeasurements), the upgrade
+    // target changes (setUpgradeTarget, clearUpgradeTarget) and
+    // the passkey changes (setPasskey, clearPasskey) — and never
+    // decreases. Every state a reader's configuration identity
+    // covers is behind this counter, so a version increase is
+    // what tells readers any of it changed. The
     // version is one continuous sequence across a migration chain:
     // a successor contract is deployed with the predecessor's
     // current version as its initial version (see the constructor),
@@ -94,15 +100,44 @@ contract MeasurementRegistry {
     function transferOwnership(address newOwner) external onlyOwner {
         require(newOwner != address(0), "zero address");
         owner = newOwner;
+        // The passkey was authorised by the previous owner; it
+        // does not carry over to the new one.
+        passkeyX = 0;
+        passkeyY = 0;
+        passkeySet = false;
+        passkeyNonce = 0;
         emit OwnerChanged(newOwner);
+        emit PasskeyChanged();
+    }
+
+    // P-256 field prime and curve coefficient b; the curve
+    // equation is y^2 = x^3 - 3x + b (mod p). OpenZeppelin's P256
+    // exposes verification but no point-validity check, so
+    // setPasskey validates the point directly.
+    uint256 private constant P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF;
+    uint256 private constant P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B;
+
+    function _requireValidP256Point(uint256 x, uint256 y) internal pure {
+        require(x < P256_P && y < P256_P, "passkey point out of field");
+        uint256 lhs = mulmod(y, y, P256_P);
+        uint256 x3 = mulmod(mulmod(x, x, P256_P), x, P256_P);
+        uint256 rhs = addmod(addmod(x3, P256_B, P256_P), P256_P - mulmod(3, x, P256_P), P256_P);
+        require(lhs == rhs, "passkey point not on curve");
     }
 
     /// @notice Replace the passkey. Owner only; the passkey itself
-    /// cannot do this, not even through executeWithPasskey.
+    /// cannot do this, not even through executeWithPasskey. The
+    /// coordinates must form a valid P-256 point, and replacing
+    /// the key restarts its nonce sequence: signatures made for
+    /// the previous key's sequence are meaningless to the new
+    /// key, and a stale high nonce would only wedge it.
     function setPasskey(uint256 x, uint256 y) external onlyOwner {
+        _requireValidP256Point(x, y);
         passkeyX = x;
         passkeyY = y;
         passkeySet = true;
+        passkeyNonce = 0;
+        configVersion += 1;
         emit PasskeyChanged();
     }
 
@@ -110,6 +145,8 @@ contract MeasurementRegistry {
         passkeyX = 0;
         passkeyY = 0;
         passkeySet = false;
+        passkeyNonce = 0;
+        configVersion += 1;
         emit PasskeyChanged();
     }
 
@@ -156,6 +193,7 @@ contract MeasurementRegistry {
                 _nodeList.push(m);
             }
         }
+        configVersion += 1;
         emit NodeMeasurementsAdded(ms);
     }
 
@@ -172,6 +210,7 @@ contract MeasurementRegistry {
                 delete _nodeIndex[m];
             }
         }
+        configVersion += 1;
         emit NodeMeasurementsRemoved(ms);
     }
 
@@ -184,19 +223,27 @@ contract MeasurementRegistry {
     function setUpgradeTarget(bytes32 m) external onlyManager {
         require(m != bytes32(0), "zero measurement");
         upgradeTarget = m;
+        configVersion += 1;
         emit UpgradeTargetSet(m);
     }
 
     function clearUpgradeTarget() external onlyManager {
         upgradeTarget = bytes32(0);
+        configVersion += 1;
         emit UpgradeTargetCleared();
     }
 
     // ----- migration and contract-held configuration -----
 
     /// @notice Point readers at a successor contract. Owner only:
-    /// replacing the trust anchor is not a daily operation.
+    /// replacing the trust anchor is not a daily operation. The
+    /// successor must be a deployed contract: the zero address
+    /// and an address without code can never serve a
+    /// configuration, and pointing readers at one would strand
+    /// them on a dead pointer instead of failing here.
     function setSuccessor(address newSuccessor) external onlyOwner {
+        require(newSuccessor != address(0), "zero address");
+        require(newSuccessor.code.length > 0, "successor has no code");
         successor = newSuccessor;
         configVersion += 1;
         emit SuccessorSet(newSuccessor);

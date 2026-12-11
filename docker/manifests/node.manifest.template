@@ -32,6 +32,11 @@
 libos.entrypoint = "/app/ratls-node"
 loader.log_level = "warning"
 
+# Gramine's flock returns ENOSYS unless this is set, and bbolt
+# (the database's storage engine) cannot open its file without
+# flock; with it, flock is emulated inside the enclave.
+sys.experimental__enable_flock = true
+
 loader.argv = [
   "ratls-node",
   "-node-id", "{{ node_id }}",
@@ -57,6 +62,7 @@ loader.env.RATLS_HOST_PLUGINS_ALLOWED = "{{ plugin }}"
 loader.env.RATLS_HOST_PLUGIN_DEPS = "{{ plugin_deps }}"
 loader.env.RATLS_HOST_SOCKET = "@ratls-business"
 loader.env.RATLS_HOST_DB_SOCKET = "/data/db/db.sock"
+loader.env.RATLS_HOST_CONFIG_CACHE = "/data/db/ratls-config.json"
 loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
 loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
 loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
