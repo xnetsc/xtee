@@ -234,21 +234,39 @@ func Run(ctx context.Context, cfg *Config) error {
 	// list to spread over and nothing to fail over to.
 	dbClient := appgw.NewUnixDBClient(cfg.DBSocket)
 	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL, Now: boot.Clock.Now}
-	// The database cluster may still be electing a leader when the
-	// host starts; retry schema creation for a while.
+	// The database cluster may still be forming when the host
+	// starts: a fresh node can spend minutes joining its cluster
+	// (or, as designated bootstrapper, probing before it
+	// bootstraps), and for all of that time the store answers
+	// schema creation with a leader-absence error. That state is
+	// not a failure, so it is retried until the store is usable,
+	// however long formation takes; when formation truly fails
+	// the database half exits fatally and ends the process, so
+	// this wait cannot outlive it. Any other error is a genuine
+	// failure and keeps the bounded behaviour: retry briefly,
+	// then return it.
+	waitingForLeader := false
 	for {
 		err := sessions.EnsureSchema(ctx)
 		if err == nil {
 			break
+		}
+		if schemaNotReady(err) {
+			if !waitingForLeader {
+				waitingForLeader = true
+				log.Printf("framework host: the database has no leader yet (cluster still forming), waiting to create the session table")
+			}
+		} else if time.Since(startTime) > 60*time.Second {
+			return fmt.Errorf("create session table: %w", err)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
-		if time.Since(startTime) > 60*time.Second {
-			return fmt.Errorf("create session table: %w", err)
-		}
+	}
+	if waitingForLeader {
+		log.Printf("framework host: the database has a leader, session table created")
 	}
 
 	// Expired sessions are swept periodically, rows and replay
@@ -322,6 +340,18 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	return nil
+}
+
+// schemaNotReady reports whether a schema-creation error is the
+// database store not being usable yet because the cluster has
+// no leader (it is still forming, or this node is a follower
+// whose write cannot be forwarded yet), as opposed to a genuine
+// failure. The store surfaces leader absence in exactly these
+// two forms: the HTTP layer's "leader not found" response and
+// the execute path's "not leader" result error.
+func schemaNotReady(err error) bool {
+	return strings.Contains(err.Error(), "leader not found") ||
+		strings.Contains(err.Error(), "not leader")
 }
 
 func waitForSocket(ctx context.Context, addr string, timeout time.Duration) error {
