@@ -304,9 +304,14 @@ func (b *Boot) ProbePeer(addr string) {
 	d.OnPeer = b.WSDialPeerCallback()
 	conn, err := d.Dial(addr, 10*time.Second)
 	if err != nil {
-		log.Printf("RA-TLS: probe dial to peer %s failed: %v", addr, err)
+		log.Printf("RA-TLS: probe dial to peer %s failed: %v (own measurement %x)", addr, err, b.Identity().Measurement)
 		return
 	}
+	peerText := "(not recorded)"
+	if m, ok := b.Peers.Get(addr); ok {
+		peerText = fmt.Sprintf("%x", m)
+	}
+	log.Printf("RA-TLS: probe dial to peer %s succeeded: peer measurement %s (own measurement %x)", addr, peerText, b.Identity().Measurement)
 	_ = conn.Close()
 }
 
@@ -564,6 +569,12 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	clk := clock.New(ntpServers, func(err error) {
 		log.Fatalf("coordinated clock fatal, process exiting: %v", err)
 	})
+	// From here the process log's timestamps come from the
+	// coordinated clock: until its first synchronisation succeeds
+	// they track the system clock, and the synchronisation's
+	// correction line in the log marks where they become
+	// coordinated time.
+	clock.SetLogClock(clk)
 	if b.follower != nil {
 		// The clock's background retry rounds re-read the
 		// contract through the same adoption path as this
@@ -759,6 +770,7 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	if b.Classifier != nil {
 		b.Classifier.SetOwn(id.Measurement)
 	}
+	log.Printf("RA-TLS: identity re-issued for the changed configuration: new measurement %x (configuration identity %x)", id.Measurement, cfgID)
 }
 
 // adoptedNTPServers re-reads the contract through the follower's
@@ -819,6 +831,8 @@ func (b *Boot) runClockGate(ctx context.Context, clk *clock.Clock) error {
 		if err == nil {
 			if failed > 0 {
 				log.Printf("gate clock: synchronisation succeeded after %d failed attempts; proceeding", failed)
+			} else {
+				log.Printf("gate clock: synchronisation succeeded; proceeding")
 			}
 			return nil
 		}

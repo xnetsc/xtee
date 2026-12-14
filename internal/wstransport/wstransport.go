@@ -17,6 +17,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"sync"
@@ -122,12 +123,21 @@ func (s *Server) Layer(path string) *Layer {
 	s.mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
+			log.Printf("WSS transport: accepting a connection on %s from %s failed: %v", path, r.RemoteAddr, err)
 			return
 		}
 		if s.onPeer != nil {
 			s.onPeer(r.RemoteAddr, r.TLS)
 		}
 		nc := websocket.NetConn(context.Background(), c, websocket.MessageBinary)
+		if path != "/formation" {
+			// The formation channel's connections are logged by
+			// the announcer itself, with the announcement's own
+			// fields; the transport logs the channels that have
+			// no richer narrator (Raft and cluster traffic).
+			log.Printf("WSS transport: accepted a connection on %s from %s", path, r.RemoteAddr)
+			nc = &loggedConn{Conn: nc, desc: fmt.Sprintf("accepted on %s from %s", path, r.RemoteAddr)}
+		}
 		select {
 		case l.conns <- nc:
 		case <-l.closed:
@@ -257,5 +267,31 @@ func (d *Dialer) Dial(address string, timeout time.Duration) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("wss dial %s%s: %w", address, d.Path, err)
 	}
-	return websocket.NetConn(context.Background(), c, websocket.MessageBinary), nil
+	nc := websocket.NetConn(context.Background(), c, websocket.MessageBinary)
+	if d.Path == "/formation" {
+		return nc, nil
+	}
+	log.Printf("WSS transport: connection established to peer %s%s", address, d.Path)
+	return &loggedConn{Conn: nc, desc: fmt.Sprintf("dialed to %s%s", address, d.Path)}, nil
+}
+
+// loggedConn wraps a connection so its close is recorded exactly
+// once. A disconnect is an event the log must carry, and the
+// transport is the one layer that sees every connection end,
+// whichever side closed it and whichever channel it carried.
+// Dial failures are not logged here: every caller that dials
+// with context of its own (the announcer, the peer probe, the
+// join paths) logs its failures itself, with its own fields.
+type loggedConn struct {
+	net.Conn
+	once sync.Once
+	desc string
+}
+
+func (c *loggedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		log.Printf("WSS transport: connection closed (%s)", c.desc)
+	})
+	return err
 }

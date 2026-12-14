@@ -245,6 +245,17 @@ func NewUpgradeDriver(holder *registry.Holder, own func() [32]byte, peers *ratls
 	}
 }
 
+// ownText renders this node's identity fields for the driver's
+// log lines: its node ID from the store and its own measurement,
+// the same field set the node's other peer-related lines carry.
+func (d *UpgradeDriver) ownText() string {
+	id := ""
+	if d.st != nil {
+		id = d.st.ID()
+	}
+	return fmt.Sprintf("own node ID %s, own measurement %s", id, registry.FormatMeasurement(d.own()))
+}
+
 // NotePeer records the Raft identity of a node that joined as
 // the contract's upgrade target, with the measurement the join
 // decider verified for it.
@@ -408,7 +419,7 @@ func (d *UpgradeDriver) refreshMarker(ctx context.Context) {
 		now := time.Now()
 		d.flipTime.Store(&now)
 		d.flipApplied.Store(d.st.AppliedIndex())
-		log.Printf("upgrade: transition marker applied on this old-generation node; writes are now refused and votes are granted only to the %d successor-generation voters", len(set))
+		log.Printf("upgrade: transition marker applied on this old-generation node; writes are now refused and votes are granted only to the %d successor-generation voters (successor set %v, target measurement %s, %s)", len(set), set, registry.FormatMeasurement(target), d.ownText())
 	}
 }
 
@@ -611,10 +622,10 @@ func (d *UpgradeDriver) leaderStep(ctx context.Context, target [32]byte) {
 		}
 		if prog, ok := d.st.PeerProgress(n.ID); ok && prog >= commit {
 			if err := d.st.Promote(ctx, &commandproto.PromoteNodeRequest{Id: n.ID}); err != nil {
-				log.Printf("upgrade: promote successor %s: %v", n.ID, err)
+				log.Printf("upgrade: promote successor %s at %s: %v (%s)", n.ID, n.Addr, err, d.ownText())
 				continue
 			}
-			log.Printf("upgrade: promoted successor %s to voter", n.ID)
+			log.Printf("upgrade: promoted successor %s at %s to voter (%s)", n.ID, n.Addr, d.ownText())
 			promoted = true
 		}
 	}
@@ -675,7 +686,7 @@ func (d *UpgradeDriver) leaderStep(ctx context.Context, target [32]byte) {
 	}
 	d.markerIndex.Store(idx)
 	d.markerOldSet.Store(&oldSet)
-	log.Printf("upgrade: transition marker appended at log index %d; transition started on the old leader: old measurement %s, new measurement %s (successor set %v, required voters %d)", idx, strings.Join(oldSet, ", "), registry.FormatMeasurement(target), set, required)
+	log.Printf("upgrade: transition marker appended at log index %d; transition started on the old leader: old measurement %s, new measurement %s (successor set %v, required voters %d, %s)", idx, strings.Join(oldSet, ", "), registry.FormatMeasurement(target), set, required, d.ownText())
 }
 
 // retiringMeasurements computes the retiring generation's
@@ -858,7 +869,7 @@ func (d *UpgradeDriver) stepdownStep() {
 	}
 	// Judgement confirmed.
 	if err := d.st.Stepdown(true, best); err != nil {
-		log.Printf("upgrade: leadership transfer to successor %s: %v", best, err)
+		log.Printf("upgrade: leadership transfer to successor %s: %v (%s)", best, err, d.ownText())
 		return
 	}
 	d.stepdownDone.Store(true)
@@ -867,9 +878,9 @@ func (d *UpgradeDriver) stepdownStep() {
 		if !okOlds {
 			olds = registry.FormatMeasurement(d.own())
 		}
-		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); transition ended on the old leader: old measurement %s, new measurement %s; leadership transferred to %s", len(*set), threshold, olds, registry.FormatMeasurement(target), best)
+		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); transition ended on the old leader: old measurement %s, new measurement %s; leadership transferred to %s (%s)", len(*set), threshold, olds, registry.FormatMeasurement(target), best, d.ownText())
 	} else {
-		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); leadership transferred to %s", len(*set), threshold, best)
+		log.Printf("upgrade: completion judgement confirmed (all %d successor-generation voters applied through the marker at index %d); leadership transferred to %s (%s)", len(*set), threshold, best, d.ownText())
 	}
 }
 
@@ -895,7 +906,7 @@ func (d *UpgradeDriver) removalStep(ctx context.Context) {
 	// transition does not depend on there being work left.
 	if d.newLeaderStartLogged.CompareAndSwap(false, true) {
 		if olds, ok := d.oldSetText(*target); ok {
-			log.Printf("upgrade: transition started on the new leader: old measurement %s, new measurement %s; retirement of the old generation is in progress", olds, registry.FormatMeasurement(*target))
+			log.Printf("upgrade: transition started on the new leader: old measurement %s, new measurement %s; retirement of the old generation is in progress (%s)", olds, registry.FormatMeasurement(*target), d.ownText())
 		}
 	}
 
@@ -919,9 +930,9 @@ func (d *UpgradeDriver) removalStep(ctx context.Context) {
 	if victim == nil {
 		if d.completeLogged.CompareAndSwap(false, true) {
 			if olds, ok := d.oldSetText(*target); ok {
-				log.Printf("upgrade: transition complete on the new leader: old measurement %s, new measurement %s; the configuration is entirely the successor generation (%d voters)", olds, registry.FormatMeasurement(*target), voters)
+				log.Printf("upgrade: transition complete on the new leader: old measurement %s, new measurement %s; the configuration is entirely the successor generation (%d voters, %s)", olds, registry.FormatMeasurement(*target), voters, d.ownText())
 			} else {
-				log.Printf("upgrade: transition complete; the configuration is entirely the successor generation (%d voters)", voters)
+				log.Printf("upgrade: transition complete; the configuration is entirely the successor generation (%d voters, %s)", voters, d.ownText())
 			}
 		}
 		return
@@ -953,17 +964,17 @@ func (d *UpgradeDriver) removalStep(ctx context.Context) {
 		if d.removeWaitFrom.Load() == nil {
 			d.removeWaitFrom.Store(&now)
 		} else if time.Since(*d.removeWaitFrom.Load()) > upgradeCheckTimeout && d.removeHalted.CompareAndSwap(false, true) {
-			log.Printf("upgrade: HALT REPORT: removal of node %s not attempted: %s; the removal sequence is halted and the old node stays in the configuration", victim.ID, fail)
+			log.Printf("upgrade: HALT REPORT: removal of node %s at %s not attempted: %s; the removal sequence is halted and the old node stays in the configuration (%s)", victim.ID, victim.Addr, fail, d.ownText())
 		}
 		return
 	}
 	d.removeWaitFrom.Store(nil)
 	d.removeHalted.Store(false)
 	if err := d.st.Remove(ctx, &commandproto.RemoveNodeRequest{Id: victim.ID}); err != nil {
-		log.Printf("upgrade: remove old node %s: %v", victim.ID, err)
+		log.Printf("upgrade: remove old node %s at %s: %v (%s)", victim.ID, victim.Addr, err, d.ownText())
 		return
 	}
-	log.Printf("upgrade: removed old node %s from the configuration (verified applied through log index %d; live fully-synced successor voters meet the required %d)", victim.ID, last, required)
+	log.Printf("upgrade: removed old node %s at %s from the configuration (verified applied through log index %d; live fully-synced successor voters meet the required %d, %s)", victim.ID, victim.Addr, last, required, d.ownText())
 }
 
 // isSuccessorMember reports whether a configuration member is
@@ -1088,6 +1099,6 @@ func (d *UpgradeDriver) maintainBindings(ctx context.Context, nodes []*store.Ser
 	}
 	d.boundMu.Unlock()
 	for _, c := range missing {
-		log.Printf("upgrade: successor bound in the log: %s", c.id)
+		log.Printf("upgrade: successor bound in the log: %s at %s, measurement %s (%s)", c.id, c.addr, registry.FormatMeasurement(c.measurement), d.ownText())
 	}
 }

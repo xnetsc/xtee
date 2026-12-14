@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -370,7 +371,7 @@ func ParseFlags(name, desc string, build *BuildInfo, args []string) (*Config, er
 
 	// Ensure no args come after the data directory.
 	if fs.NArg() > 1 {
-		fmt.Fprintf(os.Stderr, "arguments after data directory (%s) are not accepted (%s)\n",
+		log.Printf("arguments after data directory (%s) are not accepted (%s)",
 			config.DataPath, fs.Args()[1:])
 		os.Exit(1)
 	}
@@ -383,9 +384,10 @@ func ParseFlags(name, desc string, build *BuildInfo, args []string) (*Config, er
 
 func errorExit(code int, msg string) {
 	if code != 0 {
-		fmt.Fprintf(os.Stderr, "fatal: ")
+		log.Printf("fatal: %s", msg)
+	} else {
+		log.Printf("%s", msg)
 	}
-	fmt.Fprintf(os.Stderr, "%s\n", msg)
 	os.Exit(code)
 }
 

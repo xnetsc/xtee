@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -529,6 +530,97 @@ func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 		c.ItemsRead == o.ItemsRead
 }
 
+// endpointText renders an endpoint URL for the log as scheme and
+// host only: RPC and collateral URLs routinely embed credentials
+// (API keys in the query string above all), and the log carries
+// the endpoint's identity, never its secrets.
+func endpointText(raw string) string {
+	if raw == "" {
+		return "(none)"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "(unparseable endpoint)"
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func stringListText(ss []string) string {
+	if len(ss) == 0 {
+		return "(none)"
+	}
+	return strings.Join(ss, ",")
+}
+
+func optStringText(present bool, v string) string {
+	if !present {
+		return "(absent)"
+	}
+	return v
+}
+
+func tcbPolicyText(present bool, v string) string {
+	if !present {
+		return "(absent)"
+	}
+	return fmt.Sprintf("present (%d bytes)", len(v))
+}
+
+// logConfigAdoption records the adoption of next over prev in the
+// log, so a configuration change can be replayed from the log
+// alone. A first adoption (prev nil) is one line naming the whole
+// configuration and where it came from. A re-adoption logs one
+// line per item whose value changed: which item, from what, to
+// what, and the source the new value was adopted from. Secret
+// material never appears: endpoint URLs are reduced to scheme
+// and host, and the TCB policy is named by presence and size
+// only, never by its text.
+func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string) {
+	if prev == nil {
+		log.Printf("RA-TLS: configuration adopted from %s: contract %s, chain ID %d, RPC endpoint %s, version %d",
+			source, next.Contract, next.ChainID, endpointText(next.RPC), next.Version)
+		prev = &ResolvedConfig{}
+	} else {
+		if prev.Contract != next.Contract {
+			log.Printf("RA-TLS: configuration item changed: contract (successor adopted): %s -> %s (source: %s, configuration version %d -> %d)",
+				prev.Contract, next.Contract, source, prev.Version, next.Version)
+		}
+		if prev.RPC != next.RPC {
+			log.Printf("RA-TLS: configuration item changed: RPC endpoint: %s -> %s (source: %s, contract %s, version %d)",
+				endpointText(prev.RPC), endpointText(next.RPC), source, next.Contract, next.Version)
+		}
+		if prev.ChainID != next.ChainID {
+			log.Printf("RA-TLS: configuration item changed: chain ID: %d -> %d (source: %s, contract %s, version %d)",
+				prev.ChainID, next.ChainID, source, next.Contract, next.Version)
+		}
+		if prev.Version != next.Version && prev.Contract == next.Contract {
+			log.Printf("RA-TLS: configuration item changed: configuration version: %d -> %d (source: %s, contract %s)",
+				prev.Version, next.Version, source, next.Contract)
+		}
+	}
+	item := func(name, oldV, newV string) {
+		if oldV != newV {
+			log.Printf("RA-TLS: configuration item changed: %s: %s -> %s (source: %s, contract %s, version %d)",
+				name, oldV, newV, source, next.Contract, next.Version)
+		}
+	}
+	// The measurement list and the upgrade target are part of
+	// every level adoption itself, so they are always compared.
+	item("node measurements", stringListText(prev.NodeMeasurements), stringListText(next.NodeMeasurements))
+	item("upgrade target", optStringText(prev.HasUpgradeTarget, prev.UpgradeTarget), optStringText(next.HasUpgradeTarget, next.UpgradeTarget))
+	// The remaining entries are compared only when the new
+	// record actually carries them read (ItemsRead): a level
+	// adopted without its entries has not changed them, it
+	// merely has not read them yet, and the fill that completes
+	// the record logs them when they land.
+	if next.ItemsRead {
+		item("node list", stringListText(prev.Nodes), stringListText(next.Nodes))
+		item("NTP servers", optStringText(prev.HasNTPServers, stringListText(prev.NTPServers)), optStringText(next.HasNTPServers, stringListText(next.NTPServers)))
+		item("TCB policy", tcbPolicyText(prev.HasTCBPolicy, prev.TCBPolicy), tcbPolicyText(next.HasTCBPolicy, next.TCBPolicy))
+		item("collateral URL", optStringText(prev.HasCollateralURL, endpointText(prev.CollateralURL)), optStringText(next.HasCollateralURL, endpointText(next.CollateralURL)))
+	}
+}
+
 func hexMeasurements(ms [][32]byte) []string {
 	if len(ms) == 0 {
 		return nil
@@ -940,10 +1032,12 @@ func (f *FollowingRegistry) adoptedItems(ctx context.Context) (*configItems, boo
 	}
 	f.items, f.itemsKey, f.itemsDone = it, key, true
 	if it.clean() {
+		prev := f.resolved
 		cp := *f.resolved
 		it.applyTo(&cp)
 		cp.ItemsRead = true
 		f.resolved = &cp
+		logConfigAdoption(prev, &cp, "the contract's configuration entries")
 		if h := f.sink.Load(); h != nil {
 			if err := h.sink.Save(ctx, cp); err == nil {
 				f.savedOK = true
@@ -1115,9 +1209,11 @@ func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) (bool, 
 	if err != nil {
 		return false, nil
 	}
+	prev := f.resolved
 	f.active = reg
 	cp := *saved
 	f.resolved = &cp
+	logConfigAdoption(prev, &cp, "the persisted record")
 	f.resolvedAt = time.Now()
 	f.savedOK = true // the sink already holds exactly this state
 	if c != nil {
@@ -1275,8 +1371,10 @@ func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, sav
 	f.cached = lvl.lists
 	f.cached.applyTo(&resolved)
 	changed := f.resolved == nil || !f.resolved.sameCoreAs(resolved) || listsChanged
+	prev := f.resolved
 	f.active = lvl.reg
 	f.resolved = &resolved
+	logConfigAdoption(prev, &resolved, "a contract read")
 	f.resolvedAt = time.Now()
 	f.liveResolved.Store(true)
 	if lvl.version > f.maxVersion {
@@ -1686,6 +1784,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			if l.declaredRPC == "" || l.declaredRPC == rpcURL {
 				break
 			}
+			log.Printf("RA-TLS: the configuration at contract %s declares RPC endpoint %s, different from the endpoint in use (%s); reconnecting to read on from the declared endpoint", l.contract, endpointText(l.declaredRPC), endpointText(rpcURL))
 			nc, err := ethclient.Dial(l.declaredRPC)
 			if err != nil {
 				finish()

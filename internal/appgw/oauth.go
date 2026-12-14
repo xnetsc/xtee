@@ -221,14 +221,17 @@ func (v *OAuthVerifier) keyFor(ctx context.Context, provider, url, kid string) (
 	}
 	resp, err := v.HTTP.Do(req)
 	if err != nil {
+		log.Printf("appgw: fetching the JWKS for provider %s from %s (for key %q) failed: %v; authentication for this provider cannot proceed until a fetch succeeds", provider, url, kid, err)
 		return nil, fmt.Errorf("fetch JWKS: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
+		log.Printf("appgw: fetching the JWKS for provider %s from %s (for key %q) answered %s; authentication for this provider cannot proceed until a fetch succeeds", provider, url, kid, resp.Status)
 		return nil, fmt.Errorf("fetch JWKS: %s", resp.Status)
 	}
 	var set jwks
 	if err := json.NewDecoder(resp.Body).Decode(&set); err != nil {
+		log.Printf("appgw: decoding the JWKS fetched for provider %s from %s failed: %v; the fetched set was not installed", provider, url, err)
 		return nil, err
 	}
 	// The fetched set is validated before it is installed, as a

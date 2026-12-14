@@ -53,6 +53,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -369,6 +370,11 @@ func (t *pluginTransport) disconnect(id uint64, c *pluginClient, err error) {
 		pluginClients.Unlock()
 		if !c.ended.Load() {
 			_ = t.events.close(id)
+			reason := "the response completed"
+			if err != nil {
+				reason = err.Error()
+			}
+			log.Printf("framework host: client %d disconnected (%s); the business library's close event was delivered", id, reason)
 		}
 		if err != nil {
 			_ = c.pw.CloseWithError(err)

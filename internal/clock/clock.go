@@ -109,6 +109,7 @@ type Clock struct {
 	anchorMono  time.Time // monotonic reading taken at the same instant
 	maxSeen     time.Time // largest value Now has ever returned
 	initialized bool      // an anchor has been adopted (see Initialized)
+	everSynced  bool      // a synchronisation round has succeeded at least once
 }
 
 // New builds a Clock for the given NTP server addresses (host or
@@ -176,12 +177,17 @@ func (c *Clock) Servers() []string {
 func (c *Clock) Reinitialize(servers []string) error {
 	c.mu.Lock()
 	c.servers = append([]string(nil), servers...)
+	flipped := false
 	if len(c.servers) > 0 {
+		flipped = c.initialized
 		c.initialized = false
 	} else {
 		c.initialized = true
 	}
 	c.mu.Unlock()
+	if flipped {
+		log.Printf("gate clock: reinitialising against a new server list (%s); clock gate closed until it synchronises", strings.Join(servers, ", "))
+	}
 	return c.Sync()
 }
 
@@ -204,6 +210,7 @@ func (c *Clock) setAnchor(wall, mono time.Time) {
 	c.anchorWall = wall.Round(0)
 	c.anchorMono = mono
 	c.initialized = true
+	c.everSynced = true
 	c.mu.Unlock()
 }
 
@@ -249,7 +256,31 @@ func (c *Clock) Sync() error {
 	}
 	offset := median(offsets)
 	mono := time.Now()
-	c.setAnchor(mono.Add(offset), mono)
+	wasInitialized := c.Initialized()
+	c.mu.Lock()
+	firstSync := !c.everSynced
+	c.mu.Unlock()
+	prevNow := c.Now()
+	newNow := mono.Add(offset)
+	c.setAnchor(newNow, mono)
+	// The correction is part of the log's own record: this line is
+	// stamped with the newly adopted coordinated time, so the
+	// first synchronisation's line is the boundary between the
+	// log's uncorrected segment and its coordinated one. A
+	// re-synchronisation after a re-initialisation logs its own
+	// form (the segment before it was coordinated under the old
+	// anchor, not uncorrected), and a routine re-anchor logs
+	// whenever the anchor actually moves by a whole millisecond
+	// or more.
+	delta := newNow.Sub(prevNow)
+	switch {
+	case firstSync:
+		log.Printf("clock: coordinated time corrected by %+dms; log timestamps before this line are uncorrected system time, from this line they are coordinated time", delta.Milliseconds())
+	case !wasInitialized:
+		log.Printf("clock: coordinated time corrected by %+dms; the clock is synchronised again after re-initialisation", delta.Milliseconds())
+	case delta.Milliseconds() != 0:
+		log.Printf("clock: coordinated time corrected by %+dms", delta.Milliseconds())
+	}
 	return nil
 }
 

@@ -358,6 +358,7 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// from here the framework reports itself initialised to
 	// the business library (the framework_ready query).
 	frameworkServices.ready.Store(true)
+	log.Printf("framework host: framework services ready: the database is up and the framework SQL channel accepts business calls; the business library's readiness query now reports ready")
 
 	pluginTransport, err := lib.start()
 	if err != nil {

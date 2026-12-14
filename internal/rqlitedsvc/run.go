@@ -46,18 +46,6 @@ import (
 	"github.com/rqlite/rqlite/v10/tcp"
 )
 
-const logo = `
-            _ _ _
-           | (_) |
-  _ __ __ _| |_| |_ ___
- | '__/ _  | | | __/ _ \   The lightweight, fault-tolerant,
- | | | (_| | | | ||  __/   relational database.
- |_|  \__, |_|_|\__\___|
-         | |               www.rqlite.io
-         |_|
-
-`
-
 const name = `rqlited`
 const desc = `rqlite is a lightweight, fault-tolerant relational database, which uses SQLite as its
 storage engine. It provides easy-to-use and highly-available storage for relational data.
@@ -69,8 +57,11 @@ const (
 )
 
 func init() {
-	log.SetFlags(log.LstdFlags)
-	log.SetOutput(os.Stderr)
+	// Only the prefix is set here. The default logger's output and
+	// flags belong to the timestamp chokepoint installed by the
+	// clock package (every line stamped in UTC, millisecond
+	// precision, from the coordinated clock); resetting them here
+	// would undo it.
 	log.SetPrefix(fmt.Sprintf("[%s] ", name))
 }
 
@@ -143,7 +134,6 @@ func Run(ctx context.Context, argv []string) {
 	if err := resolveNodeID(cfg); err != nil {
 		log.Fatalf("failed to resolve node ID: %s", err.Error())
 	}
-	fmt.Print(logo)
 
 	// Configure logging and pump out initial message.
 	log.Printf("%s starting, version %s, SQLite %s, commit %s, compiler (toolchain) %s, compiler (command) %s",
@@ -464,6 +454,7 @@ func Run(ctx context.Context, argv []string) {
 	// its own work.
 	if formationGate != nil {
 		formationGate.Settle()
+		log.Printf("RA-TLS: cluster formation settled; the formation write gate is open (own node ID %s, own measurement %x)", cfg.NodeID, ratlsBoot.Identity().Measurement)
 	}
 
 	// Tell the user the node is ready for HTTP, giving some advice on how to connect.
@@ -847,7 +838,7 @@ func clusterService(cfg *Config, ln net.Listener, db cluster.Database, mgr clust
 				// has established what it is; the upgrade driver
 				// promotes verified nodes later.
 				jr.Voter = false
-				log.Printf("RA-TLS: join from %s (node %s) has no verified peer record; forcing non-voter until classified", conn.RemoteAddr(), jr.Id)
+				log.Printf("RA-TLS: join from %s (node %s) has no verified peer record; forcing non-voter until classified (own node ID %s, own measurement %x)", conn.RemoteAddr(), jr.Id, cfg.NodeID, ratlsBoot.Identity().Measurement)
 				return
 			}
 			if ratlsBoot.Classifier.Classify(m) == registry.RoleUpgradeSync {
@@ -855,8 +846,10 @@ func clusterService(cfg *Config, ln net.Listener, db cluster.Database, mgr clust
 				// synchronisation only: it must not become a voter.
 				jr.Voter = false
 				ratlsBoot.NoteUpgradePeer(jr.Id, jr.Address, m)
-				log.Printf("RA-TLS: upgrade target %x joining as non-voter", m)
+				log.Printf("RA-TLS: upgrade target %x joining as non-voter (peer node ID %s, peer address %s, own node ID %s, own measurement %x)", m, jr.Id, jr.Address, cfg.NodeID, ratlsBoot.Identity().Measurement)
+				return
 			}
+			log.Printf("RA-TLS: join from %s (node %s) has a verified peer record: peer measurement %x; keeping the requested voter status (own node ID %s, own measurement %x)", conn.RemoteAddr(), jr.Id, m, cfg.NodeID, ratlsBoot.Identity().Measurement)
 		})
 	}
 	if err := c.Open(); err != nil {
@@ -1029,6 +1022,7 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 		if ctx.Err() != nil {
 			return false
 		}
+		log.Printf("RA-TLS formation: follow join attempt against %v failed: %s; retrying until the follow deadline (own node ID %s, own measurement %x)", addrs, err.Error(), cfg.NodeID, ratlsBoot.Identity().Measurement)
 		// Sleep between attempts, never past the deadline.
 		sleep := formationFollowInterval
 		if left := time.Until(deadline); left < sleep {
@@ -1111,18 +1105,18 @@ func formationYield(ctx context.Context, cfg *Config, client *cluster.Client, st
 	}
 	committed, err := storeHasCommittedData(str)
 	if err != nil {
-		log.Printf("RA-TLS formation: yield check against node %s failed: %s", peer.ID, err.Error())
+		log.Printf("RA-TLS formation: yield check against node %s at %s, peer measurement %s failed: %s (own node ID %s, own measurement %x)", peer.ID, peer.Addr, peerMeasurementText(peer.Addr), err.Error(), cfg.NodeID, ratlsBoot.Identity().Measurement)
 		return
 	}
 	switch ratlsboot.DecideYield(cfg.NodeID, true, committed, peer) {
 	case ratlsboot.YieldIgnore:
 		return
 	case ratlsboot.YieldHaltCommitted:
-		log.Fatalf("RA-TLS formation: this node (ID %s) bootstrapped its own cluster and has committed data, and node %s at %s also bootstrapped its own cluster; this node must not yield with committed data and the two clusters must not be merged; stopping for manual intervention",
-			cfg.NodeID, peer.ID, peer.Addr)
+		log.Fatalf("RA-TLS formation: this node (ID %s) bootstrapped its own cluster and has committed data, and node %s at %s also bootstrapped its own cluster; this node must not yield with committed data and the two clusters must not be merged; stopping for manual intervention (peer measurement %s, own measurement %x)",
+			cfg.NodeID, peer.ID, peer.Addr, peerMeasurementText(peer.Addr), ratlsBoot.Identity().Measurement)
 	case ratlsboot.YieldAbandonAndJoin:
-		log.Printf("RA-TLS formation: node %s at %s bootstrapped a cluster and outranks this node, and this node has committed nothing; abandoning this node's cluster state and joining it",
-			peer.ID, peer.Addr)
+		log.Printf("RA-TLS formation: node %s at %s, peer measurement %s bootstrapped a cluster and outranks this node, and this node has committed nothing; abandoning this node's cluster state and joining it (own node ID %s, own measurement %x)",
+			peer.ID, peer.Addr, peerMeasurementText(peer.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
 		formationGate.Unsettle()
 		if err := str.Close(true); err != nil {
 			log.Fatalf("RA-TLS formation: yield: failed to close the store: %s", err.Error())
@@ -1138,7 +1132,7 @@ func formationYield(ctx context.Context, cfg *Config, client *cluster.Client, st
 			log.Fatalf("RA-TLS formation: yield: failed to join node %s at %s", peer.ID, peer.Addr)
 		}
 		formationGate.Settle()
-		log.Printf("RA-TLS formation: yielded and joined node %s at %s", peer.ID, peer.Addr)
+		log.Printf("RA-TLS formation: yielded and joined node %s at %s, peer measurement %s (own node ID %s, own measurement %x)", peer.ID, peer.Addr, peerMeasurementText(peer.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
 	}
 }
 
@@ -1270,10 +1264,10 @@ func createCluster(ctx context.Context, cfg *Config, hasPeers bool, client *clus
 			// once they are reachable. The exhausted join
 			// budget is therefore not fatal; resume from the
 			// existing state.
-			log.Printf("failed to join cluster at %s: %s; resuming from existing Raft state", joins, err.Error())
+			log.Printf("failed to join cluster at %s: %s%s; resuming from existing Raft state", joins, err.Error(), ownFieldsText(cfg))
 			return nil
 		}
-		log.Println("successfully joined cluster at", j)
+		log.Printf("successfully joined cluster at peer address %s%s", j, joinFieldsText(cfg, j))
 		return nil
 	}
 

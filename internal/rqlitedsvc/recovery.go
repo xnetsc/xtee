@@ -236,6 +236,27 @@ func peerMeasurementText(addr string) string {
 	return "unknown"
 }
 
+// ownFieldsText renders the own-identity field suffix this
+// package's peer-related log lines carry in RA-TLS mode (" (own
+// node ID ..., own measurement ...)"), or nothing outside RA-TLS
+// mode, where there is no measurement to name.
+func ownFieldsText(cfg *Config) string {
+	if !cfg.RATLSEnable || ratlsBoot == nil {
+		return ""
+	}
+	return fmt.Sprintf(" (own node ID %s, own measurement %x)", cfg.NodeID, ratlsBoot.Identity().Measurement)
+}
+
+// joinFieldsText renders the peer and own field suffix of a
+// successful join line in RA-TLS mode: the joined peer's verified
+// measurement and this node's identity fields.
+func joinFieldsText(cfg *Config, peerAddr string) string {
+	if !cfg.RATLSEnable || ratlsBoot == nil {
+		return ""
+	}
+	return fmt.Sprintf(", peer measurement %s%s", peerMeasurementText(peerAddr), ownFieldsText(cfg))
+}
+
 // prepareColdRestartRecovery runs the recovery decision before
 // the store opens, in RA-TLS mode. It returns without touching
 // anything unless the node is armed (see the file comment):

@@ -228,7 +228,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	// exactly how far a forged token got — so it goes to the host
 	// log only.
 	authFail := func(err error) {
-		log.Printf("appgw: authentication failed: %v", err)
+		log.Printf("appgw: authentication failed (provider %s, client %s): %v", req.Provider, r.RemoteAddr, err)
 		http.Error(w, "authentication failed", http.StatusUnauthorized)
 	}
 	userID, nonce, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
@@ -312,6 +312,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.Sessions.Get(r.Context(), sessionID)
 	if err != nil {
+		log.Printf("appgw: session lookup against the database failed for session %s: %v; refusing the request", sessionID, err)
 		http.Error(w, "session lookup failed", http.StatusInternalServerError)
 		return
 	}
@@ -362,6 +363,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	// business logic.
 	accepted, err := s.Sessions.RecordSequence(r.Context(), sess.ID, reqSeq)
 	if err != nil {
+		log.Printf("appgw: recording request sequence %d for session %s failed: %v; refusing the request", reqSeq, sess.ID, err)
 		http.Error(w, "sequence check failed", http.StatusInternalServerError)
 		return
 	}
@@ -396,6 +398,7 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.httpClient.Do(fwd)
 	if err != nil {
+		log.Printf("appgw: forwarding the request to the business logic failed: %v; answering 502", err)
 		http.Error(w, fmt.Sprintf("business logic unreachable: %v", err), http.StatusBadGateway)
 		return
 	}

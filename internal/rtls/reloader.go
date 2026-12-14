@@ -6,6 +6,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/clock"
 )
 
 // CertReloader is a simple TLS certificate reloader. It loads the certificate
@@ -25,7 +27,7 @@ func NewCertReloader(cert, key string) (*CertReloader, error) {
 	cr := &CertReloader{
 		certPath: cert,
 		keyPath:  key,
-		logger:   log.New(os.Stderr, "[cert-reloader] ", log.LstdFlags),
+		logger:   log.New(clock.LogWriter(), "[cert-reloader] ", 0),
 	}
 	pair, err := loadKeyPair(cr.certPath, cr.keyPath)
 	if err != nil {

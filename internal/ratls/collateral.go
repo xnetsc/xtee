@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -390,10 +391,12 @@ func (p *HTTPCollateralProvider) fetchBodyURL(ctx context.Context, rawurl string
 	}
 	resp, err := p.Client.Do(req)
 	if err != nil {
+		log.Printf("RA-TLS collateral: fetching %s failed: %v", rawurl, err)
 		return nil, nil, fmt.Errorf("fetch collateral %s: %w", rawurl, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		log.Printf("RA-TLS collateral: fetching %s answered %s", rawurl, resp.Status)
 		return nil, nil, fmt.Errorf("fetch collateral %s: status %s", rawurl, resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
