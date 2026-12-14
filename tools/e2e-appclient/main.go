@@ -59,6 +59,7 @@ func run() error {
 		note    = flag.String("note", "", "note text to store")
 		replay  = flag.Bool("replay", false, "run the replay check instead of the normal flow: one sealed POST /notes is submitted twice verbatim, the second submission must be rejected, and the note must be stored exactly once")
 		hdrRead = flag.Bool("header-read", false, "carry GET request envelopes in the X-Envelope header with an empty body (the only form a browser can send) instead of in the request body; POSTs keep the body carrier")
+		stream  = flag.Bool("stream", false, "use the streaming envelope mode (X-Envelope-Stream) for the session's calls instead of the whole-envelope message mode")
 	)
 	flag.Parse()
 	if *base == "" || *mint == "" || *expect == "" || *note == "" {
@@ -137,9 +138,48 @@ func run() error {
 	fmt.Println("authenticated, session", auth.SessionID, "expires", auth.ExpiresAt,
 		"(host attestation verified)")
 
+	// streamCall is call in the streaming envelope mode: the
+	// payload is sealed frame by frame as the request body, the
+	// mode is declared in the X-Envelope-Stream header, and the
+	// response is opened as a stream (its plaintext is collected
+	// here; the framing is exercised on the wire either way).
+	streamCall := func(method, path string, payload []byte, seq uint64) (int, []byte, error) {
+		sealed, err := appclient.SealRequestStream(key, seq, method, path, bytes.NewReader(payload))
+		if err != nil {
+			return 0, nil, err
+		}
+		req, err := http.NewRequest(method, *base+path, sealed)
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("X-Session-Id", auth.SessionID)
+		req.Header.Set(appgw.StreamHeader, "1")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		if resp.Header.Get(appgw.StreamHeader) != "1" {
+			b, _ := io.ReadAll(resp.Body)
+			return resp.StatusCode, nil, fmt.Errorf("response is not a stream envelope: %s", b)
+		}
+		status, plain, err := appclient.OpenResponseStream(key, seq, resp.Body)
+		if err != nil {
+			return resp.StatusCode, nil, err
+		}
+		b, err := io.ReadAll(plain)
+		if err != nil {
+			return status, nil, err
+		}
+		return status, b, nil
+	}
+
 	seqs := &appclient.Sequencer{}
 	call := func(method, path string, payload []byte) (int, []byte, error) {
 		seq := seqs.Next()
+		if *stream {
+			return streamCall(method, path, payload, seq)
+		}
 		body, err := appclient.SealRequest(key, seq, method, path, payload)
 		if err != nil {
 			return 0, nil, err

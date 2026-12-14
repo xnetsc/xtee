@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -101,6 +102,70 @@ func OpenResponse(key []byte, wantSeq uint64, body []byte) (int, []byte, error) 
 		return 0, nil, fmt.Errorf("response sequence %d does not match request sequence %d", env.Seq, wantSeq)
 	}
 	return appgw.OpenResponse(key, env)
+}
+
+// SealRequestStream returns a reader emitting the wire form
+// of a streaming-mode request (see appgw.StreamHeader) whose
+// plaintext is read from the given reader: the plaintext is
+// sealed frame by frame as it is produced, bound to the
+// request's sequence, method and target exactly as SealRequest
+// binds a message envelope, and the stream's frames follow the
+// source's own write pieces. The caller sends the returned
+// reader as the request body and declares the mode with the
+// appgw.StreamHeader header; a request sent without that header
+// is judged a message-mode request and refused, and one sent
+// with it but carrying a message envelope is refused the same
+// way — the header and the body form must agree.
+func SealRequestStream(key []byte, seq uint64, method, target string, plaintext io.Reader) (io.Reader, error) {
+	return appgw.SealRequestStreamReader(plaintext, key, seq, method, target)
+}
+
+// OpenResponseStream opens a streaming-mode response body: it
+// verifies the stream's preamble and first frame and returns
+// the plugin's status code — carried inside the first frame's
+// authenticated plaintext, as in the message mode — and a
+// reader over the response plaintext. The reader releases each
+// frame's plaintext as that frame arrives and verifies, so the
+// caller reads the head of the response while the host is
+// still producing its tail; a stream that ends before its
+// final frame, or whose frames stop verifying, surfaces as a
+// read error, never as a clean end of stream. The stream must
+// answer the request with sequence wantSeq: a stream sealed
+// for any other sequence is refused before its first frame is
+// opened.
+func OpenResponseStream(key []byte, wantSeq uint64, body io.Reader) (int, io.Reader, error) {
+	seq, sr, err := appgw.OpenResponseStream(body, key)
+	if err != nil {
+		return 0, nil, fmt.Errorf("response is not a stream envelope: %w", err)
+	}
+	if seq != wantSeq {
+		return 0, nil, fmt.Errorf("response sequence %d does not match request sequence %d", seq, wantSeq)
+	}
+	first, _, err := sr.ReadFrame()
+	if err != nil {
+		return 0, nil, fmt.Errorf("response stream does not open: %w", err)
+	}
+	if len(first) < 2 {
+		return 0, nil, fmt.Errorf("appgw: response payload of %d bytes carries no status code", len(first))
+	}
+	status := int(binary.BigEndian.Uint16(first[:2]))
+	return status, &streamBodyReader{head: first[2:], rest: sr}, nil
+}
+
+// streamBodyReader serves the remainder of a response stream's
+// first frame, then the stream itself.
+type streamBodyReader struct {
+	head []byte
+	rest *appgw.StreamReader
+}
+
+func (r *streamBodyReader) Read(p []byte) (int, error) {
+	if len(r.head) > 0 {
+		n := copy(p, r.head)
+		r.head = r.head[n:]
+		return n, nil
+	}
+	return r.rest.Read(p)
 }
 
 // AuthResponse is the framework host's /auth response.

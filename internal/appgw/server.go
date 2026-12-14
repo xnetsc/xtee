@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -320,6 +321,13 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown or expired session", http.StatusUnauthorized)
 		return
 	}
+	if r.Header.Get(StreamHeader) != "" {
+		// The streaming envelope mode is declared in the outer
+		// header, before the body is read (see stream.go). Its
+		// absence is the message mode handled below, unchanged.
+		s.handleForwardStream(w, r, sess)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	if err != nil {
 		http.Error(w, "read body failed", http.StatusBadRequest)
@@ -434,4 +442,203 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 	out, _ := EncodeEnvelope(env)
 	_, _ = w.Write(out)
+}
+
+// handleForwardStream is handleForward for a request declaring
+// the streaming envelope mode (see stream.go): the request body
+// is a frame stream, verified frame by frame, each verified
+// frame's plaintext forwarded to the business logic as it
+// arrives — never collected whole at the gateway — and the
+// business response is sealed and returned frame by frame the
+// same way.
+func (s *Server) handleForwardStream(w http.ResponseWriter, r *http.Request, sess *Session) {
+	if r.Header.Get(StreamHeader) != streamHeaderValue {
+		http.Error(w, "bad stream declaration", http.StatusBadRequest)
+		return
+	}
+	if s.httpClient == nil {
+		http.Error(w, "business logic unreachable: no plugin transport configured", http.StatusBadGateway)
+		return
+	}
+	seq, sr, err := OpenRequestStream(r.Body, sess.Key, r.Method, r.URL.RequestURI())
+	if err != nil {
+		http.Error(w, "bad envelope stream", http.StatusBadRequest)
+		return
+	}
+	// The first frame is verified and held before anything is
+	// forwarded. Its verification authenticates the stream's
+	// sequence, which is bound into every frame; the replay
+	// judgement on that sequence then happens, as in the
+	// message mode, before the business logic sees a byte, and
+	// a replayed stream is refused whole.
+	first, firstFinal, err := sr.ReadFrame()
+	if err != nil {
+		http.Error(w, "decrypt failed", http.StatusBadRequest)
+		return
+	}
+	accepted, err := s.Sessions.RecordSequence(r.Context(), sess.ID, seq)
+	if err != nil {
+		log.Printf("appgw: recording request sequence %d for session %s failed: %v; refusing the request", seq, sess.ID, err)
+		http.Error(w, "sequence check failed", http.StatusInternalServerError)
+		return
+	}
+	if !accepted {
+		log.Printf("appgw: rejected replayed request sequence %d", seq)
+		http.Error(w, "request sequence already used in this session", http.StatusConflict)
+		return
+	}
+
+	pr, pw := io.Pipe()
+	// If the exchange ends before the request stream has been
+	// consumed in full — the business logic answered early, or
+	// the transport failed — closing the pipe's read side frees
+	// the forwarding goroutine from a blocked write; a goroutine
+	// instead blocked reading the request body is freed when
+	// the server closes that body as this handler returns.
+	defer pr.CloseWithError(fmt.Errorf("appgw: request stream of session %s abandoned", sess.ID))
+	go forwardStreamFrames(sr, first, firstFinal, pw)
+
+	fwd, err := http.NewRequestWithContext(r.Context(), r.Method, "http://business"+r.URL.RequestURI(), pr)
+	if err != nil {
+		http.Error(w, "build forward request failed", http.StatusInternalServerError)
+		return
+	}
+	for k, vs := range r.Header {
+		// The session id, the envelope header and the stream
+		// declaration are gateway protocol, not business input:
+		// none of them is forwarded. (The session id is re-set
+		// below, from the session record.)
+		if k == "X-Session-Id" || k == EnvelopeHeader || k == StreamHeader {
+			continue
+		}
+		for _, v := range vs {
+			fwd.Header.Add(k, v)
+		}
+	}
+	fwd.Header.Set("X-User-Id", sess.UserID)
+	fwd.Header.Set("X-User-Provider", sess.Provider)
+	fwd.Header.Set("X-Session-Id", sess.ID)
+	resp, err := s.httpClient.Do(fwd)
+	if err != nil {
+		log.Printf("appgw: forwarding the request to the business logic failed: %v; answering 502", err)
+		http.Error(w, fmt.Sprintf("business logic unreachable: %v", err), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	for k, vs := range resp.Header {
+		// As in the message mode, the hop-by-hop headers
+		// describe the plaintext response, not the stream
+		// written below; copying them would corrupt it.
+		switch http.CanonicalHeaderKey(k) {
+		case "Content-Length", "Transfer-Encoding", "Connection", "Date":
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	w.Header().Set(StreamHeader, streamHeaderValue)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(resp.StatusCode)
+	sw, err := SealResponseStream(flushWriter{w}, sess.Key, seq)
+	if err != nil {
+		log.Printf("appgw: starting the response stream for session %s failed: %v", sess.ID, err)
+		return
+	}
+	// The first response frame's plaintext opens with the
+	// plugin's status code, exactly as SealResponse's payload
+	// carries it, followed by the first chunk of the body;
+	// later chunks follow as their own frames as they are read,
+	// and the stream's final frame closes it.
+	var statusPrefix [2]byte
+	binary.BigEndian.PutUint16(statusPrefix[:], uint16(resp.StatusCode))
+	chunk := make([]byte, streamChunkSize)
+	wroteStatus := false
+	for {
+		n, rerr := resp.Body.Read(chunk)
+		if n > 0 {
+			out := chunk[:n]
+			if !wroteStatus {
+				merged := make([]byte, 0, n+len(statusPrefix))
+				merged = append(merged, statusPrefix[:]...)
+				merged = append(merged, out...)
+				out = merged
+				wroteStatus = true
+			}
+			if _, werr := sw.Write(out); werr != nil {
+				log.Printf("appgw: writing the response stream for session %s failed: %v", sess.ID, werr)
+				return
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			// The business response broke mid-stream: the
+			// response stream is left without its final
+			// frame, so the client refuses it as truncated
+			// rather than acting on a partial response.
+			log.Printf("appgw: reading the business response for session %s failed mid-stream: %v; leaving the response stream unfinished", sess.ID, rerr)
+			return
+		}
+	}
+	if !wroteStatus {
+		// An empty business body: the status code alone is
+		// the first frame's plaintext.
+		if _, werr := sw.Write(statusPrefix[:]); werr != nil {
+			log.Printf("appgw: writing the response stream for session %s failed: %v", sess.ID, werr)
+			return
+		}
+	}
+	if err := sw.Close(); err != nil {
+		log.Printf("appgw: closing the response stream for session %s failed: %v", sess.ID, err)
+	}
+}
+
+// forwardStreamFrames delivers a verified request stream's
+// plaintext into the pipe the plugin transport reads: the held
+// first frame, then each further frame as it verifies. A frame
+// that fails verification, or a stream that ends without its
+// final frame, closes the pipe with that error: the business
+// logic sees the client die mid-request, and no byte past the
+// failed frame is ever delivered.
+func forwardStreamFrames(sr *StreamReader, first []byte, firstFinal bool, pw *io.PipeWriter) {
+	if len(first) > 0 {
+		if _, err := pw.Write(first); err != nil {
+			return
+		}
+	}
+	if firstFinal {
+		_ = pw.Close()
+		return
+	}
+	for {
+		chunk, final, err := sr.ReadFrame()
+		if err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		if len(chunk) > 0 {
+			if _, err := pw.Write(chunk); err != nil {
+				return
+			}
+		}
+		if final {
+			_ = pw.Close()
+			return
+		}
+	}
+}
+
+// flushWriter flushes the response after every write, so a
+// sealed response frame reaches the client as soon as it is
+// produced rather than when the server's write buffer fills.
+type flushWriter struct{ w http.ResponseWriter }
+
+func (f flushWriter) Write(p []byte) (int, error) {
+	n, err := f.w.Write(p)
+	if fl, ok := f.w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	return n, err
 }
