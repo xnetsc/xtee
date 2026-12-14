@@ -73,6 +73,10 @@
   .results { flex: 0 0 0; width: 0; max-height: 0; opacity: 0; visibility: hidden; overflow-y: auto; position: sticky; top: 1em; border: 1px solid #ccc; border-radius: .5em; padding: 0 .8em; background: #fbfbfb; box-sizing: border-box; transition: flex-basis .45s ease, max-height .45s ease, opacity .45s ease, visibility 0s linear .45s; }
   .results.on { flex-basis: 21em; width: auto; max-height: calc(100vh - 2em); opacity: 1; visibility: visible; transition: flex-basis .45s ease, max-height .45s ease, opacity .45s ease; }
   .results h2 { font-size: 1em; margin: .7em 0 .5em; }
+  /* The log's top padding is the results column's alignment
+     carrier (see alignResults): a change to it slides the
+     entries instead of snapping them. */
+  #biz-log { transition: padding-top .35s ease-in-out; }
   @keyframes reqIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
   .reqblock { animation: reqIn .35s ease-out; }
   .wait-note { display: inline-block; background: #fdf3c8; color: #6b5900; border: 1px solid #e6d98a; border-radius: .25em; padding: .15em .6em; font-weight: 600; animation: waitBreath 1.2s ease-in-out infinite; transition: opacity .3s ease; }
@@ -85,6 +89,7 @@
     .land-pulse, .act-wait, .act-run, .wait-note, .reqblock, .fade-in { animation: none; }
     .resp { transition: none; opacity: 1; transform: none; }
     .results { transition: none; }
+    #biz-log { transition: none; }
   }
   .layout { display: flex; gap: 1.4em; align-items: flex-start; }
   .tree { position: sticky; top: 1em; flex: 0 0 13em; border: 1px solid #ccc; border-radius: .5em; padding: .7em .8em; background: #fbfbfb; }
@@ -143,6 +148,8 @@ already filled in; just click through the steps.</p>
 <section class="step current" id="step-1">
 <h2>Step 1. Settings <span class="step-status" id="st-1">not started</span></h2>
 <div class="step-body">
+<div class="restbar" id="restbar-1" hidden><span class="rest-line" id="rest-1"></span><button type="button" class="rest-toggle" id="restbtn-1" aria-expanded="false">Show the details</button></div>
+<div class="detailwrap" id="detail-1">
 <p>The addresses this page uses. They are already set for this demo; change one only to point the page at a different deployment.</p>
 <label for="gw">Enclave address</label>
 <input type="text" id="gw" value="http://127.0.0.1:13000">
@@ -179,6 +186,7 @@ already filled in; just click through the steps.</p>
   <textarea id="paste-rootcrl" spellcheck="false"></textarea>
   <label for="paste-pckcrl">Machine key revocation list (PEM, or base64 DER)</label>
   <textarea id="paste-pckcrl" spellcheck="false"></textarea>
+</div>
 
 </div>
 </section>
@@ -269,9 +277,12 @@ shown below the button is a value the contract just returned.</p></details>
 <section class="step todo" id="step-6">
 <h2>Step 6. Negotiate the session key <span class="step-status" id="st-6">not started</span></h2>
 <div class="step-body">
+<div class="restbar" id="restbar-6" hidden><span class="rest-line" id="rest-6"></span><button type="button" class="rest-toggle" id="restbtn-6" aria-expanded="false">Show the details</button></div>
+<div class="detailwrap" id="detail-6">
 <p>Both sides work out the same secret key. From here on, everything travels sealed with it.</p>
 <button id="btn-session" disabled>Negotiate the session key</button>
 <div class="out" id="session-out"></div>
+</div>
 
 </div>
 </section>
@@ -36338,7 +36349,16 @@ function foldAnimate(el, instant) {
     { height: '0px', opacity: '0' }
   ], { duration: FOLD_MS, easing: 'ease-in-out', fill: 'forwards' });
   return a.finished.catch(function () { /* a cancelled fold still ends in the same place */ })
-    .then(function () { el.style.overflow = ''; });
+    .then(function () {
+      // The fill must not outlive the fold: left in place
+      // it keeps applying height 0 and opacity 0 to the
+      // element forever, so a wrap that is shown again
+      // (toggleRest) would measure and open at nothing.
+      // The end state is the caller's land to write, in
+      // this same turn, so cancelling here shows nothing.
+      a.cancel();
+      el.style.overflow = '';
+    });
 }
 
 function markDone(n, instant) {
@@ -36403,9 +36423,10 @@ function markDone(n, instant) {
 // not done and stays current, and the highlight moves to
 // the bar's toggle, the control the reader uses next.
 // With opts.instant set, the end state is written at once,
-// with no animation waited on: that is how a step the
-// redirect rebuild already finished lands on the rebuilt
-// page.
+// with no animation waited on: that is how a step that is
+// already finished when the page settles lands: step 1 on
+// any load (its settings start filled in), steps 1 and 2
+// again on the page the redirect rebuilds.
 function landRest(n, text, opts) {
   opts = opts || {};
   var bar = $('restbar-' + n), wrap = $('detail-' + n), line = $('rest-' + n);
@@ -36451,15 +36472,23 @@ function toggleRest(n) {
     return;
   }
   if (opening) {
+    // Whatever landed the wrap shut must let go before
+    // the measure below: an animation still attached to
+    // the wrap would hold it at the folded height, the
+    // measure would read that height, and the wrap would
+    // open to nothing while its content stands in the
+    // document unseen.
+    if (wrap.getAnimations) wrap.getAnimations().forEach(function (a) { a.cancel(); });
     wrap.style.display = '';
     var h = wrap.offsetHeight;
     wrap.style.overflow = 'hidden';
-    wrap.animate([
+    var oa = wrap.animate([
       { height: '0px', opacity: '0' },
       { height: h + 'px', opacity: '1' }
-    ], { duration: FOLD_MS, easing: 'ease-in-out' }).finished
+    ], { duration: FOLD_MS, easing: 'ease-in-out' });
+    oa.finished
       .catch(function () { /* a cancelled toggle still ends in the same place */ })
-      .then(function () { wrap.style.overflow = ''; });
+      .then(function () { oa.cancel(); wrap.style.overflow = ''; });
   } else {
     foldAnimate(wrap, false).then(function () { wrap.style.display = 'none'; });
   }
@@ -36922,7 +36951,7 @@ $('btn-token').addEventListener('click', parseToken);
     var sm = storedTravelMode();
     if (sm) applyTravelMode(sm);
     setStep(1, 'pass', 'done');
-    markDone(1);
+    landRest(1, 'done', { instant: true });
     generateKey();
     landRest(2, KEY_LINE);
     setCurrent(3);
@@ -36971,7 +37000,7 @@ $('btn-token').addEventListener('click', parseToken);
   // writes it, and leaving "not started" standing next to
   // a step the reader already completed would be wrong.
   setStep(1, 'pass', 'done');
-  markDone(1);
+  landRest(1, 'done', { instant: true });
   renderKem();
   setStep(2, 'pass', 'done');
   landRest(2, KEY_LINE, { instant: true });
@@ -37039,7 +37068,7 @@ async function runAuth() {
       return;
     }
     setStep(1, 'pass', 'done');
-    markDone(1);
+    landRest(1, 'done', { instant: true });
     state.authRawText = await resp.text();
     $('auth-out').innerHTML += '<div class="fade-in"><h4>Response (HTTP ' + resp.status + ')</h4>' + mono(state.authRawText) + '</div>';
     if (!resp.ok) {
@@ -37353,7 +37382,7 @@ $('btn-session').addEventListener('click', function () {
     $('btn-write').disabled = false;
     $('btn-read').disabled = false;
     setStep(6, 'pass', 'session key ready');
-    markDone(6); setCurrent(7);
+    landRest(6, 'session key ready'); setCurrent(7);
   } catch (e) {
     show('session-out', fail('Opening the sealed reply failed: ' + e.message));
     setStep(6, 'fail', 'opening the sealed message failed');
@@ -37417,12 +37446,43 @@ function frameRows(frames, noun) {
 // made and again when its answer lands. The reader's own
 // scrolling of the column is never corrected, and on a
 // stacked narrow layout there is no shared line to align.
+//
+// The geometry, all in viewport coordinates read live at
+// the moment of the click's linkage: the newest entry's
+// top = a layout constant (where the entry would stand
+// with no log padding and no column scroll; it is fixed
+// by the column's sticky place and its heading) + the
+// log's top padding - the column's scroll. The distance
+// the entry has to travel is the gap between its top and
+// the button's top, both measured, never assumed. The
+// log's top padding is the carrier when the entry has to
+// move DOWN: scrolling cannot do that at all once the
+// column stands at its top (the old code only scrolled,
+// so with the entry parked at the column's top and the
+// buttons some 600px lower the alignment silently never
+// happened). Padding is solved so the entry lands on the
+// button's line with the column scrolled to its top, and
+// the stylesheet transitions the padding, so the entries
+// slide. When the entry instead has to move UP, padding
+// is floored at zero and the column's scroll carries the
+// rest.
 function alignResults() {
   var col = $('results-col'), log = $('biz-log'), btn = $('btn-health');
   if (!col || !log || !btn || !log.firstElementChild) return;
   if (window.matchMedia && window.matchMedia('(max-width: 1150px)').matches) return;
-  var delta = log.firstElementChild.getBoundingClientRect().top - btn.getBoundingClientRect().top;
-  if (delta) col.scrollTo({ top: col.scrollTop + delta, behavior: reducedMotion() ? 'auto' : 'smooth' });
+  var entry = log.firstElementChild;
+  var delta = btn.getBoundingClientRect().top - entry.getBoundingClientRect().top;
+  if (!delta) return;
+  var pad = parseFloat(getComputedStyle(log).paddingTop) || 0;
+  var behavior = reducedMotion() ? 'auto' : 'smooth';
+  var newPad = pad + delta - col.scrollTop;
+  if (newPad >= 0) {
+    log.style.paddingTop = newPad + 'px';
+    if (col.scrollTop) col.scrollTo({ top: 0, behavior: behavior });
+  } else {
+    log.style.paddingTop = '0px';
+    col.scrollTo({ top: col.scrollTop - pad - delta, behavior: behavior });
+  }
 }
 
 // landResponse lands an answer inside its request's
