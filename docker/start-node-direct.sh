@@ -13,12 +13,20 @@
 #
 # Usage:
 #   ./start-node-direct.sh --node-id ID --raft-adv HOST:PORT \
-#       --data-dir DIR [--port N] [--name NAME]
+#       --data-dir DIR [--port N] [--name NAME] \
+#       [--soft-node-file PATH]
+#
+# --soft-node-file names this node's software quote file (the
+# node file a ratls-softauth run issued for the deployment's
+# measurement); it is mounted into the container at the path
+# the manifest's quote source reads. The local test mode's
+# driver supplies it. Without it the node has no quote file and
+# cannot attest.
 set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-node-direct.sh --node-id ID --raft-adv HOST:PORT --data-dir DIR [--port N] [--name NAME]" >&2
+  echo "usage: ./start-node-direct.sh --node-id ID --raft-adv HOST:PORT --data-dir DIR [--port N] [--name NAME] [--soft-node-file PATH]" >&2
 }
 
 NODE_ID=""
@@ -26,6 +34,7 @@ RAFT_ADV=""
 DATA_DIR=""
 PORT=3000
 NAME=ratls-node
+SOFT_NODE_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --node-id)
@@ -43,6 +52,9 @@ while [ $# -gt 0 ]; do
     --name)
       [ $# -ge 2 ] || { echo "start-node-direct: --name needs a value: the container name" >&2; exit 2; }
       NAME=$2; shift 2 ;;
+    --soft-node-file)
+      [ $# -ge 2 ] || { echo "start-node-direct: --soft-node-file needs a value: the path of this node's software quote file (issued by ratls-softauth)" >&2; exit 2; }
+      SOFT_NODE_FILE=$2; shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     *)
@@ -88,7 +100,27 @@ case "$DATA_DIR" in
 esac
 mkdir -p "$DATA_DIR"
 
+if [ -n "$SOFT_NODE_FILE" ]; then
+  case "$SOFT_NODE_FILE" in
+    /*) ;;
+    *) SOFT_NODE_FILE="$PWD/$SOFT_NODE_FILE" ;;
+  esac
+  if [ ! -f "$SOFT_NODE_FILE" ]; then
+    echo "start-node-direct: --soft-node-file \"$SOFT_NODE_FILE\" is not a file" >&2
+    exit 1
+  fi
+fi
+
 echo "ratls-node: DIRECT test mode (no SGX protection)"
+if [ -n "$SOFT_NODE_FILE" ]; then
+  exec docker run --rm --name "$NAME" --network ratls-net \
+    -e RATLS_MODE=direct \
+    -e RATLS_NODE_ID="$NODE_ID" -e RATLS_RAFT_ADV="$RAFT_ADV" \
+    -p "$PORT:3000" -p "$RAFT_PORT:4002" \
+    -v "$DATA_DIR:/data" \
+    -v "$SOFT_NODE_FILE:/app/node.json:ro" \
+    ratls-node:latest
+fi
 exec docker run --rm --name "$NAME" --network ratls-net \
   -e RATLS_MODE=direct \
   -e RATLS_NODE_ID="$NODE_ID" -e RATLS_RAFT_ADV="$RAFT_ADV" \
