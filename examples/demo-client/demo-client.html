@@ -35228,7 +35228,7 @@ function parseReportBody(b, off) {
 }
 
 function parseQuote(raw) {
-  if (raw.length < 436) throw new Error('quote too short: ' + raw.length + ' bytes');
+  if (raw.length < 436) throw new Error('proof too short: ' + raw.length + ' bytes');
   var q = {
     raw: raw,
     version: u16le(raw, 0),
@@ -35242,7 +35242,7 @@ function parseQuote(raw) {
   };
   var sigLen = u32le(raw, 432);
   var sig = raw.subarray(436, 436 + sigLen);
-  if (sig.length < 64 + 64 + 384 + 64 + 2) throw new Error('quote signature data too short');
+  if (sig.length < 64 + 64 + 384 + 64 + 2) throw new Error('proof signature data too short');
   q.quoteSignature = sig.subarray(0, 64);
   q.attestationKey = sig.subarray(64, 128);
   q.qeReport = parseReportBody(sig, 128);
@@ -36449,8 +36449,8 @@ $('btn-auth').addEventListener('click', async function () {
   var bound = C.bytesEqual(spkiHash, quote.body.reportData);
   html += '<h4>Report-data binding</h4>' + kv([
     ['SHA-512 of the certificate public key (subjectPublicKeyInfo DER)', mono(C.hex(spkiHash))],
-    ['Binding', verdict(bound, bound ? 'equals the quote REPORTDATA: the quote was issued for this certificate key'
-                                     : 'does not equal the quote REPORTDATA')]
+    ['Binding', verdict(bound, bound ? 'equals the proof REPORTDATA: the proof was issued for this certificate key'
+                                     : 'does not equal the proof REPORTDATA')]
   ]);
   show('auth-out', $('auth-out').innerHTML + html);
   $('btn-verify').disabled = false;
@@ -36619,15 +36619,15 @@ $('btn-contract').addEventListener('click', async function () {
         ['Code fingerprint in the proof (from step 4)', mono(mine)],
         ['The official list (read above)', measurements.length + ' entr' + (measurements.length === 1 ? 'y' : 'ies')],
         ['Comparison', verdict(inList, inList
-          ? 'PASS: the quote measurement is in the contract list'
-          : 'FAIL: the quote measurement is not in the contract list')]
+          ? 'the code fingerprint from the proof is on the official list'
+          : 'the code fingerprint from the proof is not on the official list')]
       ]);
       setStep(6, inList ? 'pass' : 'fail', inList
         ? 'on the list'
         : 'not on the list');
       if (inList) { markDone(6); setCurrent(7); }
     } else {
-      html += '<p>' + verdict(null, 'no quote yet: run steps 2 to 4 first, then read the contract again to compare its measurement') + '</p>';
+      html += '<p>' + verdict(null, 'no proof yet: run steps 2 to 4 first, then read the official list again to compare its code fingerprint') + '</p>';
       setStep(6, 'run', 'list read; do steps 2 to 4 first');
     }
     show('contract-out', html);
@@ -36690,7 +36690,7 @@ async function callBusiness(method, path, payloadText) {
     ['Sequence number', String(seq)],
     ['GCM additional data (request)', mono('seq(8B BE) = ' + C.hex(C.sequenceAD(seq)) + ', then 0x00, method, 0x00, target')],
     ['Additional data bytes', mono(C.hex(sealed.ad))],
-    ['IV / nonce (12 bytes, base64 in the envelope)', mono(C.hex(sealed.nonce))],
+    ['IV (12 random bytes, carried base64 in the envelope)', mono(C.hex(sealed.nonce))],
     ['Ciphertext (hex)', mono(C.hex(sealed.ciphertext))],
     ['GCM tag (16 bytes, hex)', mono(C.hex(sealed.tag))],
     ['Envelope (JSON)', mono(sealed.wire)]
