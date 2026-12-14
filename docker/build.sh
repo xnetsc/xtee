@@ -160,7 +160,9 @@ fi
 echo "image builder: $DRIVER"
 
 # build_target <stage> <tag>: build one Dockerfile stage into a
-# tagged image.
+# tagged image. The build log goes to stderr in both drivers
+# (buildx writes there itself; the buildah branch redirects),
+# so no build output ever reaches this function's stdout.
 build_target() {
   local target=$1 tag=$2
   if [ "$DRIVER" = docker ]; then
@@ -170,7 +172,7 @@ build_target() {
   else
     $B bud --isolation chroot --network host -f docker/Dockerfile \
       "${SECRET_FLAGS[@]}" \
-      --target "$target" "${ARGS[@]}" -t "$tag" .
+      --target "$target" "${ARGS[@]}" -t "$tag" . >&2
   fi
 }
 
@@ -203,7 +205,11 @@ image_file() {
 # extract_stage <stage> <tag>: build one stage and materialise
 # its root filesystem into a fresh temporary directory, whose
 # path is printed. The caller copies what it needs out of it
-# and removes it.
+# and removes it. The build log goes to stderr in both drivers
+# (buildx writes there itself; the buildah branch redirects)
+# and the buildah container cleanup is silenced (umount and rm
+# echo the container id), so this function's stdout carries
+# the path alone.
 extract_stage() {
   local target=$1 tag=$2 tmp cid mnt
   tmp=$(mktemp -d)
@@ -215,12 +221,12 @@ extract_stage() {
   else
     $B bud --isolation chroot --network host -f docker/Dockerfile \
       "${SECRET_FLAGS[@]}" \
-      --target "$target" "${ARGS[@]}" -t "$tag" .
-    cid=$($B from "$tag")
-    mnt=$($B mount "$cid")
+      --target "$target" "${ARGS[@]}" -t "$tag" . >&2 || return 1
+    cid=$($B from "$tag") || return 1
+    mnt=$($B mount "$cid") || { $B rm "$cid" >/dev/null 2>&1 || true; return 1; }
     cp -a "$mnt/." "$tmp/"
-    $B umount "$cid" || true
-    $B rm "$cid" || true
+    $B umount "$cid" >/dev/null 2>&1 || true
+    $B rm "$cid" >/dev/null 2>&1 || true
   fi
   printf '%s\n' "$tmp"
 }
