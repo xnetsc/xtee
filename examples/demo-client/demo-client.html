@@ -36422,6 +36422,32 @@ $('issuerbase').addEventListener('input', renderAuthzPreview);
 
 var FLOW_KEY = 'xtdemo.flow.v1';
 
+// The step 8 travel-mode switch keeps the reader's choice in
+// localStorage under this key, so the choice survives a full
+// reload and a fresh visit, not only the OAuth round trip.
+// localStorage is the authority for the switch: the flow record
+// still carries the choice across the redirect, but a value
+// stored here overrides the record's copy on return.
+var MODE_KEY = 'xtdemo.travel-mode.v1';
+
+function applyTravelMode(mode) {
+  state.streamMode = mode;
+  $('mode-stream').checked = mode === 'stream';
+  $('mode-message').checked = mode === 'message';
+}
+
+function storedTravelMode() {
+  try {
+    var m = localStorage.getItem(MODE_KEY);
+    if (m === 'stream' || m === 'message') return m;
+  } catch (e) { /* storage unavailable: the default stands */ }
+  return null;
+}
+
+function saveTravelMode() {
+  try { localStorage.setItem(MODE_KEY, state.streamMode); } catch (e) { /* the switch still governs this page view */ }
+}
+
 function persistFlow() {
   var rec = {
     kemPub: C.b64(state.ekBytes),
@@ -36506,7 +36532,12 @@ $('btn-token').addEventListener('click', parseToken);
 // the token through the same parse-and-bind check.
 (function resumeFromRedirect() {
   var frag = C.parseRedirectFragment(location.hash || '');
-  if (!frag.idToken && !frag.error) { applyProvider(); return; }
+  if (!frag.idToken && !frag.error) {
+    var sm = storedTravelMode();
+    if (sm) applyTravelMode(sm);
+    applyProvider();
+    return;
+  }
   var rec = null;
   try { rec = JSON.parse(sessionStorage.getItem(FLOW_KEY) || 'null'); } catch (e) { /* treated as absent */ }
   history.replaceState(null, '', location.pathname + location.search);
@@ -36530,10 +36561,11 @@ $('btn-token').addEventListener('click', parseToken);
   $('pol-debug').checked = !!rec.policy.debug;
   $('provider').value = rec.providerKey;
   state.providerKey = rec.providerKey;
-  if (rec.travelMode === 'message' || rec.travelMode === 'stream') {
-    state.streamMode = rec.travelMode;
-    $('mode-stream').checked = rec.travelMode === 'stream';
-    $('mode-message').checked = rec.travelMode === 'message';
+  // The flow record's copy of the switch is only the fallback:
+  // a choice kept in localStorage overrides it (see MODE_KEY).
+  var resumeMode = storedTravelMode() || rec.travelMode;
+  if (resumeMode === 'message' || resumeMode === 'stream') {
+    applyTravelMode(resumeMode);
   }
   var cfg = providerCfg();
   $('provider-note').textContent = cfg.note;
@@ -36902,10 +36934,10 @@ $('btn-session').addEventListener('click', function () {
 // positions, and their blocks say so.
 
 $('mode-stream').addEventListener('change', function () {
-  if (this.checked) state.streamMode = 'stream';
+  if (this.checked) { state.streamMode = 'stream'; saveTravelMode(); }
 });
 $('mode-message').addEventListener('change', function () {
-  if (this.checked) state.streamMode = 'message';
+  if (this.checked) { state.streamMode = 'message'; saveTravelMode(); }
 });
 
 // frameRows renders one stream piece per row, in the block
