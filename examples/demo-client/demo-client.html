@@ -26663,6 +26663,50 @@ AiEA4J0lrHoMs+Xo5o/sX6O9QWxHRAvZUGOdRQ7cvqRXaqI=
 INTEL_SGX_ROOT_CA_CERTS.G3 = INTEL_SGX_ROOT_CA_CERTS.G1;
 INTEL_SGX_ROOT_CA_CERTS.G4 = INTEL_SGX_ROOT_CA_CERTS.G1;
 
+/**
+ * Compute a SHA-family digest (SHA-1, SHA-256, SHA-384 or SHA-512),
+ * resolving with the digest as an ArrayBuffer, the shape
+ * SubtleCrypto returns.
+ *
+ * SubtleCrypto is used when it is actually available. In a browser
+ * it is NOT always available: window.crypto.subtle exists only in
+ * secure contexts, so on a page served over plain HTTP from a
+ * non-localhost origin window.crypto exists (and getRandomValues
+ * works) but window.crypto.subtle is undefined, and calling it
+ * throws "Cannot read properties of undefined (reading 'digest')".
+ * The forge build bundled with this library computes the same
+ * digests in plain JavaScript, so it is the fallback whenever
+ * SubtleCrypto is missing; the digest bytes are identical either
+ * way.
+ *
+ * @param {string} hashAlg - 'SHA-1', 'SHA-256', 'SHA-384' or 'SHA-512'
+ * @param {Uint8Array|ArrayBuffer|string} data - the bytes to hash
+ * @returns {Promise<ArrayBuffer>} the digest bytes
+ */
+async function shaDigest(hashAlg, data) {
+    if (isBrowser) {
+        if (window.crypto && window.crypto.subtle) {
+            return window.crypto.subtle.digest(hashAlg, data);
+        }
+        const forgeMd = {
+            'SHA-1': forge.md.sha1,
+            'SHA-256': forge.md.sha256,
+            'SHA-384': forge.md.sha384,
+            'SHA-512': forge.md.sha512
+        }[hashAlg];
+        if (!forgeMd) {
+            throw new Error(`Unsupported hash algorithm for the digest fallback: ${hashAlg}`);
+        }
+        const md = forgeMd.create();
+        md.update(ByteUtils.toBinaryString(ByteUtils.toBytes(data)), 'raw');
+        const digestBytes = ByteUtils.fromBinaryString(md.digest().getBytes());
+        return digestBytes.buffer.slice(digestBytes.byteOffset,
+                                         digestBytes.byteOffset + digestBytes.byteLength);
+    }
+    const cryptoModule = require('crypto');
+    return cryptoModule.webcrypto.subtle.digest(hashAlg, data);
+}
+
 function setFetchFunction(customFetch) {
     globalThis.fetch = customFetch;
 }
@@ -28062,12 +28106,7 @@ async function verifyIntelSignedJson(jsonObj, rawText, dataFieldName, issuerChai
     const hashAlg = coordSize === 32 ? 'SHA-256' : coordSize === 48 ? 'SHA-384' : 'SHA-512';
 
     let dataHash;
-    if (isBrowser) {
-        dataHash = await window.crypto.subtle.digest(hashAlg, ByteUtils.toBytes(dataToVerify));
-    } else {
-        const cryptoModule = require('crypto');
-        dataHash = await cryptoModule.webcrypto.subtle.digest(hashAlg, ByteUtils.toBytes(dataToVerify));
-    }
+    dataHash = await shaDigest(hashAlg, ByteUtils.toBytes(dataToVerify));
     const dataHashArray = Array.from(new Uint8Array(dataHash));
 
     if (!r || !s) {
@@ -28243,12 +28282,7 @@ async function verifyIntelIssuerChain(issuerCerts) {
                 const hashAlg = sigAlgOidToHash(childTbsAndSig.sigAlgOid);
 
                 let tbsCertHash;
-                if (isBrowser) {
-                    tbsCertHash = await window.crypto.subtle.digest(hashAlg, tbsCert);
-                } else {
-                    const cryptoModule = require('crypto');
-                    tbsCertHash = await cryptoModule.webcrypto.subtle.digest(hashAlg, tbsCert);
-                }
+                tbsCertHash = await shaDigest(hashAlg, tbsCert);
                 const tbsCertHashArray = Array.from(new Uint8Array(tbsCertHash));
 
                 const parentPubKeyBytes = extractEcdsaPublicKeyFromPem(parentCertPem);
@@ -28616,6 +28650,52 @@ async function verifyCertSigNative(tbsCert, signature, parentPem, hashAlg) {
                 console.warn('Node crypto.verify failed:', e2.message);
                 return false;
             }
+        }
+    } else if (!(window.crypto && window.crypto.subtle)) {
+        // Browser without SubtleCrypto (insecure origin: window.crypto
+        // exists but its subtle member is undefined). Verify with the
+        // bundled elliptic implementation, the same construction the
+        // issuer-chain verification uses, instead of letting the
+        // missing API masquerade as an invalid signature.
+        try {
+            const parentDer = ByteUtils.fromBase64(
+                parentPem.replace(/-----BEGIN CERTIFICATE-----/, '')
+                    .replace(/-----END CERTIFICATE-----/, '')
+                    .replace(/\s/g, '')
+            );
+
+            const parentSpkiDer = extractSpkiFromCertDer(parentDer);
+            const curveInfo = extractEcCurveFromSpki(parentSpkiDer);
+
+            const tbsHash = await shaDigest(hashAlg, tbsCert);
+            const tbsHashArray = Array.from(new Uint8Array(tbsHash));
+
+            const parentPubKeyBytes = extractEcdsaPublicKeyFromPem(parentPem);
+            const uncompressedMarker = parentPubKeyBytes.indexOf(0x04);
+            if (uncompressedMarker === -1) {
+                throw new Error('Cannot find uncompressed point marker in parent certificate public key');
+            }
+
+            const coordStart = uncompressedMarker + 1;
+            const coordSize = curveInfo.coordSize;
+
+            const pubKeyX = ByteUtils.slice(parentPubKeyBytes, coordStart, coordStart + coordSize);
+            const pubKeyY = ByteUtils.slice(parentPubKeyBytes, coordStart + coordSize, coordStart + coordSize * 2);
+
+            const EC = elliptic.ec;
+            const ec = new EC(curveInfo.ellipticName);
+
+            const key = ec.keyFromPublic({
+                x: ByteUtils.toHex(pubKeyX),
+                y: ByteUtils.toHex(pubKeyY)
+            }, 'hex');
+
+            const derSig = parseDerEcdsaSignature(signature);
+
+            return key.verify(tbsHashArray, { r: derSig.r, s: derSig.s });
+        } catch (e) {
+            console.warn('Browser ECDSA verification failed:', e.message);
+            return false;
         }
     } else {
         try {
@@ -29240,7 +29320,7 @@ function computeSkiFromSpki(certPem) {
     const subjectPublicKey = ByteUtils.slice(certDer, offset, offset + pubKeyLen.length - 1);
 
     if (isBrowser) {
-        return window.crypto.subtle.digest('SHA-1', subjectPublicKey);
+        return shaDigest('SHA-1', subjectPublicKey);
     } else {
         const crypto = require('crypto');
         const hash = crypto.createHash('sha1');
@@ -29265,12 +29345,7 @@ async function computePckSpkiFingerprint(certPem) {
         const spki = extractSpkiFromCertDer(certDer);
 
         let hashBuffer;
-        if (isBrowser) {
-            hashBuffer = await window.crypto.subtle.digest('SHA-256', spki);
-        } else {
-            const crypto = require('crypto');
-            hashBuffer = await crypto.webcrypto.subtle.digest('SHA-256', spki);
-        }
+        hashBuffer = await shaDigest('SHA-256', spki);
 
         return ByteUtils.toHex(new Uint8Array(hashBuffer));
     } catch (error) {
@@ -29684,12 +29759,7 @@ async function verifyCertChain(certChain, collateral, trustedRootCAs = null) {
                 const hashAlg = sigAlgOidToHash(childTbsAndSig.sigAlgOid);
 
                 let tbsCertHash;
-                if (isBrowser) {
-                    tbsCertHash = await window.crypto.subtle.digest(hashAlg, tbsCert);
-                } else {
-                    const cryptoModule = require('crypto');
-                    tbsCertHash = await cryptoModule.webcrypto.subtle.digest(hashAlg, tbsCert);
-                }
+                tbsCertHash = await shaDigest(hashAlg, tbsCert);
                 const tbsCertHashArray = Array.from(new Uint8Array(tbsCertHash));
 
                 const uncompressedMarker = parentPubKeyBytes.indexOf(0x04);
@@ -29851,12 +29921,7 @@ async function verifyCertChain(certChain, collateral, trustedRootCAs = null) {
                         const hashAlg = coordSize === 32 ? 'SHA-256' : coordSize === 48 ? 'SHA-384' : 'SHA-512';
 
                         let tbsCertListHash;
-                        if (isBrowser) {
-                            tbsCertListHash = await window.crypto.subtle.digest(hashAlg, tbsCertList);
-                        } else {
-                            const cryptoModule = require('crypto');
-                            tbsCertListHash = await cryptoModule.webcrypto.subtle.digest(hashAlg, tbsCertList);
-                        }
+                        tbsCertListHash = await shaDigest(hashAlg, tbsCertList);
                         const tbsCertListHashArray = Array.from(new Uint8Array(tbsCertListHash));
 
                         const verified = key.verify(tbsCertListHashArray, { r: derSig.r, s: derSig.s });
@@ -30100,12 +30165,7 @@ async function verifyCertChain(certChain, collateral, trustedRootCAs = null) {
                     const hashAlg = curveInfo.coordSize === 32 ? 'SHA-256' : curveInfo.coordSize === 48 ? 'SHA-384' : 'SHA-512';
 
                     let tbsCertListHash;
-                    if (isBrowser) {
-                        tbsCertListHash = await window.crypto.subtle.digest(hashAlg, parsed.tbsCertList);
-                    } else {
-                        const cryptoModule = require('crypto');
-                        tbsCertListHash = await cryptoModule.webcrypto.subtle.digest(hashAlg, parsed.tbsCertList);
-                    }
+                    tbsCertListHash = await shaDigest(hashAlg, parsed.tbsCertList);
                     const tbsCertListHashArray = Array.from(new Uint8Array(tbsCertListHash));
 
                     const verified = issuerKey.verify(tbsCertListHashArray, { r: derSig.r, s: derSig.s });
@@ -30338,12 +30398,7 @@ async function verifyRaTlsBinding(certPem, quoteData) {
         }
 
         let computedHash;
-        if (isBrowser) {
-            computedHash = await window.crypto.subtle.digest(hashAlgName, spkiDer);
-        } else {
-            const cryptoModule = require('crypto');
-            computedHash = await cryptoModule.webcrypto.subtle.digest(hashAlgName, spkiDer);
-        }
+        computedHash = await shaDigest(hashAlgName, spkiDer);
 
         const computedHashArray = Array.from(new Uint8Array(computedHash));
 
@@ -30360,12 +30415,7 @@ async function verifyRaTlsBinding(certPem, quoteData) {
         console.log('[DEBUG] Legacy RA-TLS: verifying against report_data');
 
         let hash1, hash2, hash3;
-        if (isBrowser) {
-            hash1 = await window.crypto.subtle.digest('SHA-256', spkiDer);
-        } else {
-            const cryptoModule = require('crypto');
-            hash1 = await cryptoModule.webcrypto.subtle.digest('SHA-256', spkiDer);
-        }
+        hash1 = await shaDigest('SHA-256', spkiDer);
 
         const hash1Array = Array.from(new Uint8Array(hash1));
         const reportData32 = ByteUtils.slice(quoteData.reportData, 0, 32);
@@ -30430,12 +30480,7 @@ async function verifyQuoteSignature(quoteData, collateral) {
         }, 'hex');
 
         let hashBuffer;
-        if (isBrowser) {
-            hashBuffer = await window.crypto.subtle.digest(hashAlgorithm, signedData);
-        } else {
-            const cryptoModule = require('crypto');
-            hashBuffer = await cryptoModule.webcrypto.subtle.digest(hashAlgorithm, signedData);
-        }
+        hashBuffer = await shaDigest(hashAlgorithm, signedData);
         const hashArray = Array.from(new Uint8Array(hashBuffer));
 
         const r = ByteUtils.toHex(ByteUtils.slice(ecdsaSignature, 0, coordSize));
@@ -30610,16 +30655,10 @@ async function verifyQeReportSignature(quoteData, sigData, collateral) {
 
     const reportDataHash = ByteUtils.slice(qeReportData, 0, 32);
 
-    const cryptoModule = isBrowser ? null : require('crypto');
-
     const hashAlg = coordSize === 32 ? 'SHA-256' : coordSize === 48 ? 'SHA-384' : 'SHA-512';
 
     const computeHash = async (data) => {
-        if (isBrowser) {
-            return new Uint8Array(await window.crypto.subtle.digest(hashAlg, data));
-        } else {
-            return new Uint8Array(await cryptoModule.webcrypto.subtle.digest(hashAlg, data));
-        }
+        return new Uint8Array(await shaDigest(hashAlg, data));
     };
 
     const h1 = await computeHash(attestationPubKey);
@@ -30754,12 +30793,7 @@ async function verifyQeReportSignature(quoteData, sigData, collateral) {
         const hashAlg = pckCoordSize === 32 ? 'SHA-256' : pckCoordSize === 48 ? 'SHA-384' : 'SHA-512';
 
         let qeReportHash;
-        if (isBrowser) {
-            qeReportHash = await window.crypto.subtle.digest(hashAlg, qeReport);
-        } else {
-            const cryptoModule = require('crypto');
-            qeReportHash = await cryptoModule.webcrypto.subtle.digest(hashAlg, qeReport);
-        }
+        qeReportHash = await shaDigest(hashAlg, qeReport);
         const qeReportHashArray = Array.from(new Uint8Array(qeReportHash));
 
         // 提取签名的r和s分量
@@ -35279,16 +35313,66 @@ function requestAD(seq, method, target) {
   return ad;
 }
 
+// bytesFromBinaryString is the inverse of the binaryString
+// helper below (a byte-per-code-unit string back to bytes).
+function bytesFromBinaryString(s) {
+  var out = new Uint8Array(s.length);
+  for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+  return out;
+}
+
+// AES-GCM normally runs on WebCrypto. SubtleCrypto exists only
+// in secure contexts, and this demo is served over plain HTTP by
+// design, so in a browser on an insecure origin crypto.subtle is
+// undefined. The forge build inlined with the verifier library
+// computes the identical construction (ciphertext with the tag
+// appended, exactly the layout WebCrypto returns), so it is the
+// fallback whenever SubtleCrypto is missing; the wire bytes are
+// the same either way.
 async function gcmEncrypt(keyBytes, nonce, ad, plaintext) {
-  var key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
-  var out = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad }, key, plaintext);
-  return new Uint8Array(out);
+  if (crypto.subtle) {
+    var key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt']);
+    var out = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad }, key, plaintext);
+    return new Uint8Array(out);
+  }
+  var forge = global.forge;
+  if (!forge || !forge.cipher) {
+    throw new Error('AES-GCM unavailable: SubtleCrypto is missing in this context and the bundled forge cipher is not loaded');
+  }
+  var cipher = forge.cipher.createCipher('AES-GCM', binaryString(keyBytes));
+  cipher.start({
+    iv: forge.util.createBuffer(binaryString(nonce), 'raw'),
+    additionalData: forge.util.createBuffer(binaryString(ad), 'raw'),
+    tagLength: 128
+  });
+  cipher.update(forge.util.createBuffer(binaryString(plaintext), 'raw'));
+  if (!cipher.finish()) throw new Error('AES-GCM encryption failed');
+  return bytesFromBinaryString(cipher.output.getBytes() + cipher.mode.tag.getBytes());
 }
 
 async function gcmDecrypt(keyBytes, nonce, ad, ciphertext) {
-  var key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
-  var out = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad }, key, ciphertext);
-  return new Uint8Array(out);
+  if (crypto.subtle) {
+    var key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+    var out = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: ad }, key, ciphertext);
+    return new Uint8Array(out);
+  }
+  var forge = global.forge;
+  if (!forge || !forge.cipher) {
+    throw new Error('AES-GCM unavailable: SubtleCrypto is missing in this context and the bundled forge cipher is not loaded');
+  }
+  if (ciphertext.length < 16) throw new Error('AES-GCM ciphertext shorter than its tag');
+  var body = ciphertext.subarray(0, ciphertext.length - 16);
+  var tag = ciphertext.subarray(ciphertext.length - 16);
+  var decipher = forge.cipher.createDecipher('AES-GCM', binaryString(keyBytes));
+  decipher.start({
+    iv: forge.util.createBuffer(binaryString(nonce), 'raw'),
+    additionalData: forge.util.createBuffer(binaryString(ad), 'raw'),
+    tag: forge.util.createBuffer(binaryString(tag), 'raw'),
+    tagLength: 128
+  });
+  decipher.update(forge.util.createBuffer(binaryString(body), 'raw'));
+  if (!decipher.finish()) throw new Error('AES-GCM decryption failed: authentication tag mismatch');
+  return bytesFromBinaryString(decipher.output.getBytes());
 }
 
 // sealRequest returns the wire envelope and the pieces a reader
@@ -35715,6 +35799,21 @@ async function verifyAttestation(input) {
     step('lib-tcb-policy', 'TCB status accepted by the configured policy',
       !!libResult.verified || !!details.tcbLevel.verified,
       'status ' + (libResult.tcbStatus || 'unknown') + ', evaluation ' + libResult.verificationResult);
+  }
+
+  // A check the library marked failed without recording a reason
+  // of its own (it stops collateral evaluation at the first
+  // failure and fills the remaining entries with verified:false
+  // only) still has to say why it failed: the run's error is the
+  // cause, so carry it on every such step rather than leaving a
+  // bare FAIL with no explanation.
+  var runError = (libResult && libResult.error) || (libError && libError.message) || '';
+  if (runError) {
+    for (var f = 0; f < steps.length; f++) {
+      if (steps[f].ok === false && steps[f].id.indexOf('lib-') === 0 && !steps[f].detail) {
+        steps[f].detail = 'no separate result was recorded for this check; the verifier run failed with: ' + runError;
+      }
+    }
   }
 
   // Report-data binding, done here (the library skips it for raw
