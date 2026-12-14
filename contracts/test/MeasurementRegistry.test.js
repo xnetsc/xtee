@@ -87,15 +87,18 @@ function randomNonce() {
 // binding digest over the chain id, the contract address, the
 // nonce and the full call data (or challengeData, for the test
 // that binds the challenge to a different call than the one
-// submitted). Building the request and obtaining the assertion
-// involves no contract interaction at all; the chain is only
-// touched when the verification call is submitted.
-async function buildRequest(contract, data, nonce, challengeData) {
+// submitted; or chainIdOverride, for the test that builds the
+// challenge for a different chain than the one the contract is
+// deployed on). Building the request and obtaining the
+// assertion involves no contract interaction at all; the
+// chain is only touched when the verification call is
+// submitted.
+async function buildRequest(contract, data, nonce, challengeData, chainIdOverride) {
   const { chainId } = await ethers.provider.getNetwork();
   const digest = ethers.keccak256(
     ethers.AbiCoder.defaultAbiCoder().encode(
       ["uint256", "address", "uint256", "bytes"],
-      [chainId, await contract.getAddress(), nonce, challengeData ?? data]
+      [chainIdOverride ?? chainId, await contract.getAddress(), nonce, challengeData ?? data]
     )
   );
   return {
@@ -288,6 +291,25 @@ describe("MeasurementRegistry", function () {
       contract.connect(relayer).executeWithPasskey(submitted, nonce, auth)
     ).to.be.revertedWith("bad passkey signature");
     expect(await contract.isNodeMeasurement(M(4))).to.equal(false);
+  });
+
+  it("an assertion made for a different chain is rejected", async function () {
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    const nonce = randomNonce();
+    // The challenge binds a chain id other than the one this
+    // contract is deployed on. The contract recomputes the
+    // expected challenge with its own chain id (block.chainid),
+    // which never comes from the submitter, so the assertion
+    // cannot verify here even though it is otherwise well
+    // formed, signed by the registered key, and addressed to
+    // this same contract address.
+    const { chainId } = await ethers.provider.getNetwork();
+    const request = await buildRequest(contract, data, nonce, undefined, chainId + 1n);
+    const auth = responseToAuth(authenticator.respond(request));
+    await expect(contract.connect(relayer).executeWithPasskey(data, nonce, auth)).to.be.revertedWith(
+      "bad passkey signature"
+    );
+    expect(await contract.isNodeMeasurement(M(3))).to.equal(false);
   });
 
   it("assertions of the wrong type or without user presence are rejected", async function () {
