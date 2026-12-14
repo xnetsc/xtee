@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rqlite/rqlite-disco-clients/consul"
@@ -92,6 +93,30 @@ var ratlsBoot *ratlsboot.Boot
 // this was the main function; a caller assembling the server
 // into a larger process accepts that a fatal failure of this
 // half ends the whole process.
+
+// dbServing is closed the first time Run's database HTTP service
+// is serving. The combined node (cmd/ratls-node) runs Run in its
+// own process and waits on DBServerReady before starting the
+// gateway, so the gateway's first connection to the database is
+// made only once the database is accepting connections on its
+// Unix socket.
+var dbServing = make(chan struct{})
+var dbServingOnce sync.Once
+
+// DBServerReady returns a channel that is closed once the
+// database HTTP service created by Run is serving. If the
+// service fails to start, the channel is never closed; Run
+// reports that failure itself by exiting the process.
+func DBServerReady() <-chan struct{} {
+	return dbServing
+}
+
+// signalDBServing records that the database HTTP service is
+// serving. Only the first call has an effect.
+func signalDBServing() {
+	dbServingOnce.Do(func() { close(dbServing) })
+}
+
 func Run(ctx context.Context, argv []string) {
 	mainCtx := ctx
 
@@ -320,6 +345,10 @@ func Run(ctx context.Context, argv []string) {
 	if err != nil {
 		log.Fatalf("failed to start HTTP server: %s", err.Error())
 	}
+	// startHTTPService returns once the service's listener is
+	// bound and its Serve loop is running, so the database is
+	// accepting connections from this point on.
+	signalDBServing()
 
 	// Now, open store. How long this takes does depend on how much data is being stored by rqlite.
 	if !cfg.RATLSEnable {

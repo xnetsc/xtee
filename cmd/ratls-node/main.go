@@ -18,10 +18,11 @@
 // the signed manifest, and every node of a deployment presents
 // the same measurement. main turns them into the database's
 // -node-id and -raft-adv-addr flags. The database half starts
-// first; the gateway starts once the database socket accepts
-// connections, which is after the database's startup gate
-// (contract reachable, configuration resolved) has passed, so
-// the node serves app clients only when the whole node is up.
+// first; the gateway starts once the database half signals
+// in-process that its socket server is serving, which is after
+// the database's startup gate (contract reachable,
+// configuration resolved) has passed, so the node serves app
+// clients only when the whole node is up.
 // A fatal failure in either half ends the process, as it did
 // under the former supervisor.
 package main
@@ -30,7 +31,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -51,7 +51,7 @@ func main() {
 
 	go rqlitedsvc.Run(ctx, databaseArgs())
 
-	if err := waitForSocket(ctx, hostCfg.DBSocket); err != nil {
+	if err := waitForDatabase(ctx); err != nil {
 		log.Fatalf("ratls-node: %v", err)
 	}
 	log.Printf("ratls-node: database is up, starting the gateway")
@@ -77,24 +77,23 @@ func databaseArgs() []string {
 	return append(args, os.Args[1:]...)
 }
 
-// waitForSocket waits until the database's Unix socket accepts
-// a connection, the context is cancelled, or ten minutes pass.
-// The database half reports its own fatal failures by exiting
-// the process, so there is no exit channel to watch here.
-func waitForSocket(ctx context.Context, path string) error {
-	deadline := time.Now().Add(10 * time.Minute)
-	for {
-		if conn, err := net.DialTimeout("unix", path, time.Second); err == nil {
-			conn.Close()
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("database socket %s did not become ready", path)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
+// waitForDatabase waits until the database half signals that
+// its HTTP service is serving on the Unix socket, the context
+// is cancelled, or ten minutes pass. The wait is in-process on
+// purpose: the gateway must not probe the socket with real
+// connections, because a connection opened before the database
+// is accepting is itself a failure mode of the socket path
+// (under Gramine such a connection's first use can wait
+// indefinitely in the platform layer). The database half
+// reports its own fatal failures by exiting the process, so
+// there is no exit channel to watch here.
+func waitForDatabase(ctx context.Context) error {
+	select {
+	case <-rqlitedsvc.DBServerReady():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(10 * time.Minute):
+		return fmt.Errorf("database did not start serving within ten minutes")
 	}
 }
