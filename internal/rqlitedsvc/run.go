@@ -858,15 +858,21 @@ func createClusterClient(cfg *Config, clstr *cluster.Service) (*cluster.Client, 
 }
 
 // Formation retry budgets for the adjudicated formation modes
-// (ratlsboot.AdjudicateFormation). The probe budget only has to
-// outlast a peer cluster's election, because a cluster that
-// already exists answers a join within an attempt or two; the
-// join budget has to outlast the designated bootstrapper's own
-// startup (in the enclave that alone takes a minute or more)
-// plus its probe, so a fresh node started at the same moment as
-// its bootstrapper still lands its join.
+// (ratlsboot.AdjudicateFormation). The probe runs against a
+// wall-clock deadline, formationProbeDeadline, measured from
+// the start of the probe: a cluster that already exists
+// answers a join inside that window, and when the deadline
+// expires with no answer the designated node bootstraps at
+// once. The deadline, not an attempt count, ends the probe;
+// the per-attempt dial timeout (the cluster connect timeout,
+// capped at the time remaining) and the retry interval only
+// size a single attempt inside the window. The join budget
+// has to outlast the designated bootstrapper's own startup
+// (in the enclave that alone takes a minute or more) plus its
+// probe, so a fresh node started at the same moment as its
+// bootstrapper still lands its join.
 const (
-	formationProbeAttempts = 8
+	formationProbeDeadline = 60 * time.Second
 	formationProbeInterval = 4 * time.Second
 	formationJoinAttempts  = 45
 	formationJoinInterval  = 4 * time.Second
@@ -874,20 +880,63 @@ const (
 
 // probeJoinCluster makes a bounded attempt to join an existing
 // cluster through any of the given peer addresses, for a fresh
-// designated bootstrapper (see ratlsboot.Formation). It reports
-// whether the node joined; a peer with no leader yet (a fellow
-// fresh node still forming) refuses the join, so a fully fresh
+// designated bootstrapper (see ratlsboot.Formation). The bound
+// is the formationProbeDeadline wall clock, measured from the
+// start of the probe: each attempt's dial timeout is capped
+// at the time remaining, no attempt starts after the
+// deadline, and the retry sleep is truncated at the deadline,
+// so the probe ends at the deadline whether or not any
+// attempt is still outstanding. It reports whether the node
+// joined; a peer with no leader yet (a fellow fresh node
+// still forming) refuses the join, so a fully fresh
 // deployment never produces a false success here.
 func probeJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
 	credStr *auth.CredentialsStore, addrs []string) bool {
-	joiner := cluster.NewJoiner(client, formationProbeAttempts, formationProbeInterval)
-	joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
-	j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
-	if err != nil {
-		return false
+	deadline := time.Now().Add(formationProbeDeadline)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		// Bound this attempt by the time left in the probe
+		// window: the cluster client's connect timeout is the
+		// per-attempt dial timeout, so no attempt can run past
+		// the deadline by more than the joiner's own response
+		// window. With several probe addresses the budget is
+		// split across them, since one attempt walks them all.
+		attemptTimeout := cfg.ClusterConnectTimeout
+		perAddr := remaining / time.Duration(max(len(addrs), 1))
+		if attemptTimeout <= 0 || attemptTimeout > perAddr {
+			attemptTimeout = perAddr
+		}
+		attemptClient := client
+		if wsClusterDialer != nil {
+			attemptClient = cluster.NewClient(wsClusterDialer, attemptTimeout)
+		}
+		joiner := cluster.NewJoiner(attemptClient, 1, formationProbeInterval)
+		joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
+		j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
+		if err == nil {
+			log.Println("successfully joined cluster at", j)
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		// Sleep between attempts, never past the deadline.
+		sleep := formationProbeInterval
+		if left := time.Until(deadline); left < sleep {
+			sleep = left
+		}
+		if sleep <= 0 {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(sleep):
+		}
 	}
-	log.Println("successfully joined cluster at", j)
-	return true
 }
 
 func createCluster(ctx context.Context, cfg *Config, hasPeers bool, client *cluster.Client, str *store.Store,
