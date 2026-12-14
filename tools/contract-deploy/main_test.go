@@ -131,6 +131,68 @@ func TestCheckCallsDoc(t *testing.T) {
 	}
 }
 
+func TestReadEnvValue(t *testing.T) {
+	dir := t.TempDir()
+	path := dir + "/.env"
+	content := "# comment\nREGISTRY_RPC=http://127.0.0.1:8545\nCHAIN_ID=31337\n" +
+		"NODES=[{\"id\":\"node-1\",\"raft\":\"node-1:4002\"}]\nQUOTED=\"some value\"\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{
+		"REGISTRY_RPC": "http://127.0.0.1:8545",
+		"CHAIN_ID":     "31337",
+		"NODES":        `[{"id":"node-1","raft":"node-1:4002"}]`,
+		"QUOTED":       "some value",
+		"ABSENT":       "",
+	} {
+		got, err := readEnvValue(path, key)
+		if err != nil {
+			t.Fatalf("readEnvValue(%s): %v", key, err)
+		}
+		if got != want {
+			t.Errorf("readEnvValue(%s) = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestParseNodeListDeploy(t *testing.T) {
+	canonical, list, err := parseNodeList(`[{"id":"node-1","raft":"node-1:4002"},{"id":"node-2","raft":"node-2:4002"}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || string(canonical) != `[{"id":"node-1","raft":"node-1:4002"},{"id":"node-2","raft":"node-2:4002"}]` {
+		t.Errorf("canonical = %s, list = %v", canonical, list)
+	}
+	for _, bad := range []string{
+		`[]`,
+		`[{"raft":"node-1:4002"}]`,
+		`[{"id":"node-1"}]`,
+		`[{"id":"node-1","raft":"a:4002"},{"id":"node-1","raft":"b:4002"}]`,
+		`not json`,
+	} {
+		if _, _, err := parseNodeList(bad); err == nil {
+			t.Errorf("parseNodeList(%s) succeeded, want refusal", bad)
+		}
+	}
+}
+
+func TestNodeListsMatch(t *testing.T) {
+	a := []nodeListEntry{{ID: "node-1", Raft: "node-1:4002"}, {ID: "node-2", Raft: "node-2:4002"}}
+	sameReordered := []nodeListEntry{{ID: "node-2", Raft: "node-2:4002"}, {ID: "node-1", Raft: "node-1:4002"}}
+	if !nodeListsMatch(a, sameReordered) {
+		t.Error("reordered same entries must match")
+	}
+	changed := []nodeListEntry{{ID: "node-1", Raft: "node-1:4002"}, {ID: "node-2", Raft: "other:4002"}}
+	if nodeListsMatch(a, changed) {
+		t.Error("a changed raft address must not match")
+	}
+	added := append(append([]nodeListEntry(nil), a...), nodeListEntry{ID: "node-3", Raft: "node-3:4002"})
+	if nodeListsMatch(a, added) {
+		t.Error("an added entry must not match")
+	}
+}
+
 func TestParseChainID(t *testing.T) {
 	if v, err := parseChainID("31337"); err != nil || v.Int64() != 31337 {
 		t.Errorf("31337: %v %v", v, err)

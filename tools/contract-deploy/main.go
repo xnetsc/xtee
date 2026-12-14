@@ -5,7 +5,7 @@
 // finalize run, broadcasts the ordered setup calls the finalize
 // run produced, verifying every receipt.
 //
-// Two subcommands, matching the two moments a key is needed:
+// Three subcommands, matching the moments a key is needed:
 //
 //	contract-deploy deploy --rpc URL --chain-id N \
 //	    --payload docker/dist/contract-deploy.json \
@@ -13,6 +13,8 @@
 //	contract-deploy apply --rpc URL --chain-id N \
 //	    --calls docker/dist/contract-calls.json \
 //	    (--key-file PATH | --key-env VAR)
+//	contract-deploy update-nodes \
+//	    (--key-file PATH | --key-env VAR) [--env-file .env]
 //
 // The key is accepted only as the path of a file holding it or
 // as the name of an environment variable holding it. It is never
@@ -34,6 +36,19 @@
 // calls document names the same chain and that every call targets
 // the document's contract, then broadcasts the calls in order,
 // verifying each receipt before sending the next.
+//
+// update-nodes is the standing node-list operation. The operator
+// edits the NODES entry of the env file (the operator-side home
+// of the list) and runs the tool once: it reads the chain
+// configuration start (REGISTRY_RPC, CHAIN_ID, CONTRACT_ADDR) and
+// the NODES list from that file, compares the list with the one
+// the contract currently holds, and, when they differ, writes the
+// new list through the contract's setConfig path, which raises
+// the configuration version; every node then picks the list up
+// through configuration following. When the lists already match
+// it sends nothing. The contract is never redeployed for a list
+// change, and nodes never read a local list at runtime: the
+// contract stays the one source.
 package main
 
 import (
@@ -44,10 +59,12 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -349,6 +366,263 @@ func checkCallsDoc(doc callsJSON, chainID *big.Int) error {
 	return nil
 }
 
+// Minimal ABI for the node-list update path: the one call it
+// sends and the reads that bracket it. Deployment and the setup
+// calls move as ready-made calldata and need no ABI.
+const registryABI = `[
+  {"type":"function","name":"setConfig","stateMutability":"nonpayable","inputs":[{"name":"keys","type":"bytes32[]"},{"name":"values","type":"bytes[]"}],"outputs":[]},
+  {"type":"function","name":"getConfig","stateMutability":"view","inputs":[{"name":"key","type":"bytes32"}],"outputs":[{"name":"","type":"bytes"}]},
+  {"type":"function","name":"configVersion","stateMutability":"view","inputs":[],"outputs":[{"name":"","type":"uint256"}]},
+  {"type":"function","name":"owner","stateMutability":"view","inputs":[],"outputs":[{"name":"","type":"address"}]}
+]`
+
+// nodesConfigKey is the contract configuration key the node
+// list lives under.
+var nodesConfigKey = crypto.Keccak256Hash([]byte("ratls.config.nodes"))
+
+// nodeListEntry is one node-list entry: the unique node id and
+// the raft address peers dial. The same shape is the .env NODES
+// value and the ratls.config.nodes contract value.
+type nodeListEntry struct {
+	ID   string `json:"id"`
+	Raft string `json:"raft"`
+}
+
+// parseNodeList validates a node list and renders it in the
+// canonical shape the contract stores: a JSON array of {"id",
+// "raft"} entries. Every entry must carry both fields, and ids
+// must be unique. It mirrors the validation contract-calls
+// applies when it renders the initial setup calls, so a list
+// accepted at deployment time is accepted here too.
+func parseNodeList(s string) ([]byte, []nodeListEntry, error) {
+	var list []nodeListEntry
+	if err := json.Unmarshal([]byte(s), &list); err != nil {
+		return nil, nil, fmt.Errorf("the node list is not a JSON array of {\"id\", \"raft\"} entries: %w", err)
+	}
+	if len(list) == 0 {
+		return nil, nil, fmt.Errorf("the node list is empty; name at least one node")
+	}
+	seen := map[string]bool{}
+	for _, e := range list {
+		if e.ID == "" {
+			return nil, nil, fmt.Errorf("node list entry with raft address %q carries no id; every entry needs a unique id and a raft address", e.Raft)
+		}
+		if e.Raft == "" {
+			return nil, nil, fmt.Errorf("node list entry %q carries no raft address; every entry needs a unique id and a raft address", e.ID)
+		}
+		if seen[e.ID] {
+			return nil, nil, fmt.Errorf("node list carries the id %q twice; ids must be unique", e.ID)
+		}
+		seen[e.ID] = true
+	}
+	canonical, err := json.Marshal(list)
+	if err != nil {
+		return nil, nil, err
+	}
+	return canonical, list, nil
+}
+
+// nodeListsMatch reports whether two node lists carry the same
+// entries, regardless of order: the list is a set of nodes, and
+// a pure reordering is not a change worth a new configuration
+// version.
+func nodeListsMatch(a, b []nodeListEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sorted := func(list []nodeListEntry) []nodeListEntry {
+		out := append([]nodeListEntry(nil), list...)
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out
+	}
+	as, bs := sorted(a), sorted(b)
+	for i := range as {
+		if as[i] != bs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// readEnvValue returns the value of one KEY= line in an env
+// file, or "" when the key is absent. One pair of surrounding
+// double quotes is stripped, matching how the file is written.
+func readEnvValue(path, key string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, key+"=") {
+			continue
+		}
+		v := strings.TrimSpace(strings.TrimPrefix(line, key+"="))
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = v[1 : len(v)-1]
+		}
+		return v, nil
+	}
+	return "", nil
+}
+
+// callView performs one eth_call against the registry and
+// unpacks one return value.
+func callView(client *ethclient.Client, parsed abi.ABI, contract common.Address, method string, args ...interface{}) (interface{}, error) {
+	data, err := parsed.Pack(method, args...)
+	if err != nil {
+		return nil, fmt.Errorf("encoding the %s call: %w", method, err)
+	}
+	out, err := client.CallContract(context.Background(), ethereum.CallMsg{To: &contract, Data: data}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("calling %s on %s: %w", method, contract.Hex(), err)
+	}
+	res, err := parsed.Unpack(method, out)
+	if err != nil {
+		return nil, fmt.Errorf("decoding the %s result: %w", method, err)
+	}
+	if len(res) != 1 {
+		return nil, fmt.Errorf("the %s call returned %d values, expected 1", method, len(res))
+	}
+	return res[0], nil
+}
+
+func runUpdateNodes(args []string) error {
+	fs := flag.NewFlagSet("update-nodes", flag.ContinueOnError)
+	keyFile := fs.String("key-file", "", "path of a file holding the contract owner's private key (hex)")
+	keyEnv := fs.String("key-env", "", "name of an environment variable holding the contract owner's private key (hex)")
+	envFile := fs.String("env-file", ".env", "env file holding REGISTRY_RPC, CHAIN_ID, CONTRACT_ADDR and the NODES list")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	key, err := loadKey(*keyFile, *keyEnv)
+	if err != nil {
+		return err
+	}
+	rpc, err := readEnvValue(*envFile, "REGISTRY_RPC")
+	if err != nil {
+		return err
+	}
+	chainArg, err := readEnvValue(*envFile, "CHAIN_ID")
+	if err != nil {
+		return err
+	}
+	addrArg, err := readEnvValue(*envFile, "CONTRACT_ADDR")
+	if err != nil {
+		return err
+	}
+	nodesArg, err := readEnvValue(*envFile, "NODES")
+	if err != nil {
+		return err
+	}
+	if rpc == "" || chainArg == "" || addrArg == "" {
+		return fmt.Errorf("%s must carry REGISTRY_RPC, CHAIN_ID and CONTRACT_ADDR (run deploy first); one or more are missing", *envFile)
+	}
+	if !common.IsHexAddress(addrArg) || common.HexToAddress(addrArg) == (common.Address{}) {
+		return fmt.Errorf("%s carries CONTRACT_ADDR %q, which names no deployed contract; run deploy first", *envFile, addrArg)
+	}
+	contract := common.HexToAddress(addrArg)
+	chainID, err := parseChainID(chainArg)
+	if err != nil {
+		return fmt.Errorf("%s: CHAIN_ID: %w", *envFile, err)
+	}
+	if nodesArg == "" {
+		return fmt.Errorf("%s carries no NODES entry; there is no node list to write", *envFile)
+	}
+	canonical, wantList, err := parseNodeList(nodesArg)
+	if err != nil {
+		return fmt.Errorf("%s: NODES: %w", *envFile, err)
+	}
+	parsed, err := abi.JSON(strings.NewReader(registryABI))
+	if err != nil {
+		return err
+	}
+	client, err := dialChain(rpc, chainID)
+	if err != nil {
+		return err
+	}
+	// setConfig is restricted to the contract owner (or a
+	// passkey call); refuse up front, naming the mismatch,
+	// instead of broadcasting a transaction that can only fail.
+	ownerRes, err := callView(client, parsed, contract, "owner")
+	if err != nil {
+		return err
+	}
+	owner, ok := ownerRes.(common.Address)
+	if !ok {
+		return fmt.Errorf("the owner call returned %T, expected an address", ownerRes)
+	}
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	if owner != from {
+		return fmt.Errorf("the key belongs to %s, but the contract at %s is owned by %s; the node list can only be updated with the owner's key", from.Hex(), contract.Hex(), owner.Hex())
+	}
+	versionRes, err := callView(client, parsed, contract, "configVersion")
+	if err != nil {
+		return err
+	}
+	versionBefore, ok := versionRes.(*big.Int)
+	if !ok {
+		return fmt.Errorf("the configVersion call returned %T, expected an integer", versionRes)
+	}
+	currentRes, err := callView(client, parsed, contract, "getConfig", nodesConfigKey)
+	if err != nil {
+		return err
+	}
+	current, ok := currentRes.([]byte)
+	if !ok {
+		return fmt.Errorf("the getConfig call returned %T, expected bytes", currentRes)
+	}
+	if len(current) > 0 {
+		_, currentList, err := parseNodeList(string(current))
+		if err != nil {
+			return fmt.Errorf("the contract's current node list does not parse (%v); refusing to overwrite it sight unseen: %s", err, current)
+		}
+		if nodeListsMatch(currentList, wantList) {
+			fmt.Printf("the node list in %s already matches the contract at %s (configuration version %s); nothing sent\n", *envFile, contract.Hex(), versionBefore)
+			return nil
+		}
+	}
+	data, err := parsed.Pack("setConfig", [][32]byte{nodesConfigKey}, [][]byte{canonical})
+	if err != nil {
+		return fmt.Errorf("encoding the setConfig call: %w", err)
+	}
+	receipt, err := sendAndWait(client, key, chainID, &contract, big.NewInt(0), data, "updating ratls.config.nodes")
+	if err != nil {
+		return err
+	}
+	// Read back: the stored list must be the env file's list,
+	// and the configuration version must have moved.
+	afterRes, err := callView(client, parsed, contract, "getConfig", nodesConfigKey)
+	if err != nil {
+		return err
+	}
+	after, ok := afterRes.([]byte)
+	if !ok {
+		return fmt.Errorf("the getConfig call returned %T, expected bytes", afterRes)
+	}
+	_, afterList, err := parseNodeList(string(after))
+	if err != nil {
+		return fmt.Errorf("the node list read back after the update does not parse: %w", err)
+	}
+	if !nodeListsMatch(afterList, wantList) {
+		return fmt.Errorf("the node list read back after the update (%s) is not the list in %s (%s)", after, *envFile, canonical)
+	}
+	versionAfterRes, err := callView(client, parsed, contract, "configVersion")
+	if err != nil {
+		return err
+	}
+	versionAfter, ok := versionAfterRes.(*big.Int)
+	if !ok {
+		return fmt.Errorf("the configVersion call returned %T, expected an integer", versionAfterRes)
+	}
+	if versionAfter.Cmp(versionBefore) <= 0 {
+		return fmt.Errorf("the configuration version did not increase (was %s, is %s)", versionBefore, versionAfter)
+	}
+	fmt.Printf("updated ratls.config.nodes at %s in transaction %s: %d entries, configuration version %s -> %s\n",
+		contract.Hex(), receipt.TxHash, len(wantList), versionBefore, versionAfter)
+	return nil
+}
+
 type envKV struct {
 	key, value string
 }
@@ -395,8 +669,10 @@ func main() {
 		err = runDeploy(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "apply":
 		err = runApply(os.Args[2:])
+	case len(os.Args) >= 2 && os.Args[1] == "update-nodes":
+		err = runUpdateNodes(os.Args[2:])
 	default:
-		err = fmt.Errorf("usage: contract-deploy deploy|apply [flags]")
+		err = fmt.Errorf("usage: contract-deploy deploy|apply|update-nodes [flags]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "contract-deploy:", err)
