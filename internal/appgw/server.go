@@ -85,20 +85,83 @@ func NewServer(v *OAuthVerifier, sessions SessionRepository, transport http.Roun
 	return s
 }
 
+// EnvelopeHeader is the request header that may carry a request
+// envelope instead of the request body: the envelope JSON,
+// base64 encoded (standard encoding), exactly as EncodeEnvelope
+// produces it. The gateway consults it only when the request body
+// is empty; a request with a body always speaks the body form,
+// and the response envelope always travels in the response body.
+//
+// The header form exists for browser clients. The Fetch standard
+// forbids a body on GET and HEAD requests, so a browser cannot
+// send a body-carried envelope on a read at all; a header is the
+// one carrier a browser can attach to any method. Nothing about
+// the envelope changes: the same JSON, the same sequence and
+// additional-data binding, judged by the same code path. The
+// header form suits the small envelopes of reads; the body form
+// remains the general carrier.
+const EnvelopeHeader = "X-Envelope"
+
 // Handler returns the HTTP handler for the app-facing listener.
 // Every route sits behind the coordinated-clock gate: until the
 // clock reports initialised, every app-facing request is refused
-// with 503, /auth and forwarded traffic alike.
+// with 503, /auth and forwarded traffic alike. The outermost
+// layer is the CORS handler (see corsHandler), so browser
+// clients can reach the gateway at all.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth", s.handleAuth)
 	mux.HandleFunc("/", s.handleForward)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return corsHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.ClockReady != nil && !s.ClockReady() {
 			http.Error(w, "coordinated clock not initialised", http.StatusServiceUnavailable)
 			return
 		}
 		mux.ServeHTTP(w, r)
+	}))
+}
+
+// corsHandler adds Cross-Origin Resource Sharing support to the
+// gateway: a preflight (an OPTIONS request carrying an
+// Access-Control-Request-Method header) is answered directly,
+// and every other response to a request that carried an Origin
+// header repeats that origin in Access-Control-Allow-Origin.
+//
+// CORS here is a reachability policy for browsers, not a
+// security boundary, and adding it weakens nothing: this
+// gateway's security comes from remote attestation and the
+// session envelope. A request is authorised by the session key
+// sealed into its envelope, never by ambient browser state —
+// the gateway sets no cookies and honours no ambient credential,
+// so a cross-origin page gains nothing from being allowed to
+// call: without a session key it can neither read nor forge a
+// single envelope. What CORS controls is only whether a browser
+// will let a page served from another origin (the demo client,
+// an app's web view) make the call and read the response; a
+// gateway that stays silent there is not more secure, just
+// unreachable from browsers.
+func corsHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Add("Vary", "Origin")
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			// A preflight carries no session material and no
+			// request of its own; it is answered here, ahead of
+			// the clock gate and the routes.
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+			if headers := r.Header.Get("Access-Control-Request-Headers"); headers != "" {
+				w.Header().Set("Access-Control-Allow-Headers", headers)
+			}
+			w.Header().Set("Access-Control-Max-Age", "600")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -261,6 +324,20 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read body failed", http.StatusBadRequest)
 		return
 	}
+	if len(body) == 0 {
+		// The header carrier (see EnvelopeHeader): with an empty
+		// body, the envelope may arrive in the X-Envelope header
+		// instead. This is the only form a browser can send on a
+		// GET or HEAD request, whose body the Fetch standard
+		// forbids outright.
+		if h := r.Header.Get(EnvelopeHeader); h != "" {
+			body, err = base64.StdEncoding.DecodeString(h)
+			if err != nil {
+				http.Error(w, "bad envelope header", http.StatusBadRequest)
+				return
+			}
+		}
+	}
 	// Every forwarded request must carry a valid envelope,
 	// including an empty-bodied one: the envelope is the proof of
 	// session-key possession, bound to this request's method and
@@ -300,7 +377,10 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, vs := range r.Header {
-		if k == "X-Session-Id" {
+		// The session id and the envelope header are gateway
+		// protocol, not business input: neither is forwarded. (The
+		// session id is re-set below, from the session record.)
+		if k == "X-Session-Id" || k == EnvelopeHeader {
 			continue
 		}
 		for _, v := range vs {

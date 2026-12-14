@@ -109,6 +109,19 @@ echo "node2 gateway: business library started"
   -user user-123 \
   -note "hello-from-node2"
 
+# The header carrier: the same flow once more with every GET
+# envelope carried in the X-Envelope header and no request body —
+# the only form a browser can send a sealed read in. The note
+# written through node1 is read back through the header carrier.
+"$W/e2e-appclient" -base http://127.0.0.1:3000 \
+  -mint http://127.0.0.1:18080/token \
+  -root "$W/auth/root.pem" \
+  -expect "$M" \
+  -user user-123 \
+  -note "hello-via-header-envelope" \
+  -header-read
+echo "header carrier: GET envelopes accepted from the X-Envelope header"
+
 # The database API itself answers on the node's internal Unix
 # socket.
 "$W/e2e-dbclient" -socket "$W/dbdata/db.sock" query "SELECT 1" > /dev/null

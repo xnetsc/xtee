@@ -49,15 +49,16 @@ func main() {
 
 func run() error {
 	var (
-		base   = flag.String("base", "", "framework host base URL, e.g. http://127.0.0.1:3000")
-		mint   = flag.String("mint", "", "token endpoint of the OAuth provider (test minter), e.g. http://127.0.0.1:18080/token")
-		prov   = flag.String("provider", "google", "OAuth provider the token is for: google or apple")
-		root   = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
-		collat = flag.String("collateral", os.Getenv("RATLS_COLLATERAL_URL"), "base URL of the PCS endpoint collateral is fetched from (default: the RATLS_COLLATERAL_URL environment variable, or the Intel PCS endpoint when both are empty)")
-		expect = flag.String("expect", "", "comma-separated expected host measurements (hex)")
-		user   = flag.String("user", "", "expected authenticated user id (the token subject)")
-		note   = flag.String("note", "", "note text to store")
-		replay = flag.Bool("replay", false, "run the replay check instead of the normal flow: one sealed POST /notes is submitted twice verbatim, the second submission must be rejected, and the note must be stored exactly once")
+		base    = flag.String("base", "", "framework host base URL, e.g. http://127.0.0.1:3000")
+		mint    = flag.String("mint", "", "token endpoint of the OAuth provider (test minter), e.g. http://127.0.0.1:18080/token")
+		prov    = flag.String("provider", "google", "OAuth provider the token is for: google or apple")
+		root    = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
+		collat  = flag.String("collateral", os.Getenv("RATLS_COLLATERAL_URL"), "base URL of the PCS endpoint collateral is fetched from (default: the RATLS_COLLATERAL_URL environment variable, or the Intel PCS endpoint when both are empty)")
+		expect  = flag.String("expect", "", "comma-separated expected host measurements (hex)")
+		user    = flag.String("user", "", "expected authenticated user id (the token subject)")
+		note    = flag.String("note", "", "note text to store")
+		replay  = flag.Bool("replay", false, "run the replay check instead of the normal flow: one sealed POST /notes is submitted twice verbatim, the second submission must be rejected, and the note must be stored exactly once")
+		hdrRead = flag.Bool("header-read", false, "carry GET request envelopes in the X-Envelope header with an empty body (the only form a browser can send) instead of in the request body; POSTs keep the body carrier")
 	)
 	flag.Parse()
 	if *base == "" || *mint == "" || *expect == "" || *note == "" {
@@ -143,9 +144,22 @@ func run() error {
 		if err != nil {
 			return 0, nil, err
 		}
-		req, err := http.NewRequest(method, *base+path, bytes.NewReader(body))
-		if err != nil {
-			return 0, nil, err
+		var req *http.Request
+		if *hdrRead && method == http.MethodGet {
+			// The header carrier: the same envelope bytes, base64
+			// encoded into the X-Envelope header, and no body at
+			// all — the form the Fetch standard leaves a browser
+			// for a GET.
+			req, err = http.NewRequest(method, *base+path, nil)
+			if err != nil {
+				return 0, nil, err
+			}
+			req.Header.Set(appgw.EnvelopeHeader, base64.StdEncoding.EncodeToString(body))
+		} else {
+			req, err = http.NewRequest(method, *base+path, bytes.NewReader(body))
+			if err != nil {
+				return 0, nil, err
+			}
 		}
 		req.Header.Set("X-Session-Id", auth.SessionID)
 		req.Header.Set("Content-Type", "application/json")

@@ -236,3 +236,139 @@ func TestForwardRoundTrip(t *testing.T) {
 	_ = base64.StdEncoding
 	_ = json.Marshal
 }
+
+// TestForwardHeaderEnvelope pins the header carrier: a GET whose
+// envelope travels in the X-Envelope header, with an empty body —
+// the only form a browser can send — is decrypted, forwarded and
+// answered exactly as a body-carried request is, and the protocol
+// header itself is not forwarded to the business logic.
+func TestForwardHeaderEnvelope(t *testing.T) {
+	biz := http.NewServeMux()
+	biz.HandleFunc("/notes", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-User-Id") != "user-1" {
+			http.Error(w, "no user", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get(EnvelopeHeader) != "" {
+			http.Error(w, "envelope header leaked", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"notes":[]}`))
+	})
+	db := &stubDB{sessions: map[string][]any{}}
+	store := &SessionStore{DB: db, TTL: time.Hour}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	sess, err := store.Create(context.Background(), "user-1", "google", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(nil, store, businessTransport(biz))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	env, err := SealRequest(key, 1, http.MethodGet, "/notes", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, _ := EncodeEnvelope(env)
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/notes", nil)
+	req.Header.Set("X-Session-Id", sess.ID)
+	req.Header.Set(EnvelopeHeader, base64.StdEncoding.EncodeToString(wire))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, raw)
+	}
+	respEnv, err := DecodeEnvelope(raw)
+	if err != nil {
+		t.Fatalf("response not an envelope: %v (%s)", err, raw)
+	}
+	sealedStatus, plain, err := OpenResponse(key, respEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sealedStatus != http.StatusOK {
+		t.Fatalf("sealed status = %d, want 200", sealedStatus)
+	}
+	if string(plain) != `{"notes":[]}` {
+		t.Fatalf("plaintext = %q", plain)
+	}
+
+	// A malformed header value is refused, not ignored.
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"/notes", nil)
+	req2.Header.Set("X-Session-Id", sess.ID)
+	req2.Header.Set(EnvelopeHeader, "not base64!")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed header: status = %d, want 400", resp2.StatusCode)
+	}
+}
+
+// TestCORS pins the gateway's CORS behaviour: a preflight is
+// answered ahead of the routes with the requested headers
+// allowed, an actual cross-origin response repeats the request's
+// origin, and a request without an Origin header is untouched.
+func TestCORS(t *testing.T) {
+	srv := NewServer(nil, &SessionStore{DB: &stubDB{sessions: map[string][]any{}}, TTL: time.Hour}, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	pre, _ := http.NewRequest(http.MethodOptions, ts.URL+"/notes", nil)
+	pre.Header.Set("Origin", "http://demo.example:8080")
+	pre.Header.Set("Access-Control-Request-Method", "GET")
+	pre.Header.Set("Access-Control-Request-Headers", "X-Session-Id, X-Envelope, Content-Type")
+	resp, err := http.DefaultClient.Do(pre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("preflight status = %d, want 204", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "http://demo.example:8080" {
+		t.Fatalf("preflight allow-origin = %q", got)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Headers"); !strings.Contains(got, "X-Envelope") {
+		t.Fatalf("preflight allow-headers = %q, want the requested headers incl. X-Envelope", got)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Methods"); !strings.Contains(got, "GET") {
+		t.Fatalf("preflight allow-methods = %q", got)
+	}
+
+	// An actual cross-origin request is served by the routes (this
+	// one fails there: no session) and still carries the origin.
+	act, _ := http.NewRequest(http.MethodGet, ts.URL+"/notes", nil)
+	act.Header.Set("Origin", "http://demo.example:8080")
+	resp2, err := http.DefaultClient.Do(act)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("actual request status = %d, want 401 (no session)", resp2.StatusCode)
+	}
+	if got := resp2.Header.Get("Access-Control-Allow-Origin"); got != "http://demo.example:8080" {
+		t.Fatalf("actual response allow-origin = %q", got)
+	}
+
+	// No Origin header: no CORS headers at all.
+	plain, _ := http.NewRequest(http.MethodGet, ts.URL+"/notes", nil)
+	resp3, err := http.DefaultClient.Do(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if got := resp3.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("origin-less response allow-origin = %q, want empty", got)
+	}
+}
