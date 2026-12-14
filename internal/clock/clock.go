@@ -253,6 +253,36 @@ func (c *Clock) Sync() error {
 	return nil
 }
 
+// ProbeServers reports whether at least one of the given NTP
+// servers answers a real query. It is the usability check for a
+// candidate server list that has not been adopted yet: a list
+// on which a synchronisation round would fail on every server
+// is reported dead, with an error naming the servers, exactly
+// as a failed Sync round names them. Probing never disciplines
+// any clock; it only asks the question.
+func ProbeServers(servers []string) error {
+	if len(servers) == 0 {
+		return fmt.Errorf("no NTP servers to probe")
+	}
+	results := make(chan error, len(servers))
+	for _, addr := range servers {
+		go func(addr string) {
+			_, err := queryServer(addr, defaultQueryTimeout)
+			results <- err
+		}(addr)
+	}
+	var lastErr error
+	for range servers {
+		if err := <-results; err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("all %d probed NTP servers failed (%s): %w",
+		len(servers), strings.Join(servers, ", "), lastErr)
+}
+
 // Start launches the background loops and returns immediately: a
 // resync every resync interval (only when servers are configured),
 // the divergence watchdog every watchdog interval, and, while the

@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math/big"
+	"net"
+	"net/http"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
@@ -112,33 +116,25 @@ func (f *FollowingRegistry) SetLocalNodes(nodes []NodeEntry) {
 }
 
 // Nodes returns the node list in force, under the node list's
-// own precedence (see KeyNodes): a non-empty contract list,
-// once read, is adopted — merged into the resolved
-// configuration and persisted through the configuration sink,
-// in the same cache record as every other adopted state — and
-// governs from then on, refreshed by later contract reads.
-// While no contract list has been adopted (the contract not yet
-// read, or its entry absent, or its entry an empty list), the
-// adopted record's persisted list governs when one exists, and
-// the locally configured list governs otherwise. A malformed
-// contract entry fails loudly: it is a defect to fix, not an
-// empty list to fall back from.
+// own precedence (see KeyNodes): the adopted contract state's
+// non-empty list governs once that state has been adopted —
+// the list is part of the resolved configuration, persisted
+// through the configuration sink in the same cache record as
+// every other adopted state. While no contract list has been
+// adopted (the contract not yet read, or its entry absent, or
+// its entry an empty list), the adopted record's persisted
+// list governs when one exists, and the locally configured
+// list governs otherwise. A malformed contract entry fails
+// loudly: it is a defect to fix, not an empty list to fall
+// back from.
 func (f *FollowingRegistry) Nodes(ctx context.Context) ([]NodeEntry, error) {
-	reg, err := f.ensure(ctx)
-	if err == nil {
-		b, err := reg.GetConfig(ctx, KeyNodes)
-		if err != nil {
-			return nil, err
+	_, _ = f.ensure(ctx)
+	if it, ok := f.adoptedItems(ctx); ok && it != nil {
+		if it.nodesErr != nil {
+			return nil, it.nodesErr
 		}
-		if len(b) > 0 {
-			nodes, err := ParseNodeList(b)
-			if err != nil {
-				return nil, err
-			}
-			if len(nodes) > 0 {
-				f.adoptContractNodes(ctx, nodes)
-				return nodes, nil
-			}
+		if it.nodesSet {
+			return slices.Clone(it.nodes), nil
 		}
 	}
 	if adopted := f.adoptedNodes(ctx); len(adopted) > 0 {
@@ -147,32 +143,6 @@ func (f *FollowingRegistry) Nodes(ctx context.Context) ([]NodeEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.localNodes), nil
-}
-
-// adoptContractNodes merges a contract node list just read into
-// the resolved configuration and persists the merged record
-// through the sink, so the list lives in the same cache record
-// as the rest of the adopted state and survives restarts. A
-// failed save is retried by the next resolution, like every
-// other save in this follower (see adoptLevel).
-func (f *FollowingRegistry) adoptContractNodes(ctx context.Context, nodes []NodeEntry) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.resolved == nil || slices.Equal(f.resolved.Nodes, nodes) {
-		return
-	}
-	cp := *f.resolved
-	cp.Nodes = slices.Clone(nodes)
-	f.resolved = &cp
-	if h := f.sink.Load(); h != nil {
-		if err := h.sink.Save(ctx, cp); err == nil {
-			f.savedOK = true
-		} else {
-			f.savedOK = false // retried on the next resolution
-		}
-	} else {
-		f.savedOK = true // no sink: nothing to persist
-	}
 }
 
 // adoptedNodes returns the node list of the adopted
@@ -227,22 +197,26 @@ func ParseTCBPolicy(b []byte) (ratls.TCBPolicy, error) {
 	return p, nil
 }
 
-// TCBPolicy returns the TCB policy from the active contract's
-// configuration. The second result is false when the contract
-// carries no policy entry.
+// TCBPolicy returns the TCB policy of the adopted
+// configuration. The second result is false when the adopted
+// contract state carries no policy entry.
 func (f *FollowingRegistry) TCBPolicy(ctx context.Context) (ratls.TCBPolicy, bool, error) {
-	reg, err := f.ensure(ctx)
-	if err != nil {
-		return ratls.TCBPolicy{}, false, err
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return ratls.TCBPolicy{}, false, err
+		}
 	}
-	b, err := reg.GetConfig(ctx, KeyTCBPolicy)
-	if err != nil {
-		return ratls.TCBPolicy{}, false, err
-	}
-	if len(b) == 0 {
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
 		return ratls.TCBPolicy{}, false, nil
 	}
-	p, err := ParseTCBPolicy(b)
+	if it.tcbErr != nil {
+		return ratls.TCBPolicy{}, false, it.tcbErr
+	}
+	if !it.tcbSet {
+		return ratls.TCBPolicy{}, false, nil
+	}
+	p, err := ParseTCBPolicy([]byte(it.tcb))
 	if err != nil {
 		return ratls.TCBPolicy{}, false, err
 	}
@@ -269,29 +243,29 @@ func ParseNTPServers(b []byte) ([]string, error) {
 	return servers, nil
 }
 
-// NTPServers returns the NTP server list from the active
-// contract's configuration. The second result is false when the
-// contract carries no NTP server entry, in which case the caller
-// keeps its bootstrap list. An entry that is present but an empty
-// list returns an empty list with the second result true: the
-// contract value wins, and it says no NTP servers.
+// NTPServers returns the NTP server list of the adopted
+// configuration. The second result is false when the adopted
+// contract state carries no NTP server entry, in which case the
+// caller keeps its bootstrap list. An entry that is present but
+// an empty list returns an empty list with the second result
+// true: the contract value wins, and it says no NTP servers.
 func (f *FollowingRegistry) NTPServers(ctx context.Context) ([]string, bool, error) {
-	reg, err := f.ensure(ctx)
-	if err != nil {
-		return nil, false, err
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return nil, false, err
+		}
 	}
-	b, err := reg.GetConfig(ctx, KeyNTPServers)
-	if err != nil {
-		return nil, false, err
-	}
-	if len(b) == 0 {
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
 		return nil, false, nil
 	}
-	servers, err := ParseNTPServers(b)
-	if err != nil {
-		return nil, false, err
+	if it.ntpErr != nil {
+		return nil, false, it.ntpErr
 	}
-	return servers, true, nil
+	if !it.ntpSet {
+		return nil, false, nil
+	}
+	return slices.Clone(it.ntp), true, nil
 }
 
 // ParseCollateralURL parses a contract collateral URL value: a
@@ -306,27 +280,181 @@ func ParseCollateralURL(b []byte) (string, error) {
 	return s, nil
 }
 
-// CollateralURL returns the PCS endpoint base URL from the
-// active contract's configuration. The second result is false
-// when the contract carries no collateral URL entry, in which
-// case the caller keeps its bootstrap value.
+// CollateralURL returns the PCS endpoint base URL of the
+// adopted configuration. The second result is false when the
+// adopted contract state carries no collateral URL entry, in
+// which case the caller keeps its bootstrap value.
 func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, error) {
-	reg, err := f.ensure(ctx)
-	if err != nil {
-		return "", false, err
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return "", false, err
+		}
 	}
-	b, err := reg.GetConfig(ctx, KeyCollateralURL)
-	if err != nil {
-		return "", false, err
-	}
-	if len(b) == 0 {
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
 		return "", false, nil
 	}
-	u, err := ParseCollateralURL(b)
-	if err != nil {
-		return "", false, err
+	if it.collErr != nil {
+		return "", false, it.collErr
 	}
-	return u, true, nil
+	if !it.collSet {
+		return "", false, nil
+	}
+	return it.coll, true, nil
+}
+
+// configItems is the outcome of reading the four configuration
+// entries (node list, NTP server list, TCB policy, collateral
+// URL) from one contract state. Each entry's outcome is
+// independent: the parsed value and its presence, or the error
+// its read or parse produced. An entry read that failed (the
+// per-entry Read flag) is a transient outcome — the next read
+// retries it — while a parse failure is a property of the
+// contract state itself and stands until the state changes.
+type configItems struct {
+	nodes     []NodeEntry
+	nodesSet  bool // a non-empty, well-formed list is present
+	nodesErr  error
+	nodesRead bool   // the entry read itself failed
+	nodesRaw  []byte // the entry's raw value, when its read succeeded
+
+	ntp     []string
+	ntpSet  bool // the entry is present (its list may be empty)
+	ntpErr  error
+	ntpRead bool
+
+	tcb     string
+	tcbSet  bool
+	tcbErr  error
+	tcbRead bool
+
+	coll     string
+	collSet  bool
+	collErr  error
+	collRead bool
+}
+
+// readFailed reports whether any entry's read failed.
+func (it *configItems) readFailed() bool {
+	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead
+}
+
+// firstReadFailure returns the entry name and error of the
+// first entry whose read failed.
+func (it *configItems) firstReadFailure() (string, error) {
+	switch {
+	case it.nodesRead:
+		return "node list", it.nodesErr
+	case it.ntpRead:
+		return "NTP server list", it.ntpErr
+	case it.tcbRead:
+		return "TCB policy", it.tcbErr
+	default:
+		return "collateral URL", it.collErr
+	}
+}
+
+// clean reports whether every entry was read and parsed: the
+// only outcome under which the entries may be persisted as the
+// adopted record's own (see adoptedItems).
+func (it *configItems) clean() bool {
+	return !it.readFailed() &&
+		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil
+}
+
+// readItems reads the four configuration entries from one
+// contract binding and parses each. Every entry is attempted
+// independently: one entry's failure never masks another's
+// outcome.
+func readItems(ctx context.Context, reg *EthRegistry) *configItems {
+	it := &configItems{}
+	if b, err := reg.GetConfig(ctx, KeyNodes); err != nil {
+		it.nodesErr, it.nodesRead = err, true
+	} else if len(b) > 0 {
+		it.nodesRaw = b
+		nodes, err := ParseNodeList(b)
+		if err != nil {
+			it.nodesErr = err
+		} else if len(nodes) > 0 {
+			it.nodes, it.nodesSet = nodes, true
+		}
+	}
+	if b, err := reg.GetConfig(ctx, KeyNTPServers); err != nil {
+		it.ntpErr, it.ntpRead = err, true
+	} else if len(b) > 0 {
+		servers, err := ParseNTPServers(b)
+		if err != nil {
+			it.ntpErr = err
+		} else {
+			it.ntp, it.ntpSet = servers, true
+		}
+	}
+	if b, err := reg.GetConfig(ctx, KeyTCBPolicy); err != nil {
+		it.tcbErr, it.tcbRead = err, true
+	} else if len(b) > 0 {
+		if _, err := ParseTCBPolicy(b); err != nil {
+			it.tcbErr = err
+		} else {
+			it.tcb, it.tcbSet = string(b), true
+		}
+	}
+	if b, err := reg.GetConfig(ctx, KeyCollateralURL); err != nil {
+		it.collErr, it.collRead = err, true
+	} else if len(b) > 0 {
+		u, err := ParseCollateralURL(b)
+		if err != nil {
+			it.collErr = err
+		} else {
+			it.coll, it.collSet = u, true
+		}
+	}
+	return it
+}
+
+// applyTo merges the entries into a resolved configuration
+// record being built for the contract state the entries were
+// read from. An entry the state carries replaces the record's;
+// an entry it does not carry leaves the record's alone (the
+// consumer keeps the value already in force, exactly as it
+// does when a live read reports the entry absent).
+func (it *configItems) applyTo(cfg *ResolvedConfig) {
+	if it.nodesSet {
+		cfg.Nodes = slices.Clone(it.nodes)
+	}
+	if it.ntpSet {
+		cfg.NTPServers = slices.Clone(it.ntp)
+		cfg.HasNTPServers = true
+	}
+	if it.tcbSet {
+		cfg.TCBPolicy = it.tcb
+		cfg.HasTCBPolicy = true
+	}
+	if it.collSet {
+		cfg.CollateralURL = it.coll
+		cfg.HasCollateralURL = true
+	}
+}
+
+// itemsFromRecord reconstructs the entry outcomes of a record
+// whose entries were read when the record was adopted
+// (ItemsRead): the values the record carries, with no errors —
+// a record only earns ItemsRead when every entry read and
+// parsed, so no outcome is missing.
+func itemsFromRecord(cfg *ResolvedConfig) *configItems {
+	it := &configItems{}
+	if len(cfg.Nodes) > 0 {
+		it.nodes, it.nodesSet = slices.Clone(cfg.Nodes), true
+	}
+	if cfg.HasNTPServers {
+		it.ntp, it.ntpSet = slices.Clone(cfg.NTPServers), true
+	}
+	if cfg.HasTCBPolicy {
+		it.tcb, it.tcbSet = cfg.TCBPolicy, true
+	}
+	if cfg.HasCollateralURL {
+		it.coll, it.collSet = cfg.CollateralURL, true
+	}
+	return it
 }
 
 // ResolvedConfig is the configuration a reader has resolved from the
@@ -358,6 +486,32 @@ type ResolvedConfig struct {
 	// into this record; the locally configured list then
 	// governs (see Nodes).
 	Nodes []NodeEntry `json:"nodes,omitempty"`
+	// The remaining configuration entries adopted with this
+	// configuration: the NTP server list, the TCB policy and
+	// the collateral URL, each with its presence flag (an entry
+	// the contract does not carry is absent, and the consumer
+	// keeps its bootstrap or last resolved value, exactly as a
+	// live read reporting absence would leave it). The entries
+	// are part of the adopted record, not read live past it:
+	// the configuration in force is the adopted one, so a
+	// contract state that has not been adopted (a candidate
+	// version the adoption gate rejected, see walkLocked)
+	// never leaks its entries to consumers through a getter.
+	NTPServers       []string `json:"ntpServers,omitempty"`
+	HasNTPServers    bool     `json:"hasNtpServers,omitempty"`
+	TCBPolicy        string   `json:"tcbPolicy,omitempty"`
+	HasTCBPolicy     bool     `json:"hasTcbPolicy,omitempty"`
+	CollateralURL    string   `json:"collateralUrl,omitempty"`
+	HasCollateralURL bool     `json:"hasCollateralUrl,omitempty"`
+	// ItemsRead records that the configuration entries above
+	// were read from the contract state this record names (its
+	// contract at its version) and are complete as read: every
+	// entry was fetched and parsed. A record without it (one
+	// written before the entries were part of the record, or
+	// adopted without a read of the entries) is completed by
+	// the first getter that needs the entries (see
+	// adoptedItems).
+	ItemsRead bool `json:"itemsRead,omitempty"`
 }
 
 // sameCoreAs reports whether two resolved configurations agree on
@@ -374,7 +528,14 @@ func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 		slices.Equal(c.NodeMeasurements, o.NodeMeasurements) &&
 		c.UpgradeTarget == o.UpgradeTarget &&
 		c.HasUpgradeTarget == o.HasUpgradeTarget &&
-		slices.Equal(c.Nodes, o.Nodes)
+		slices.Equal(c.Nodes, o.Nodes) &&
+		slices.Equal(c.NTPServers, o.NTPServers) &&
+		c.HasNTPServers == o.HasNTPServers &&
+		c.TCBPolicy == o.TCBPolicy &&
+		c.HasTCBPolicy == o.HasTCBPolicy &&
+		c.CollateralURL == o.CollateralURL &&
+		c.HasCollateralURL == o.HasCollateralURL &&
+		c.ItemsRead == o.ItemsRead
 }
 
 func hexMeasurements(ms [][32]byte) []string {
@@ -494,6 +655,15 @@ type ConfigSink interface {
 // carry replaces the reader's current values. Resolved state is
 // persisted through the sink, when one is set.
 //
+// Once a configuration has been adopted from a live read, a newer
+// version does not overwrite it on sight: the candidate is first
+// validated entry by entry (see validateCandidate) and adopted
+// only if every entry proves usable; a candidate that fails any
+// check is not adopted and the adopted configuration stays in
+// force. The first live adoption is not gated — there is no
+// adopted configuration to protect yet, and the startup gates
+// govern it instead.
+//
 // The bootstrap RPC, chain id, and contract address are only a
 // starting point (from the manifest, or from the environment where
 // the manifest has no entry). Once the contract is readable, the
@@ -528,6 +698,32 @@ type FollowingRegistry struct {
 	// list's bootstrap value. It governs only until a contract
 	// list is adopted and persisted; see Nodes.
 	localNodes []NodeEntry
+	// items, itemsKey and itemsDone are the configuration
+	// entries of the adopted contract state (itemsKey names
+	// it), read and latched by adoptedItems, or latched
+	// directly by the adoption of a validated candidate.
+	// itemsDone is set only by an attempt in which every entry
+	// read completed; a failed read is retried by the next
+	// getter.
+	items     *configItems
+	itemsKey  itemsKey
+	itemsDone bool
+	// fillStale and fillStaleKey name an adopted state whose
+	// entries can never be filled from the live contract
+	// because the contract has moved past it to an unadopted
+	// candidate: versions only increase, so the contract will
+	// never present that state again (see adoptedItems).
+	fillStale    bool
+	fillStaleKey itemsKey
+	// fillLogged and fillLogKey bound the fill-miss log line
+	// (see logFillMiss) to once per adopted state.
+	fillLogged bool
+	fillLogKey itemsKey
+	// probeNTP and probeCollateral are the candidate adoption
+	// gate's live usability probes (see validateCandidate).
+	// They are fields so tests can stand in for the network.
+	probeNTP        func(servers []string) error
+	probeCollateral func(ctx context.Context, url string) error
 	// maxVersion is the highest configuration version ever adopted
 	// (or loaded from the sink). A resolution below it is a
 	// rollback and is never adopted.
@@ -564,6 +760,15 @@ type FollowingRegistry struct {
 
 type configSinkHolder struct{ sink ConfigSink }
 
+// itemsKey names one contract state: the contract address and
+// the configuration version. The configuration entries are a
+// function of the state, so outcomes read for one key are
+// never served for another.
+type itemsKey struct {
+	contract common.Address
+	version  uint64
+}
+
 // NewFollowingRegistry creates a FollowingRegistry starting from the
 // given bootstrap location.
 func NewFollowingRegistry(rpcURL string, chainID uint64, addr common.Address) *FollowingRegistry {
@@ -571,7 +776,31 @@ func NewFollowingRegistry(rpcURL string, chainID uint64, addr common.Address) *F
 		bootstrapRPC:      rpcURL,
 		bootstrapChainID:  chainID,
 		bootstrapContract: addr,
+		probeNTP:          clock.ProbeServers,
+		probeCollateral:   probeCollateralEndpoint,
 	}
+}
+
+// probeCollateralEndpoint reports whether the collateral
+// endpoint answers an HTTP request at all: any response, of
+// any status, proves the endpoint is live; a transport failure
+// is the unusable case. The collateral documents themselves
+// are fetched and evaluated by the collateral provider on
+// every verification; what a candidate configuration must
+// prove here is only that the endpoint it names exists and
+// answers.
+func probeCollateralEndpoint(ctx context.Context, baseURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // SetConfigSink sets the persistence sink. It may be called after
@@ -614,6 +843,145 @@ func (f *FollowingRegistry) Resolved() (ResolvedConfig, bool) {
 		return ResolvedConfig{}, false
 	}
 	return *f.resolved, true
+}
+
+// adoptedItems returns the configuration entries of the adopted
+// contract state, reading and latching them on first use. The
+// entry getters serve the adopted state's entries, never a live
+// read past it: a contract state that has not been adopted has
+// no entries in force, whatever it currently carries. The
+// second result is false when nothing has been adopted. When
+// the adopted record already carries its entries (ItemsRead),
+// they are served from the record. Otherwise they are read
+// once from the adopted contract: an attempt in which every
+// entry read completed is latched for the state, and a clean
+// outcome (every entry read and parsed) is also merged into
+// the record and persisted, so the entries survive restarts in
+// the same record as the rest of the adopted state. The read is
+// bracketed by the contract's configuration version (see the
+// code): entries are attributed to the adopted state only while
+// the contract stands at that state's version, so an unadopted
+// candidate's entries are never served as the adopted
+// configuration's. An attempt with a failed entry read is not
+// latched — the next getter
+// retries it — but its per-entry outcomes are still returned
+// for this call, so each getter sees its own entry's result
+// exactly as a live read would have given it. A nil outcome
+// with a true second result means the adopted state moved
+// while its entries were being read; the getter then serves
+// its fallback (the persisted record, the value in force),
+// never the superseded state's entries.
+func (f *FollowingRegistry) adoptedItems(ctx context.Context) (*configItems, bool) {
+	f.mu.Lock()
+	if f.resolved == nil {
+		f.mu.Unlock()
+		return nil, false
+	}
+	key := itemsKey{contract: f.resolved.Contract, version: f.resolved.Version}
+	if f.itemsDone && f.itemsKey == key {
+		it := f.items
+		f.mu.Unlock()
+		return it, true
+	}
+	if f.resolved.ItemsRead {
+		it := itemsFromRecord(f.resolved)
+		f.items, f.itemsKey, f.itemsDone = it, key, true
+		f.mu.Unlock()
+		return it, true
+	}
+	if f.fillStale && f.fillStaleKey == key {
+		f.mu.Unlock()
+		return nil, true
+	}
+	reg := f.active
+	f.mu.Unlock()
+	if reg == nil {
+		return nil, true
+	}
+	// The entries are read from the adopted contract, bracketed
+	// by two reads of its configuration version: they are the
+	// adopted state's entries only if the contract stood at
+	// the adopted version throughout the read. Versions only
+	// ever increase, so a version that matches on both sides
+	// was never left in between. A contract that has moved
+	// past the adopted version is presenting an unadopted
+	// candidate, and its entries are never attributed to the
+	// adopted state; nor can they ever be, so the state is
+	// marked stale and the fill is not retried for it. A
+	// contract still behind the adopted version (a persisted
+	// record ahead of the chain) may catch up, so that fill is
+	// left to a later call.
+	current, err := reg.ConfigVersion(ctx)
+	if err == nil && current > key.version {
+		f.mu.Lock()
+		if f.resolved != nil && f.resolved.Contract == key.contract && f.resolved.Version == key.version {
+			f.fillStale, f.fillStaleKey = true, key
+		}
+		f.mu.Unlock()
+		f.logFillMiss(key, "RA-TLS: the contract has moved past the adopted configuration (version %d) to version %d, which has not been adopted; the adopted configuration's entries are not read from it", key.version, current)
+		return nil, true
+	}
+	if err != nil {
+		f.logFillMiss(key, "RA-TLS: reading the contract version to fill the adopted configuration's (version %d) entries failed: %v; the fill is retried on a later call", key.version, err)
+		return nil, true
+	}
+	if current != key.version {
+		f.logFillMiss(key, "RA-TLS: the contract is at version %d, behind the adopted configuration (version %d); the adopted configuration's entries cannot be read from it yet", current, key.version)
+		return nil, true
+	}
+	it := readItems(ctx, reg)
+	after, err := reg.ConfigVersion(ctx)
+	if err != nil {
+		f.logFillMiss(key, "RA-TLS: reading the contract version to fill the adopted configuration's (version %d) entries failed: %v; the fill is retried on a later call", key.version, err)
+		return nil, true
+	}
+	if after != key.version {
+		f.logFillMiss(key, "RA-TLS: the contract version moved from %d to %d while the adopted configuration's entries were read; the read was discarded and the fill is retried on a later call", key.version, after)
+		return nil, true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.resolved == nil || f.resolved.Contract != key.contract || f.resolved.Version != key.version {
+		return nil, true
+	}
+	if it.readFailed() {
+		return it, true
+	}
+	f.items, f.itemsKey, f.itemsDone = it, key, true
+	if it.clean() {
+		cp := *f.resolved
+		it.applyTo(&cp)
+		cp.ItemsRead = true
+		f.resolved = &cp
+		if h := f.sink.Load(); h != nil {
+			if err := h.sink.Save(ctx, cp); err == nil {
+				f.savedOK = true
+			} else {
+				log.Printf("RA-TLS: saving the adopted configuration (version %d) with its entries failed: %v; the save is retried on the next resolution", cp.Version, err)
+				f.savedOK = false // retried on the next resolution
+			}
+		} else {
+			f.savedOK = true // no sink: nothing to persist
+		}
+	}
+	return it, true
+}
+
+// logFillMiss records why the adopted state's entries could
+// not be filled from the live contract, at most once per
+// adopted state: the getters that fall back for that state can
+// be called on hot paths, and one line per state carries the
+// fact without repeating it per call. Callers must not hold
+// f.mu.
+func (f *FollowingRegistry) logFillMiss(key itemsKey, format string, args ...any) {
+	f.mu.Lock()
+	if f.fillLogged && f.fillLogKey == key {
+		f.mu.Unlock()
+		return
+	}
+	f.fillLogged, f.fillLogKey = true, key
+	f.mu.Unlock()
+	log.Printf(format, args...)
 }
 
 // DetectedCycle returns the successor cycle that terminated a
@@ -786,6 +1154,12 @@ type levelState struct {
 	// the walk re-reads the level through the declared endpoint
 	// before moving on.
 	declaredRPC string
+	// items holds the level's configuration entries, read and
+	// validated when the level was evaluated as an adoption
+	// candidate (see validateCandidate). It is nil for levels
+	// that were not candidates: their entries are completed by
+	// the first getter that needs them (see adoptedItems).
+	items *configItems
 }
 
 // readLevelOnce reads one contract level completely through the
@@ -875,14 +1249,36 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, saved *ResolvedConfig) {
 	resolved := ResolvedConfig{RPC: lvl.rpc, ChainID: lvl.chainID, Contract: lvl.contract, Version: lvl.version}
 	// The node list adopted with the configuration is carried
-	// over: the walk does not read the nodes entry (it is read
-	// and merged by Nodes), and re-adopting a level must not
-	// drop the list the record already holds.
+	// over: the walk does not read the nodes entry with the
+	// level (it is read with the configuration entries, by
+	// candidate validation or by the first getter that needs
+	// them), and re-adopting a level must not drop the list
+	// the record already holds.
 	if f.resolved != nil {
 		resolved.Nodes = f.resolved.Nodes
 	}
 	if len(resolved.Nodes) == 0 && saved != nil {
 		resolved.Nodes = saved.Nodes
+	}
+	// The configuration entries are a function of the contract
+	// state the record names (its contract at its version): a
+	// record for the same state that already holds them read
+	// keeps them across this re-adoption. A level adopted as a
+	// validated candidate replaces them with the entries it
+	// was validated with, and they are latched for the getters.
+	for _, src := range []*ResolvedConfig{f.resolved, saved} {
+		if src != nil && src.ItemsRead && src.Contract == resolved.Contract && src.Version == resolved.Version {
+			resolved.NTPServers, resolved.HasNTPServers = src.NTPServers, src.HasNTPServers
+			resolved.TCBPolicy, resolved.HasTCBPolicy = src.TCBPolicy, src.HasTCBPolicy
+			resolved.CollateralURL, resolved.HasCollateralURL = src.CollateralURL, src.HasCollateralURL
+			resolved.ItemsRead = true
+			break
+		}
+	}
+	if lvl.items != nil {
+		lvl.items.applyTo(&resolved)
+		resolved.ItemsRead = true
+		f.items, f.itemsKey, f.itemsDone = lvl.items, itemsKey{contract: lvl.contract, version: lvl.version}, true
 	}
 	listsChanged := !lvl.lists.equal(f.cached)
 	f.cached = lvl.lists
@@ -964,6 +1360,15 @@ func (c ResolvedConfig) samePointerAs(o ResolvedConfig) bool {
 func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 	obs := &walkObservations{}
 	defer obs.commit(f)
+	// The candidate adoption gate (see walkLocked) guards a
+	// configuration that has already been adopted from a live
+	// read being overwritten by a newer version. Whether this
+	// resolution is gated is decided here, once: a resolution
+	// that begins before any live adoption — the startup
+	// resolution, however many levels its walk adopts — is the
+	// first adoption and is not gated; the dual startup gates
+	// and the clock's own retry govern it.
+	gate := f.liveResolved.Load()
 	for pass := 0; ; pass++ {
 		saved, loadErr := f.loadSavedLocked(ctx)
 		if loadErr != nil {
@@ -985,7 +1390,7 @@ func (f *FollowingRegistry) resolveLocked(ctx context.Context) error {
 				saved = nil
 			}
 		}
-		if err := f.resolveWalkLocked(ctx, saved, obs); err != nil {
+		if err := f.resolveWalkLocked(ctx, saved, obs, gate); err != nil {
 			if loadErr != nil {
 				return loadErr
 			}
@@ -1079,11 +1484,11 @@ func (o *walkObservations) commit(f *FollowingRegistry) {
 // loaded by resolveLocked, or nil. Observations are accumulated
 // into obs, which resolveLocked commits when the resolution
 // ends.
-func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *ResolvedConfig, obs *walkObservations) error {
-	return f.walkLocked(ctx, saved, obs)
+func (f *FollowingRegistry) resolveWalkLocked(ctx context.Context, saved *ResolvedConfig, obs *walkObservations, gate bool) error {
+	return f.walkLocked(ctx, saved, obs, gate)
 }
 
-func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfig, obs *walkObservations) error {
+func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfig, obs *walkObservations, gate bool) error {
 	// Boot order: a persisted cache record, when one exists, is
 	// the first dial — its chain pointer (RPC, chain id, contract)
 	// is where resolution starts. The manifest bootstrap pointer
@@ -1118,6 +1523,23 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 	// adopted level. When no level in the walk is adopted, the
 	// previously adopted state simply remains in force.
 	//
+	// In a gated resolution (gate set: a configuration has
+	// already been adopted from a live read, see resolveLocked),
+	// a level whose version would raise the adopted
+	// configuration is not adopted as read: it is held as the
+	// walk's adoption candidate, the walk reads on, and when
+	// the walk ends the last candidate held is validated once
+	// (see validateCandidate) and adopted only if it proves
+	// usable. A rejected candidate is never adopted and never
+	// partially adopted: the adopted configuration stays in
+	// force untouched, the rejection is logged, and a later
+	// resolution that reaches the same candidate validates it
+	// again under the same rule. The gate's whole duty is that
+	// one check at the moment of covering: a configuration that
+	// was validated and adopted is never re-validated, watched,
+	// or rolled back by this gate if it goes bad afterwards —
+	// that is the runtime's own failure handling, unchanged.
+	//
 	// The walk cannot spin forever on a cyclic successor chain:
 	// it tracks the (chain id, contract address) pairs it has
 	// visited — the same address on a different chain is a
@@ -1133,6 +1555,45 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 	// it counts distinct levels, so re-reading one level through
 	// the RPC endpoint it declares is not a second hop.
 	adopted := false
+	// candidate is the last level this walk read whose version
+	// would raise the adopted configuration, held back from
+	// adoption while the walk reads on. It is only ever set in
+	// a gated resolution; in an ungated one every level is
+	// adopted as read, exactly as before, and finish is a
+	// no-op.
+	var candidate *levelState
+	// finish validates the held candidate once and adopts it
+	// if it proves usable. A rejected candidate is not adopted:
+	// the rejection is logged naming the entry and the check
+	// that failed, and the adopted configuration stays in
+	// force. Nothing here ever re-checks a configuration that
+	// is already in force.
+	finish := func() {
+		if candidate == nil {
+			return
+		}
+		cand := candidate
+		candidate = nil
+		final, rej := f.validateCandidate(ctx, client, cand)
+		if rej != nil {
+			version := uint64(0)
+			if f.resolved != nil {
+				version = f.resolved.Version
+			}
+			log.Printf("RA-TLS: configuration candidate rejected: contract %s version %d: %v; the adopted configuration (version %d) stays in force",
+				cand.contract, cand.version, rej, version)
+			f.resolvedAt = time.Now()
+			return
+		}
+		prev := uint64(0)
+		if f.resolved != nil {
+			prev = f.resolved.Version
+		}
+		f.adoptLevel(ctx, final, saved)
+		adopted = true
+		log.Printf("RA-TLS: configuration candidate adopted: contract %s version %d; it replaces the adopted configuration (version %d)",
+			final.contract, final.version, prev)
+	}
 	hops := 0
 	type levelKey struct {
 		chainID uint64
@@ -1147,11 +1608,12 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			visitOrder = append(visitOrder, key)
 		}
 		if hops >= maxMigrationHops {
-			if adopted {
-				// The budget ended a walk that had adopted:
-				// it settles on the adopted level, and the
-				// truncation is recorded — the chain continues
-				// past what was examined.
+			if adopted || candidate != nil {
+				// The budget ended a walk that had adopted (or
+				// holds a candidate): it settles on the adopted
+				// level, and the truncation is recorded — the
+				// chain continues past what was examined.
+				finish()
 				obs.trunc = true
 				return nil
 			}
@@ -1163,7 +1625,9 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 		// level is adopted as read through the serving endpoint
 		// first, then re-read through the declared endpoint and
 		// adopted again in that form; a failure during the
-		// re-read leaves the serving form adopted.
+		// re-read leaves the serving form adopted. A level held
+		// as the walk's candidate follows the same read path;
+		// only its adoption is deferred to finish.
 		var lvl *levelState
 		reads := 0
 		for {
@@ -1173,43 +1637,68 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// without settling: settle on the form already
 				// adopted, as for a failed re-read. (Reaching
 				// the cap means earlier reads succeeded and
-				// were adopted, so lvl is set.)
+				// were adopted or are held as the candidate, so
+				// lvl is set.)
+				finish()
 				return nil
 			}
 			l, err := f.readLevelOnce(ctx, client, rpcURL, chainID, contract)
 			if err != nil {
-				if adopted {
+				if adopted || candidate != nil {
+					finish()
 					return nil
 				}
 				return err
 			}
-			if l.version < f.maxVersion {
+			// The anti-rollback floor for this walk: the
+			// highest version adopted before it, raised to the
+			// held candidate's version while one is held (the
+			// candidate has not moved the adopted floor yet,
+			// but nothing older than it may be adopted over
+			// it either).
+			floor := f.maxVersion
+			if candidate != nil && candidate.version > floor {
+				floor = candidate.version
+			}
+			if l.version < floor {
 				// Configuration rollback: this level's state is
-				// older than a configuration already adopted. It
-				// is not adopted and the walk makes no further
+				// older than a configuration already adopted (or
+				// held as this walk's candidate). It is not
+				// adopted and the walk makes no further
 				// progress. The detection is recorded (see
 				// DetectedRollback): a chain serving an older
 				// configuration than the accepted one must not
 				// look like a clean resolution.
-				obs.rbSeen, obs.rbFloor, obs.rbOK = l.version, f.maxVersion, true
-				if adopted {
+				obs.rbSeen, obs.rbFloor, obs.rbOK = l.version, floor, true
+				if adopted || candidate != nil {
+					finish()
 					return nil
 				}
 				if f.active != nil {
 					f.resolvedAt = time.Now()
 					return nil
 				}
-				return fmt.Errorf("configuration rollback: contract version %d is below already-seen version %d", l.version, f.maxVersion)
+				return fmt.Errorf("configuration rollback: contract version %d is below already-seen version %d", l.version, floor)
 			}
-			f.adoptLevel(ctx, l, saved)
-			adopted = true
-			lvl = l
+			if gate && f.resolved != nil && l.version > f.resolved.Version {
+				// An adoption candidate: hold the level back
+				// and let the walk read on. finish validates
+				// the last candidate held, once, when the walk
+				// ends, and adopts it only if it proves usable.
+				candidate = l
+				lvl = l
+			} else {
+				f.adoptLevel(ctx, l, saved)
+				adopted = true
+				lvl = l
+			}
 			if l.declaredRPC == "" || l.declaredRPC == rpcURL {
 				break
 			}
 			nc, err := ethclient.Dial(l.declaredRPC)
 			if err != nil {
-				return nil // settle on the level as adopted
+				finish()
+				return nil // settle on the level as read
 			}
 			client, rpcURL, chainID = nc, l.declaredRPC, l.chainID
 		}
@@ -1218,6 +1707,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			// successor and a self-successor are the normal end
 			// of a chain, not a cycle.
 			obs.cleanSettle = true
+			finish()
 			return nil
 		}
 		if visited[levelKey{lvl.chainID, lvl.successor}] {
@@ -1227,10 +1717,11 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			// point, so it settles on the last adopted level,
 			// exactly as for any other stall, and records the
 			// loop for the operator. Reaching this point means
-			// the level just read was adopted (an unadopted
-			// level returns from inside the read loop above and
-			// its successor is never followed), so there is
-			// always an adopted level to settle on.
+			// the level just read was adopted or is held as the
+			// walk's candidate (a level that is neither returns
+			// from inside the read loop above and its successor
+			// is never followed), so there is always a level to
+			// settle on.
 			start := 0
 			for i, k := range visitOrder {
 				if k.addr == lvl.successor && k.chainID == lvl.chainID {
@@ -1244,10 +1735,155 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			}
 			cycle = append(cycle, lvl.successor)
 			obs.cycle = cycle
+			finish()
 			return nil
 		}
 		contract = lvl.successor
 	}
+}
+
+// candidateRejection is one failed usability check on an
+// adoption candidate: the configuration entry whose check
+// failed, the check, and the failure itself.
+type candidateRejection struct {
+	item  string
+	check string
+	err   error
+}
+
+func (e *candidateRejection) Error() string {
+	return fmt.Sprintf("%s check failed (%s): %v", e.item, e.check, e.err)
+}
+
+// validateCandidate proves an adoption candidate usable, once,
+// at the moment it would be adopted. Every configuration entry
+// the candidate carries is checked for the one thing the entry
+// itself must be — usable — before the candidate may overwrite
+// the adopted configuration:
+//
+//   - a newly declared RPC endpoint must answer, serve the
+//     candidate's chain, and serve the candidate contract with
+//     its registry interface — proven by reading the whole
+//     level through it; without a new endpoint, the candidate
+//     contract must have code at its address on the serving
+//     endpoint (its interface has just answered the level read
+//     through it);
+//   - the node list's entries must carry well-formed raft
+//     addresses (host:port) — nothing about node IDs, which are
+//     not this check's to judge, and nothing about whether the
+//     named peers are online, which is not the list's to prove;
+//   - the NTP server list must parse, and a non-empty list
+//     must have at least one server that really answers;
+//   - the TCB policy must parse (the verifier consumes it in
+//     parsed form; there is no external thing to probe);
+//   - the collateral URL must parse, and the endpoint it names
+//     must answer an HTTP request.
+//
+// A check that fails rejects the whole candidate: nothing is
+// adopted and nothing is partially adopted. On success the
+// candidate is returned in its final form (re-read through its
+// declared endpoint when it declared one) with its entries
+// attached, so the adoption installs exactly the state that
+// was validated. The check is the gate's whole duty: it runs
+// only here, on a candidate that has not been adopted, and
+// never again on a configuration in force.
+func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethclient.Client, lvl *levelState) (*levelState, *candidateRejection) {
+	cand := lvl
+	if lvl.declaredRPC != "" && lvl.declaredRPC != lvl.rpc {
+		nc, err := ethclient.Dial(lvl.declaredRPC)
+		if err != nil {
+			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", err}
+		}
+		code, err := nc.CodeAt(ctx, lvl.contract, nil)
+		if err != nil {
+			return nil, &candidateRejection{"contract", "code at the candidate address through the declared RPC endpoint", err}
+		}
+		if len(code) == 0 {
+			return nil, &candidateRejection{"contract", "code at the candidate address through the declared RPC endpoint", fmt.Errorf("no contract code at %s", lvl.contract)}
+		}
+		l2, err := f.readLevelOnce(ctx, nc, lvl.declaredRPC, lvl.chainID, lvl.contract)
+		if err != nil {
+			return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}
+		}
+		cand = l2
+	} else {
+		code, err := serving.CodeAt(ctx, lvl.contract, nil)
+		if err != nil {
+			return nil, &candidateRejection{"contract", "code at the candidate address", err}
+		}
+		if len(code) == 0 {
+			return nil, &candidateRejection{"contract", "code at the candidate address", fmt.Errorf("no contract code at %s", lvl.contract)}
+		}
+	}
+	// The candidate's entries are read bracketed by two reads
+	// of its configuration version, so the adoption installs
+	// exactly the state that was validated: if the version
+	// moved while the entries were read, they are not the
+	// candidate's own, and the candidate is rejected for this
+	// round — the next resolution reads the moved state fresh.
+	before, err := cand.reg.ConfigVersion(ctx)
+	if err != nil {
+		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", err}
+	}
+	if before != cand.version {
+		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", fmt.Errorf("the contract version moved from %d to %d while the candidate was being validated", cand.version, before)}
+	}
+	items := readItems(ctx, cand.reg)
+	after, err := cand.reg.ConfigVersion(ctx)
+	if err != nil || after != cand.version {
+		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", fmt.Errorf("the contract version moved from %d while the candidate's entries were read", cand.version)}
+	}
+	if items.readFailed() {
+		name, rerr := items.firstReadFailure()
+		return nil, &candidateRejection{name, "read the candidate's entry", rerr}
+	}
+	if len(items.nodesRaw) > 0 {
+		if err := checkNodeListAddresses(items.nodesRaw); err != nil {
+			return nil, &candidateRejection{"node list", "entry addresses well-formed", err}
+		}
+	}
+	if items.ntpErr != nil {
+		return nil, &candidateRejection{"NTP server list", "shape", items.ntpErr}
+	}
+	if items.tcbErr != nil {
+		return nil, &candidateRejection{"TCB policy", "shape", items.tcbErr}
+	}
+	if items.collErr != nil {
+		return nil, &candidateRejection{"collateral URL", "shape", items.collErr}
+	}
+	if items.ntpSet && len(items.ntp) > 0 {
+		if err := f.probeNTP(items.ntp); err != nil {
+			return nil, &candidateRejection{"NTP server list", "at least one server answers", err}
+		}
+	}
+	if items.collSet {
+		if err := f.probeCollateral(ctx, items.coll); err != nil {
+			return nil, &candidateRejection{"collateral URL", "the endpoint answers", err}
+		}
+	}
+	cand.items = items
+	return cand, nil
+}
+
+// checkNodeListAddresses verifies the one property of a
+// candidate node list the gate checks: the value parses as an
+// array of entries and every entry's raft address is a
+// well-formed host:port. Node IDs are not looked at — an
+// entry's identity is not judged at this layer — and neither
+// is whether the named peers are online.
+func checkNodeListAddresses(raw []byte) error {
+	var entries []struct {
+		Raft string `json:"raft"`
+	}
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return fmt.Errorf("parse contract node list: %w", err)
+	}
+	for i, e := range entries {
+		if _, _, err := net.SplitHostPort(e.Raft); err != nil {
+			return fmt.Errorf("parse contract node list: entry %d address %q: %w", i, e.Raft, err)
+		}
+	}
+	return nil
 }
 
 // cachedLists returns the last known lists, if any. Callers must

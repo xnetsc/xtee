@@ -43,6 +43,15 @@ type fakeContract struct {
 	// nodesRaw, when set, is served verbatim as the nodes config
 	// entry (to construct malformed entries).
 	nodesRaw []byte
+	// ntpRaw and tcbRaw, when set, are served verbatim as the
+	// NTP server list and TCB policy config entries.
+	ntpRaw []byte
+	tcbRaw []byte
+	// noCodeAt makes eth_getCode report no code for this
+	// contract while eth_call still serves its state: an
+	// endpoint whose code view disagrees with its call view,
+	// to exercise the candidate gate's code check itself.
+	noCodeAt bool
 }
 
 // fakeChain is a minimal JSON-RPC endpoint answering the calls
@@ -83,6 +92,17 @@ func (fc *fakeChain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch req.Method {
 	case "eth_chainId":
 		result = hexutil.EncodeUint64(fc.chainID)
+	case "eth_getCode":
+		var addr common.Address
+		if len(req.Params) == 0 || json.Unmarshal(req.Params[0], &addr) != nil {
+			rpcErr = "bad getCode params"
+			break
+		}
+		if c, ok := fc.contracts[addr]; ok && !c.noCode && !c.noCodeAt {
+			result = hexutil.Encode([]byte{0x60, 0x00})
+		} else {
+			result = hexutil.Encode([]byte{})
+		}
 	case "eth_call":
 		var call struct {
 			To    common.Address `json:"to"`
@@ -152,6 +172,14 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 			case KeyNodes:
 				if c.nodesRaw != nil {
 					val = c.nodesRaw
+				}
+			case KeyNTPServers:
+				if c.ntpRaw != nil {
+					val = c.ntpRaw
+				}
+			case KeyTCBPolicy:
+				if c.tcbRaw != nil {
+					val = c.tcbRaw
 				}
 			case KeyCollateralURL:
 				if c.collat != "" {
