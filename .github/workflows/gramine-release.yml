@@ -1,0 +1,96 @@
+name: gramine-release
+
+# Build the patched Gramine tree for the patch state in
+# gramine-patches/ and publish it as a GitHub Release asset.
+# This workflow is the only place Gramine is compiled; the
+# product build (docker/build.sh) only downloads the asset
+# published here. Asset identity and naming rules live in
+# gramine-patches/README.md.
+
+on:
+  push:
+    paths:
+      - 'gramine-patches/**'
+      - '.github/workflows/gramine-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Compute the asset identity
+        id: ident
+        run: sh gramine-patches/asset-identity.sh >> "$GITHUB_OUTPUT"
+
+      - name: Check whether the asset is already published
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${{ steps.ident.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "state=published" >> "$GITHUB_OUTPUT"
+            echo "Release ${{ steps.ident.outputs.tag }} already exists; nothing to do."
+          else
+            echo "state=missing" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Fetch the pinned upstream Gramine source
+        if: steps.published.outputs.state == 'missing'
+        run: |
+          git clone https://github.com/gramineproject/gramine.git gramine-src
+          git -C gramine-src checkout "${{ steps.ident.outputs.commit }}"
+          actual=$(git -C gramine-src rev-parse HEAD)
+          if [ "$actual" != "${{ steps.ident.outputs.commit }}" ]; then
+            echo "pinned commit mismatch: expected ${{ steps.ident.outputs.commit }}, checked out $actual" >&2
+            exit 1
+          fi
+
+      - name: Install the build dependencies of the pinned tree
+        if: steps.published.outputs.state == 'missing'
+        run: |
+          # The Intel SGX repository carries the SGX build
+          # dependencies; the recipe follows the pinned tree's
+          # own CI image (.ci/ubuntu24.04.dockerfile): the
+          # tree's debian/control, consumed by apt build-dep,
+          # is the dependency list.
+          sudo cp gramine-src/.ci/intel-sgx-deb.key /etc/apt/keyrings/intel-sgx-deb.asc
+          echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/intel-sgx-deb.asc] https://download.01.org/intel-sgx/sgx_repo/ubuntu mantic main' | sudo tee /etc/apt/sources.list.d/intel-sgx.list >/dev/null
+          sudo apt-get update
+          mkdir -p /tmp/builddep/debian
+          cp gramine-src/debian/control /tmp/builddep/debian/control
+          sudo apt-get -y build-dep --no-install-recommends --no-install-suggests /tmp/builddep
+
+      - name: Apply the patches
+        if: steps.published.outputs.state == 'missing'
+        run: |
+          for f in gramine-patches/*.patch; do
+            git -C gramine-src apply "$GITHUB_WORKSPACE/$f"
+            echo "applied $f"
+          done
+
+      - name: Build and install the patched Gramine
+        if: steps.published.outputs.state == 'missing'
+        run: |
+          cd gramine-src
+          meson setup build --prefix=/usr --buildtype=release -Dsgx=enabled -Ddirect=enabled -Ddcap=auto
+          ninja -C build
+          DESTDIR="$GITHUB_WORKSPACE/gramine-tree" ninja -C build install
+
+      - name: Package and publish the Release asset
+        if: steps.published.outputs.state == 'missing'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -czf "${{ steps.ident.outputs.asset }}" -C gramine-tree .
+          sha256sum "${{ steps.ident.outputs.asset }}" > "${{ steps.ident.outputs.asset }}.sha256"
+          gh release create "${{ steps.ident.outputs.tag }}" \
+            "${{ steps.ident.outputs.asset }}" "${{ steps.ident.outputs.asset }}.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Gramine ${{ steps.ident.outputs.version }} (patched, ${{ steps.ident.outputs.tag }})" \
+            --notes "Upstream Gramine ${{ steps.ident.outputs.version }} at commit ${{ steps.ident.outputs.commit }} with the patches in gramine-patches/ applied (patch SHA-256 ${{ steps.ident.outputs.patch_sha256 }}). Built by the gramine-release workflow; consumed by docker/build.sh. See gramine-patches/README.md."
