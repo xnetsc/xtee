@@ -32,13 +32,13 @@ static int ratlsCallStart(void *fn, const RatlsFrameworkAPI *api, const RatlsPlu
 }
 
 static int ratlsEventOpen(const RatlsPluginEvents *ev, uint64_t client_id) {
-	return ev->open(client_id);
+	return ev->onClientOpen(client_id);
 }
 static int ratlsEventData(const RatlsPluginEvents *ev, uint64_t client_id, const void *data, size_t len) {
-	return ev->data(client_id, data, len);
+	return ev->onClientData(client_id, data, len);
 }
 static int ratlsEventClose(const RatlsPluginEvents *ev, uint64_t client_id) {
-	return ev->close(client_id);
+	return ev->onClientClose(client_id);
 }
 
 static const char *ratlsDLError(void) { return dlerror(); }
@@ -411,7 +411,7 @@ func loadAndStartPlugin(path string, deps []string) (*pluginTransport, error) {
 	if rc := C.ratlsCallStart(fn, C.ratlsMakeAPI(), &events); rc != 0 {
 		return nil, fmt.Errorf("%s in %s returned %d", C.RATLS_PLUGIN_START_NAME, path, int(rc))
 	}
-	if events == nil || events.open == nil || events.data == nil || events.close == nil {
+	if events == nil || events.onClientOpen == nil || events.onClientData == nil || events.onClientClose == nil {
 		return nil, fmt.Errorf("%s in %s returned no usable event callbacks", C.RATLS_PLUGIN_START_NAME, path)
 	}
 	return &pluginTransport{events: events}, nil

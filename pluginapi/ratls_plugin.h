@@ -12,16 +12,16 @@
  * App requests reach the business logic as a connection-style
  * event stream, in process:
  *
- *   - open: a client arrived. The event carries only the
+ *   - onClientOpen: a client arrived. The event carries only the
  *     host-assigned client id.
- *   - data: content for a client id, called as many times as
+ *   - onClientData: content for a client id, called as many times as
  *     content arrives. The content is the raw HTTP request byte
  *     stream: request head and body concatenated, in the order
  *     the host received them. The host does not parse the stream
  *     and does not split head from body; the business logic
  *     parses it itself. Returning non-zero kills that client:
  *     the host stops delivering its events and ends it.
- *   - close: the dedicated termination callback. The host calls
+ *   - onClientClose: the dedicated termination callback. The host calls
  *     it when the client actively disconnects or the connection
  *     fails, to tell the library the client is dead. The id is
  *     void from that moment: neither side uses it again, and no
@@ -128,18 +128,23 @@ typedef struct RatlsPluginEvents {
 
   /* A client arrived. Return 0 to accept the client, non-zero
    * to refuse it (the host then ends it without further events). */
-  int (*open)(uint64_t client_id);
+  int (*onClientOpen)(uint64_t client_id);
 
   /* Raw HTTP request bytes for a client, in order: head and body
    * concatenated, exactly as the host received them. A call with
    * len 0 only marks the request body complete: the client id
    * stays usable and the library answers through client_send as
    * usual. Return 0 to continue, non-zero to kill this client. */
-  RatlsStreamFunc data;
+  RatlsStreamFunc onClientData;
 
-  /* The client disconnected. No more events arrive for this
-   * client. The return value is ignored. */
-  int (*close)(uint64_t client_id);
+  /* Termination callback: the connection was broken from the
+   * client or network side (the client went away, or the
+   * connection failed). It is never the library's own closing:
+   * the library ends a client itself with an empty client_send,
+   * which does not produce this callback. The id is void from
+   * this moment on and no more events arrive for it. The return
+   * value is ignored. */
+  int (*onClientClose)(uint64_t client_id);
 } RatlsPluginEvents;
 
 /* The one entry point the framework calls after loading the

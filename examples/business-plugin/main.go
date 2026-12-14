@@ -50,9 +50,9 @@ package main
 #include <stdlib.h>
 #include "ratls_plugin.h"
 
-extern int goPluginOpen(uint64_t client_id);
-extern int goPluginData(uint64_t client_id, void *data, size_t len);
-extern int goPluginClose(uint64_t client_id);
+extern int goOnClientOpen(uint64_t client_id);
+extern int goOnClientData(uint64_t client_id, void *data, size_t len);
+extern int goOnClientClose(uint64_t client_id);
 
 static int callDBExecute(const RatlsFrameworkAPI *api, const char *sql, const char *params, char **err) {
 	return api->db_execute(sql, params, err);
@@ -70,9 +70,9 @@ static int callClientSend(const RatlsFrameworkAPI *api, uint64_t client_id, cons
 static const RatlsPluginEvents *ratlsMakeEvents(void) {
 	static RatlsPluginEvents ev;
 	ev.version = 2;
-	ev.open = goPluginOpen;
-	ev.data = (RatlsStreamFunc)goPluginData;
-	ev.close = goPluginClose;
+	ev.onClientOpen = goOnClientOpen;
+	ev.onClientData = (RatlsStreamFunc)goOnClientData;
+	ev.onClientClose = goOnClientClose;
 	return &ev;
 }
 */
@@ -191,8 +191,8 @@ var clients = struct {
 	m map[uint64]*client
 }{m: make(map[uint64]*client)}
 
-//export goPluginOpen
-func goPluginOpen(clientID C.uint64_t) C.int {
+//export goOnClientOpen
+func goOnClientOpen(clientID C.uint64_t) C.int {
 	pr, pw := io.Pipe()
 	c := &client{pw: pw}
 	clients.Lock()
@@ -202,8 +202,8 @@ func goPluginOpen(clientID C.uint64_t) C.int {
 	return 0
 }
 
-//export goPluginData
-func goPluginData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C.int {
+//export goOnClientData
+func goOnClientData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C.int {
 	clients.Lock()
 	c := clients.m[uint64(clientID)]
 	clients.Unlock()
@@ -221,8 +221,8 @@ func goPluginData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C.i
 	return 0
 }
 
-//export goPluginClose
-func goPluginClose(clientID C.uint64_t) C.int {
+//export goOnClientClose
+func goOnClientClose(clientID C.uint64_t) C.int {
 	clients.Lock()
 	c := clients.m[uint64(clientID)]
 	delete(clients.m, uint64(clientID))
