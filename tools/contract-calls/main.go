@@ -203,13 +203,50 @@ func packUint256(v *big.Int) ([]byte, error) {
 	return abi.Arguments{{Type: uint256}}.Pack(v)
 }
 
+// nodeListEntry is one entry of the ratls.config.nodes list:
+// the node's unique id and its advertised raft address. A node
+// recognises itself in the list by its id alone, never by its
+// address.
+type nodeListEntry struct {
+	ID   string `json:"id"`
+	Raft string `json:"raft"`
+}
+
+// parseNodeList validates a node list input (the NODES build
+// input) and renders it in the canonical shape the contract
+// stores: a JSON array of {"id", "raft"} entries. Every entry
+// must carry both fields, and ids must be unique.
+func parseNodeList(s string) ([]byte, error) {
+	var list []nodeListEntry
+	if err := json.Unmarshal([]byte(s), &list); err != nil {
+		return nil, fmt.Errorf("the node list is not a JSON array of {\"id\", \"raft\"} entries: %w", err)
+	}
+	if len(list) == 0 {
+		return nil, fmt.Errorf("the node list is empty; name at least one node")
+	}
+	seen := map[string]bool{}
+	for _, e := range list {
+		if e.ID == "" {
+			return nil, fmt.Errorf("node list entry with raft address %q carries no id; every entry needs a unique id and a raft address", e.Raft)
+		}
+		if e.Raft == "" {
+			return nil, fmt.Errorf("node list entry %q carries no raft address; every entry needs a unique id and a raft address", e.ID)
+		}
+		if seen[e.ID] {
+			return nil, fmt.Errorf("node list carries the id %q twice; ids must be unique", e.ID)
+		}
+		seen[e.ID] = true
+	}
+	return json.Marshal(list)
+}
+
 // setupEntries assembles the configuration entries of the setup
 // setConfig call from the finalize inputs, in the order
 // contracts/scripts/admin.js writes them: rpc, chainId, nodes,
 // tcbPolicy, then ntpServers and collateralUrl when supplied.
 // An entry whose input is empty or unset is skipped, never
 // written empty.
-func setupEntries(rpc string, chainID *big.Int, raftAdv, tcbPolicy, ntpServers, collateralURL string) ([]configEntry, error) {
+func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL string) ([]configEntry, error) {
 	var entries []configEntry
 	if rpc != "" {
 		entries = append(entries, configEntry{"ratls.config.rpc", []byte(rpc)})
@@ -219,10 +256,8 @@ func setupEntries(rpc string, chainID *big.Int, raftAdv, tcbPolicy, ntpServers, 
 		return nil, err
 	}
 	entries = append(entries, configEntry{"ratls.config.chainId", chainIDBytes})
-	if raftAdv != "" {
-		nodes, err := json.Marshal([]struct {
-			Raft string `json:"raft"`
-		}{{Raft: raftAdv}})
+	if nodesList != "" {
+		nodes, err := parseNodeList(nodesList)
 		if err != nil {
 			return nil, err
 		}
@@ -407,7 +442,7 @@ func runCalls(args []string) error {
 	chainID := fs.String("chain-id", "", "chain id of the deployment (decimal)")
 	measurementsPath := fs.String("measurements", "", "path to measurements.json from the finalize run")
 	rpc := fs.String("rpc", "", "chain RPC endpoint (ratls.config.rpc)")
-	raftAdv := fs.String("raft-adv", "", "advertised node-to-node address of the node (the ratls.config.nodes entry)")
+	nodes := fs.String("nodes", "", "node list, a JSON array of {\"id\",\"raft\"} entries (the ratls.config.nodes entry; the NODES build input)")
 	tcbPolicy := fs.String("tcb-policy", "", "TCB policy JSON (ratls.config.tcbPolicy); skipped when empty")
 	ntpServers := fs.String("ntp-servers", "", "comma-separated NTP servers (ratls.config.ntpServers); skipped when empty")
 	collateralURL := fs.String("collateral-url", "", "PCS base URL (ratls.config.collateralUrl); skipped when empty")
@@ -425,7 +460,7 @@ func runCalls(args []string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := setupEntries(*rpc, chain, *raftAdv, *tcbPolicy, *ntpServers, *collateralURL)
+	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL)
 	if err != nil {
 		return err
 	}

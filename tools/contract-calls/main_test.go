@@ -120,7 +120,7 @@ func TestSetupCalls(t *testing.T) {
 	measurements := [][32]byte{m1, m2}
 	chainID := big.NewInt(31337)
 	entries, err := setupEntries(
-		"http://127.0.0.1:8545", chainID, "ratls-node:4002",
+		"http://127.0.0.1:8545", chainID, `[{"id":"ratls-node","raft":"ratls-node:4002"}]`,
 		`{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}`,
 		"time.google.com, time.cloudflare.com",
 		"https://api.trustedservices.intel.com",
@@ -235,10 +235,11 @@ func TestSetupCalls(t *testing.T) {
 		}
 	}
 
-	// The node list entry carries the finalized node's own
-	// advertised address in the readers' JSON shape.
+	// The node list entry carries the nodes in the readers'
+	// JSON shape: each entry has its unique id and its raft
+	// address.
 	for _, e := range entries {
-		if e.name == "ratls.config.nodes" && string(e.value) != `[{"raft":"ratls-node:4002"}]` {
+		if e.name == "ratls.config.nodes" && string(e.value) != `[{"id":"ratls-node","raft":"ratls-node:4002"}]` {
 			t.Errorf("nodes entry = %s", e.value)
 		}
 		if e.name == "ratls.config.ntpServers" && string(e.value) != `["time.google.com","time.cloudflare.com"]` {
@@ -249,7 +250,7 @@ func TestSetupCalls(t *testing.T) {
 
 func TestSetupEntriesSkipEmpty(t *testing.T) {
 	chainID := big.NewInt(1)
-	entries, err := setupEntries("https://rpc.example", chainID, "node:4002", "", "", "")
+	entries, err := setupEntries("https://rpc.example", chainID, `[{"id":"node","raft":"node:4002"}]`, "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +268,28 @@ func TestSetupEntriesSkipEmpty(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].name != "ratls.config.chainId" {
 		t.Fatalf("entries = %+v, want only the chain id", entries)
+	}
+}
+
+func TestParseNodeList(t *testing.T) {
+	out, err := parseNodeList(`[{"id":"n1","raft":"a:4002"},{"id":"n2","raft":"b:4002"}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != `[{"id":"n1","raft":"a:4002"},{"id":"n2","raft":"b:4002"}]` {
+		t.Errorf("canonical form = %s", out)
+	}
+	for _, bad := range []string{
+		`[]`,                          // empty
+		`{"id":"n1","raft":"a:4002"}`, // not an array
+		`[{"raft":"a:4002"}]`,         // no id
+		`[{"id":"n1"}]`,               // no raft address
+		`[{"id":"n1","raft":"a:4002"},{"id":"n1","raft":"b:4002"}]`, // duplicate id
+		`not json`,
+	} {
+		if _, err := parseNodeList(bad); err == nil {
+			t.Errorf("%s: want an error", bad)
+		}
 	}
 }
 
