@@ -1218,3 +1218,31 @@ func TestCollateralOverHTTP(t *testing.T) {
 		t.Fatalf("quote rejected through the HTTP collateral provider: %v", err)
 	}
 }
+
+// The default policy reaches down to the cloud platforms'
+// baseline: ConfigurationAndSWHardeningNeeded is the lowest
+// TCB state the cloud platforms present, so an unconfigured
+// deployment must accept it for the platform and the QE alike,
+// or it cannot form at all. Worse states stay rejected.
+func TestDefaultTCBPolicyAcceptsCloudBaseline(t *testing.T) {
+	p := DefaultTCBPolicy()
+	for _, s := range []string{"UpToDate", "ConfigurationAndSWHardeningNeeded"} {
+		if !p.Allows(s) {
+			t.Fatalf("default policy rejects platform status %q", s)
+		}
+		if !p.AllowsQE(s) {
+			t.Fatalf("default policy rejects QE status %q", s)
+		}
+	}
+	for _, s := range []string{"OutOfDate", "Revoked", "SWHardeningNeeded", "ConfigurationNeeded"} {
+		if p.Allows(s) {
+			t.Fatalf("default policy accepts platform status %q", s)
+		}
+		if p.AllowsQE(s) {
+			t.Fatalf("default policy accepts QE status %q", s)
+		}
+	}
+	if p.AllowDebug {
+		t.Fatal("default policy allows debug enclaves")
+	}
+}

@@ -46,11 +46,18 @@ type TCBPolicy struct {
 }
 
 // DefaultTCBPolicy is the policy applied when no policy is
-// configured: only a fully up to date platform and QE are accepted.
+// configured. It reaches down to the cloud platforms' baseline:
+// a platform (and its QE) at ConfigurationAndSWHardeningNeeded
+// is accepted, because that is the lowest state the cloud
+// platforms this runs on actually present, and a default that
+// rejected it would leave an unconfigured deployment unable to
+// form at all. Anything worse (OutOfDate, Revoked, and the
+// remaining statuses) is still rejected unless a configured
+// policy accepts it.
 func DefaultTCBPolicy() TCBPolicy {
 	return TCBPolicy{
-		AllowedStatuses:   []string{"UpToDate"},
-		QEAllowedStatuses: []string{"UpToDate"},
+		AllowedStatuses:   []string{"UpToDate", "ConfigurationAndSWHardeningNeeded"},
+		QEAllowedStatuses: []string{"UpToDate", "ConfigurationAndSWHardeningNeeded"},
 	}
 }
 
