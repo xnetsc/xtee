@@ -18,16 +18,21 @@
 // largest value it has already returned.
 //
 // Failure rules: if servers are configured and a sync round (the
-// initial one or a background resync) fails on every server, the
-// process must not keep running on undisciplined time: the initial
-// sync reports the failure to its caller, and a background failure
-// invokes the onFatal callback the clock was built with, which the
-// services wire to a fatal log and exit. A divergence watchdog
-// compares the system wall clock against the coordinated clock once
-// a minute; a difference over MaxDivergence is fatal the same way.
-// If no servers are configured, the clock anchors once to the
-// system time at startup and runs on monotonic progression alone:
-// no network traffic and no sync failure path.
+// initial one, a re-initialisation, or a background resync) fails
+// on every server, nobody exits over it. The clock is (or becomes)
+// uninitialized, so every consumer gating on Initialized refuses
+// work, and the failure is retried every syncRetryInterval until
+// a round succeeds: at startup the caller's gate loop retries,
+// and at run time this package's background loop retries, each
+// round first re-reading the freshest server list through the
+// ServerLister hook when one is wired. Only a divergence watchdog
+// trip is fatal: it compares the system wall clock against the
+// coordinated clock once a minute, and a difference over
+// MaxDivergence invokes the onFatal callback the clock was built
+// with, which the services wire to a fatal log and exit. If no
+// servers are configured, the clock anchors once to the system
+// time at startup and runs on monotonic progression alone: no
+// network traffic and no sync failure path.
 package clock
 
 import (
@@ -36,7 +41,9 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"net"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,6 +64,12 @@ const (
 	// defaultWatchdogInterval is how often the background loop
 	// compares the system wall clock against the coordinated one.
 	defaultWatchdogInterval = time.Minute
+	// syncRetryInterval is the fixed delay between rounds while
+	// the clock is uninitialized after a failed synchronisation:
+	// the background loop retries every syncRetryInterval until
+	// a round succeeds. It is a fixed property of the clock
+	// gate, not configuration, and nothing tunes it.
+	syncRetryInterval = time.Minute
 
 	ntpPacketSize  = 48
 	ntpEpochOffset = 2208988800 // seconds from 1900-01-01 to 1970-01-01
@@ -74,6 +87,19 @@ type Clock struct {
 	// anchoring. It defaults to time.Now.
 	SystemNow func() time.Time
 
+	// ServerLister, when set, is consulted at the start of every
+	// background retry round while the clock is uninitialized:
+	// it returns the server list the round must try and true
+	// when it has one (an adopted empty list is a real answer:
+	// the configuration now names no NTP servers), or false when
+	// the re-read failed, in which case the round proceeds with
+	// the list already in force. The services wire it to a fresh
+	// read of the contract configuration through the follower's
+	// adoption path, so a configuration update naming reachable
+	// servers reaches a stalled clock on its next round instead
+	// of the clock retrying a stale list forever.
+	ServerLister func(ctx context.Context) ([]string, bool)
+
 	queryTimeout     time.Duration
 	resyncInterval   time.Duration
 	watchdogInterval time.Duration
@@ -90,9 +116,11 @@ type Clock struct {
 // present; hostnames are allowed). The clock starts out anchored to
 // the system time; call Sync to discipline it against the servers
 // and Start to keep it disciplined. onFatal, when non-nil, is
-// invoked when a background sync round fails on every configured
-// server or when the divergence watchdog trips; it is expected to
-// stop the process.
+// invoked only when the divergence watchdog trips; it is expected
+// to stop the process. A synchronisation round that fails on every
+// configured server is never passed to onFatal: it leaves the
+// clock uninitialized and is retried (see the package's failure
+// rules).
 func New(servers []string, onFatal func(error)) *Clock {
 	c := &Clock{
 		servers:          append([]string(nil), servers...),
@@ -142,8 +170,9 @@ func (c *Clock) Servers() []string {
 // with no network discipline, as at construction with no servers.
 // When the new set is non-empty and every server fails,
 // Reinitialize returns the sync error and the clock stays
-// uninitialized; the caller treats that exactly like the startup
-// failure (the services exit, naming NTP).
+// uninitialized; nobody exits over it: the background loop keeps
+// retrying until a round succeeds (see the package's failure
+// rules), and the caller only logs the failure.
 func (c *Clock) Reinitialize(servers []string) error {
 	c.mu.Lock()
 	c.servers = append([]string(nil), servers...)
@@ -183,8 +212,9 @@ func (c *Clock) setAnchor(wall, mono time.Time) {
 // successful answers. With no servers configured it is a no-op:
 // the clock keeps the system-time anchor it started with. When
 // servers are configured and every one of them fails, Sync returns
-// an error naming the servers; the caller decides whether that is
-// fatal (at startup it is).
+// an error naming the servers; the error is never fatal anywhere:
+// the startup gate and the background loop each retry it until a
+// round succeeds (see the package's failure rules).
 func (c *Clock) Sync() error {
 	c.mu.Lock()
 	servers := append([]string(nil), c.servers...)
@@ -224,10 +254,11 @@ func (c *Clock) Sync() error {
 }
 
 // Start launches the background loops and returns immediately: a
-// resync every resync interval (only when servers are configured)
-// and the divergence watchdog every watchdog interval. The loops
-// run until ctx is done or a fatal condition invokes onFatal. Call
-// Start once.
+// resync every resync interval (only when servers are configured),
+// the divergence watchdog every watchdog interval, and, while the
+// clock is uninitialized with servers configured, a recovery
+// retry every syncRetryInterval. The loops run until ctx is done
+// or the divergence watchdog invokes onFatal. Call Start once.
 func (c *Clock) Start(ctx context.Context) {
 	go c.run(ctx)
 }
@@ -242,6 +273,8 @@ func (c *Clock) run(ctx context.Context) {
 	// set currently in force.
 	resync := time.NewTicker(c.resyncInterval)
 	defer resync.Stop()
+	retry := time.NewTicker(syncRetryInterval)
+	defer retry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -249,15 +282,72 @@ func (c *Clock) run(ctx context.Context) {
 		case <-watch.C:
 			c.checkDivergence()
 		case <-resync.C:
-			if len(c.Servers()) == 0 {
+			// While the clock is uninitialized the retry loop
+			// owns recovery; a periodic resync here would only
+			// duplicate its rounds.
+			if !c.Initialized() || len(c.Servers()) == 0 {
 				continue
 			}
 			if err := c.Sync(); err != nil {
-				c.fatal(err)
-				return
+				c.setUninitialized()
+				log.Printf("gate clock: background synchronisation failed: %v; clock gate closed, retrying every %s", err, syncRetryInterval)
+			}
+		case <-retry.C:
+			if c.Initialized() || len(c.Servers()) == 0 {
+				continue
+			}
+			c.retryRound(ctx)
+		}
+	}
+}
+
+// setUninitialized marks the clock uninitialized without touching
+// its anchor: Now keeps progressing from the last adopted anchor,
+// but every consumer gating on Initialized refuses work until a
+// synchronisation round succeeds again.
+func (c *Clock) setUninitialized() {
+	c.mu.Lock()
+	c.initialized = false
+	c.mu.Unlock()
+}
+
+// retryRound runs one recovery round while the clock is
+// uninitialized: it first consults the server lister (when wired)
+// for the freshest server list, adopting a changed list, then
+// attempts a synchronisation. A failed round is logged and the
+// loop retries after syncRetryInterval; a successful round
+// re-anchors the clock (Sync does) and is logged as the recovery,
+// so a stall is visible in the log from its first failed round to
+// the round that ends it.
+func (c *Clock) retryRound(ctx context.Context) {
+	if c.ServerLister != nil {
+		if list, ok := c.ServerLister(ctx); ok {
+			c.mu.Lock()
+			changed := !slices.Equal(list, c.servers)
+			if changed {
+				c.servers = append([]string(nil), list...)
+				// An adopted empty list is the configuration
+				// saying "no NTP servers": the clock returns
+				// to its no-server mode, initialized on the
+				// current anchor, exactly as Reinitialize
+				// with an empty set leaves it.
+				c.initialized = len(list) == 0
+			}
+			c.mu.Unlock()
+			if changed {
+				if len(list) == 0 {
+					log.Printf("gate clock: NTP server list updated from the contract: the contract now configures no NTP servers")
+				} else {
+					log.Printf("gate clock: NTP server list updated from the contract: now %s", strings.Join(list, ", "))
+				}
 			}
 		}
 	}
+	if err := c.Sync(); err != nil {
+		log.Printf("gate clock: synchronisation retry failed: %v; retrying in %s", err, syncRetryInterval)
+		return
+	}
+	log.Printf("gate clock: synchronisation retry succeeded; clock gate open, resuming")
 }
 
 // checkDivergence compares the system wall clock against the

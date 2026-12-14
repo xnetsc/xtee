@@ -21,10 +21,11 @@
 #         configuration without a restart;
 #      b. startup gate: with the chain down, the gateway process,
 #         a database node with a cache, and a database node with
-#         no cache each retry the first contract resolution 3
-#         times and then EXIT (the node's one cache file never
-#         substitutes for a live contract connection, and the
-#         manifest pointer is not tried around the cache);
+#         no cache each stay at the first contract resolution,
+#         retrying without an attempt budget and never serving
+#         (the node's one cache file never substitutes for a live
+#         contract connection, and the manifest pointer is not
+#         tried around the cache);
 #      c. a chain that comes up on the 2nd startup attempt lets
 #         the process start normally;
 #   4. migration: a successor contract is deployed and pointed
@@ -168,33 +169,28 @@ config_row() {
   cat "$W/dbdata/ratls-config.json" 2>/dev/null || true
 }
 
-wait_exit() {
-  # pid tries -- wait for a process to exit; fail if it does not
-  local pid=$1 tries=$2 i
-  for i in $(seq 1 "$tries"); do
+assert_startup_stall() {
+  # logfile label pid -- with the chain down, the process must
+  # still be alive at the contract gate after more logged
+  # attempts than the old 3-attempt budget, having never served.
+  # The caller kills the process once the assertion has run:
+  # left alone it would wait at the gate forever, by design.
+  local log=$1 label=$2 pid=$3 attempts=0 i
+  for i in $(seq 1 60); do
+    attempts=$(grep -c "gate contract: resolution attempt" "$log" || true)
+    [ "$attempts" -ge 4 ] && break
     if ! kill -0 "$pid" 2>/dev/null; then
-      return 0
+      echo "$label: exited at the contract gate" >&2; cat "$log" >&2; exit 1
     fi
     sleep 0.5
   done
-  echo "process $pid did not exit" >&2
-  return 1
-}
-
-assert_startup_exit() {
-  # logfile label pid -- the process has exited after exactly 3
-  # logged resolution attempts, having never served.
-  local log=$1 label=$2 pid=$3
-  wait_exit "$pid" 90
-  local attempts
-  attempts=$(grep -c "startup contract resolution attempt" "$log" || true)
-  [ "$attempts" = "3" ] || { echo "$label: log shows $attempts startup resolution attempts, want 3" >&2; cat "$log" >&2; exit 1; }
-  grep -q "attempt 3 of 3" "$log" || { echo "$label: no 3rd attempt in the log" >&2; exit 1; }
+  [ "$attempts" -ge 4 ] || { echo "$label: only $attempts gate attempts logged, want at least 4 (past the old budget of 3)" >&2; cat "$log" >&2; exit 1; }
+  kill -0 "$pid" 2>/dev/null || { echo "$label: exited at the contract gate after $attempts attempts" >&2; exit 1; }
   if grep -q "serving app clients" "$log" || grep -q "service listening on" "$log"; then
     echo "$label: served despite the chain being down at startup" >&2
     exit 1
   fi
-  echo "$label: exited after 3 startup resolution attempts, never served"
+  echo "$label: still retrying at the contract gate after $attempts attempts, never served"
 }
 
 start_db1() {
@@ -317,17 +313,21 @@ run_app 3000 "hello-after-bump"
 echo "mid-run: bumped configuration adopted without a restart"
 
 # ---------------------------------------------------------------------------
-# 3b. Startup gate: with the chain down, startup exits after 3
-#     attempts — the gateway process, a database node with a
-#     cache, and a database node with no cache. The cache never
-#     substitutes for a live contract connection.
+# 3b. Startup gate: with the chain down, startup does not exit:
+#     the gateway process, a database node with a cache, and a
+#     database node with no cache each stay at the contract gate,
+#     retrying without an attempt budget and never serving. The
+#     cache never substitutes for a live contract connection.
+#     Each subject is killed once its assertion has run.
 # ---------------------------------------------------------------------------
 kill "$HOST1_PID" 2>/dev/null || true
 wait "$HOST1_PID" 2>/dev/null || true
 stop_chain
 
 start_host_nowait "$W/host-gate.log" 3000 "$W/dbdata"
-assert_startup_exit "$W/host-gate.log" "gateway process, chain down" "$HOST_PID"
+assert_startup_stall "$W/host-gate.log" "gateway process, chain down" "$HOST_PID"
+kill "$HOST_PID" 2>/dev/null || true
+wait "$HOST_PID" 2>/dev/null || true
 
 mkdir -p "$W/dbdata9"
 cp "$W/dbdata/ratls-config.json" "$W/dbdata9/ratls-config.json"
@@ -337,7 +337,9 @@ cp "$W/dbdata/ratls-config.json" "$W/dbdata9/ratls-config.json"
   -ratls-refresh 5s \
   "$W/dbdata9" > "$W/rqlited9.log" 2>&1 &
 DB9_PID=$!
-assert_startup_exit "$W/rqlited9.log" "database node with a cache, chain down" "$DB9_PID"
+assert_startup_stall "$W/rqlited9.log" "database node with a cache, chain down" "$DB9_PID"
+kill "$DB9_PID" 2>/dev/null || true
+wait "$DB9_PID" 2>/dev/null || true
 
 "$W/rqlited" -node-id db8 -raft-addr localhost:4502 \
   -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
@@ -345,7 +347,9 @@ assert_startup_exit "$W/rqlited9.log" "database node with a cache, chain down" "
   -ratls-refresh 5s \
   "$W/dbdata8" > "$W/rqlited8.log" 2>&1 &
 DB8_PID=$!
-assert_startup_exit "$W/rqlited8.log" "database node with no cache, chain down" "$DB8_PID"
+assert_startup_stall "$W/rqlited8.log" "database node with no cache, chain down" "$DB8_PID"
+kill "$DB8_PID" 2>/dev/null || true
+wait "$DB8_PID" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # 3c. The chain comes up on the 2nd startup attempt: a gating
@@ -397,15 +401,16 @@ sleep 1
   "$W/dbdata7" > "$W/rqlited7.log" 2>&1 &
 DB7_PID=$!
 for i in $(seq 1 60); do
-  grep -q "attempt 1 of 3 failed" "$W/rqlited7.log" && break || sleep 0.25
+  grep -q "gate contract: resolution attempt 1 failed" "$W/rqlited7.log" && break || sleep 0.25
 done
-grep -q "attempt 1 of 3 failed" "$W/rqlited7.log" || { echo "first startup attempt did not fail against the closed proxy" >&2; cat "$W/rqlited7.log" >&2; exit 1; }
+grep -q "gate contract: resolution attempt 1 failed" "$W/rqlited7.log" || { echo "first startup attempt did not fail against the closed proxy" >&2; cat "$W/rqlited7.log" >&2; exit 1; }
 touch "$W/proxy-open.flag"  # the chain "comes up" for the 2nd attempt
 for i in $(seq 1 100); do
   grep -q "service listening on" "$W/rqlited7.log" && break || sleep 0.4
 done
 grep -q "service listening on" "$W/rqlited7.log" || { echo "node did not start when the chain came up on the 2nd attempt" >&2; cat "$W/rqlited7.log" >&2; exit 1; }
-echo "startup gate: chain up on the 2nd attempt, node started normally"
+grep -q "gate contract: resolution succeeded after 1 failed attempts" "$W/rqlited7.log" \
+  && echo "startup gate: chain up on the 2nd attempt, recovery logged, node started normally"
 kill "$DB7_PID" $PROXY_PID 2>/dev/null || true
 
 # ---------------------------------------------------------------------------

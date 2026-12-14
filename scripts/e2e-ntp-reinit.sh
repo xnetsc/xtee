@@ -13,9 +13,12 @@
 #      the first initialisation; when the re-sync completes the
 #      gate reopens and the app flow succeeds;
 #   3. the contract's ntpServers is changed to an unreachable
-#      server: the re-initialisation fails on every server, which
-#      is the startup failure case, and the host exits with the
-#      NTP failure named in its log.
+#      server: the re-initialisation fails on every server and
+#      the host does NOT exit — it stays alive with the clock
+#      gate closed (503), its clock retrying, until the contract
+#      names a reachable set again; then the clock recovers, the
+#      gate reopens, and the app flow succeeds, all without the
+#      host ever exiting.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -170,22 +173,55 @@ echo "app flow: OK on the second NTP set"
 
 # ---------------------------------------------------------------------------
 # Change the accepted NTP set to an unreachable server: the
-# re-initialisation fails on every server, the startup failure
-# case, and the host exits naming NTP.
+# re-initialisation fails on every server. That is not fatal:
+# the host stays alive with its clock gate closed, retrying,
+# until the contract names a reachable set again.
 # ---------------------------------------------------------------------------
 set_ntp '["127.0.0.1:11299"]'
 echo "contract: ntpServers changed to an unreachable set"
-HOST_DEAD=0
-for i in $(seq 1 120); do
-  if ! kill -0 "$HOST_PID" 2>/dev/null; then
-    HOST_DEAD=1
+SAW_CLOSED=0
+for i in $(seq 1 240); do
+  S=$(gate_status)
+  if [ "$S" = "503" ]; then
+    SAW_CLOSED=1
     break
   fi
-  sleep 1
+  sleep 0.5
 done
-[ "$HOST_DEAD" = "1" ] || { echo "FATAL PROOF FAILED: the host kept running on an unreachable NTP set"; tail -5 "$W/host.log"; exit 1; }
-grep -q "NTP coordinated clock initialisation failed" "$W/host.log" \
+[ "$SAW_CLOSED" = "1" ] || { echo "STALL PROOF FAILED: the gate never closed on the unreachable set"; tail -5 "$W/host.log"; exit 1; }
+kill -0 "$HOST_PID" 2>/dev/null || { echo "STALL PROOF FAILED: the host exited on an unreachable NTP set"; tail -5 "$W/host.log"; exit 1; }
+grep -q "gate clock: re-initialisation failed" "$W/host.log" \
   && grep -q "configured NTP servers failed" "$W/host.log" \
-  && echo "host: exited on the failed re-initialisation, log names the NTP failure"
+  && echo "host: alive at the closed clock gate, the failed re-initialisation logged with NTP named"
+# It must still be gated and alive a little later, not merely
+# slow to exit.
+sleep 10
+kill -0 "$HOST_PID" 2>/dev/null || { echo "STALL PROOF FAILED: the host exited late on an unreachable NTP set"; tail -5 "$W/host.log"; exit 1; }
+[ "$(gate_status)" = "503" ] || { echo "STALL PROOF FAILED: the gate reopened while the set was still unreachable"; tail -5 "$W/host.log"; exit 1; }
+echo "host: still gated (503) and alive on the unreachable set"
+
+# ---------------------------------------------------------------------------
+# Restore a reachable set in the contract: the stalled clock
+# recovers — its retry loop re-reads the contract on every round
+# and finds the new set (the change also re-triggers
+# re-initialisation through the refresh path) — the gate
+# reopens, and the app flow succeeds. The host never exited.
+# ---------------------------------------------------------------------------
+set_ntp '["127.0.0.1:11230"]'
+echo "contract: ntpServers restored to the first (working) set"
+SAW_REOPENED=0
+for i in $(seq 1 240); do
+  S=$(gate_status)
+  if [ "$S" != "503" ] && [ "$S" != "000" ]; then
+    SAW_REOPENED=1
+    break
+  fi
+  sleep 0.5
+done
+[ "$SAW_REOPENED" = "1" ] || { echo "RECOVERY PROOF FAILED: the gate never reopened after a reachable set was restored"; tail -5 "$W/host.log"; exit 1; }
+kill -0 "$HOST_PID" 2>/dev/null || { echo "RECOVERY PROOF FAILED: the host exited"; tail -5 "$W/host.log"; exit 1; }
+echo "gate: reopened after the reachable set was restored, host never exited"
+run_app "hello-after-ntp-recovery"
+echo "app flow: OK after the clock recovered"
 
 echo "E2E NTP REINIT PASS"

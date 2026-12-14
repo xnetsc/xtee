@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # End-to-end check of the coordinated clock in the database
 # service: rqlited in RA-TLS mode with -ratls-ntp-servers pointing
-# at a local fake SNTP server boots and serves, and an instance
-# whose configured NTP server is unreachable exits non-zero at
-# startup, because a sync round that fails on every configured
-# server is fatal.
+# at a local fake SNTP server boots and serves. An instance whose
+# configured NTP server is unreachable does not exit: it waits at
+# the startup clock gate, logging a failed synchronisation
+# attempt every minute and never serving, until a server appears
+# on the configured address — then the next round succeeds, the
+# gate opens, and the instance boots and serves.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -53,22 +55,61 @@ done
 grep -q "service listening on" "$W/rqlited.log" && echo "db: serving with NTP configured"
 grep -q "RA-TLS enabled" "$W/rqlited.log" && echo "db: RA-TLS enabled"
 
-# An instance whose only configured NTP server is unreachable must
-# exit non-zero at startup, with the reason in its log.
-set +e
-timeout 60 "$W/rqlited" -node-id db-bad -raft-addr localhost:4302 \
+# An instance whose only configured NTP server is unreachable
+# waits at the startup clock gate: it must not exit, must log a
+# failed attempt (naming the NTP failure), and must never serve.
+"$W/rqlited" -node-id db-bad -raft-addr localhost:4302 \
   -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-file "$W/registry.json" \
   -ratls-ntp-servers 127.0.0.1:11299 \
-  "$W/dbdata-bad" > "$W/rqlited-bad.log" 2>&1
-rc=$?
-set -e
-if [ "$rc" -eq 0 ]; then
-  echo "FAIL: rqlited with an unreachable NTP server exited 0"
+  "$W/dbdata-bad" > "$W/rqlited-bad.log" 2>&1 &
+BAD_PID=$!
+for i in $(seq 1 75); do
+  grep -q "gate clock: synchronisation attempt 1 failed" "$W/rqlited-bad.log" && break || sleep 0.4
+done
+grep -q "gate clock: synchronisation attempt 1 failed" "$W/rqlited-bad.log" \
+  && grep -q "all 1 configured NTP servers failed" "$W/rqlited-bad.log" \
+  && echo "db-bad: first synchronisation round failed on every server, log names the NTP failure"
+kill -0 "$BAD_PID" 2>/dev/null || { echo "FAIL: rqlited exited at the clock gate"; exit 1; }
+if grep -q "service listening on" "$W/rqlited-bad.log"; then
+  echo "FAIL: rqlited served while its configured NTP server was unreachable"
   exit 1
 fi
-grep -q "NTP coordinated clock initialisation failed" "$W/rqlited-bad.log" \
-  && grep -q "all 1 configured NTP servers failed" "$W/rqlited-bad.log" \
-  && echo "db-bad: exited $rc at startup, log names the NTP failure"
+echo "db-bad: still running at the clock gate, nothing served"
+
+# The gate retries on a one-minute cadence: a second failed
+# attempt must appear about 60s after the first (timestamps from
+# the log lines themselves), the process still alive and still
+# unserved.
+for i in $(seq 1 220); do
+  grep -q "gate clock: synchronisation attempt 2 failed" "$W/rqlited-bad.log" && break || sleep 0.5
+done
+grep -q "gate clock: synchronisation attempt 2 failed" "$W/rqlited-bad.log" \
+  || { echo "FAIL: no second clock gate attempt"; cat "$W/rqlited-bad.log"; exit 1; }
+kill -0 "$BAD_PID" 2>/dev/null || { echo "FAIL: rqlited exited at the clock gate"; exit 1; }
+if grep -q "service listening on" "$W/rqlited-bad.log"; then
+  echo "FAIL: rqlited served while its configured NTP server was unreachable"
+  exit 1
+fi
+t1=$(grep "gate clock: synchronisation attempt 1 failed" "$W/rqlited-bad.log" | head -1 | sed -E 's/.*([0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}).*/\1/')
+t2=$(grep "gate clock: synchronisation attempt 2 failed" "$W/rqlited-bad.log" | head -1 | sed -E 's/.*([0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}).*/\1/')
+d=$(( $(date -d "$t2" +%s) - $(date -d "$t1" +%s) ))
+[ "$d" -ge 55 ] && [ "$d" -le 90 ] || { echo "FAIL: clock gate attempts ${d}s apart, want about 60s"; exit 1; }
+echo "db-bad: gate attempts ${d}s apart (one-minute cadence), process alive, nothing served"
+
+# A server appears on the configured address: the next round
+# succeeds, the recovery is logged, the gate opens, and the
+# instance boots and serves.
+"$W/fake-ntp" -addr 127.0.0.1:11299 -offset 2s > "$W/ntp-bad.log" 2>&1 &
+sleep 1
+grep -q "listening" "$W/ntp-bad.log" && echo "fake-ntp: listening on the previously unreachable address"
+for i in $(seq 1 240); do
+  grep -q "service listening on" "$W/rqlited-bad.log" && break || sleep 0.5
+done
+grep -q "gate clock: synchronisation succeeded" "$W/rqlited-bad.log" \
+  && echo "db-bad: clock gate recovery logged"
+grep -q "service listening on" "$W/rqlited-bad.log" \
+  && echo "db-bad: serving after the clock gate opened"
+kill "$BAD_PID" 2>/dev/null || true
 
 echo "E2E NTP PASS"

@@ -37,8 +37,18 @@ func reusePortControl(network, address string, c syscall.RawConn) error {
 
 func startFakeNTPServer(t *testing.T, offset time.Duration) *fakeNTPServer {
 	t.Helper()
+	return startFakeNTPServerAt(t, "127.0.0.1:0", offset)
+}
+
+// startFakeNTPServerAt is startFakeNTPServer bound to a specific
+// address, for tests that kill a server and later revive one at
+// the same address (the listener uses SO_REUSEPORT, so the
+// replacement binds while the dead socket's address is still
+// draining).
+func startFakeNTPServerAt(t *testing.T, addr string, offset time.Duration) *fakeNTPServer {
+	t.Helper()
 	lc := net.ListenConfig{Control: reusePortControl}
-	pc, err := lc.ListenPacket(context.Background(), "udp", "127.0.0.1:0")
+	pc, err := lc.ListenPacket(context.Background(), "udp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +350,16 @@ func TestWatchdogIgnoresSmallDivergence(t *testing.T) {
 	}
 }
 
-func TestResyncFailureInvokesOnFatal(t *testing.T) {
+// TestResyncFailureStallsAndRecovers: a background resync round
+// that fails on every server is not fatal and never reaches
+// onFatal (only the divergence watchdog is fatal). The clock
+// becomes uninitialized instead — the gate closes — and a later
+// retry round, once a server answers again, re-anchors it and
+// the gate reopens. The retry rounds are driven directly here;
+// the loop's fixed one-minute cadence between them is the
+// package's syncRetryInterval, and the end-to-end runs prove it
+// from log timestamps.
+func TestResyncFailureStallsAndRecovers(t *testing.T) {
 	s := startFakeNTPServer(t, 0)
 	fatal := make(chan error, 1)
 	clk := New([]string{s.addr()}, func(err error) { fatal <- err })
@@ -353,14 +372,82 @@ func TestResyncFailureInvokesOnFatal(t *testing.T) {
 	defer cancel()
 	clk.Start(ctx)
 	// Kill the only server: the next resync round fails on every
-	// server and must invoke onFatal.
+	// server. The clock must stall (uninitialized), not die.
+	addr := s.addr()
 	s.conn.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for clk.Initialized() {
+		if time.Now().After(deadline) {
+			t.Fatal("clock stayed initialized after its only server died")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	select {
 	case err := <-fatal:
-		if !strings.Contains(err.Error(), "all 1 configured NTP servers failed") {
-			t.Fatalf("fatal error does not name the failure: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("resync failure did not invoke onFatal")
+		t.Fatalf("resync failure invoked onFatal: %v", err)
+	default:
+	}
+	// A retry round while the server is still down fails and
+	// changes nothing.
+	clk.retryRound(ctx)
+	if clk.Initialized() {
+		t.Fatal("a retry round against a dead server initialised the clock")
+	}
+	select {
+	case err := <-fatal:
+		t.Fatalf("failed retry round invoked onFatal: %v", err)
+	default:
+	}
+	// The server returns, at a new offset: the next retry round
+	// recovers the clock onto it.
+	startFakeNTPServerAt(t, addr, 5*time.Second)
+	clk.retryRound(ctx)
+	if !clk.Initialized() {
+		t.Fatal("the retry round did not recover the clock once a server answered")
+	}
+	if d := clk.Now().Sub(time.Now()); d < 4500*time.Millisecond || d > 5500*time.Millisecond {
+		t.Fatalf("coordinated offset after recovery = %v, want about +5s (the revived server's offset)", d)
+	}
+	select {
+	case err := <-fatal:
+		t.Fatalf("recovery invoked onFatal: %v", err)
+	default:
+	}
+}
+
+// TestRetryRoundAdoptsListerList: while the clock is stalled, a
+// retry round first consults the server lister. A lister that
+// has no fresh read (ok false) leaves the round trying the list
+// already in force; a lister returning a different list makes
+// the round adopt it, so a configuration update naming reachable
+// servers ends the stall on that round.
+func TestRetryRoundAdoptsListerList(t *testing.T) {
+	dead := closedAddr(t)
+	clk := New([]string{dead}, nil)
+	clk.queryTimeout = 200 * time.Millisecond
+	if err := clk.Sync(); err == nil {
+		t.Fatal("Sync against a dead server succeeded, want error")
+	}
+
+	clk.ServerLister = func(ctx context.Context) ([]string, bool) { return nil, false }
+	clk.retryRound(context.Background())
+	if clk.Initialized() {
+		t.Fatal("a round with no fresh list initialised the clock")
+	}
+	if got := clk.Servers(); len(got) != 1 || got[0] != dead {
+		t.Fatalf("Servers = %v, want the list already in force (%s)", got, dead)
+	}
+
+	good := startFakeNTPServer(t, 2*time.Second)
+	clk.ServerLister = func(ctx context.Context) ([]string, bool) { return []string{good.addr()}, true }
+	clk.retryRound(context.Background())
+	if got := clk.Servers(); len(got) != 1 || got[0] != good.addr() {
+		t.Fatalf("Servers = %v, want the lister's list (%s)", got, good.addr())
+	}
+	if !clk.Initialized() {
+		t.Fatal("the round that adopted a working list did not initialise the clock")
+	}
+	if d := clk.Now().Sub(time.Now()); d < 1500*time.Millisecond || d > 2500*time.Millisecond {
+		t.Fatalf("coordinated offset after adoption = %v, want about +2s (the adopted list's offset)", d)
 	}
 }
