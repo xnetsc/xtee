@@ -10,14 +10,17 @@
 // The command line is rqlited's, passed through unchanged (the
 // manifest's loader.argv); the gateway is configured through
 // its environment (the manifest's loader.env), exactly as when
-// the two halves ran as separate programs. The two per-node
-// values, the node ID and the advertised Raft address, arrive
-// through the environment instead: the manifest declares
-// RATLS_NODE_ID and RATLS_RAFT_ADV as passthrough variables, so
-// the operator supplies them at start time, they never enter
-// the signed manifest, and every node of a deployment presents
-// the same measurement. main turns them into the database's
-// -node-id and -raft-adv-addr flags. Startup order is fixed:
+// the two halves ran as separate programs. The one per-node
+// value, the advertised Raft address, arrives through the
+// environment instead: the manifest declares RATLS_RAFT_ADV as
+// a passthrough variable, so the operator supplies it at start
+// time, it never enters the signed manifest, and every node of
+// a deployment presents the same measurement. main turns it
+// into the database's -raft-adv-addr flag. The node ID is not
+// a per-node input at all: the database half resolves it from
+// its own data directory (a value generated once at random and
+// kept there, in the node's encrypted partition), so no
+// configuration source names it. Startup order is fixed:
 // the business library is loaded first (a library that cannot
 // be loaded ends the process before anything else starts),
 // then the database half starts, and the gateway starts last,
@@ -73,16 +76,15 @@ func main() {
 }
 
 // databaseArgs assembles the database half's argument list:
-// the per-node flags derived from the passthrough environment
+// the per-node flag derived from the passthrough environment
 // (see the package comment), followed by the manifest's own
 // arguments. An unset variable adds no flag, and the database
-// applies its own defaults (the node ID defaults to the
-// advertised Raft address, which defaults to the bind address).
+// applies its own default (the advertised Raft address, which
+// defaults to the bind address). No node ID flag is ever added
+// here: the database half resolves the node ID from its data
+// directory, never from a startup parameter.
 func databaseArgs() []string {
 	args := []string{}
-	if v := os.Getenv("RATLS_NODE_ID"); v != "" {
-		args = append(args, "-node-id", v)
-	}
 	if v := os.Getenv("RATLS_RAFT_ADV"); v != "" {
 		args = append(args, "-raft-adv-addr", v)
 	}

@@ -21,25 +21,25 @@ import (
 // returns to the local list.
 
 var (
-	nodesLocalList = []NodeEntry{
-		{ID: "db1", Raft: "local-db1:4002"},
-		{ID: "db2", Raft: "local-db2:4002"},
+	nodesLocalList = []string{
+		"local-db1:4002",
+		"local-db2:4002",
 	}
-	nodesLocalChanged = []NodeEntry{
-		{ID: "db1", Raft: "changed-db1:4002"},
-		{ID: "db9", Raft: "changed-db9:4002"},
+	nodesLocalChanged = []string{
+		"changed-db1:4002",
+		"changed-db9:4002",
 	}
-	nodesContractList = []NodeEntry{
-		{ID: "db1", Raft: "contract-db1:4002"},
-		{ID: "db2", Raft: "contract-db2:4002"},
+	nodesContractList = []string{
+		"contract-db1:4002",
+		"contract-db2:4002",
 	}
-	nodesContractListV2 = []NodeEntry{
-		{ID: "db1", Raft: "v2-db1:4002"},
-		{ID: "db3", Raft: "v2-db3:4002"},
+	nodesContractListV2 = []string{
+		"v2-db1:4002",
+		"v2-db3:4002",
 	}
 )
 
-func nodesListJSON(t *testing.T, nodes []NodeEntry) []byte {
+func nodesListJSON(t *testing.T, nodes []string) []byte {
 	t.Helper()
 	b, err := json.Marshal(nodes)
 	if err != nil {

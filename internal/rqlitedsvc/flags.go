@@ -354,6 +354,9 @@ func ParseFlags(name, desc string, build *BuildInfo, args []string) (*Config, er
 
 	// Ensure, if set explicitly, that reap times are not too low.
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "node-id" {
+			config.NodeIDExplicit = true
+		}
 		if f.Name == "raft-reap-node-timeout" || f.Name == "raft-reap-read-only-node-timeout" {
 			d, err := time.ParseDuration(f.Value.String())
 			if err != nil {

@@ -86,7 +86,8 @@ type Params struct {
 	// and runs on monotonic progression.
 	NTPServers []string
 	// NodesJSON is the locally configured node list (UTF-8
-	// JSON, the contract node list's shape): the value the
+	// JSON, the contract node list's shape: an array of Raft
+	// address strings): the value the
 	// deployment's local configuration carries, written from
 	// the environment at build and finalize time. The node
 	// list's precedence is its own (see registry.KeyNodes):
@@ -157,7 +158,7 @@ type Boot struct {
 	// applies the list's precedence (see registry.KeyNodes);
 	// without a contract follower the local list is the only
 	// list there is.
-	localNodes []registry.NodeEntry
+	localNodes []string
 
 	// The last collateral URL and TCB policy the follower
 	// actually resolved. The verifier's source getters consult
@@ -328,7 +329,7 @@ func (b *Boot) StartUpgrade(ctx context.Context, st upgradeStore) {
 // list is the only list there is. A follower error is logged
 // before the nil: the caller proceeds with no join targets,
 // and the reason must not be silent.
-func (b *Boot) Nodes() []registry.NodeEntry {
+func (b *Boot) Nodes() []string {
 	if b.follower == nil {
 		return b.localNodes
 	}
@@ -445,7 +446,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	// a malformed value is a defect named at startup, never a
 	// silent empty list. It is the node list's bootstrap value
 	// (see Params.NodesJSON).
-	var localNodes []registry.NodeEntry
+	var localNodes []string
 	if p.NodesJSON != "" {
 		nodes, err := registry.ParseNodeList([]byte(p.NodesJSON))
 		if err != nil {

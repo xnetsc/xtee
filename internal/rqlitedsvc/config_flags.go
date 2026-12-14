@@ -18,6 +18,12 @@ type Config struct {
 	ShowVersion bool
 	// Unique ID for node. If not set, set to advertised Raft address
 	NodeID string
+	// NodeIDExplicit records whether the node ID was set by an
+	// explicit -node-id flag, as opposed to the advertised-address
+	// default above. In RA-TLS mode an unset ID is resolved from
+	// the node's data directory instead (see resolveNodeID); an
+	// explicitly flagged ID is left exactly as given.
+	NodeIDExplicit bool
 	// HTTP server bind address. To enable HTTPS, set X.509 certificate and key
 	HTTPAddr string
 	// Advertised HTTP address. If not set, same as HTTP server bind address

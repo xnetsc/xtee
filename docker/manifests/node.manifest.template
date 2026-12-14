@@ -78,11 +78,12 @@ loader.argv = [
 ]
 
 loader.env.HOME = "/data"
-# Per-node values, taken from the host (container) environment
-# at start time rather than from this manifest, so they are not
-# part of the measurement. The entrypoint turns them into the
-# database's -node-id and -raft-adv-addr flags.
-loader.env.RATLS_NODE_ID = { passthrough = true }
+# The one per-node value, taken from the host (container)
+# environment at start time rather than from this manifest, so
+# it is not part of the measurement. The entrypoint turns it
+# into the database's -raft-adv-addr flag. There is no node ID
+# passthrough: the node ID is resolved by the database from its
+# own data directory, never supplied at start time.
 loader.env.RATLS_RAFT_ADV = { passthrough = true }
 loader.env.RATLS_HOST_PORT = "3000"
 loader.env.RATLS_HOST_PLUGIN = "{{ plugin }}"

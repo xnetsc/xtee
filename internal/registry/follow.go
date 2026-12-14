@@ -36,15 +36,16 @@ var (
 	// chain.
 	KeyChainID = crypto.Keccak256Hash([]byte("ratls.config.chainId"))
 	// KeyNodes holds the node list (UTF-8 JSON): an array of
-	// {"id": "node-id", "raft": "host:port"} entries naming the
-	// cluster nodes. The id is the node's unique node ID (the
-	// value it runs with as its Raft node ID); the raft field is
-	// its advertised address. A node recognises its own entry
-	// by ID only, never by address: the same node is reachable
-	// under a name and under an IP, and another node may sit at
-	// an address string equal to this node's own, so an address
-	// can name a connection target but can never say which entry
-	// is this node. Node addresses never carry a scheme in
+	// "host:port" strings, the advertised Raft addresses of the
+	// cluster nodes. The list carries addresses only, never
+	// node IDs: a node's ID is its own affair (generated and
+	// kept by the node itself), so no configuration source can
+	// name it, and no reader decides from this list which entry
+	// is itself — self-recognition lives at the formation
+	// announcement layer, where a peer's announced ID is
+	// compared against the ID the node is currently running.
+	// An address here names a connection target and nothing
+	// more. Node addresses never carry a scheme in
 	// configuration: node-to-node synchronisation is always WSS,
 	// supplied by the programs. Like every configuration entry
 	// it follows the same resolution rules: the manifest at
@@ -92,24 +93,13 @@ var (
 	KeyCollateralURL = crypto.Keccak256Hash([]byte("ratls.config.collateralUrl"))
 )
 
-// NodeEntry is one entry of the contract's node list. ID is the
-// node's unique node ID; it is the only field that identifies
-// which node the entry names. Raft is the node's advertised
-// address, a bare host:port without a scheme whose host part may
-// be a domain name or an IP; it names where the node is dialed,
-// never which node it is.
-type NodeEntry struct {
-	ID   string `json:"id"`
-	Raft string `json:"raft"`
-}
-
 // SetLocalNodes installs the locally configured node list: the
 // value the deployment's local configuration carries (written
 // from the environment at build and finalize time). It is the
 // node list's bootstrap value only — see Nodes for the
 // precedence it takes part in. It is set once, before the first
 // resolution, and never changes afterwards.
-func (f *FollowingRegistry) SetLocalNodes(nodes []NodeEntry) {
+func (f *FollowingRegistry) SetLocalNodes(nodes []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.localNodes = slices.Clone(nodes)
@@ -127,7 +117,7 @@ func (f *FollowingRegistry) SetLocalNodes(nodes []NodeEntry) {
 // list governs otherwise. A malformed contract entry fails
 // loudly: it is a defect to fix, not an empty list to fall
 // back from.
-func (f *FollowingRegistry) Nodes(ctx context.Context) ([]NodeEntry, error) {
+func (f *FollowingRegistry) Nodes(ctx context.Context) ([]string, error) {
 	_, _ = f.ensure(ctx)
 	if it, ok := f.adoptedItems(ctx); ok && it != nil {
 		if it.nodesErr != nil {
@@ -150,7 +140,7 @@ func (f *FollowingRegistry) Nodes(ctx context.Context) ([]NodeEntry, error) {
 // has been adopted, otherwise the persisted record's — the copy
 // in this service's encrypted partition, which governs from a
 // restart until a contract read refreshes it.
-func (f *FollowingRegistry) adoptedNodes(ctx context.Context) []NodeEntry {
+func (f *FollowingRegistry) adoptedNodes(ctx context.Context) []string {
 	f.mu.Lock()
 	if f.resolved != nil && len(f.resolved.Nodes) > 0 {
 		nodes := slices.Clone(f.resolved.Nodes)
@@ -165,24 +155,25 @@ func (f *FollowingRegistry) adoptedNodes(ctx context.Context) []NodeEntry {
 	return nil
 }
 
-// ParseNodeList parses the contract node list value. Every entry
-// must carry its node's unique ID: an entry without one is
-// malformed configuration and is rejected by name, because there
-// is no sound way to tell whether such an entry names this node
-// or another — falling back to comparing addresses would be
-// exactly the unsound rule the ID exists to replace. Entry
-// addresses are passed through unchanged: the host part may be a
-// domain name (the deployment form, so manifests can pin names
-// and only DNS answers change) or an IP, and name resolution
+// ParseNodeList parses the contract node list value: a JSON
+// array of advertised Raft address strings. Every entry must
+// be a non-empty host:port: an entry of any other shape is
+// malformed configuration and is rejected by name. Addresses
+// are passed through unchanged: the host part may be a domain
+// name (the deployment form, so manifests can pin names and
+// only DNS answers change) or an IP, and name resolution
 // happens in the system resolver at connection time.
-func ParseNodeList(b []byte) ([]NodeEntry, error) {
-	var nodes []NodeEntry
+func ParseNodeList(b []byte) ([]string, error) {
+	var nodes []string
 	if err := json.Unmarshal(b, &nodes); err != nil {
 		return nil, fmt.Errorf("parse contract node list: %w", err)
 	}
 	for i, n := range nodes {
-		if n.ID == "" {
-			return nil, fmt.Errorf("parse contract node list: entry %d (raft %q) has no node id: malformed configuration", i, n.Raft)
+		if n == "" {
+			return nil, fmt.Errorf("parse contract node list: entry %d is empty: malformed configuration", i)
+		}
+		if _, _, err := net.SplitHostPort(n); err != nil {
+			return nil, fmt.Errorf("parse contract node list: entry %d %q is not a host:port address: malformed configuration", i, n)
 		}
 	}
 	return nodes, nil
@@ -312,7 +303,7 @@ func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, er
 // retries it — while a parse failure is a property of the
 // contract state itself and stands until the state changes.
 type configItems struct {
-	nodes     []NodeEntry
+	nodes     []string
 	nodesSet  bool // a non-empty, well-formed list is present
 	nodesErr  error
 	nodesRead bool   // the entry read itself failed
@@ -485,7 +476,7 @@ type ResolvedConfig struct {
 	// partition. Empty means no contract list has been adopted
 	// into this record; the locally configured list then
 	// governs (see Nodes).
-	Nodes []NodeEntry `json:"nodes,omitempty"`
+	Nodes []string `json:"nodes,omitempty"`
 	// The remaining configuration entries adopted with this
 	// configuration: the NTP server list, the TCB policy and
 	// the collateral URL, each with its presence flag (an entry
@@ -697,7 +688,7 @@ type FollowingRegistry struct {
 	// localNodes is the locally configured node list, the node
 	// list's bootstrap value. It governs only until a contract
 	// list is adopted and persisted; see Nodes.
-	localNodes []NodeEntry
+	localNodes []string
 	// items, itemsKey and itemsDone are the configuration
 	// entries of the adopted contract state (itemsKey names
 	// it), read and latched by adoptedItems, or latched
@@ -1866,24 +1857,13 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethc
 }
 
 // checkNodeListAddresses verifies the one property of a
-// candidate node list the gate checks: the value parses as an
-// array of entries and every entry's raft address is a
-// well-formed host:port. Node IDs are not looked at — an
-// entry's identity is not judged at this layer — and neither
-// is whether the named peers are online.
+// candidate node list the gate checks: the value is a
+// well-formed node list — an array of host:port address
+// strings, exactly ParseNodeList's rules. Whether the named
+// peers are online is not judged here.
 func checkNodeListAddresses(raw []byte) error {
-	var entries []struct {
-		Raft string `json:"raft"`
-	}
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return fmt.Errorf("parse contract node list: %w", err)
-	}
-	for i, e := range entries {
-		if _, _, err := net.SplitHostPort(e.Raft); err != nil {
-			return fmt.Errorf("parse contract node list: entry %d address %q: %w", i, e.Raft, err)
-		}
-	}
-	return nil
+	_, err := ParseNodeList(raw)
+	return err
 }
 
 // cachedLists returns the last known lists, if any. Callers must

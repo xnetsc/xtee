@@ -135,6 +135,14 @@ func Run(ctx context.Context, argv []string) {
 	if err != nil {
 		log.Fatalf("failed to parse command-line flags: %s", err.Error())
 	}
+	// In RA-TLS mode with no explicitly flagged node ID, the ID
+	// comes from the node's own data directory (see
+	// resolveNodeID): loaded from the persisted file there, or
+	// generated at random and persisted on first start. It is
+	// settled here, before anything else reads cfg.NodeID.
+	if err := resolveNodeID(cfg); err != nil {
+		log.Fatalf("failed to resolve node ID: %s", err.Error())
+	}
 	fmt.Print(logo)
 
 	// Configure logging and pump out initial message.
@@ -351,6 +359,15 @@ func Run(ctx context.Context, argv []string) {
 		// any startup window, accept a write it is required to
 		// refuse permanently or grant a vote to an
 		// old-generation candidate.
+		//
+		// Before the store opens, the cold-restart recovery
+		// decision runs (see recovery.go): a stateful node whose
+		// current ID is not in its stored configuration either
+		// rejoins a live cluster by join displacement, or has
+		// its replacement configuration written as the recovery
+		// peers file the store consumes at Open. Every other
+		// start passes through untouched.
+		prepareColdRestartRecovery(mainCtx, cfg, clstrClient, credStr)
 		if err := str.Open(); err != nil {
 			log.Fatalf("failed to open store: %s", err.Error())
 		}
@@ -415,28 +432,24 @@ func Run(ctx context.Context, argv []string) {
 	}
 	// In RA-TLS mode with no explicit join addresses, the
 	// contract node list drives how this node forms its
-	// cluster. A node with existing state rejoins through the
-	// whole list: state wins, as before. A fresh node facing a
-	// list that names only itself forms alone. A fresh node
-	// facing a multi-node list runs the formation flow
-	// (runFormationFlow): it follows first, then determines
-	// the one bootstrapper by logic from the nodes that are
-	// actually alive, never from a list position.
+	// cluster. The list carries addresses only: which entry is
+	// this node is never decided from it (self-recognition
+	// lives at the announcement layer, by node ID). A node with
+	// existing state rejoins through the whole list: state
+	// wins, as before. A fresh node facing a non-empty list
+	// runs the formation flow (runFormationFlow): it follows
+	// first, then determines the one bootstrapper by logic from
+	// the nodes that are actually alive, never from a list
+	// position.
 	formed := false
 	if cfg.RATLSEnable && cfg.JoinAddrs == "" {
 		if list := ratlsBoot.Nodes(); len(list) > 0 {
-			others := contractListOthers(list, cfg.NodeID)
 			switch {
 			case len(nodes) > 0:
-				if len(others) > 0 {
-					cfg.JoinAddrs = strings.Join(nodeEntryAddrs(others), ",")
-					log.Printf("RA-TLS: using contract node list for join: %s", cfg.JoinAddrs)
-				}
-			case len(others) == 0:
-				// The list names only this node; it forms
-				// alone, through createCluster below.
+				cfg.JoinAddrs = strings.Join(list, ",")
+				log.Printf("RA-TLS: using contract node list for join: %s (own node ID %s, own measurement %x)", cfg.JoinAddrs, cfg.NodeID, ratlsBoot.Identity().Measurement)
 			default:
-				formed = runFormationFlow(mainCtx, cfg, clstrClient, str, httpServ, credStr, others)
+				formed = runFormationFlow(mainCtx, cfg, clstrClient, str, httpServ, credStr, list)
 			}
 		}
 	}
@@ -912,54 +925,26 @@ const (
 	formationJoinInterval          = 4 * time.Second
 )
 
-// contractListOthers returns the contract node list entries
-// other than this node's own. This node recognises its own
-// entry by node ID alone (selfID is this node's ID): never by
-// address, because the same node is reachable under a name and
-// under an IP, so no address comparison can say whether an
-// entry names this node — and an entry carrying this node's
-// advertised address under a different ID is another node,
-// however equal the strings are. Entries with an empty Raft
-// address name no reachable node and take no part.
-func contractListOthers(list []registry.NodeEntry, selfID string) []registry.NodeEntry {
-	var others []registry.NodeEntry
-	for _, n := range list {
-		if n.Raft != "" && n.ID != selfID {
-			others = append(others, n)
-		}
-	}
-	return others
-}
-
-// nodeEntryAddrs returns the advertised Raft addresses of the
-// given node list entries, in list order. Addresses are dial
-// targets only; which entries they came from was decided by
-// node ID before this projection.
-func nodeEntryAddrs(entries []registry.NodeEntry) []string {
-	addrs := make([]string, 0, len(entries))
-	for _, n := range entries {
-		addrs = append(addrs, n.Raft)
-	}
-	return addrs
-}
-
 // runFormationFlow runs the follow-and-announce formation flow
-// for a fresh node facing a multi-node contract list, and
+// for a fresh node facing a non-empty contract list, and
 // reports whether formation settled through it. One cycle is:
-// follow (join attempts against every other entry inside the
+// follow (join attempts against every list address inside the
 // follow deadline), then the announce window and its verdict
 // (ratlsboot.DecideFormation). A cycle that cannot settle --
 // the announced winner never appears within its join budget
 // -- is followed by another cycle; the formation write gate
 // stays closed throughout, so an unsettled node serves no
-// writes however many cycles it takes.
+// writes however many cycles it takes. The list is addresses
+// only: this node's own address may be among them, and a join
+// or announcement dial to it simply fails or is filtered by
+// node ID at the announcement layer, like any dead entry.
 func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
-	httpServ *httpd.Service, credStr *auth.CredentialsStore, others []registry.NodeEntry) bool {
+	httpServ *httpd.Service, credStr *auth.CredentialsStore, addrs []string) bool {
 	for {
 		// Follow: any cluster that already exists, including
 		// one a fellow fresh node is in the middle of
 		// forming, answers a join inside the deadline.
-		if followJoinCluster(ctx, cfg, client, str, credStr, nodeEntryAddrs(others)) {
+		if followJoinCluster(ctx, cfg, client, str, credStr, addrs) {
 			log.Printf("RA-TLS formation: joined an existing cluster during the follow phase")
 			return true
 		}
@@ -970,30 +955,30 @@ func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, 
 		// alive and take the verdict every participant
 		// computes identically.
 		log.Printf("RA-TLS formation: no join succeeded within %s; entering the announce phase", formationFollowDeadline)
-		seen := formationAnn.AnnounceWindow(ctx, others, formationAnnounceWindow, formationAnnounceRoundInterval)
+		seen := formationAnn.AnnounceWindow(ctx, addrs, formationAnnounceWindow, formationAnnounceRoundInterval)
 		if ctx.Err() != nil {
 			return false
 		}
 		d := ratlsboot.DecideFormation(formationAnn.Own(), seen)
 		switch d.Action {
 		case ratlsboot.ActionJoinExisting:
-			log.Printf("RA-TLS formation: node %s at %s announced an existing cluster; joining it", d.Winner.ID, d.Winner.Addr)
+			log.Printf("RA-TLS formation: peer address %s, peer node ID %s, peer measurement %s announced an existing cluster; joining it (own node ID %s, own measurement %x)", d.Winner.Addr, d.Winner.ID, peerMeasurementText(d.Winner.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
 			if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
 				return true
 			}
 		case ratlsboot.ActionJoinWinner:
-			log.Printf("RA-TLS formation: node %s at %s is the smallest announcer; joining it", d.Winner.ID, d.Winner.Addr)
+			log.Printf("RA-TLS formation: peer address %s, peer node ID %s, peer measurement %s is the smallest announcer; joining it (own node ID %s, own measurement %x)", d.Winner.Addr, d.Winner.ID, peerMeasurementText(d.Winner.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
 			if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
 				return true
 			}
 		case ratlsboot.ActionBootstrap:
-			log.Printf("RA-TLS formation: this node is the smallest announcer; bootstrapping a new cluster")
+			log.Printf("RA-TLS formation: this node (own node ID %s, own measurement %x) is the smallest announcer; bootstrapping a new cluster", cfg.NodeID, ratlsBoot.Identity().Measurement)
 			formationAnn.SetBootstrapped()
-			formationAnn.AnnounceNow(ctx, others)
+			formationAnn.AnnounceNow(ctx, addrs)
 			if err := createCluster(ctx, cfg, false, client, str, httpServ, credStr); err != nil {
 				log.Fatalf("clustering failure: %s", err.Error())
 			}
-			go singletonAnnounceLoop(ctx, str, others)
+			go singletonAnnounceLoop(ctx, str, addrs)
 			return true
 		}
 		log.Printf("RA-TLS formation: the announce phase did not settle formation; cycling back to the follow phase")
@@ -1038,7 +1023,7 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 		joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
 		j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
 		if err == nil {
-			log.Println("successfully joined cluster at", j)
+			log.Printf("successfully joined cluster at peer address %s, peer measurement %s (own node ID %s, own measurement %x)", j, peerMeasurementText(j), cfg.NodeID, ratlsBoot.Identity().Measurement)
 			return true
 		}
 		if ctx.Err() != nil {
@@ -1071,10 +1056,10 @@ func joinClusterTarget(ctx context.Context, cfg *Config, client *cluster.Client,
 	joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
 	j, err := joiner.Do(ctx, []string{addr}, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
 	if err != nil {
-		log.Printf("RA-TLS formation: join of %s failed: %s", addr, err.Error())
+		log.Printf("RA-TLS formation: join of peer address %s, peer measurement %s failed: %s (own node ID %s, own measurement %x)", addr, peerMeasurementText(addr), err.Error(), cfg.NodeID, ratlsBoot.Identity().Measurement)
 		return false
 	}
-	log.Println("successfully joined cluster at", j)
+	log.Printf("successfully joined cluster at peer address %s, peer measurement %s (own node ID %s, own measurement %x)", j, peerMeasurementText(j), cfg.NodeID, ratlsBoot.Identity().Measurement)
 	return true
 }
 
@@ -1085,7 +1070,7 @@ func joinClusterTarget(ctx context.Context, cfg *Config, client *cluster.Client,
 // mattering once this node's configuration holds another
 // server; the announcer's own predicate checks that on every
 // tick.
-func singletonAnnounceLoop(ctx context.Context, str *store.Store, others []registry.NodeEntry) {
+func singletonAnnounceLoop(ctx context.Context, str *store.Store, addrs []string) {
 	t := time.NewTicker(formationReannounceInterval)
 	defer t.Stop()
 	for {
@@ -1100,7 +1085,7 @@ func singletonAnnounceLoop(ctx context.Context, str *store.Store, others []regis
 		if nodes, err := str.Nodes(); err != nil || len(nodes) != 1 {
 			continue
 		}
-		formationAnn.AnnounceNow(ctx, others)
+		formationAnn.AnnounceNow(ctx, addrs)
 	}
 }
 

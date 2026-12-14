@@ -63,8 +63,8 @@ trap cleanup EXIT
 RPC=http://127.0.0.1:8545
 CHAIN_ID=31337
 M=0x1111111111111111111111111111111111111111111111111111111111111111
-NODES_ONE="[{\"id\":\"db1\",\"raft\":\"localhost:4002\"}]"
-NODES_FULL="[{\"id\":\"db1\",\"raft\":\"localhost:4002\"},{\"id\":\"db2\",\"raft\":\"localhost:4102\"},{\"id\":\"db3n\",\"raft\":\"localhost:4202\"}]"
+NODES_ONE="[\"localhost:4002\"]"
+NODES_FULL="[\"localhost:4002\",\"localhost:4102\",\"localhost:4202\"]"
 TCB_POLICY_JSON='{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}'
 
 go build -o "$W/rqlited" ./cmd/rqlited
@@ -151,7 +151,12 @@ start_host_nowait() {
 
 start_host() {
   start_host_nowait "$1" "$2" "$3"
-  for i in $(seq 1 100); do
+  # The wait covers a fresh node's formation flow: a node
+  # whose contract list is non-empty follows, then announces,
+  # before it bootstraps (the follow deadline alone is 60 s),
+  # and the gateway serves only once the database has a
+  # leader. Later starts return as soon as the line appears.
+  for i in $(seq 1 300); do
     grep -q "serving app clients" "$1" && break || sleep 0.4
   done
   grep -q "serving app clients" "$1"

@@ -2,17 +2,49 @@ package ratlsboot
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"sync/atomic"
+	"math/big"
 	"testing"
 	"time"
 
-	"github.com/rqlite/rqlite/v10/internal/registry"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/wstransport"
 )
+
+// testServerCert mints a self-signed certificate for the
+// announcement round-trip test: the WSS layer needs a real TLS
+// configuration on both sides before any announcement can flow.
+// Peer verification is not what that test exercises — the peer
+// table entries are recorded by the test's own callbacks — so
+// the client side skips verification.
+func testServerCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "formation-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
 
 func ann(id string, bootstrapped bool) Announcement {
 	return Announcement{ID: id, Addr: id + ":4002", Bootstrapped: bootstrapped}
@@ -210,59 +242,60 @@ func TestAnnounceTable(t *testing.T) {
 	}
 }
 
-// The announce dial path never dials the list entry that names
-// this node, and the recognition is by node ID, not by address.
-// This node's own entry below carries a live listener's address
-// — a string nothing like this node's advertised address — and
-// a peer entry carries the very same address. The connection
-// count at the listener is the verdict: exactly one connection
-// may arrive, the peer entry's. An address-based self check
-// would dial both (the own entry's address does not equal the
-// advertised address) or neither (the peer shares the address);
-// only the ID tells them apart.
-func TestAnnounceOnceNeverDialsSelfEntry(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	var dials atomic.Int32
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			dials.Add(1)
-			go func() {
-				_, _ = io.Copy(io.Discard, c)
-				_ = c.Close()
-			}()
+// The node list carries addresses only, so AnnounceOnce dials
+// every address in it, including this node's own. What keeps
+// the node's own announcement out of the count is the node ID:
+// the dial to the own address is answered by this node's own
+// Serve, which does not answer an announcement naming its own
+// ID, and a reply naming this node's ID would be rejected on
+// the dial side for the same reason. A peer's announcement at
+// its own address is counted normally. The verdict is the
+// recorded set afterwards: exactly the peer's announcement.
+func TestAnnounceOnceCountsPeersNotSelf(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	meas := [32]byte{0x5a}
+
+	cert := testServerCert(t)
+	serverCfg := &tls.Config{Certificates: []tls.Certificate{cert}}
+	clientCfg := &tls.Config{InsecureSkipVerify: true} // peer verification is the callbacks' part in this test, see testServerCert
+
+	mkNode := func(id string) (*Announcer, string) {
+		boot := &Boot{Peers: ratls.NewPeerTable()}
+		boot.identity.Store(&ratls.Identity{Measurement: meas})
+		srv, err := wstransport.NewServer("127.0.0.1:0", "", serverCfg, clientCfg,
+			func(remote string, _ *tls.ConnectionState) {
+				boot.Peers.Set(remote, meas)
+			})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-
-	srv, err := wstransport.NewServer("127.0.0.1:0", "", nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
+		srv.SetDialPeerCallback(func(addr string, _ *tls.ConnectionState) {
+			boot.Peers.Set(addr, meas)
+		})
+		layer := srv.Layer("/formation")
+		addr := layer.Addr().String()
+		a := NewAnnouncer(boot, layer, id, addr)
+		go a.Serve(ctx)
+		go func() { _ = srv.Serve() }()
+		t.Cleanup(func() { _ = srv.Close() })
+		return a, addr
 	}
-	defer srv.Close()
 
-	target := ln.Addr().String()
-	a := NewAnnouncer(&Boot{}, srv.Layer("/formation"), "db1", "127.0.0.1:1")
-	entries := []registry.NodeEntry{
-		{ID: "db1", Raft: target}, // this node, by ID, at a foreign-looking live address
-		{ID: "db2", Raft: target}, // a peer, at the same address
-	}
-	a.AnnounceOnce(context.Background(), entries, 2*time.Second)
-	if got := dials.Load(); got != 1 {
-		t.Fatalf("connections to the shared address = %d, want exactly 1 (the peer entry only; the self entry must not be dialed)", got)
+	self, selfAddr := mkNode("node-self")
+	_, peerAddr := mkNode("node-peer")
+
+	self.AnnounceOnce(ctx, []string{selfAddr, peerAddr}, 5*time.Second)
+	seen := self.Seen()
+	if len(seen) != 1 || seen[0].ID != "node-peer" || seen[0].Addr != peerAddr {
+		t.Fatalf("seen = %v, want exactly the peer's announcement (the own address was dialed and its announcement not counted)", seen)
 	}
 }
 
 // Without a contract follower there is no contract list to
 // adopt: the locally configured list is the node list in force.
 func TestBootNodesWithoutContractFollowerReturnsLocalList(t *testing.T) {
-	local := []registry.NodeEntry{{ID: "db1", Raft: "local-db1:4002"}}
+	local := []string{"local-db1:4002"}
 	b := &Boot{localNodes: local}
 	got := b.Nodes()
 	if len(got) != 1 || got[0] != local[0] {

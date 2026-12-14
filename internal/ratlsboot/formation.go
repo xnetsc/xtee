@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"sort"
 	"strings"
@@ -12,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/rqlite/rqlite/v10/internal/registry"
 	"github.com/rqlite/rqlite/v10/internal/wstransport"
 )
 
@@ -380,22 +381,54 @@ func (a *Announcer) Serve(ctx context.Context) {
 	}
 }
 
+// ownMeasurementText renders this node's measurement for log
+// lines, or "unknown" when no identity is established (unit
+// tests construct announcers over a bare Boot).
+func (a *Announcer) ownMeasurementText() string {
+	if a.boot == nil {
+		return "unknown"
+	}
+	if id := a.boot.Identity(); id != nil {
+		return fmt.Sprintf("%x", id.Measurement)
+	}
+	return "unknown"
+}
+
+// peerMeasurementText renders the verified measurement
+// recorded for a peer connection key (a dialed advertised
+// address, or an accepted connection's remote address), or
+// "unknown" when the peer table holds none.
+func (a *Announcer) peerMeasurementText(key string) string {
+	if a.boot == nil || a.boot.Peers == nil {
+		return "unknown"
+	}
+	if m, ok := a.boot.Peers.Get(key); ok {
+		return fmt.Sprintf("%x", m)
+	}
+	return "unknown"
+}
+
 func (a *Announcer) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	remote := conn.RemoteAddr().String()
 	// Announcements count only from same-measurement peers,
 	// and only those peers are answered.
-	if !a.peerIsOwnMeasurement(conn.RemoteAddr().String()) {
+	if !a.peerIsOwnMeasurement(remote) {
+		log.Printf("RA-TLS formation: announcement connection from %s refused: its verified measurement %s is not this node's own measurement %s (own node ID %s)", remote, a.peerMeasurementText(remote), a.ownMeasurementText(), a.id)
 		return
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(announceIOTimeout))
 	var ann Announcement
 	if err := json.NewDecoder(io.LimitReader(conn, announceMaxBytes)).Decode(&ann); err != nil {
+		log.Printf("RA-TLS formation: announcement connection from %s failed while reading its announcement: %v (peer measurement %s, own node ID %s, own measurement %s)", remote, err, a.peerMeasurementText(remote), a.id, a.ownMeasurementText())
 		return
 	}
 	if ann.ID == "" || ann.ID == a.id || ann.Addr == "" {
+		log.Printf("RA-TLS formation: announcement from %s not counted: it names node ID %q at address %q, which is empty or this node's own (peer measurement %s, own node ID %s, own measurement %s)", remote, ann.ID, ann.Addr, a.peerMeasurementText(remote), a.id, a.ownMeasurementText())
 		return
 	}
 	a.table.record(ann)
+	log.Printf("RA-TLS formation: announcement recorded: peer address %s, peer node ID %s, peer measurement %s, bootstrapped %v (own node ID %s, own measurement %s)", ann.Addr, ann.ID, a.peerMeasurementText(remote), ann.Bootstrapped, a.id, a.ownMeasurementText())
 	if ann.Bootstrapped {
 		a.noteBootstrapped(ann)
 	}
@@ -404,53 +437,60 @@ func (a *Announcer) handleConn(ctx context.Context, conn net.Conn) {
 }
 
 // AnnounceOnce makes one round of announcements: it dials
-// every given list entry, sends this node's announcement, and
-// records the announcement each peer answers with. The entry
-// naming this node is never dialed: it is recognised by its
-// node ID, the only field that identifies which node an entry
-// names. Its address is not compared — the same node answers
-// under a name and under an IP, so an address match could not
-// say the entry is this node, and an address mismatch could
-// not say it is not. Entries with no address name no reachable
-// node and take no part. A peer is spoken to only when the
-// connection's verified measurement equals this node's own,
-// and a reply is counted only when it names the address that
-// was dialed. Failures are silent: a peer that is not up yet
-// simply takes no part in this round.
-func (a *Announcer) AnnounceOnce(ctx context.Context, entries []registry.NodeEntry, timeout time.Duration) {
-	for _, e := range entries {
+// every given address, sends this node's announcement, and
+// records the announcement each peer answers with. The node
+// list carries addresses only, so this node's own address is
+// dialed like any other: the answer to that dial is this
+// node's own announcement, recognised by its node ID (the
+// reply names this node's ID, or the connection reaches this
+// node's own Serve, which does not answer itself), and never
+// counted. Self-recognition lives here, at the announcement
+// layer, and nowhere else: no list entry is ever skipped by
+// address. A peer is spoken to only when the connection's
+// verified measurement equals this node's own, and a reply is
+// counted only when it names the address that was dialed.
+// Every dial's outcome is logged (see announceTo): a peer
+// that is not up yet simply takes no part in this round.
+func (a *Announcer) AnnounceOnce(ctx context.Context, addrs []string, timeout time.Duration) {
+	for _, addr := range addrs {
 		if ctx.Err() != nil {
 			return
 		}
-		if e.ID == a.id || e.Raft == "" {
+		if addr == "" {
 			continue
 		}
-		a.announceTo(ctx, e.Raft, timeout)
+		a.announceTo(ctx, addr, timeout)
 	}
 }
 
 func (a *Announcer) announceTo(ctx context.Context, addr string, timeout time.Duration) {
 	conn, err := a.layer.Dial(addr, timeout)
 	if err != nil {
+		log.Printf("RA-TLS formation: announcement dial to peer address %s failed: %v (peer measurement %s, own node ID %s, own measurement %s)", addr, err, a.peerMeasurementText(addr), a.id, a.ownMeasurementText())
 		return
 	}
 	defer conn.Close()
 	if !a.peerIsOwnMeasurement(addr) {
+		log.Printf("RA-TLS formation: announcement connection to peer address %s refused: its verified measurement %s is not this node's own measurement %s (own node ID %s)", addr, a.peerMeasurementText(addr), a.ownMeasurementText(), a.id)
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(announceIOTimeout))
 	if err := json.NewEncoder(conn).Encode(a.Own()); err != nil {
+		log.Printf("RA-TLS formation: announcement send to peer address %s failed: %v (peer measurement %s, own node ID %s, own measurement %s)", addr, err, a.peerMeasurementText(addr), a.id, a.ownMeasurementText())
 		return
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(announceIOTimeout))
 	var ann Announcement
 	if err := json.NewDecoder(io.LimitReader(conn, announceMaxBytes)).Decode(&ann); err != nil {
+		log.Printf("RA-TLS formation: announcement reply from peer address %s failed: %v (peer measurement %s, own node ID %s, own measurement %s)", addr, err, a.peerMeasurementText(addr), a.id, a.ownMeasurementText())
 		return
 	}
 	if ann.ID == "" || ann.ID == a.id || ann.Addr != addr {
+		log.Printf("RA-TLS formation: announcement from peer address %s not counted: it names node ID %q at address %q, which is empty, this node's own, or not the dialed address (peer measurement %s, own node ID %s, own measurement %s)", addr, ann.ID, ann.Addr, a.peerMeasurementText(addr), a.id, a.ownMeasurementText())
 		return
 	}
 	a.table.record(ann)
+	log.Printf("RA-TLS formation: announcement recorded: peer address %s, peer node ID %s, peer measurement %s, bootstrapped %v (own node ID %s, own measurement %s)", ann.Addr, ann.ID, a.peerMeasurementText(addr), ann.Bootstrapped, a.id, a.ownMeasurementText())
 	if ann.Bootstrapped {
 		a.noteBootstrapped(ann)
 	}
@@ -462,11 +502,11 @@ func (a *Announcer) announceTo(ctx context.Context, addr string, timeout time.Du
 // window's first-hand announcements only; a formed singleton
 // re-announces itself periodically and answers every dial, so
 // it is heard inside any window that overlaps its lifetime.
-func (a *Announcer) AnnounceWindow(ctx context.Context, entries []registry.NodeEntry, window, roundInterval time.Duration) []Announcement {
+func (a *Announcer) AnnounceWindow(ctx context.Context, addrs []string, window, roundInterval time.Duration) []Announcement {
 	a.table.clear()
 	deadline := time.Now().Add(window)
 	for {
-		a.AnnounceOnce(ctx, entries, announceDialTimeout)
+		a.AnnounceOnce(ctx, addrs, announceDialTimeout)
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return a.table.snapshot()
 		}
@@ -486,8 +526,8 @@ func (a *Announcer) AnnounceWindow(ctx context.Context, entries []registry.NodeE
 // keep announcing itself as bootstrapped, so a node that
 // starts later (or was unreachable during this node's own
 // formation) learns of the existing cluster.
-func (a *Announcer) AnnounceNow(ctx context.Context, entries []registry.NodeEntry) {
-	a.AnnounceOnce(ctx, entries, announceDialTimeout)
+func (a *Announcer) AnnounceNow(ctx context.Context, addrs []string) {
+	a.AnnounceOnce(ctx, addrs, announceDialTimeout)
 }
 
 // Seen returns the announcements currently recorded.

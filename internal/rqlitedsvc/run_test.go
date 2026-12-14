@@ -9,7 +9,6 @@ import (
 
 	"github.com/rqlite/rqlite/v10/cluster"
 	proto "github.com/rqlite/rqlite/v10/command/proto"
-	"github.com/rqlite/rqlite/v10/internal/registry"
 	"github.com/rqlite/rqlite/v10/store"
 	"github.com/rqlite/rqlite/v10/tcp"
 )
@@ -322,45 +321,4 @@ func TestCreateCluster_BothDownReformFromState(t *testing.T) {
 	executeOnStore(t, leader, `INSERT INTO foo(id, name) VALUES(2, "aoife")`)
 	pollFooCount(t, strA, 2, 15*time.Second)
 	pollFooCount(t, strB, 2, 15*time.Second)
-}
-
-// Self-recognition in the contract node list is by node ID,
-// never by address. This node (ID db1) advertises 10.0.0.9:4002
-// and is equally reachable under its name; the list names it in
-// both address forms, and names another node at an address
-// string identical to this node's own advertised address. Only
-// the ID decides which entries are this node.
-func TestContractListOthersRecognisesSelfByID(t *testing.T) {
-	list := []registry.NodeEntry{
-		{ID: "db1", Raft: "ratls-db1.example.internal:4002"}, // this node, name form
-		{ID: "db1", Raft: "10.0.0.9:4002"},                   // this node, IP form
-		{ID: "db2", Raft: "10.0.0.9:4002"},                   // another node, at this node's own address string
-		{ID: "db3", Raft: "ratls-db3.example.internal:4002"}, // another node
-		{ID: "db4", Raft: ""},                                // no reachable address: takes no part
-	}
-	others := contractListOthers(list, "db1")
-	if len(others) != 2 || others[0].ID != "db2" || others[1].ID != "db3" {
-		t.Fatalf("others = %+v", others)
-	}
-	// The db2 entry's address is this node's own advertised
-	// address string, and it is still dialed: it is another
-	// node, and only its ID could say so.
-	addrs := nodeEntryAddrs(others)
-	if len(addrs) != 2 || addrs[0] != "10.0.0.9:4002" || addrs[1] != "ratls-db3.example.internal:4002" {
-		t.Fatalf("other addrs = %v", addrs)
-	}
-	// A list naming only this node, under either address form,
-	// leaves no others.
-	for _, raw := range []string{
-		`[{"id":"db1","raft":"ratls-db1.example.internal:4002"}]`,
-		`[{"id":"db1","raft":"10.0.0.9:4002"}]`,
-	} {
-		l, err := registry.ParseNodeList([]byte(raw))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := contractListOthers(l, "db1"); len(got) != 0 {
-			t.Fatalf("list %s: others = %+v", raw, got)
-		}
-	}
 }

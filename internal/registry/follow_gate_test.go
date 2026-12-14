@@ -199,7 +199,7 @@ func TestGateAdoptsUsableCandidate(t *testing.T) {
 	l2 := [][32]byte{meas(0xa2)}
 	contract := &fakeContract{chainID: 31337, hasChain: true, version: 1,
 		db:       l1,
-		nodesRaw: []byte(nodesListJSON(t, []NodeEntry{{ID: "node-1", Raft: "n1:9641"}})),
+		nodesRaw: []byte(nodesListJSON(t, []string{"n1:9641"})),
 		ntpRaw:   []byte(`["ntp-a:123"]`),
 		tcbRaw:   []byte(`{"allowDebug":true}`),
 		collat:   "http://collat-a"}
@@ -207,12 +207,12 @@ func TestGateAdoptsUsableCandidate(t *testing.T) {
 	benignProbes(f)
 	ctx := context.Background()
 	mustAdoptV1(t, f)
-	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []NodeEntry{{ID: "node-1", Raft: "n1:9641"}}) {
+	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []string{"n1:9641"}) {
 		t.Fatalf("Nodes at v1 = %v, %v; want the v1 entries", nodes, err)
 	}
 
 	contract.db = l2
-	contract.nodesRaw = []byte(nodesListJSON(t, []NodeEntry{{ID: "node-2", Raft: "n2:9641"}}))
+	contract.nodesRaw = []byte(nodesListJSON(t, []string{"n2:9641"}))
 	contract.ntpRaw = []byte(`["ntp-b:123"]`)
 	contract.tcbRaw = []byte(`{}`)
 	contract.collat = "http://collat-b"
@@ -226,7 +226,7 @@ func TestGateAdoptsUsableCandidate(t *testing.T) {
 	}
 	// Every entry in force is the candidate's, served from the
 	// adopted snapshot.
-	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []NodeEntry{{ID: "node-2", Raft: "n2:9641"}}) {
+	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []string{"n2:9641"}) {
 		t.Fatalf("Nodes after adoption = %v, %v; want the v2 entries", nodes, err)
 	}
 	if list, ok, err := f.NTPServers(ctx); err != nil || !ok || !slices.Equal(list, []string{"ntp-b:123"}) {
@@ -275,20 +275,20 @@ func TestGateRejectsCandidateWithMalformedNodeList(t *testing.T) {
 	l1 := [][32]byte{meas(0xa1)}
 	contract := &fakeContract{chainID: 31337, hasChain: true, version: 1,
 		db:       l1,
-		nodesRaw: []byte(nodesListJSON(t, []NodeEntry{{ID: "node-1", Raft: "n1:9641"}}))}
+		nodesRaw: []byte(nodesListJSON(t, []string{"n1:9641"}))}
 	f, _, _ := gateFollower(t, contract)
 	benignProbes(f)
 	ctx := context.Background()
 	mustAdoptV1(t, f)
-	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []NodeEntry{{ID: "node-1", Raft: "n1:9641"}}) {
+	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []string{"n1:9641"}) {
 		t.Fatalf("Nodes at v1 = %v, %v; want the v1 entries", nodes, err)
 	}
 
-	// v2's node list has an entry whose raft address is not a
-	// host:port: the address-shape check fails, so the
+	// v2's node list has an entry that is not a host:port
+	// address: the address-shape check fails, so the
 	// candidate is not adopted and the v1 list keeps serving.
 	// Peer reachability plays no part here.
-	contract.nodesRaw = []byte(`[{"id":"node-2","raft":"n2"}]`)
+	contract.nodesRaw = []byte(`["n2"]`)
 	contract.version = 2
 	backdate(f)
 	if _, err := f.ensure(ctx); err != nil {
@@ -297,35 +297,41 @@ func TestGateRejectsCandidateWithMalformedNodeList(t *testing.T) {
 	if cfg, _ := f.Resolved(); cfg.Version != 1 {
 		t.Fatalf("resolved version = %d, want 1: the malformed-nodes candidate must not be adopted", cfg.Version)
 	}
-	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []NodeEntry{{ID: "node-1", Raft: "n1:9641"}}) {
+	if nodes, err := f.Nodes(ctx); err != nil || !slices.Equal(nodes, []string{"n1:9641"}) {
 		t.Fatalf("Nodes after rejection = %v, %v; want the v1 entries still serving", nodes, err)
 	}
 }
 
-func TestGateAdoptsCandidateWhoseNodeEntriesCarryNoIDs(t *testing.T) {
+func TestGateRejectsCandidateWithOldShapedNodeList(t *testing.T) {
 	contract := &fakeContract{chainID: 31337, hasChain: true, version: 1,
 		db:       [][32]byte{meas(0xa1)},
-		nodesRaw: []byte(nodesListJSON(t, []NodeEntry{{ID: "node-1", Raft: "n1:9641"}}))}
-	f, sink, _ := gateFollower(t, contract)
+		nodesRaw: []byte(nodesListJSON(t, []string{"n1:9641"}))}
+	f, _, _ := gateFollower(t, contract)
 	benignProbes(f)
 	mustAdoptV1(t, f)
+	// The v1 list is read and in force before the candidate
+	// appears, as it is in a running node (the list is consumed
+	// during startup).
+	if nodes, err := f.Nodes(context.Background()); err != nil || !slices.Equal(nodes, []string{"n1:9641"}) {
+		t.Fatalf("Nodes at v1 = %v, %v; want the v1 entries", nodes, err)
+	}
 
-	// The gate's node-list check is address shape only: it
-	// does not judge node IDs. A candidate whose entries carry
-	// no IDs but well-formed addresses passes the gate and is
-	// adopted. (The list's own shape rules are a separate
-	// matter from the gate's check.)
-	contract.nodesRaw = []byte(`[{"raft":"n2:9641"}]`)
+	// The node list's entries are address strings, nothing
+	// else: a candidate still carrying the old object shape
+	// (entries with id and raft fields) is not a well-formed
+	// list under the current rules, so the gate rejects it and
+	// the v1 list keeps serving.
+	contract.nodesRaw = []byte(`[{"id":"node-2","raft":"n2:9641"}]`)
 	contract.version = 2
 	backdate(f)
 	if _, err := f.ensure(context.Background()); err != nil {
-		t.Fatalf("ensure with a no-ID candidate: %v", err)
+		t.Fatalf("ensure with an old-shaped candidate: %v", err)
 	}
-	if cfg, _ := f.Resolved(); cfg.Version != 2 {
-		t.Fatalf("resolved version = %d, want 2: the gate must not reject a candidate over node IDs", cfg.Version)
+	if cfg, _ := f.Resolved(); cfg.Version != 1 {
+		t.Fatalf("resolved version = %d, want 1: the old-shaped candidate must not be adopted", cfg.Version)
 	}
-	if sink.saved == nil || sink.saved.Version != 2 {
-		t.Fatalf("persisted record = %+v, want version 2", sink.saved)
+	if nodes, err := f.Nodes(context.Background()); err != nil || !slices.Equal(nodes, []string{"n1:9641"}) {
+		t.Fatalf("Nodes after rejection = %v, %v; want the v1 entries still serving", nodes, err)
 	}
 }
 

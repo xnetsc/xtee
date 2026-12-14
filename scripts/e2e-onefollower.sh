@@ -36,7 +36,7 @@ RPC=http://127.0.0.1:8545
 DEAD_RPC=http://127.0.0.1:59999
 CHAIN_ID=31337
 M=0x1111111111111111111111111111111111111111111111111111111111111111
-NODES_JSON="[{\"id\":\"db1\",\"raft\":\"localhost:4052\"}]"
+NODES_JSON="[\"localhost:4052\"]"
 TCB_POLICY_JSON='{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}'
 
 go build -o "$W/rqlited" ./cmd/rqlited

@@ -179,9 +179,9 @@ func TestParseNodeListDomainNames(t *testing.T) {
 	// change at deployment time. Parsing must pass them through
 	// unchanged.
 	raw := []byte(`[
-		{"id": "db1", "raft": "ratls-db1.example.internal:4002"},
-		{"id": "db2", "raft": "ratls-db2.example.internal:4002"},
-		{"id": "db3", "raft": "10.0.0.9:4002"}
+		"ratls-db1.example.internal:4002",
+		"ratls-db2.example.internal:4002",
+		"10.0.0.9:4002"
 	]`)
 	nodes, err := ParseNodeList(raw)
 	if err != nil {
@@ -190,32 +190,42 @@ func TestParseNodeListDomainNames(t *testing.T) {
 	if len(nodes) != 3 {
 		t.Fatalf("nodes = %v", nodes)
 	}
-	if nodes[0].ID != "db1" || nodes[0].Raft != "ratls-db1.example.internal:4002" {
-		t.Fatalf("domain entry altered: %+v", nodes[0])
+	if nodes[0] != "ratls-db1.example.internal:4002" {
+		t.Fatalf("domain entry altered: %q", nodes[0])
 	}
-	if nodes[2].ID != "db3" || nodes[2].Raft != "10.0.0.9:4002" {
-		t.Fatalf("IP entry altered: %+v", nodes[2])
+	if nodes[2] != "10.0.0.9:4002" {
+		t.Fatalf("IP entry altered: %q", nodes[2])
 	}
 	if _, err := ParseNodeList([]byte(`{"raft": 1}`)); err == nil {
 		t.Fatal("malformed node list accepted")
 	}
 }
 
-// An entry without a node ID is malformed configuration: there
-// is no sound way to tell whether it names this node or another,
-// and falling back to an address comparison is exactly the rule
-// the ID replaces. The rejection names the defect.
-func TestParseNodeListRequiresNodeID(t *testing.T) {
+// The list's entries are address strings and nothing else: an
+// entry that is empty or not a host:port is malformed
+// configuration, and so is any other shape — including the old
+// object entries. The rejection names the defect.
+func TestParseNodeListRequiresAddresses(t *testing.T) {
 	for _, raw := range []string{
-		`[{"raft": "ratls-db1.example.internal:4002"}]`,
-		`[{"id": "", "raft": "ratls-db1.example.internal:4002"}]`,
-		`[{"id": "db1", "raft": "a:4002"}, {"raft": "b:4002"}]`,
+		`[""]`,
+		`["ratls-db1.example.internal"]`,
+		`["a:4002", "b"]`,
+		`[{"id": "db1", "raft": "a:4002"}]`,
+		`[{}]`,
 	} {
 		if _, err := ParseNodeList([]byte(raw)); err == nil {
-			t.Fatalf("node list without node IDs accepted: %s", raw)
-		} else if !strings.Contains(err.Error(), "no node id") {
+			t.Fatalf("malformed node list accepted: %s", raw)
+		} else if !strings.Contains(err.Error(), "malformed configuration") && !strings.Contains(err.Error(), "parse contract node list") {
 			t.Fatalf("rejection does not name the defect: %v", err)
 		}
+	}
+	// The empty-entry and bad-address rejections name their
+	// specific defect.
+	if _, err := ParseNodeList([]byte(`[""]`)); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty entry rejection = %v", err)
+	}
+	if _, err := ParseNodeList([]byte(`["n2"]`)); err == nil || !strings.Contains(err.Error(), "not a host:port") {
+		t.Fatalf("bad address rejection = %v", err)
 	}
 }
 

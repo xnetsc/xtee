@@ -33,12 +33,13 @@
 #   CHAIN_ID        chain id
 #   GOOGLE_IDS/APPLE_IDS  accepted OAuth audiences (comma-separated)
 #
-# The per-node values are not build inputs: NODE_ID and
-# RAFT_ADV (or RATLS_NODE_ID and RATLS_RAFT_ADV directly) are
-# supplied in the container's environment at start time and
-# reach the node through the manifest's passthrough variables,
-# so one built image serves every node of a deployment with a
-# single measurement.
+# The per-node value is not a build input: RAFT_ADV (or
+# RATLS_RAFT_ADV directly) is supplied in the container's
+# environment at start time and reaches the node through the
+# manifest's passthrough variable, so one built image serves
+# every node of a deployment with a single measurement. The
+# node ID is not an input at all: each node resolves it from
+# its own data directory.
 #
 # One command from a fresh clone:  bash docker/build.sh
 # The output directory docker/dist is self-contained: the image
