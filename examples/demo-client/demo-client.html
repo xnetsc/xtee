@@ -52,23 +52,37 @@
   be bolted on.
 </p>
 <p class="note">
-  Browser limit, stated plainly: the gateway and most PCS endpoints do not send
-  CORS headers, so a browser may refuse this page's fetches even when the
-  servers are reachable. That is a browser policy refusal, not a protocol
-  failure. Where a fetch is refused, the collateral documents can be pasted in
-  section 1 instead, and every verification step still runs on the pasted
-  documents and says so.
+  Every field on this page is prefilled with the standing demo environment's
+  working values: open the page and click through the steps — generate the key,
+  sign in, send /auth, verify, write a note, read it back — without editing
+  anything. Change a value only to point the page at a different deployment.
+</p>
+<p class="note">
+  Browser reachability, stated plainly: the gateway and the demo environment's
+  collateral server send CORS headers, so this page's calls to them work from a
+  browser. Intel's PCS does not send CORS headers (measured: its responses carry
+  no Access-Control-Allow-Origin), so if the collateral base URL in section 1
+  is changed to the Intel endpoint, a browser will refuse those fetches; the
+  paste-in fields in section 1 are the fallback for that case, and the
+  verification steps say which source each document came from.
 </p>
 
 <h2>1. Server settings</h2>
 <label for="gw">Gateway base URL (the framework host's app listener)</label>
-<input type="text" id="gw" value="http://127.0.0.1:3000">
+<input type="text" id="gw" value="http://121.199.171.233:13000">
 <label for="collateral">Collateral base URL (PCS / PCCS; the verifier appends /tcb, /qe/identity, /rootcacrl, /pckcrl)</label>
-<input type="text" id="collateral" value="https://api.trustedservices.intel.com/sgx/certification/v4">
-<label for="expect">Expected measurement, MRENCLAVE hex (optional; when filled in, the quote's measurement must equal it)</label>
-<input type="text" id="expect" value="">
+<input type="text" id="collateral" value="http://121.199.171.233:13091/sgx/certification/v4">
 <label for="rootpem">Extra trusted root certificate, PEM (optional; the software authority's root when testing without SGX hardware — leave empty for hardware, where the chain must anchor at the Intel SGX Root CA)</label>
-<textarea id="rootpem" spellcheck="false"></textarea>
+<textarea id="rootpem" spellcheck="false">-----BEGIN CERTIFICATE-----
+MIIBZjCCAQ2gAwIBAgIBATAKBggqhkjOPQQDAjAbMRkwFwYDVQQDExBTb2Z0IFNH
+WCBSb290IENBMB4XDTI2MTIxMzAzNDAwOVoXDTI2MTIxNDA0NDAwOVowGzEZMBcG
+A1UEAxMQU29mdCBTR1ggUm9vdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BESFa7dLwm1Yza6yeqxwqH4NZBIwP3NFBizuE9bQpJ+4gG4vXEPjS5DTlTjEmWj3
+0GVLZjYsy4wJQ3JtnlqVDEKjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8E
+BTADAQH/MB0GA1UdDgQWBBTmS7WfoxTYqm6RRZdXsh4jDKzLJjAKBggqhkjOPQQD
+AgNHADBEAiADK/Gc2d02uNkKjcUu8DNJvkoETwL+YzOYfiv9rSwhoQIgDD4wJ+5l
+a7AkiclnDcjVe6A2ewUJX+HvvCLMqyAdiQA=
+-----END CERTIFICATE-----</textarea>
 <fieldset class="policy">
   <legend>TCB policy (which platform TCB statuses this client accepts)</legend>
   <label><input type="checkbox" id="pol-outdated"> Allow OutOfDate</label>
@@ -105,16 +119,33 @@ carry as the token's nonce, so the credential ends up bound to exactly this key.
 <div class="out" id="kem-out"></div>
 
 <h2>3. OAuth identity token</h2>
-<p>Sign in with the provider in the usual way, with the nonce from section 2
-carried through the flow, and paste the resulting ID token here. The page
-decodes it and checks the binding itself; the gateway will verify the token's
-signature against the provider's JWKS when <code>/auth</code> is called.</p>
+<p>The page runs the provider's redirect flow itself: sign-in sends the browser
+to the provider's authorization endpoint with the nonce from section 2 and a
+state value of the page's choosing; the provider returns the browser to this
+page with the ID token in the URL fragment, and the page picks it up, checks
+the state and the key binding, and shows every value. The gateway verifies the
+token's signature against the provider's JWKS when <code>/auth</code> is
+called.</p>
+<p>The redirect flow needs the page served over http(s): a <code>file://</code>
+page has no URL of its own for the provider to return to. Everything else on
+this page also works from <code>file://</code>. For the redirect, the page
+keeps its key pair and settings in <code>sessionStorage</code> (this tab only,
+gone when the tab closes) so the flow can resume on return; the decapsulation
+key never leaves this browser.</p>
 <label for="provider">Provider</label>
 <select id="provider">
-  <option value="google">google</option>
-  <option value="apple">apple</option>
+  <option value="test" selected>Demo environment test issuer (auto-approves; no password)</option>
+  <option value="google">Google</option>
+  <option value="apple">Apple</option>
 </select>
-<label for="token">ID token (JWT)</label>
+<label for="clientid">OAuth client ID (your own, registered with the provider; prefilled with the demo environment's)</label>
+<input type="text" id="clientid" value="demo-client-id">
+<label for="issuerbase">Issuer base URL (the authorization endpoint is this base plus the provider's authorize path)</label>
+<input type="text" id="issuerbase" value="http://121.199.171.233:13080">
+<p id="provider-note"></p>
+<button id="btn-login" disabled>Sign in with the provider</button>
+<div id="authz-preview"></div>
+<label for="token">ID token (JWT) — filled in by the redirect flow; for Apple, paste one instead (see the note above)</label>
 <textarea id="token" spellcheck="false"></textarea>
 <button id="btn-token" disabled>Parse token and check the key binding</button>
 <div class="out" id="token-out"></div>
@@ -137,13 +168,13 @@ by one. Any failure refuses the session.</p>
 <p>Each request is sealed into the session envelope and each response opened
 from it, in full view. Blocks are appended in order and never overwritten.</p>
 <p class="note">
-  One browser limit applies here, stated plainly: the gateway protocol carries
-  the envelope in the request body for every method, reads included, but the
-  Fetch standard forbids a body on GET and HEAD requests, so a browser cannot
-  send the sealed read requests (GET /healthz, GET /notes) — the write
-  (POST /notes) is unaffected. The read blocks below still show the complete
-  sealed envelope, which is byte-for-byte what the Go client sends; the send
-  attempt's refusal is shown verbatim where it happens.
+  How the envelope travels, stated plainly: writes (POST /notes) carry it in
+  the request body, as every client does. Reads (GET /healthz, GET /notes)
+  carry the same envelope bytes in the <code>X-Envelope</code> request header
+  instead, with an empty body — the Fetch standard forbids a body on GET
+  requests, and the header is the one carrier a browser can attach to any
+  method. The gateway accepts either carrier; the envelope, its sequence
+  number and its binding to method and target are identical in both.
 </p>
 <label for="note">Note text</label>
 <input type="text" id="note" value="hello from the demo client">
@@ -159,12 +190,12 @@ from it, in full view. Blocks are appended in order and never overwritten.</p>
   node-forge, cbor and elliptic dependencies), and ML-KEM / ML-DSA / SHA-2 /
   HKDF from <code>@noble/post-quantum</code> 0.8.0 with
   <code>@noble/hashes</code>, bundled for the browser. AES-GCM uses WebCrypto.
-  Nothing is loaded from the network. Two disclosed changes to the verifier
+  Nothing is loaded from the network. One disclosed change to the verifier
   library as inlined: its dependency loader is neutralised (the dependencies
-  sit above it in this file), and one expression in its
-  <code>evaluateTcbStatus</code> is fixed — the status lookup used
-  <code>||</code>, and since the OK result code is 0, an up-to-date platform
-  was misread as UNSPECIFIED and rejected.
+  sit above it in this file). An earlier build of this page also patched one
+  expression in the library's <code>evaluateTcbStatus</code>; that fix has
+  since landed in the library itself, and the library is now inlined as
+  published.
 </p>
 
 <script>
@@ -26416,7 +26447,7 @@ from it, in full view. Blocks are appended in order and never overwritten.</p>
 
 </script>
 <script>
-// Inlined from the sgx-ra-tls-verify package (sgx-quote-verify.js), with two disclosed changes: its dependency loader is neutralised (the dependencies are inlined above it), and one expression in evaluateTcbStatus is fixed (the status lookup used ||, and since SGX_QL_QV_RESULT_OK is 0, an up-to-date platform was misread as UNSPECIFIED and rejected).
+// Inlined from the sgx-ra-tls-verify package (sgx-quote-verify.js), with its dependency loader neutralised (the dependencies are inlined above it).
 // sgx-quote-verifier.js
 // 支持Web和Node.js环境的SGX Quote验证库
 
@@ -29292,6 +29323,220 @@ function parsePemCertChain(pemChain) {
 }
 
 /**
+ * 读取一个DER TLV
+ * 返回 {tag, start, valueStart, valueEnd, end}
+ */
+function readDerTlv(data, offset) {
+    if (offset >= data.length) {
+        throw new Error('Invalid DER structure');
+    }
+    const tag = data[offset];
+    let pos = offset + 1;
+    if (pos >= data.length) {
+        throw new Error('Invalid DER structure');
+    }
+    let length;
+    if (data[pos] < 0x80) {
+        length = data[pos];
+        pos++;
+    } else {
+        const numBytes = data[pos] & 0x7f;
+        if (numBytes === 0 || pos + numBytes >= data.length) {
+            throw new Error('Invalid DER length');
+        }
+        length = 0;
+        for (let i = 0; i < numBytes; i++) {
+            length = (length << 8) | data[pos + 1 + i];
+        }
+        pos += 1 + numBytes;
+    }
+    if (pos + length > data.length) {
+        throw new Error('Invalid DER length');
+    }
+    return { tag, start: offset, valueStart: pos, valueEnd: pos + length, end: pos + length };
+}
+
+/**
+ * 枚举一个DER元素的直接子元素
+ */
+function derChildTlvs(data, tlv) {
+    const children = [];
+    let pos = tlv.valueStart;
+    while (pos < tlv.valueEnd) {
+        const child = readDerTlv(data, pos);
+        children.push(child);
+        pos = child.end;
+    }
+    return children;
+}
+
+/**
+ * 解析DER Time (UTCTime 0x17 / GeneralizedTime 0x18) 为Date
+ */
+function parseDerTime(data, tlv) {
+    let text = '';
+    for (let i = tlv.valueStart; i < tlv.valueEnd; i++) {
+        text += String.fromCharCode(data[i]);
+    }
+    let year, rest;
+    if (tlv.tag === 0x17) {
+        const yy = parseInt(text.slice(0, 2), 10);
+        year = yy >= 50 ? 1900 + yy : 2000 + yy;
+        rest = text.slice(2);
+    } else if (tlv.tag === 0x18) {
+        year = parseInt(text.slice(0, 4), 10);
+        rest = text.slice(4);
+    } else {
+        throw new Error('Invalid DER Time tag');
+    }
+    let ms = Date.UTC(
+        year,
+        parseInt(rest.slice(0, 2), 10) - 1,
+        parseInt(rest.slice(2, 4), 10),
+        parseInt(rest.slice(4, 6), 10),
+        parseInt(rest.slice(6, 8), 10),
+        parseInt(rest.slice(8, 10), 10)
+    );
+    const tail = rest.slice(10);
+    if (tail && tail !== 'Z') {
+        const m = tail.match(/^([+-])(\d{2})(\d{2})$/);
+        if (m) {
+            const offsetMs = (parseInt(m[2], 10) * 60 + parseInt(m[3], 10)) * 60000;
+            ms += m[1] === '+' ? -offsetMs : offsetMs;
+        }
+    }
+    return new Date(ms);
+}
+
+/**
+ * 从PEM证书中提取序列号 (十六进制字符串)
+ * forge无法解析ECDSA证书, 这里直接遍历DER取TBSCertificate的serialNumber
+ */
+function extractCertSerialNumber(certPem) {
+    const der = ByteUtils.fromBase64(
+        certPem.replace(/-----BEGIN CERTIFICATE-----/, '')
+            .replace(/-----END CERTIFICATE-----/, '')
+            .replace(/\s/g, '')
+    );
+    const cert = readDerTlv(der, 0);
+    const parts = derChildTlvs(der, cert);
+    const tbsChildren = derChildTlvs(der, parts[0]);
+    let idx = 0;
+    if (idx < tbsChildren.length && tbsChildren[idx].tag === 0xa0) {
+        idx++; // version [0] (可选)
+    }
+    if (idx >= tbsChildren.length || tbsChildren[idx].tag !== 0x02) {
+        throw new Error('Invalid certificate DER structure');
+    }
+    const serial = tbsChildren[idx];
+    return ByteUtils.toHex(ByteUtils.slice(der, serial.valueStart, serial.valueEnd));
+}
+
+/**
+ * 解析X.509 CRL (PEM格式)
+ * node-forge (含其浏览器打包版) 没有CRL解析函数, 其 certificateRevocationListFromPem
+ * 在所有出货形态下都不存在, 这里用纯DER遍历实现。若运行环境的forge提供了
+ * 原生实现则优先使用。返回的对象形状与 verifyCertChain 中根CA CRL检查的
+ * 用法一致: tbsCertList/signature 为原始字节的二进制字符串,
+ * thisUpdate/nextUpdate 为Date, getRevokedCertificate(serialNumber)
+ * 按序号查吊销条目 (未吊销返回null)。
+ */
+function parseCertificateRevocationList(crlPem) {
+    if (typeof forge !== 'undefined' && forge.pki &&
+        typeof forge.pki.certificateRevocationListFromPem === 'function') {
+        return forge.pki.certificateRevocationListFromPem(crlPem);
+    }
+
+    const der = ByteUtils.fromBase64(
+        crlPem.replace(/-----BEGIN X509 CRL-----/, '')
+            .replace(/-----END X509 CRL-----/, '')
+            .replace(/\s/g, '')
+    );
+
+    const toBinaryString = (bytes) => {
+        let s = '';
+        for (let i = 0; i < bytes.length; i++) {
+            s += String.fromCharCode(bytes[i]);
+        }
+        return s;
+    };
+
+    const topLevel = readDerTlv(der, 0);
+    if (topLevel.tag !== 0x30) {
+        throw new Error('Invalid CRL DER structure');
+    }
+    const parts = derChildTlvs(der, topLevel);
+    if (parts.length !== 3) {
+        throw new Error('Invalid CRL DER structure');
+    }
+    const tbs = parts[0];
+    const signatureValue = parts[2];
+    if (signatureValue.tag !== 0x03 ||
+        signatureValue.valueEnd - signatureValue.valueStart < 1) {
+        throw new Error('Invalid CRL signature BIT STRING');
+    }
+
+    const tbsChildren = derChildTlvs(der, tbs);
+    let idx = 0;
+    if (idx < tbsChildren.length && tbsChildren[idx].tag === 0x02) {
+        idx++; // version (可选)
+    }
+    idx++; // signature algorithm
+    idx++; // issuer
+    if (idx >= tbsChildren.length) {
+        throw new Error('Invalid CRL TBSCertList structure');
+    }
+    const thisUpdate = parseDerTime(der, tbsChildren[idx]);
+    idx++;
+    let nextUpdate = null;
+    if (idx < tbsChildren.length &&
+        (tbsChildren[idx].tag === 0x17 || tbsChildren[idx].tag === 0x18)) {
+        nextUpdate = parseDerTime(der, tbsChildren[idx]);
+        idx++;
+    }
+
+    const revokedCertificates = [];
+    if (idx < tbsChildren.length && tbsChildren[idx].tag === 0x30) {
+        for (const entry of derChildTlvs(der, tbsChildren[idx])) {
+            const fields = derChildTlvs(der, entry);
+            if (fields.length < 2) {
+                continue;
+            }
+            revokedCertificates.push({
+                serialNumber: ByteUtils.toHex(
+                    ByteUtils.slice(der, fields[0].valueStart, fields[0].valueEnd)),
+                revocationDate: parseDerTime(der, fields[1])
+            });
+        }
+    }
+
+    const normalizeSerial = (serial) =>
+        String(serial).toLowerCase().replace(/^0+(?=.)/, '');
+
+    return {
+        tbsCertList: toBinaryString(ByteUtils.slice(der, tbs.start, tbs.end)),
+        // BIT STRING首字节是未用位数, 跳过
+        signature: toBinaryString(
+            ByteUtils.slice(der, signatureValue.valueStart + 1, signatureValue.valueEnd)),
+        thisUpdate,
+        nextUpdate,
+        revokedCertificates,
+        getRevokedCertificate(serialNumber) {
+            if (!serialNumber) {
+                return null;
+            }
+            const wanted = normalizeSerial(serialNumber);
+            for (const entry of revokedCertificates) {
+                if (normalizeSerial(entry.serialNumber) === wanted) {
+                    return entry;
+                }
+            }
+            return null;
+        }
+    };
+}
+
+/**
  * 验证证书链
  * 使用node-forge的证书验证API，支持多根证书
  */
@@ -29485,7 +29730,7 @@ async function verifyCertChain(certChain, collateral, trustedRootCAs = null) {
         console.info('Performing Root CA CRL verification');
 
         try {
-            const crl = forge.pki.certificateRevocationListFromPem(collateral.rootCaCrl);
+            const crl = parseCertificateRevocationList(collateral.rootCaCrl);
 
             let crlVerified = false;
 
@@ -29639,12 +29884,12 @@ async function verifyCertChain(certChain, collateral, trustedRootCAs = null) {
             }
 
             for (let i = 0; i < certChain.length; i++) {
-                const cert = certChain[i];
-                const revokedCert = crl.getRevokedCertificate(cert.serialNumber);
+                const certSerialNumber = extractCertSerialNumber(certChain[i]);
+                const revokedCert = crl.getRevokedCertificate(certSerialNumber);
 
                 if (revokedCert) {
                     throw new Error(
-                        `Certificate ${i} (serial: ${cert.serialNumber}) has been revoked. ` +
+                        `Certificate ${i} (serial: ${certSerialNumber}) has been revoked. ` +
                         `Revocation date: ${revokedCert.revocationDate}`
                     );
                 }
@@ -30762,7 +31007,7 @@ function evaluateTcbStatus(tcbStatus, allowOutdatedTcb, allowHwConfigNeeded, all
         'Revoked': SGX_QL_QV_RESULT.REVOKED
     };
 
-    const result = Object.prototype.hasOwnProperty.call(statusMap, tcbStatus) ? statusMap[tcbStatus] : SGX_QL_QV_RESULT.UNSPECIFIED;
+    const result = statusMap[tcbStatus] ?? SGX_QL_QV_RESULT.UNSPECIFIED;
 
     // 检查是否允许该状态
     switch (result) {
@@ -34947,6 +35192,51 @@ function decodeToken(token) {
 }
 
 // ----------------------------------------------------------------
+// The OAuth redirect flow (the implicit form, response_type
+// id_token, response_mode fragment): the client sends the browser
+// to the provider's authorization endpoint with the key-binding
+// nonce and a state value of its own choosing; the provider
+// authenticates the user and returns the browser to the redirect
+// URI with the ID token in the URL fragment. The state comes back
+// with the token and must equal the value sent: it is what ties
+// the returned token to the flow this page started, as opposed to
+// a fragment anyone could have navigated to.
+
+function buildAuthorizeUrl(authorizeEndpoint, params) {
+  var q = [];
+  function add(k, v) {
+    if (v !== undefined && v !== null && v !== '') q.push(k + '=' + encodeURIComponent(v));
+  }
+  add('response_type', 'id_token');
+  add('response_mode', 'fragment');
+  add('scope', 'openid');
+  add('client_id', params.clientId);
+  add('redirect_uri', params.redirectUri);
+  add('nonce', params.nonce);
+  add('state', params.state);
+  return authorizeEndpoint + (authorizeEndpoint.indexOf('?') === -1 ? '?' : '&') + q.join('&');
+}
+
+// parseRedirectFragment reads the fragment a provider returned
+// to this page: { idToken, state, error }, absent fields null.
+function parseRedirectFragment(hash) {
+  var out = { idToken: null, state: null, error: null };
+  var h = (hash || '').replace(/^#/, '');
+  if (!h) return out;
+  h.split('&').forEach(function (pair) {
+    var i = pair.indexOf('=');
+    if (i === -1) return;
+    var k = decodeURIComponent(pair.slice(0, i));
+    var v = decodeURIComponent(pair.slice(i + 1));
+    if (k === 'id_token') out.idToken = v;
+    else if (k === 'state') out.state = v;
+    else if (k === 'error') out.error = v;
+    else if (k === 'error_description') out.error = (out.error ? out.error + ': ' : '') + v;
+  });
+  return out;
+}
+
+// ----------------------------------------------------------------
 // /auth: the response digest the host signs
 // (internal/appgw.AuthResponseDigest), and the session key
 // derivation (internal/appgw.DeriveSessionKey).
@@ -35016,6 +35306,17 @@ async function sealRequest(keyBytes, seq, method, target, payload) {
     ciphertext: ct.subarray(0, ct.length - 16),
     tag: ct.subarray(ct.length - 16)
   };
+}
+
+// envelopeHeaderValue renders a sealed envelope's wire form as
+// the value of the X-Envelope request header (the gateway's
+// header carrier, internal/appgw EnvelopeHeader): the envelope
+// JSON, base64 encoded. It is the carrier a browser can send on
+// a GET or HEAD request, whose body the Fetch standard forbids;
+// the gateway accepts it when the request body is empty, and the
+// envelope it carries is byte-for-byte the body form's.
+function envelopeHeaderValue(wireText) {
+  return b64(utf8(wireText));
 }
 
 async function openResponse(keyBytes, wantSeq, wireText) {
@@ -35266,9 +35567,11 @@ function installForgeCrlShim() {
 // internal/appclient AuthResponse.Verify): the quote library
 // (the sgx-ra-tls-verify package, inlined in this file) runs the
 // quote chain, collateral and TCB evaluation; this core adds the
-// certificate's own checks, the report-data binding, the
-// measurement comparison and the /auth response signature, which
-// are the parts specific to this system's certificates.
+// certificate's own checks, the report-data binding and the
+// /auth response signature, which are the parts specific to this
+// system's certificates. One deliberate difference from the Go
+// client: the measurement is shown, not compared — the demo
+// carries no expectation to compare it against.
 
 var LIB_STEP_TITLES = {
   quoteExtraction: 'Quote extraction',
@@ -35289,9 +35592,8 @@ var LIB_STEP_TITLES = {
 };
 
 async function verifyAttestation(input) {
-  // input: { certDER, expectedMeasurement (hex string or ''),
-  //          extraRootPEM (string or ''), collateral: {baseUrl,
-  //          pasted}, policy: {allowDebug, allowOutdated,
+  // input: { certDER, extraRootPEM (string or ''), collateral:
+  //          {baseUrl, pasted}, policy: {allowDebug, allowOutdated,
   //          allowConfig, allowSwHardening} }
   var steps = [];
   function step(id, title, ok, detail, extra) {
@@ -35423,15 +35725,15 @@ async function verifyAttestation(input) {
     bytesEqual(rd, quote.body.reportData),
     'SHA-512(subjectPublicKeyInfo) = ' + hex(rd) + '\nquote report data        = ' + hex(quote.body.reportData));
 
-  if (input.expectedMeasurement) {
-    var want = unhex(input.expectedMeasurement);
-    step('measurement', 'Measurement is in the expected set',
-      want.length === 32 && bytesEqual(want, quote.body.mrenclave),
-      'quote MRENCLAVE ' + hex(quote.body.mrenclave) + ', expected ' + hex(want));
-  } else {
-    step('measurement', 'Measurement is in the expected set', null,
-      'no expected measurement configured on this page; comparison skipped (the Go client requires one)');
-  }
+  // The measurement is displayed, not judged: this demo shows
+  // the MRENCLAVE the quote carries and leaves it at that. A
+  // production client compares it against its configured
+  // expectation and refuses the session when it does not match
+  // (internal/appclient AuthResponse.Verify does exactly that);
+  // the demo deliberately has no expectation input.
+  step('measurement', 'Measurement (MRENCLAVE) carried by the quote', null,
+    'MRENCLAVE ' + hex(quote.body.mrenclave) + '\nMRSIGNER  ' + hex(quote.body.mrsigner) +
+    '\ndisplayed for the record; this demo does not compare the measurement against an expectation');
 
   var ok = true;
   for (var j = 0; j < steps.length; j++) {
@@ -35458,6 +35760,8 @@ global.XTCore = {
   parseCertificate: parseCertificate, parseQuote: parseQuote,
   pemEncode: pemEncode, pemDecode: pemDecode,
   keyBindingNonce: keyBindingNonce, decodeToken: decodeToken,
+  buildAuthorizeUrl: buildAuthorizeUrl, parseRedirectFragment: parseRedirectFragment,
+  envelopeHeaderValue: envelopeHeaderValue,
   authResponseDigest: authResponseDigest, deriveSessionKey: deriveSessionKey,
   sealRequest: sealRequest, openResponse: openResponse,
   requestAD: requestAD, sequenceAD: sequenceAD,
@@ -35478,6 +35782,15 @@ global.XTCore = {
 // sections of the page, rendering every intermediate value. All
 // protocol work lives in the core (window.XTCore); this file only
 // holds page state and DOM.
+//
+// Section 3 runs the OAuth redirect flow: the page navigates the
+// browser to the provider's authorization endpoint and, on
+// return, picks the ID token out of the URL fragment. The
+// navigation destroys this page's in-memory state, so before
+// leaving, the flow state (key pair, settings, provider choice,
+// OAuth state value) is kept in sessionStorage — this tab's
+// storage, cleared when the tab closes — and restored on return.
+// The decapsulation key never leaves the browser.
 (function () {
 'use strict';
 
@@ -35487,6 +35800,8 @@ var $ = function (id) { return document.getElementById(id); };
 var state = {
   kem: null,          // {publicKey, secretKey}
   ekBytes: null,
+  providerKey: 'test',
+  oauthState: null,
   token: null,
   tokenClaims: null,
   nonceChecked: false,
@@ -35497,6 +35812,53 @@ var state = {
   verified: false,
   sessionKey: null,
   seq: 0
+};
+
+// The providers section 3 can run. wire is the provider name the
+// gateway's /auth understands; authorizePath is appended to the
+// issuer base URL the user supplies (for the two real providers
+// the path is part of their published endpoints); flow is
+// 'redirect' when the provider returns the token in a fragment
+// this page can read, 'paste' when it cannot (Apple answers with
+// a form_post, an HTTP POST to the redirect URI, which a static
+// page has no way to receive).
+var PROVIDERS = {
+  test: {
+    wire: 'google',
+    authorizePath: '/authorize',
+    issuerBase: 'http://121.199.171.233:13080',
+    clientId: 'demo-client-id',
+    flow: 'redirect',
+    note: 'The test issuer stands in for the provider in this demo environment: ' +
+      'it auto-approves (there is no password to enter; approval is the demo\'s ' +
+      'premise) and returns to this page with a signed ID token whose audience ' +
+      'is the client ID above. The demo gateway verifies its tokens against ' +
+      'the issuer\'s JWKS, exactly as it would the real provider\'s.'
+  },
+  google: {
+    wire: 'google',
+    authorizePath: '/o/oauth2/v2/auth',
+    issuerBase: 'https://accounts.google.com',
+    clientId: '',
+    flow: 'redirect',
+    note: 'Google\'s real authorization endpoint. The client ID must be one ' +
+      'registered in your own Google Cloud project, with this page\'s URL ' +
+      'registered as an authorized redirect URI; Google then shows its real ' +
+      'sign-in and returns here with the token.'
+  },
+  apple: {
+    wire: 'apple',
+    authorizePath: '/auth/authorize',
+    issuerBase: 'https://appleid.apple.com',
+    clientId: '',
+    flow: 'paste',
+    note: 'Apple returns the ID token by form_post: an HTTP POST to the ' +
+      'redirect URI. A static page cannot receive a POST, so the redirect ' +
+      'flow cannot complete for Apple here — this is a property of Apple\'s ' +
+      'callback form, not of this page. Obtain an ID token through an Apple ' +
+      'flow elsewhere, with the nonce from section 2 carried through it, ' +
+      'paste it below, and use the parse button.'
+  }
 };
 
 function esc(s) {
@@ -35518,7 +35880,7 @@ function kv(rows) {
 function mono(text) { return '<pre class="mono">' + esc(text) + '</pre>'; }
 
 function verdict(ok, text) {
-  if (ok === null) return '<span class="verdict skip">SKIPPED</span> ' + esc(text || '');
+  if (ok === null) return '<span class="verdict skip">NOTED</span> ' + esc(text || '');
   return '<span class="verdict ' + (ok ? 'pass' : 'fail') + '">' + (ok ? 'PASS' : 'FAIL') + '</span> ' + esc(text || '');
 }
 
@@ -35526,12 +35888,25 @@ function fail(msg) { return '<p class="err">' + esc(msg) + '</p>'; }
 
 function gateway() { return $('gw').value.replace(/\/+$/, ''); }
 
+function randomHex(n) {
+  var b = crypto.getRandomValues(new Uint8Array(n));
+  return C.hex(b);
+}
+
+function providerCfg() { return PROVIDERS[state.providerKey] || PROVIDERS.test; }
+
+function authorizeEndpoint() {
+  return $('issuerbase').value.replace(/\/+$/, '') + providerCfg().authorizePath;
+}
+
+function redirectUri() {
+  return location.origin + location.pathname;
+}
+
 // ------------------------------------------------------------
 // Step 1: key agreement preparation
 
-$('btn-kem').addEventListener('click', function () {
-  state.kem = C.kemKeygen();
-  state.ekBytes = state.kem.publicKey;
+function renderKem() {
   var hash = C.sha256(state.ekBytes);
   show('kem-out', kv([
     ['Encapsulation key (ML-KEM-768), base64', mono(C.b64(state.ekBytes))],
@@ -35539,16 +35914,91 @@ $('btn-kem').addEventListener('click', function () {
     ['SHA-256 of the encapsulation key (hex)', mono(C.hex(hash))],
     ['OAuth nonce binding value (base64url of the hash)', mono(C.keyBindingNonce(state.ekBytes))],
     ['Decapsulation key', 'held in this page\'s memory only (' + state.kem.secretKey.length +
-      ' bytes), never written to disk or sent anywhere']
+      ' bytes; across the OAuth redirect it is kept in this tab\'s sessionStorage), never written to disk or sent anywhere']
   ]));
+}
+
+$('btn-kem').addEventListener('click', function () {
+  state.kem = C.kemKeygen();
+  state.ekBytes = state.kem.publicKey;
+  state.oauthState = randomHex(16);
+  renderKem();
   $('btn-token').disabled = false;
+  $('btn-login').disabled = providerCfg().flow !== 'redirect';
+  renderAuthzPreview();
 });
 
 // ------------------------------------------------------------
-// Step 2: OAuth token and binding check
+// Step 2: OAuth — provider choice, the redirect flow, the token
 
-$('btn-token').addEventListener('click', function () {
-  var out = $('token-out');
+function applyProvider() {
+  state.providerKey = $('provider').value || 'test';
+  var cfg = providerCfg();
+  $('clientid').value = cfg.clientId;
+  $('issuerbase').value = cfg.issuerBase;
+  $('provider-note').textContent = cfg.note;
+  $('btn-login').disabled = !state.kem || cfg.flow !== 'redirect';
+  $('btn-login').textContent = cfg.flow === 'redirect'
+    ? 'Sign in with the provider'
+    : 'Sign-in redirect unavailable for this provider (see the note above)';
+  renderAuthzPreview();
+}
+
+function renderAuthzPreview() {
+  var el = $('authz-preview');
+  if (!state.kem || providerCfg().flow !== 'redirect') { el.innerHTML = ''; return; }
+  var url = C.buildAuthorizeUrl(authorizeEndpoint(), {
+    clientId: $('clientid').value.trim(),
+    redirectUri: redirectUri(),
+    nonce: C.keyBindingNonce(state.ekBytes),
+    state: state.oauthState
+  });
+  el.innerHTML = '<h4>Authorization request the sign-in button sends the browser to</h4>' + mono(url);
+}
+
+$('provider').addEventListener('change', applyProvider);
+$('clientid').addEventListener('input', renderAuthzPreview);
+$('issuerbase').addEventListener('input', renderAuthzPreview);
+
+var FLOW_KEY = 'xtdemo.flow.v1';
+
+function persistFlow() {
+  var rec = {
+    kemPub: C.b64(state.ekBytes),
+    kemSec: C.b64(state.kem.secretKey),
+    providerKey: state.providerKey,
+    oauthState: state.oauthState,
+    gw: $('gw').value, collateral: $('collateral').value,
+    rootpem: $('rootpem').value, clientid: $('clientid').value,
+    issuerbase: $('issuerbase').value,
+    policy: {
+      outdated: $('pol-outdated').checked, config: $('pol-config').checked,
+      swhardening: $('pol-swhardening').checked, debug: $('pol-debug').checked
+    }
+  };
+  try { sessionStorage.setItem(FLOW_KEY, JSON.stringify(rec)); } catch (e) { /* the click handler reports it */ }
+}
+
+$('btn-login').addEventListener('click', function () {
+  if (location.protocol === 'file:') {
+    show('token-out', fail('The redirect flow cannot run from a file:// page: the provider ' +
+      'needs an http(s) URL to return to. Serve this file over http (the demo environment ' +
+      'serves it at its page URL) and sign in there. Everything else on this page works from file://.'));
+    return;
+  }
+  persistFlow();
+  var url = C.buildAuthorizeUrl(authorizeEndpoint(), {
+    clientId: $('clientid').value.trim(),
+    redirectUri: redirectUri(),
+    nonce: C.keyBindingNonce(state.ekBytes),
+    state: state.oauthState
+  });
+  location.assign(url);
+});
+
+// parseToken decodes the token in the textarea and checks the key
+// binding; used by the parse button and by the redirect return.
+function parseToken() {
   try {
     var decoded = C.decodeToken($('token').value);
     state.token = $('token').value.trim();
@@ -35570,21 +36020,80 @@ $('btn-token').addEventListener('click', function () {
         state.nonceChecked ? 'token nonce equals base64url(SHA-256(encapsulation key))'
                            : 'MISMATCH: token nonce ' + (decoded.claims.nonce || '(absent)') +
                              ' does not equal ' + expected + ' — the token was not issued for this key; refusing to continue')]);
-    show('token-out', kv(rows));
+    show('token-out', ($('token-out').dataset.prefix || '') + kv(rows));
+    $('token-out').dataset.prefix = '';
     $('btn-auth').disabled = !state.nonceChecked;
+    return state.nonceChecked;
   } catch (e) {
     show('token-out', fail('Token parse failed: ' + e.message));
     state.nonceChecked = false;
     $('btn-auth').disabled = true;
+    return false;
   }
-});
+}
+
+$('btn-token').addEventListener('click', parseToken);
+
+// On load, if the URL fragment carries a provider's answer, the
+// page is returning from the redirect flow: restore the flow
+// state kept in sessionStorage, check the state value, and run
+// the token through the same parse-and-bind check.
+(function resumeFromRedirect() {
+  var frag = C.parseRedirectFragment(location.hash || '');
+  if (!frag.idToken && !frag.error) { applyProvider(); return; }
+  var rec = null;
+  try { rec = JSON.parse(sessionStorage.getItem(FLOW_KEY) || 'null'); } catch (e) { /* treated as absent */ }
+  history.replaceState(null, '', location.pathname + location.search);
+  if (!rec) {
+    applyProvider();
+    show('token-out', fail('This page was opened with an ID token in its URL fragment, but no ' +
+      'sign-in flow is recorded in this tab (sessionStorage is empty), so the token cannot be ' +
+      'tied to a key this page generated. Start from section 2 in this tab.'));
+    return;
+  }
+  state.kem = { publicKey: C.unb64(rec.kemPub), secretKey: C.unb64(rec.kemSec) };
+  state.ekBytes = state.kem.publicKey;
+  state.oauthState = rec.oauthState;
+  $('gw').value = rec.gw; $('collateral').value = rec.collateral;
+  $('rootpem').value = rec.rootpem;
+  $('pol-outdated').checked = !!rec.policy.outdated;
+  $('pol-config').checked = !!rec.policy.config;
+  $('pol-swhardening').checked = !!rec.policy.swhardening;
+  $('pol-debug').checked = !!rec.policy.debug;
+  $('provider').value = rec.providerKey;
+  state.providerKey = rec.providerKey;
+  var cfg = providerCfg();
+  $('provider-note').textContent = cfg.note;
+  $('clientid').value = rec.clientid;
+  $('issuerbase').value = rec.issuerbase;
+  renderKem();
+  $('btn-token').disabled = false;
+  $('btn-login').disabled = cfg.flow !== 'redirect';
+  renderAuthzPreview();
+  if (frag.error) {
+    show('token-out', fail('The provider returned an error: ' + frag.error));
+    return;
+  }
+  var stateOk = frag.state !== null && frag.state === rec.oauthState;
+  $('token').value = frag.idToken;
+  $('token-out').dataset.prefix = kv([
+    ['Returned from', esc(rec.issuerbase + cfg.authorizePath)],
+    ['State check', verdict(stateOk, stateOk
+      ? 'the returned state equals the value this page sent: the token answers this page\'s own sign-in'
+      : 'the returned state does not equal the value this page sent; refusing the token')]
+  ]);
+  if (!stateOk) { show('token-out', $('token-out').dataset.prefix); $('token-out').dataset.prefix = ''; return; }
+  if (parseToken()) {
+    try { sessionStorage.removeItem(FLOW_KEY); } catch (e) { /* flow complete either way */ }
+  }
+})();
 
 // ------------------------------------------------------------
 // Step 3: /auth
 
 $('btn-auth').addEventListener('click', async function () {
   var reqBody = {
-    provider: $('provider').value,
+    provider: providerCfg().wire,
     idToken: state.token,
     kemKey: C.b64(state.ekBytes)
   };
@@ -35599,8 +36108,7 @@ $('btn-auth').addEventListener('click', async function () {
     });
   } catch (e) {
     $('auth-out').innerHTML += fail('Fetch failed: ' + e.message +
-      ' — if this page is open in a browser, the gateway may not send CORS headers, ' +
-      'so a browser can refuse the call even though the gateway is reachable.');
+      ' — the gateway could not be reached from this browser; check the gateway base URL in section 1.');
     return;
   }
   state.authRawText = await resp.text();
@@ -35686,7 +36194,6 @@ $('btn-verify').addEventListener('click', async function () {
     var certDER = C.unb64(state.auth.hostCertificate);
     var result = await C.verifyAttestation({
       certDER: certDER,
-      expectedMeasurement: $('expect').value.trim(),
       extraRootPEM: $('rootpem').value.trim(),
       collateral: { baseUrl: $('collateral').value.trim(), pasted: pastedCollateral() },
       policy: {
@@ -35752,6 +36259,12 @@ $('btn-session').addEventListener('click', function () {
 
 // ------------------------------------------------------------
 // Step 6: business requests, one block per request
+//
+// Writes carry the envelope in the request body. Reads carry
+// the same envelope in the X-Envelope header with an empty body:
+// the Fetch standard forbids a body on GET, and the header is
+// the carrier a browser can always send (the gateway accepts it
+// when the body is empty; see internal/appgw EnvelopeHeader).
 
 async function callBusiness(method, path, payloadText) {
   var log = $('biz-log');
@@ -35761,8 +36274,10 @@ async function callBusiness(method, path, payloadText) {
   var seq = ++state.seq;
   var payload = payloadText ? C.utf8(payloadText) : new Uint8Array(0);
   var sealed = await C.sealRequest(state.sessionKey, seq, method, path, payload);
+  var headerCarried = (method === 'GET' || method === 'HEAD');
+  var headerValue = headerCarried ? C.envelopeHeaderValue(sealed.wire) : null;
   var html = '<h4>Request #' + seq + ': ' + esc(method) + ' ' + esc(path) + '</h4>';
-  html += kv([
+  var rows = [
     ['Plaintext request body', payloadText ? mono(payloadText) : '(empty)'],
     ['Sequence number', String(seq)],
     ['GCM additional data (request)', mono('seq(8B BE) = ' + C.hex(C.sequenceAD(seq)) + ', then 0x00, method, 0x00, target')],
@@ -35770,25 +36285,31 @@ async function callBusiness(method, path, payloadText) {
     ['IV / nonce (12 bytes, base64 in the envelope)', mono(C.hex(sealed.nonce))],
     ['Ciphertext (hex)', mono(C.hex(sealed.ciphertext))],
     ['GCM tag (16 bytes, hex)', mono(C.hex(sealed.tag))],
-    ['Envelope actually sent (HTTP body)', mono(sealed.wire)],
-    ['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nContent-Type: application/json')]
-  ]);
+    ['Envelope (JSON)', mono(sealed.wire)]
+  ];
+  if (headerCarried) {
+    rows.push(['Envelope carriage', 'in the X-Envelope request header (the envelope JSON, base64 encoded); the request body is empty — the form a browser can send on a ' + method]);
+    rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nX-Envelope: ' + headerValue)]);
+  } else {
+    rows.push(['Envelope carriage', 'in the request body, as sent by every client']);
+    rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nContent-Type: application/json')]);
+  }
+  html += kv(rows);
   block.innerHTML = html;
   var resp;
   try {
-    resp = await fetch(gateway() + path, {
+    var init = {
       method: method,
-      headers: { 'Content-Type': 'application/json', 'X-Session-Id': state.auth.sessionId },
-      body: sealed.wire
-    });
-  } catch (e) {
-    if ((method === 'GET' || method === 'HEAD') && /cannot have body/i.test(e.message)) {
-      block.innerHTML += fail('The browser refused the send: ' + e.message +
-        ' — the Fetch standard forbids a body on ' + method + ' requests, and this protocol ' +
-        'carries the envelope in the body for every method. The sealed envelope above is ' +
-        'complete; a non-browser client (the Go client, curl) sends it as shown.');
-      return;
+      headers: { 'X-Session-Id': state.auth.sessionId }
+    };
+    if (headerCarried) {
+      init.headers['X-Envelope'] = headerValue;
+    } else {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = sealed.wire;
     }
+    resp = await fetch(gateway() + path, init);
+  } catch (e) {
     block.innerHTML += fail('Fetch failed: ' + e.message);
     return;
   }
