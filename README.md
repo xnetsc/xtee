@@ -106,14 +106,37 @@ Node addresses never carry a scheme. The programs force `wss` for node synchroni
 
 ## Writing a business library
 
-The contract between the framework and your library is `pluginapi/ratls_plugin.h`:
+The host loads exactly one business library at startup. The library can take two forms, a C API form and a Go plugin form; both forms present the same event model and the same framework services to the business logic, and only the contract surface and the build differ. Which form a deployment uses is one declaration, described at the end of this section. `examples/business-plugin-go` is the reference implementation: an independent Go project that implements one notes service once and builds it in both forms.
 
-- Export `RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api)`. A leading `@` in the socket address is an abstract Unix socket.
-- Listen on that socket and serve HTTP. The host forwards decrypted application requests there, with the authenticated user id in the `X-User-Id` header.
-- Use the framework API for everything else: `db_execute` and `db_query` run SQL against the node's database (parameters are JSON arrays bound to `?` placeholders; query results come back as JSON), and `http_request` performs outbound HTTP calls. Strings the framework returns are released with `free_string`.
-- The entry point must not block before the socket is listening; the host waits for the socket to appear.
+### The event model (both forms)
 
-The Go form's contract is the `pluginapi` Go package: the plugin exports a start function of the contract's type, receives the same framework services, and answers with the same client event model; `examples/business-plugin-go` implements one notes service once and builds it in both forms. The host loads exactly one business library. Which library, which dependencies, and which loading mechanism, are configuration protected by the manifest, as described above.
+There is no socket between the host and the business library. The host calls the library's start entry once; through that call the library receives the framework services and hands back three event callbacks. Application requests then reach the library as an in-process, connection-style event stream:
+
+- A client arrives: the open callback carries only the host-assigned client id. Returning success accepts the client; returning failure refuses it, and the host ends it without further events.
+- Content arrives: the data callback delivers the raw HTTP request byte stream for a client id, request head and body concatenated, in the order the host received them, over as many calls as the content takes. The host does not parse the stream; the library parses it itself. The request stream carries the authenticated user id in the `X-User-Id` header, set by the host from the session. Returning failure from the data callback kills that client: the host stops delivering its events and ends it.
+- The library answers through the framework's send entry: the raw HTTP response byte stream for a client id, in as many calls as it takes, in call order.
+- An empty payload is not symmetric. From the host, an empty data call only marks the client's request body complete: the client id stays usable, and the library answers as usual. From the library, an empty send is the end of the client: the host ends the connection, the id is retired, no further events arrive for it (not even the close callback), and there is no separate end signal.
+- The close callback is the severed side: the host calls it when the client disconnected or the connection failed, to tell the library the client is dead, and the id is void from that moment. It is never the library's own closing: a library that ends a client with an empty send does not receive it.
+
+Event order is guaranteed per client id. Events for different clients may arrive concurrently, so the callbacks must be safe under concurrent calls.
+
+The framework services are the same in both forms: execute a write SQL statement, query with a read SQL statement (parameters bound to `?` placeholders; a query returns column names and rows), perform an outbound HTTP request, read the coordinated time (business logic that needs absolute time takes it from here, never from the system clock), and the client send entry above. The library holds no database credentials; the SQL interface is its storage.
+
+### The C API form
+
+The contract is the header `pluginapi/ratls_plugin.h`. The library is built with `-buildmode=c-shared` and loaded with dlopen. It exports the entry point `RatlsPluginStart` with the header's `RatlsPluginStartFunc` shape: the call receives the framework API table (`RatlsFrameworkAPI`, valid for the lifetime of the process) and stores a pointer to its event table (`RatlsPluginEvents`, which must likewise stay valid for the lifetime of the process) in the out parameter; a non-zero return aborts the host's startup. SQL parameters and results cross this surface as JSON text, and strings the framework returns are released with the table's `free_string` entry. A library written in Go in this form carries its own Go runtime; a library written in another language needs only to export the C ABI the header declares.
+
+### The Go plugin form
+
+The contract is the Go package in `pluginapi` (`contract.go`), a module of its own with no dependencies; a plugin project depends on exactly that module and on nothing else of the host's tree. The plugin is an independent Go project, built with `-buildmode=plugin` and loaded with `plugin.Open`, and it runs in the host's own Go runtime rather than bringing a second one. Its entry point is an exported variable or function named `RatlsPluginStart` of the contract's `StartFunc` type in the plugin's package main: the host calls it once with the framework interface, the plugin returns its events implementation, and a non-nil error aborts the host's startup.
+
+`plugin.Open` admits a plugin only when every package the host and the plugin share was built from the same source, with the same Go toolchain and the same build settings, and refuses the load with an error naming the package otherwise. Both sides therefore reference the contract module's source identically (in this repository, by a replace directive to the `pluginapi` directory), and the plugin must be built with the same Go toolchain that built the host.
+
+### Selecting the mechanism
+
+`RATLS_HOST_PLUGIN_MECHANISM` in the deployment configuration names the form: `capi` (the default when unset) or `goplugin`; any other value is refused at build time and at host startup. The one declaration drives both sides: the build produces the packaged library in the named form, and the same value is rendered into the manifest, where the host reads it to choose its loader. Directory contents never select the mechanism.
+
+The Go plugin form additionally requires `RATLS_HOST_PLUGIN_SOURCE`, a build-side setting that names the plugin project's source directory relative to the repository root; the build compiles that project with the same Go toolchain that builds the host. Which library is packaged, and which of its dependencies are packaged next to it, is configuration protected by the manifest, as described above (`PLUGIN_SHA256`, `PLUGIN_DEPS`).
 
 ## Tests
 
