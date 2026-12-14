@@ -79,6 +79,39 @@ CONTRACT_ADDR=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
 REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
 CHAIN_ID=${CHAIN_ID:-31337}
 
+# ---------------------------------------------------------------------------
+# Patched Gramine: download the compiled tree published for
+# this repository's patch state and stage it for the
+# Dockerfile's gramine-base stage. The compiled Gramine is a
+# GitHub Release asset of this repository, published by the
+# gramine-release workflow whenever gramine-patches/ changes;
+# its identity (release tag and asset name) is computed from
+# the patch state alone by gramine-patches/asset-identity.sh
+# (see gramine-patches/README.md). This build never compiles
+# Gramine and contains no patch handling: if the asset for
+# the current patch state is not published, the build stops
+# here, naming the missing asset.
+# ---------------------------------------------------------------------------
+GRAMINE_IDENTITY=$(sh gramine-patches/asset-identity.sh)
+GRAMINE_TAG=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^tag=//p')
+GRAMINE_ASSET=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^asset=//p')
+GRAMINE_REPO=${GRAMINE_RELEASE_REPO:-xnetsc/xtee}
+GRAMINE_URL="https://github.com/$GRAMINE_REPO/releases/download/$GRAMINE_TAG/$GRAMINE_ASSET"
+GRAMINE_TMP=$(mktemp -d)
+if ! curl -fsSL -o "$GRAMINE_TMP/$GRAMINE_ASSET" "$GRAMINE_URL" \
+   || ! curl -fsSL -o "$GRAMINE_TMP/$GRAMINE_ASSET.sha256" "$GRAMINE_URL.sha256"; then
+  echo "error: the patched Gramine asset $GRAMINE_ASSET (release $GRAMINE_TAG) is not published in the $GRAMINE_REPO releases." >&2
+  echo "This build never compiles Gramine. The gramine-release workflow publishes the asset when gramine-patches/ changes; publish it first, then rerun this build." >&2
+  rm -rf "$GRAMINE_TMP"
+  exit 1
+fi
+(cd "$GRAMINE_TMP" && sha256sum -c "$GRAMINE_ASSET.sha256")
+rm -rf docker/.gramine
+mkdir -p docker/.gramine
+tar -xzf "$GRAMINE_TMP/$GRAMINE_ASSET" -C docker/.gramine
+rm -rf "$GRAMINE_TMP"
+echo "patched Gramine: staged release $GRAMINE_TAG ($GRAMINE_ASSET, checksum verified)"
+
 SECRET_FLAGS=()
 if [ "${FINALIZE:-0}" = "1" ]; then
   if [ ! -f "$DIST/enclave-key.pem" ]; then
@@ -105,12 +138,14 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
 
 # Vendor the Go modules and stage the host CA bundle so the image
 # build needs no module downloads and can verify TLS through the
-# host's egress proxy. Both are removed again when the build ends.
+# host's egress proxy. The staged inputs (the vendor tree, the CA
+# bundle and the patched Gramine tree) are removed again when the
+# build ends.
 GO_BIN=$(command -v go || echo "$HOME/workspace/envs/go/bin/go")
 "$GO_BIN" mod vendor
 mkdir -p docker/.ca
 cp /etc/ssl/certs/ca-certificates.crt docker/.ca/ca-certificates.crt
-trap 'rm -rf vendor docker/.ca' EXIT
+trap 'rm -rf vendor docker/.ca docker/.gramine' EXIT
 
 # Contract dependencies are build-time only and never enter the
 # repository; install them on a fresh clone, then compile.

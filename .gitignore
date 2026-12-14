@@ -68,6 +68,7 @@ vendor/
 node_modules/
 docker/dist/
 docker/.ca/
+docker/.gramine/
 contracts/artifacts/
 contracts/cache/
 .e2e.*/
