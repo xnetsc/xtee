@@ -31,15 +31,24 @@
   .step-status.run { background: #fdf3c8; color: #6b5900; }
   ol.flow { line-height: 2; }
   details.fold > summary { cursor: pointer; font-family: ui-monospace, monospace; font-size: .82em; color: #345; margin: .2em 0; }
-  .step { border-left: 3px solid #ddd; padding: .2em 0 .2em .7em; margin: 1.1em 0; }
+  .step { border-left: 3px solid #ddd; padding: .2em 0 .2em .7em; margin: 1.1em 0; transition: border-left-color .35s ease, background-color .35s ease; }
   .step.current { border-left-color: #1a73e8; background: #f4f9ff; }
   .step.done .out { display: none; }
   .step h2 { cursor: pointer; margin-top: .3em; }
+  @keyframes landPulse {
+    0% { box-shadow: 0 0 0 0 rgba(26, 115, 232, .55); }
+    100% { box-shadow: 0 0 0 12px rgba(26, 115, 232, 0); }
+  }
+  .land-pulse { animation: landPulse .8s ease-out 2; }
+  @media (prefers-reduced-motion: reduce) {
+    .step, .tree li { transition: none; }
+    .land-pulse { animation: none; }
+  }
   .layout { display: flex; gap: 1.4em; align-items: flex-start; }
   .tree { position: sticky; top: 1em; flex: 0 0 13em; border: 1px solid #ccc; border-radius: .5em; padding: .7em .8em; background: #fbfbfb; }
   .tree h2 { font-size: 1em; margin: .1em 0 .5em; }
   .tree ol { list-style: none; margin: 0; padding: 0; }
-  .tree li { padding: .45em .5em; border-left: 3px solid #ddd; cursor: pointer; line-height: 1.35; }
+  .tree li { padding: .45em .5em; border-left: 3px solid #ddd; cursor: pointer; line-height: 1.35; transition: background-color .35s ease, border-left-color .35s ease, color .35s ease; }
   .tree li .t { display: block; font-size: .82em; color: #666; }
   .tree li.current { border-left-color: #1a73e8; background: #eef5ff; font-weight: 700; }
   .tree li.done { color: #145214; }
@@ -36249,10 +36258,95 @@ function mono(text) {
 function stepSection(n) { return document.getElementById('step-' + n); }
 function treeItem(n) { return document.getElementById('tree-' + n); }
 function markDone(n) {
-  var e = stepSection(n);
-  if (e) { e.classList.remove('current', 'todo'); e.classList.add('done'); }
   var t = treeItem(n);
   if (t) { t.classList.remove('current'); t.classList.add('done'); }
+  var e = stepSection(n);
+  if (!e) { foldInFlight = Promise.resolve(); return; }
+  e.classList.remove('current', 'todo');
+  var outs = [];
+  e.querySelectorAll('.out').forEach(function (o) {
+    if (o.style.display === 'block') outs.push(o);
+  });
+  if (!outs.length || reducedMotion()) {
+    e.classList.add('done');
+    foldInFlight = Promise.resolve();
+    return;
+  }
+  // The done class hides a step's output outright, so the
+  // output folds shut first and the class lands when the
+  // fold ends: the step shrinks instead of snapping away.
+  var anims = outs.map(function (o) {
+    var h = o.offsetHeight;
+    o.style.overflow = 'hidden';
+    return o.animate([
+      { height: h + 'px', opacity: '1', marginTop: '.6em', marginBottom: '.6em' },
+      { height: '0px', opacity: '0', marginTop: '0px', marginBottom: '0px' }
+    ], { duration: FOLD_MS, easing: 'ease-in-out', fill: 'forwards' }).finished.catch(function () { /* a cancelled fold still ends in the same place */ });
+  });
+  foldInFlight = Promise.all(anims).then(function () {
+    outs.forEach(function (o) { o.style.overflow = ''; });
+    e.classList.add('done');
+  });
+}
+
+// Step changes are guided, never instant: a finished step
+// folds away (markDone above), the view then scrolls
+// smoothly to the step that needs the reader next, and
+// that step's action point pulses twice so the eye lands
+// on what to do. A reader who asked their system for
+// reduced motion gets the plain instant change instead.
+var FOLD_MS = 300;
+var foldInFlight = null;
+function reducedMotion() {
+  return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+// landingTarget is the control the reader acts on in a
+// step: its first enabled button, else its first enabled
+// field, in both cases outside any folded-away area; a
+// step with no usable control is landed on as a whole
+// card. It is picked when the pulse fires, not before,
+// because a step's button can be enabled by the same
+// advance that lands on it.
+function landingTarget(section) {
+  var cands = section.querySelectorAll('.step-body button, .step-body input, .step-body select, .step-body textarea');
+  var usable = [];
+  for (var i = 0; i < cands.length; i++) {
+    var c = cands[i];
+    if (c.type === 'hidden') continue;
+    var fold = c.closest('details');
+    if (fold && !fold.open) continue;
+    usable.push(c);
+  }
+  for (var j = 0; j < usable.length; j++) {
+    if (usable[j].tagName === 'BUTTON' && !usable[j].disabled) return usable[j];
+  }
+  for (var k = 0; k < usable.length; k++) {
+    if (!usable[k].disabled) return usable[k];
+  }
+  return usable[0] || section;
+}
+function pulseLanding(section) {
+  document.querySelectorAll('.land-pulse').forEach(function (p) { p.classList.remove('land-pulse'); });
+  if (reducedMotion()) return;
+  setTimeout(function () {
+    var target = landingTarget(section);
+    target.classList.add('land-pulse');
+    setTimeout(function () { target.classList.remove('land-pulse'); }, 2200);
+  }, 350);
+}
+// guideToStep scrolls smoothly to a step once any fold
+// started by markDone has finished, then pulses the
+// step's action point. Flow advances, the OAuth return
+// and clicks on the progress tree all land through the
+// same motion.
+function guideToStep(n) {
+  var el = stepSection(n);
+  if (!el) return;
+  var go = function () {
+    el.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
+    pulseLanding(el);
+  };
+  if (foldInFlight) foldInFlight.then(go); else go();
 }
 function setCurrent(n) {
   for (var i = 1; i <= 8; i++) {
@@ -36267,9 +36361,11 @@ function setCurrent(n) {
   }
   var cur = treeItem(n);
   if (cur) { cur.classList.remove('done'); cur.classList.add('current'); }
-  // Advancing the flow re-links the view: the page scrolls
-  // to the new current step on its own.
-  if (el) el.scrollIntoView({ block: 'start' });
+  // Advancing the flow re-links the view: the finished
+  // step folds away, then the page scrolls smoothly to
+  // the new current step and marks where the reader
+  // acts next.
+  guideToStep(n);
 }
 
 function setStep(n, cls, text) {
@@ -36284,7 +36380,10 @@ document.querySelectorAll('.tree li').forEach(function (li) {
   li.addEventListener('click', function () {
     var n = li.id.replace('tree-', '');
     var sec = stepSection(n);
-    if (sec) { sec.scrollIntoView({ block: 'start' }); }
+    if (sec) {
+      sec.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
+      pulseLanding(sec);
+    }
   });
 });
 
@@ -36584,7 +36683,6 @@ $('btn-token').addEventListener('click', parseToken);
     markDone(2);
     setStep(3, 'fail', 'the sign-in service returned an error; sign in again from here');
     setCurrent(3);
-    document.querySelector('h2#step3-head').scrollIntoView({ block: 'start' });
     return;
   }
   var stateOk = frag.state !== null && frag.state === rec.oauthState;
@@ -36611,7 +36709,6 @@ $('btn-token').addEventListener('click', parseToken);
     markDone(2);
     setStep(4, 'run', 'continue here');
     setCurrent(4);
-    document.querySelector('h2#step4-head').scrollIntoView({ block: 'start' });
   }
 })();
 
