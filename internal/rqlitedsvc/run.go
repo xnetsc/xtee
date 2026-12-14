@@ -1242,13 +1242,33 @@ func createCluster(ctx context.Context, cfg *Config, hasPeers bool, client *clus
 		// If this node is the only node in a single-node cluster,
 		// it doesn't make sense to join it to another cluster.
 		if len(nodes) == 1 && nodes[0].ID == str.ID() {
-			return fmt.Errorf("node is the only node in a single-node cluster, joining other clusters not supported")
+			if !hasPeers {
+				return fmt.Errorf("node is the only node in a single-node cluster, joining other clusters not supported")
+			}
+			// The node holds complete cluster state of its own.
+			// A node with existing state never exits over a join
+			// it cannot make: it resumes from that state, and
+			// stays the single-node cluster it already is.
+			log.Printf("node holds single-node cluster state, not joining %s, resuming from existing Raft state", joins)
+			return nil
 		}
 
 		// Explicit join operation requested, so do it.
 		j, err := joiner.Do(ctx, joins, str.ID(), cfg.RaftAdv, clusterSuf)
 		if err != nil {
-			return fmt.Errorf("failed to join cluster: %s", err.Error())
+			if !hasPeers {
+				return fmt.Errorf("failed to join cluster: %s", err.Error())
+			}
+			// A node with existing Raft state never exits
+			// because a join failed. For such a node the join
+			// is only a re-registration nudge: its persisted
+			// configuration already names its peers, and Raft
+			// re-establishes contact and leadership on its own
+			// once they are reachable. The exhausted join
+			// budget is therefore not fatal; resume from the
+			// existing state.
+			log.Printf("failed to join cluster at %s: %s; resuming from existing Raft state", joins, err.Error())
+			return nil
 		}
 		log.Println("successfully joined cluster at", j)
 		return nil
