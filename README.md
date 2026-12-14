@@ -44,7 +44,89 @@ The framework host is the node's gateway to the application clients. It authenti
 | `scripts` | end to end tests and performance tests |
 | `tools` | test and benchmark helpers, and the operator tools of a deployment: `contract-calls` renders the unsigned contract payloads during the build, `contract-deploy` deploys the contract and broadcasts its setup calls with the operator's key |
 
-## Prerequisites
+## Local test mode
+
+This mode runs one node of this repository on a single machine, for local testing only. The node runs under gramine-direct, Gramine's non-SGX runner: no SGX hardware is involved, there is no SGX protection of any kind, and the run's behaviour and performance say nothing about a production deployment. One command drives the whole flow, and it takes no operator input at all: the chain, the key, the quote material and the start parameters are all local test material the scripts supply and manage themselves (the production mode's chain and key are the operator's own; nothing in this section applies to it).
+
+### Prerequisites
+
+One machine with Docker, git, and network access to the image registries and the module proxies. Base system utilities (sh, curl, tar, sha256sum, openssl) are the only other assumption. No SGX hardware, no chain and no key are needed: the driver arranges all three.
+
+### Configuration
+
+The mode reads the same `.env` in the repository root as the production mode; the committed file is the template. The keys that carry a local run:
+
+| Key | Local meaning |
+|---|---|
+| `NODES` | the deployment's node list, a JSON array of `{"id", "raft"}` entries (bare `host:port` raft addresses). The driver starts the list's first entry; further entries are started by hand as described below. |
+| `REGISTRY_RPC`, `CHAIN_ID`, `CONTRACT_ADDR` | the chain configuration start. The template values already name the local chain (`http://127.0.0.1:8545`, chain id `31337`); the deployment tool writes the deployed contract address back, and the driver points the RPC value at the chain container's name, which is the address the node itself can reach. Nobody edits these by hand in this mode. |
+| `COLLATERAL_URL` | the collateral endpoint the node fetches the platform's DCAP collateral from. The driver sets it to the local endpoint it starts, which serves the generated software platform's documents. |
+| `NTP_SERVERS` | NTP servers for the coordinated clock, comma separated; the template's public servers are the local default. |
+| `TCB_POLICY` | bootstrap TCB policy for collateral verification, as JSON; empty means no bootstrap policy. |
+| `RATLS_HOST_PLUGIN_MECHANISM`, `RATLS_HOST_PLUGIN_SOURCE` | which form the business library is built and loaded in (`capi` or `goplugin`, with the plugin project's directory for `goplugin`); the same declaration as in production, see "Writing a business library". |
+| `PLUGIN_SHA256`, `PLUGIN_DEPS` | the packaged business library's pin and its packaged dependency libraries, exactly as in production. |
+| `GOOGLE_IDS`, `APPLE_IDS`, `GOOGLE_JWKS_URL`, `APPLE_JWKS_URL` | accepted OAuth audiences and JWKS endpoints; only relevant when a local run exercises the OAuth flow. |
+| `INITIAL_CONFIG_VERSION` | the configuration version the local deployment starts from; `0` for a local run. |
+| `GRAMINE_RELEASE_REPO` | the GitHub repository whose releases the build downloads the patched Gramine tree from. |
+
+Everything `.env` carries, and everything rendered from it into the manifest, governs initialization only. A node starts from those values; the first time it reads the contract it adopts the contract's configuration and stores it in its own data directory, and from then on it uses only that stored copy, refreshing it from the contract as it follows. The `.env` values are not consulted again, unless the node is run again from the initial state, with a fresh data directory. The node list follows the same rule with one refinement: a node uses the list rendered into its manifest until the contract's list is non-empty; from the first non-empty contract list on, the contract is the list's only source, and a node recognises itself in the list by its id alone.
+
+### Run it
+
+From a fresh clone:
+
+```sh
+bash docker/direct-up.sh
+```
+
+The driver performs the whole flow itself:
+
+1. Builds the repository with the one build command (`bash docker/build.sh`), which produces the deployment payload, the deployment tool, the setup-call renderer and the software quote tool in `docker/dist/`.
+2. Starts the chain: the repository's own Hardhat project's local node (chain id `31337`), in a container, and waits until it answers. (When a chain with id `31337` already answers on port `8545`, the driver uses it instead.)
+3. Writes the local test key (the Hardhat local node's published test account key, the same well-known key this repository's tests use) into its work directory.
+4. Deploys the registry contract to the local chain with the deployment tool, which writes the chain configuration start back into `.env`.
+5. Generates the software quote authority once per work directory (a measurement, the node's quote file, and the platform collateral documents) with the build's `ratls-softauth` tool, and starts a small local endpoint serving the collateral documents at the paths the verifier fetches them from.
+6. Builds a second time, so the deployed contract address and the local endpoints are rendered into the image and the manifest.
+7. Renders the setup calls with the build's `contract-calls` tool and broadcasts them with the deployment tool: the measurement is registered and the configuration, including the `NODES` list, is written into the contract.
+8. Starts the node list's first entry with `start-node-direct.sh`, supplying every parameter itself, and waits until the gateway serves at `http://127.0.0.1:3000`.
+
+The driver's state lives in its work directory, `docker/dist/direct/`: the test key, the quote authority, the rendered setup calls, the node log (`node.log`) and the node's data directory. Rerunning the driver deploys a fresh registry contract; when the deployment changes, the node's data directory is reset, because a node that has adopted a configuration follows the copy in its own data directory and would otherwise keep following the previous deployment. Remove the work directory to start from nothing.
+
+### Further nodes, stopping, cleaning up
+
+Each further entry of the `NODES` list is started with one call, with that entry's own values:
+
+```sh
+./docker/start-node-direct.sh --node-id node2 --raft-adv node2:4002 \
+    --data-dir /path/to/fresh-data --port 3001 --name node2 \
+    --soft-node-file /path/to/docker/dist/direct/authority/node-node.json
+```
+
+Every value that differs per node is a parameter; a missing required parameter is reported by name, with what it is for, before anything is started, and there are no silent defaults for required parameters:
+
+| Parameter | Required | What it is |
+|---|---|---|
+| `--node-id` | yes | this node's unique id: the `id` of its entry in the `NODES` list |
+| `--raft-adv` | yes | this node's advertised node-to-node address, bare `host:port`: the `raft` of its entry in the `NODES` list. Its port is published on this host to the node's raft port |
+| `--data-dir` | yes | host directory holding this node's data, mounted at `/data` and created when missing; a relative path is taken relative to the script's directory |
+| `--port` | no, default `3000` | host port published to the node's gateway port |
+| `--name` | no, default `ratls-node` | container name; on one host, name each node after its raft host so the entries reach each other |
+| `--soft-node-file` | no | path of this node's software quote file, mounted into the container at the path the manifest's quote source reads. The driver always passes it; without a quote file the node cannot attest |
+
+Stop the node with `docker rm -f <container name>`, and the local chain and collateral endpoint with `docker rm -f ratls-direct-chain ratls-direct-collateral`.
+
+### How this mode differs from production mode
+
+- No signing: there is no enclave signing key, no signed manifest and no SGX measurement. The measurement registered in the contract is a generated software measurement, registered through the same setup calls.
+- Quotes are software quotes, issued into a generated node file by the build's `ratls-softauth` tool, instead of SGX quotes; collateral comes from the driver's local endpoint serving the generated documents, instead of a PCS endpoint.
+- No image file is exported and no delivery bundle is assembled: the unsigned image the build produces is run on the machine that built it.
+- There is no build machine and run machine split: one machine does everything.
+- The chain and the key are local test material the scripts supply, not operator inputs.
+- The node runs under gramine-direct, not inside an SGX enclave.
+
+## Production mode
+
+### Prerequisites
 
 Only machine-level prerequisites exist; everything else is arranged by the scripts themselves, and the steps below never ask for a tool to be installed or an artifact to be fetched by hand.
 
@@ -52,16 +134,18 @@ Only machine-level prerequisites exist; everything else is arranged by the scrip
 - For the deployment steps: the target chain's RPC endpoint, and the contract owner's key, provided to the deployment tool as a key file or an environment variable at that moment. The key never enters any build.
 - Run machine: an SGX machine with Docker. It receives exactly one file, the delivery bundle; it needs no repository checkout and builds nothing.
 
-## Configuration
+### Configuration
 
 All deployment configuration lives in `.env` in the repository root; the committed file is the template, carrying unsafe example values for local use. Set the values for a deployment before building. Almost every value is baked into the signed manifest at finalize time and covered by the measurement. Exactly two values are not in any configuration file: a node's id and its advertised address, which the manifest declares as passthrough because they must differ per node; they are parameters of the start script, listed under "Run a node" below.
+
+Everything `.env` carries, and everything rendered from it into the manifest, governs initialization only. A node starts from those values; the first time it reads the contract it adopts the contract's configuration and stores it in its own encrypted data directory, and from then on it uses only that stored copy, refreshing it from the contract as it follows. The `.env` values and the manifest are not consulted again, unless the node is run again from the initial state, with a fresh data directory. Changing any configuration of an already initialized node (the node list, the NTP servers, any other item) therefore goes through the contract, never through editing `.env` and restarting; for the node list that is the deployment tool's update command under "Deploy and finalize". To start over from `.env`, wipe the node's data directory and run it again.
 
 | Key | Required | Default in the template | What it controls |
 |---|---|---|---|
 | `CONTRACT_ADDR` | set by the deployment tool | placeholder `0x0000000000000000000000000000000000000001` | registry contract address baked into the manifest. The deployment tool writes the deployed address back into `.env`; nobody edits it by hand. |
 | `REGISTRY_RPC` | yes, for a real deployment | `http://127.0.0.1:8545` | chain RPC endpoint baked into the manifest; also written back by the deployment tool. |
 | `CHAIN_ID` | yes, for a real deployment | `31337` | chain id baked into the manifest; also written back by the deployment tool. |
-| `NODES` | yes, for a real deployment | one entry, the template node | the deployment's node list: a JSON array with one entry per node, each entry carrying the node's unique `id` and its advertised `raft` address (bare `host:port`), for example `[{"id":"node1","raft":"node1.example:4002"},{"id":"node2","raft":"node2.example:4002"}]`. The finalize run's setup calls write this list into the contract as `ratls.config.nodes`; every node reads the one list from the contract and follows it, and a node recognises itself in the list by its id alone. This key is the list's only source. |
+| `NODES` | yes, for a real deployment | one entry, the template node | the deployment's node list: a JSON array with one entry per node, each entry carrying the node's unique `id` and its advertised `raft` address (bare `host:port`), for example `[{"id":"node1","raft":"node1.example:4002"},{"id":"node2","raft":"node2.example:4002"}]`. This key feeds two places with the same value: the deployment's setup calls write it into the contract as `ratls.config.nodes`, and the build renders it into the manifest as the node's initial local list. A node uses the local list until the contract's list is non-empty; from then on the contract is the list's only source, every node follows the one list from the contract, and a node recognises itself in the list by its id alone. This key is the list's only operator-side source. |
 | `INITIAL_CONFIG_VERSION` | no | `0` | the configuration version a first contract deployment starts from, rendered into the deployment payload: `0` for a first deployment, or the predecessor contract's current version for a successor deployment, so the version sequence continues across the migration chain. |
 | `GOOGLE_IDS`, `APPLE_IDS` | no | empty (accepts none) | accepted OAuth audiences, comma separated. |
 | `GOOGLE_JWKS_URL`, `APPLE_JWKS_URL` | no | empty (the provider's published default) | the OAuth providers' JWKS endpoints, when a deployment must fetch the providers' signing keys from a specific address. |
@@ -76,7 +160,7 @@ All deployment configuration lives in `.env` in the repository root; the committ
 
 Node addresses never carry a scheme. The programs force `wss` for node synchronisation; the database API is on the node's internal Unix socket and has no network address. RPC and OAuth endpoints are external services and keep their schemes.
 
-## Build
+### Build
 
 On the build machine, from a fresh clone, with `.env` set as above:
 
@@ -93,15 +177,17 @@ One command produces every build artifact in `docker/dist/`:
 | `MeasurementRegistry.json` | deployable registry contract (ABI and bytecode) |
 | `contract-deploy.json` | the contract deployment payload: deployment bytecode with the constructor argument appended, annotated with the contract name, the constructor signature and the decoded argument |
 | `contract-deploy` | the deployment tool binary used by the deployment steps below |
-| `start-node.sh` | SGX mode start script |
-| `start-node-direct.sh` | direct test mode start script |
+| `contract-calls` | the setup-call rendering tool the build itself uses (the local test mode's driver uses it too) |
+| `ratls-softauth` | the software quote authority tool (used by the local test mode) |
+| `start-node.sh` | production start script |
+| `start-node-direct.sh` | the local test mode's start script (see "Local test mode") |
 | `.env` | the configuration this build used |
 
 This build does not sign the manifest and produces no measurement. The contract parameters in `.env` are still placeholders at this point, so the enclave is not finished yet.
 
 The build downloads the patched Gramine tree published as a release asset of this repository for the patch state in `gramine-patches/` and verifies its SHA-256 before use (see `gramine-patches/README.md` for the naming rules). The asset is published by the repository's `gramine-release` workflow when the patch state changes; if the asset for the current patch state is not published yet, the build stops at that step, naming the missing asset, and rerunning the same command after publication completes the build.
 
-## Deploy and finalize
+### Deploy and finalize
 
 Still on the build machine.
 
@@ -129,7 +215,17 @@ docker/dist/contract-deploy apply --rpc https://... --chain-id 1 \
     --calls docker/dist/contract-calls.json --key-file /path/to/owner-key
 ```
 
-## Run a node
+#### Change the node list later
+
+The `.env` file stays the operator-side home of the node list after deployment. To change the list, edit `NODES` in `.env` and run the tool once more; it reads the chain configuration start and the list from `.env`, compares the list with the one the contract holds, and writes the new list through the contract's configuration path at a higher configuration version. The contract is not redeployed, and every running node picks the new list up through configuration following; no node ever reads a local list at runtime beyond its initialization values.
+
+```sh
+docker/dist/contract-deploy update-nodes --key-file /path/to/owner-key
+```
+
+When the contract's list already matches `.env`, the tool reports that and sends nothing.
+
+### Run a node
 
 On each run machine, the whole flow is: receive the bundle, import the image, start the node. The run machine needs no repository checkout, and nothing in this section builds anything.
 
@@ -152,7 +248,7 @@ Every value that differs per node is a parameter of the start script; a missing 
 
 The script verifies the image file against `ratls-node.tar.sha256`, loads it with `docker load` (the loaded image's tag is `ratls-node:latest`, exactly what the tar carries), and creates the `ratls-net` docker network when missing. Nothing is built, rendered or signed on the run machine: the signed manifest is inside the image. One bundle serves every node of the deployment, with the same measurement: repeat the same start on each node, with that node's own `--node-id`, `--raft-adv` and `--data-dir` (and its own `--port` and `--name` when several nodes share one host).
 
-The SGX start script requires SGX hardware and refuses to start without it. The `start-node-direct.sh` script in `docker/dist` takes the same parameters and runs the same image under gramine-direct; it exists only for development testing, provides no SGX protection, and its behaviour and performance say nothing about the SGX deployment.
+The start script requires SGX hardware and refuses to start without it.
 
 ## Writing a business library
 
