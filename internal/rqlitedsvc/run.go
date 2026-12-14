@@ -353,22 +353,45 @@ func Run(ctx context.Context, argv []string) {
 	if err != nil {
 		log.Fatalf("failed to get nodes %s", err.Error())
 	}
+	// In RA-TLS mode with no explicit join addresses, the
+	// contract node list decides how this node forms its
+	// cluster, adjudicated by ratlsboot.AdjudicateFormation:
+	// every node computes the same verdict from the same adopted
+	// list, so a deployment of fresh nodes started together
+	// still forms exactly one cluster (see the verdict's doc
+	// comment for the modes).
+	probeAddrs := []string(nil)
 	if cfg.RATLSEnable && cfg.JoinAddrs == "" {
-		if nodes := ratlsBoot.Nodes(); len(nodes) > 0 {
-			rafts := make([]string, 0, len(nodes))
-			for _, n := range nodes {
-				if n.Raft != "" && n.Raft != cfg.RaftAdv {
-					rafts = append(rafts, n.Raft)
-				}
-			}
-			if len(rafts) > 0 {
-				cfg.JoinAddrs = strings.Join(rafts, ",")
+		if list := ratlsBoot.Nodes(); len(list) > 0 {
+			f := ratlsboot.AdjudicateFormation(list, cfg.RaftAdv, len(nodes) > 0)
+			switch f.Mode {
+			case ratlsboot.FormationJoinAll:
+				cfg.JoinAddrs = strings.Join(f.JoinAddrs, ",")
 				log.Printf("RA-TLS: using contract node list for join: %s", cfg.JoinAddrs)
+			case ratlsboot.FormationJoinDesignated:
+				cfg.JoinAddrs = f.Designated
+				cfg.JoinAttempts = formationJoinAttempts
+				cfg.JoinInterval = formationJoinInterval
+				log.Printf("RA-TLS: fresh node; the contract node list designates %s as bootstrapper, joining it: %s", f.Designated, cfg.JoinAddrs)
+			case ratlsboot.FormationProbeThenBootstrap:
+				probeAddrs = f.JoinAddrs
+				log.Printf("RA-TLS: fresh node; this node is the designated bootstrapper of the contract node list, probing for an existing cluster at %s before bootstrapping", strings.Join(probeAddrs, ","))
 			}
 		}
 	}
-	if err := createCluster(mainCtx, cfg, len(nodes) > 0, clstrClient, str, httpServ, credStr); err != nil {
-		log.Fatalf("clustering failure: %s", err.Error())
+	joinedExisting := false
+	if len(probeAddrs) > 0 {
+		joinedExisting = probeJoinCluster(mainCtx, cfg, clstrClient, str, credStr, probeAddrs)
+		if joinedExisting {
+			log.Printf("RA-TLS: the probe joined an existing cluster; this node does not bootstrap")
+		} else {
+			log.Printf("RA-TLS: no existing cluster answered the probe; bootstrapping as the designated bootstrapper")
+		}
+	}
+	if !joinedExisting {
+		if err := createCluster(mainCtx, cfg, len(nodes) > 0, clstrClient, str, httpServ, credStr); err != nil {
+			log.Fatalf("clustering failure: %s", err.Error())
+		}
 	}
 
 	// Tell the user the node is ready for HTTP, giving some advice on how to connect.
@@ -803,6 +826,39 @@ func createClusterClient(cfg *Config, clstr *cluster.Service) (*cluster.Client, 
 		return nil, fmt.Errorf("failed to set cluster client local version: %s", err.Error())
 	}
 	return clstrClient, nil
+}
+
+// Formation retry budgets for the adjudicated formation modes
+// (ratlsboot.AdjudicateFormation). The probe budget only has to
+// outlast a peer cluster's election, because a cluster that
+// already exists answers a join within an attempt or two; the
+// join budget has to outlast the designated bootstrapper's own
+// startup (in the enclave that alone takes a minute or more)
+// plus its probe, so a fresh node started at the same moment as
+// its bootstrapper still lands its join.
+const (
+	formationProbeAttempts = 8
+	formationProbeInterval = 4 * time.Second
+	formationJoinAttempts  = 45
+	formationJoinInterval  = 4 * time.Second
+)
+
+// probeJoinCluster makes a bounded attempt to join an existing
+// cluster through any of the given peer addresses, for a fresh
+// designated bootstrapper (see ratlsboot.Formation). It reports
+// whether the node joined; a peer with no leader yet (a fellow
+// fresh node still forming) refuses the join, so a fully fresh
+// deployment never produces a false success here.
+func probeJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+	credStr *auth.CredentialsStore, addrs []string) bool {
+	joiner := cluster.NewJoiner(client, formationProbeAttempts, formationProbeInterval)
+	joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
+	j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
+	if err != nil {
+		return false
+	}
+	log.Println("successfully joined cluster at", j)
+	return true
 }
 
 func createCluster(ctx context.Context, cfg *Config, hasPeers bool, client *cluster.Client, str *store.Store,
