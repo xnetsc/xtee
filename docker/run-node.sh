@@ -36,6 +36,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dgoogle_jwks_url="${GOOGLE_JWKS_URL:-}" -Dapple_jwks_url="${APPLE_JWKS_URL:-}" \
     -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
     -Dntp_servers="${NTP_SERVERS:-}" \
+    -Dnodes="${NODES:-}" \
     -Dplugin="$PLUGIN_FILE" \
     -Dplugin_deps="$PLUGIN_DEPS" -Dplugin_mechanism="${RATLS_HOST_PLUGIN_MECHANISM:-capi}" \
     -Dtrusted_files="$TRUSTED_FILES" \

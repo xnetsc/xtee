@@ -261,7 +261,9 @@ cp "$stage/contract-deploy.json" "$DIST/contract-deploy.json"
 rm -rf "$stage"
 stage=$(extract_stage tools-out ratls-tools:tmp)
 cp "$stage/contract-deploy" "$DIST/contract-deploy"
-chmod +x "$DIST/contract-deploy"
+cp "$stage/contract-calls" "$DIST/contract-calls"
+cp "$stage/ratls-softauth" "$DIST/ratls-softauth"
+chmod +x "$DIST/contract-deploy" "$DIST/contract-calls" "$DIST/ratls-softauth"
 rm -rf "$stage"
 
 build_target node ratls-node:latest

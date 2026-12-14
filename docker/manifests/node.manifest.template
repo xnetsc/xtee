@@ -36,7 +36,7 @@
 # library), protected by this manifest.
 # Rendered with gramine-manifest; defines: registry_rpc,
 # contract_addr, chain_id, google_ids, apple_ids, plugin,
-# plugin_deps, plugin_mechanism, tcb_policy, collateral_url, ntp_servers,
+# plugin_deps, plugin_mechanism, tcb_policy, collateral_url, ntp_servers, nodes,
 # trusted_files (the exact trusted-file entries for this
 # image, generated at build time by
 # docker/gen-trusted-files.py: the entrypoint and the
@@ -98,6 +98,12 @@ loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
 loader.env.RATLS_TCB_POLICY = '{{ tcb_policy }}'
 loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
 loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
+# The deployment's node list as this node's initial local list,
+# the same value the deployment's setup calls write into the
+# contract. It governs only until the node first adopts the
+# contract's configuration; from then on the list comes from the
+# contract alone.
+loader.env.RATLS_NODES = '{{ nodes }}'
 loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
 loader.env.RATLS_GOOGLE_JWKS_URL = "{{ google_jwks_url }}"

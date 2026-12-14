@@ -16,8 +16,15 @@
 # rule that follows from this).
 # ---------------------------------------------------------------------------
 FROM docker.io/library/golang:1.27-bookworm AS go-build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# The host's CA bundle, staged by docker/build.sh next to the
+# patched Gramine tree: a build machine behind a TLS-intercepting
+# egress proxy trusts that proxy through its own CA store, and
+# the fetches inside this build must verify through the same
+# bundle (the gramine-base stage installs it the same way).
+COPY docker/.ca/ca-certificates.crt /usr/local/share/ca-certificates/host-egress-ca.crt
+RUN update-ca-certificates
 WORKDIR /src
 COPY . .
 # The module graph is downloaded inside this build, so the
@@ -78,6 +85,12 @@ RUN mkdir -p /out/deps \
 # The contract is compiled inside the build, so the machine
 # running docker/build.sh needs no Node.js of its own either.
 FROM docker.io/library/node:24-bookworm-slim AS contracts-compile
+# The same host CA bundle as the go-build stage: npm and the
+# Solidity compiler download must verify through the build
+# machine's egress proxy. Node does not read the system CA
+# store by default, so the bundle is named explicitly.
+COPY docker/.ca/ca-certificates.crt /usr/local/share/ca-certificates/host-egress-ca.crt
+ENV NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/host-egress-ca.crt
 WORKDIR /contracts
 COPY contracts/package.json contracts/package-lock.json ./
 RUN npm install --no-audit --no-fund
@@ -118,6 +131,8 @@ COPY --from=deploy-gen /out-deploy/ /
 # ---------------------------------------------------------------------------
 FROM scratch AS tools-out
 COPY --from=go-build /out/contract-deploy /
+COPY --from=go-build /out/contract-calls /
+COPY --from=go-build /out/ratls-softauth /
 
 # ---------------------------------------------------------------------------
 # Gramine base (Ubuntu 24.04 + the patched Gramine tree)
@@ -154,6 +169,12 @@ ARG COLLATERAL_URL=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
 ARG NTP_SERVERS=
+# The deployment's node list, rendered into the manifest as the
+# node's initial local list: the same NODES value the finalize
+# run's setup calls write into the contract. A node uses the
+# local list until the contract's list is adopted; from then on
+# the contract is the list's only source.
+ARG NODES=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
@@ -162,6 +183,7 @@ ARG DEBUG=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
     TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL NTP_SERVERS=$NTP_SERVERS \
+    NODES=$NODES \
     GOOGLE_JWKS_URL=$GOOGLE_JWKS_URL APPLE_JWKS_URL=$APPLE_JWKS_URL \
     DEBUG=$DEBUG
 WORKDIR /app
@@ -210,6 +232,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
+      -Dnodes="$NODES" \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
@@ -346,6 +369,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
+      -Dnodes="$NODES" \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
