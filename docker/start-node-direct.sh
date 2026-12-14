@@ -12,7 +12,7 @@
 # file to edit.
 #
 # Usage:
-#   ./start-node-direct.sh --node-id ID --raft-adv HOST:PORT \
+#   ./start-node-direct.sh --raft-adv HOST:PORT \
 #       --data-dir DIR [--port N] [--name NAME] \
 #       [--soft-node-file PATH]
 #
@@ -26,10 +26,9 @@ set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-node-direct.sh --node-id ID --raft-adv HOST:PORT --data-dir DIR [--port N] [--name NAME] [--soft-node-file PATH]" >&2
+  echo "usage: ./start-node-direct.sh --raft-adv HOST:PORT --data-dir DIR [--port N] [--name NAME] [--soft-node-file PATH]" >&2
 }
 
-NODE_ID=""
 RAFT_ADV=""
 DATA_DIR=""
 PORT=3000
@@ -37,9 +36,6 @@ NAME=ratls-node
 SOFT_NODE_FILE=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --node-id)
-      [ $# -ge 2 ] || { echo "start-node-direct: --node-id needs a value: this node's unique id" >&2; exit 2; }
-      NODE_ID=$2; shift 2 ;;
     --raft-adv)
       [ $# -ge 2 ] || { echo "start-node-direct: --raft-adv needs a value: this node's advertised node-to-node address, bare host:port" >&2; exit 2; }
       RAFT_ADV=$2; shift 2 ;;
@@ -62,7 +58,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$NODE_ID" ] || { echo "start-node-direct: missing required parameter --node-id: this node's unique id" >&2; usage; exit 2; }
 [ -n "$RAFT_ADV" ] || { echo "start-node-direct: missing required parameter --raft-adv: this node's advertised node-to-node address, bare host:port, reachable by the other nodes" >&2; usage; exit 2; }
 [ -n "$DATA_DIR" ] || { echo "start-node-direct: missing required parameter --data-dir: the host directory holding this node's data (created when missing)" >&2; usage; exit 2; }
 
@@ -115,7 +110,7 @@ echo "ratls-node: DIRECT test mode (no SGX protection)"
 if [ -n "$SOFT_NODE_FILE" ]; then
   exec docker run --rm --name "$NAME" --network ratls-net \
     -e RATLS_MODE=direct \
-    -e RATLS_NODE_ID="$NODE_ID" -e RATLS_RAFT_ADV="$RAFT_ADV" \
+    -e RATLS_RAFT_ADV="$RAFT_ADV" \
     -p "$PORT:3000" -p "$RAFT_PORT:4002" \
     -v "$DATA_DIR:/data" \
     -v "$SOFT_NODE_FILE:/app/node.json:ro" \
@@ -123,7 +118,7 @@ if [ -n "$SOFT_NODE_FILE" ]; then
 fi
 exec docker run --rm --name "$NAME" --network ratls-net \
   -e RATLS_MODE=direct \
-  -e RATLS_NODE_ID="$NODE_ID" -e RATLS_RAFT_ADV="$RAFT_ADV" \
+  -e RATLS_RAFT_ADV="$RAFT_ADV" \
   -p "$PORT:3000" -p "$RAFT_PORT:4002" \
   -v "$DATA_DIR:/data" \
   ratls-node:latest

@@ -60,7 +60,7 @@
 #   CHAIN_ID        chain id
 #   GOOGLE_IDS/APPLE_IDS  accepted OAuth audiences (comma-separated)
 #   NODES           the deployment's node list, a JSON array of
-#                   {"id","raft"} entries; the finalize run's setup
+#                   raft address strings; the finalize run's setup
 #                   calls write it into the contract as
 #                   ratls.config.nodes, the one list every node
 #                   reads and follows from the contract
@@ -98,9 +98,9 @@ fi
 # Refuse that state by name instead of building on it.
 if [ -n "${NODES:-}" ]; then
   case "$NODES" in
-    *'"id"'*) ;;
+    *'"'*) ;;
     *)
-      echo "error: the NODES value read from .env is not the JSON node list (no quoted \"id\" key survived): $NODES" >&2
+      echo "error: the NODES value read from .env is not the JSON node list (no quoted address survived): $NODES" >&2
       echo "Write the value in .env with its double quotes escaped, as the template's NODES line shows." >&2
       exit 1
       ;;

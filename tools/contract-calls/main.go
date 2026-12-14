@@ -203,39 +203,29 @@ func packUint256(v *big.Int) ([]byte, error) {
 	return abi.Arguments{{Type: uint256}}.Pack(v)
 }
 
-// nodeListEntry is one entry of the ratls.config.nodes list:
-// the node's unique id and its advertised raft address. A node
-// recognises itself in the list by its id alone, never by its
-// address.
-type nodeListEntry struct {
-	ID   string `json:"id"`
-	Raft string `json:"raft"`
-}
-
 // parseNodeList validates a node list input (the NODES build
 // input) and renders it in the canonical shape the contract
-// stores: a JSON array of {"id", "raft"} entries. Every entry
-// must carry both fields, and ids must be unique.
+// stores: a JSON array of raft address strings, one per node.
+// The list carries addresses only: a node's id is generated at
+// startup and appears in no configuration. Every entry must
+// be a non-empty address, and addresses must be unique.
 func parseNodeList(s string) ([]byte, error) {
-	var list []nodeListEntry
+	var list []string
 	if err := json.Unmarshal([]byte(s), &list); err != nil {
-		return nil, fmt.Errorf("the node list is not a JSON array of {\"id\", \"raft\"} entries: %w", err)
+		return nil, fmt.Errorf("the node list is not a JSON array of raft address strings: %w", err)
 	}
 	if len(list) == 0 {
 		return nil, fmt.Errorf("the node list is empty; name at least one node")
 	}
 	seen := map[string]bool{}
-	for _, e := range list {
-		if e.ID == "" {
-			return nil, fmt.Errorf("node list entry with raft address %q carries no id; every entry needs a unique id and a raft address", e.Raft)
+	for _, addr := range list {
+		if addr == "" {
+			return nil, fmt.Errorf("the node list carries an empty entry; every entry is a node's raft address")
 		}
-		if e.Raft == "" {
-			return nil, fmt.Errorf("node list entry %q carries no raft address; every entry needs a unique id and a raft address", e.ID)
+		if seen[addr] {
+			return nil, fmt.Errorf("node list carries the address %q twice; addresses must be unique", addr)
 		}
-		if seen[e.ID] {
-			return nil, fmt.Errorf("node list carries the id %q twice; ids must be unique", e.ID)
-		}
-		seen[e.ID] = true
+		seen[addr] = true
 	}
 	return json.Marshal(list)
 }

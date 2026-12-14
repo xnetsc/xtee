@@ -380,40 +380,32 @@ const registryABI = `[
 // list lives under.
 var nodesConfigKey = crypto.Keccak256Hash([]byte("ratls.config.nodes"))
 
-// nodeListEntry is one node-list entry: the unique node id and
-// the raft address peers dial. The same shape is the .env NODES
-// value and the ratls.config.nodes contract value.
-type nodeListEntry struct {
-	ID   string `json:"id"`
-	Raft string `json:"raft"`
-}
-
 // parseNodeList validates a node list and renders it in the
-// canonical shape the contract stores: a JSON array of {"id",
-// "raft"} entries. Every entry must carry both fields, and ids
-// must be unique. It mirrors the validation contract-calls
-// applies when it renders the initial setup calls, so a list
-// accepted at deployment time is accepted here too.
-func parseNodeList(s string) ([]byte, []nodeListEntry, error) {
-	var list []nodeListEntry
+// canonical shape the contract stores: a JSON array of raft
+// address strings, one per node. The list carries addresses
+// only: a node's id is generated at startup and appears in no
+// configuration. Every entry must be a non-empty address, and
+// addresses must be unique. It mirrors the validation
+// contract-calls applies when it renders the initial setup
+// calls, so a list accepted at deployment time is accepted
+// here too.
+func parseNodeList(s string) ([]byte, []string, error) {
+	var list []string
 	if err := json.Unmarshal([]byte(s), &list); err != nil {
-		return nil, nil, fmt.Errorf("the node list is not a JSON array of {\"id\", \"raft\"} entries: %w", err)
+		return nil, nil, fmt.Errorf("the node list is not a JSON array of raft address strings: %w", err)
 	}
 	if len(list) == 0 {
 		return nil, nil, fmt.Errorf("the node list is empty; name at least one node")
 	}
 	seen := map[string]bool{}
-	for _, e := range list {
-		if e.ID == "" {
-			return nil, nil, fmt.Errorf("node list entry with raft address %q carries no id; every entry needs a unique id and a raft address", e.Raft)
+	for _, addr := range list {
+		if addr == "" {
+			return nil, nil, fmt.Errorf("the node list carries an empty entry; every entry is a node's raft address")
 		}
-		if e.Raft == "" {
-			return nil, nil, fmt.Errorf("node list entry %q carries no raft address; every entry needs a unique id and a raft address", e.ID)
+		if seen[addr] {
+			return nil, nil, fmt.Errorf("node list carries the address %q twice; addresses must be unique", addr)
 		}
-		if seen[e.ID] {
-			return nil, nil, fmt.Errorf("node list carries the id %q twice; ids must be unique", e.ID)
-		}
-		seen[e.ID] = true
+		seen[addr] = true
 	}
 	canonical, err := json.Marshal(list)
 	if err != nil {
@@ -423,16 +415,16 @@ func parseNodeList(s string) ([]byte, []nodeListEntry, error) {
 }
 
 // nodeListsMatch reports whether two node lists carry the same
-// entries, regardless of order: the list is a set of nodes, and
-// a pure reordering is not a change worth a new configuration
-// version.
-func nodeListsMatch(a, b []nodeListEntry) bool {
+// addresses, regardless of order: the list is a set of nodes,
+// and a pure reordering is not a change worth a new
+// configuration version.
+func nodeListsMatch(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	sorted := func(list []nodeListEntry) []nodeListEntry {
-		out := append([]nodeListEntry(nil), list...)
-		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	sorted := func(list []string) []string {
+		out := append([]string(nil), list...)
+		sort.Strings(out)
 		return out
 	}
 	as, bs := sorted(a), sorted(b)

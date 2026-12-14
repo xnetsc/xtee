@@ -256,18 +256,16 @@ if [ -f "$WORK/deployed-address" ] && [ "$(cat "$WORK/deployed-address")" != "$C
 fi
 printf '%s\n' "$CONTRACT_ADDR" > "$WORK/deployed-address"
 
-FIRST=$(printf '%s' "$NODES" | sed -n 's/^[[:space:]]*\[[[:space:]]*{\([^}]*\)}.*/\1/p')
-NODE_ID=$(printf '%s' "$FIRST" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-RAFT_ADV=$(printf '%s' "$FIRST" | sed -n 's/.*"raft"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-if [ -z "$NODE_ID" ] || [ -z "$RAFT_ADV" ]; then
-  echo "direct-up: the first entry of the NODES list in .env does not parse as an {\"id\", \"raft\"} entry: $NODES" >&2
+RAFT_ADV=$(printf '%s' "$NODES" | sed -n 's/^[[:space:]]*\[[[:space:]]*"\([^"]*\)".*/\1/p')
+if [ -z "$RAFT_ADV" ]; then
+  echo "direct-up: the first entry of the NODES list in .env does not parse as a raft address: $NODES" >&2
   exit 1
 fi
 RAFT_HOST=${RAFT_ADV%%:*}
 docker rm -f "$RAFT_HOST" >/dev/null 2>&1 || true
-echo "direct-up: starting node $NODE_ID ($RAFT_ADV)"
+echo "direct-up: starting node $RAFT_ADV"
 nohup ./docker/start-node-direct.sh \
-  --node-id "$NODE_ID" --raft-adv "$RAFT_ADV" \
+  --raft-adv "$RAFT_ADV" \
   --data-dir "$ROOT/$WORK/node-data" \
   --port 3000 --name "$RAFT_HOST" \
   --soft-node-file "$ROOT/$WORK/authority/node-node.json" \
@@ -295,15 +293,15 @@ done
 cat <<EOF
 direct-up: the local test node is serving.
 
-  node        $NODE_ID ($RAFT_ADV), container $RAFT_HOST
+  node        $RAFT_ADV, container $RAFT_HOST
   gateway     http://127.0.0.1:3000
   contract    $CONTRACT_ADDR on the local chain (id $CHAIN_ID)
   node log    $WORK/node.log
   work dir    $WORK (key, authority, setup calls, node data)
 
 Further nodes of the NODES list start the same way, one
-start-node-direct.sh call per entry, with that entry's id and
-raft address, a fresh data directory, a free gateway port, the
+start-node-direct.sh call per entry, with that entry's raft
+address, a fresh data directory, a free gateway port, the
 entry's raft host as the container name, and the same
 --soft-node-file $ROOT/$WORK/authority/node-node.json.
 
