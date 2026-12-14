@@ -61,8 +61,6 @@ FROM gramine-base AS node
 ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
 ARG REGISTRY_RPC=http://127.0.0.1:8545
 ARG CHAIN_ID=31337
-ARG NODE_ID=db1
-ARG RAFT_ADV=ratls-node:4002
 ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
@@ -73,11 +71,12 @@ ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
+ARG DEBUG=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
-    NODE_ID=$NODE_ID RAFT_ADV=$RAFT_ADV \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
     TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL NTP_SERVERS=$NTP_SERVERS \
-    GOOGLE_JWKS_URL=$GOOGLE_JWKS_URL APPLE_JWKS_URL=$APPLE_JWKS_URL
+    GOOGLE_JWKS_URL=$GOOGLE_JWKS_URL APPLE_JWKS_URL=$APPLE_JWKS_URL \
+    DEBUG=$DEBUG
 WORKDIR /app
 COPY --from=go-build /out/ratls-node /app/ratls-node
 COPY --from=go-build /out/rqlited /app/rqlited
@@ -114,7 +113,6 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       done; \
     fi \
  && gramine-manifest \
-      -Dnode_id=$NODE_ID -Draft_adv=$RAFT_ADV \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
@@ -173,8 +171,6 @@ FROM gramine-base AS artifacts-build
 ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
 ARG REGISTRY_RPC=http://127.0.0.1:8545
 ARG CHAIN_ID=31337
-ARG NODE_ID=db1
-ARG RAFT_ADV=ratls-node:4002
 ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
@@ -185,6 +181,8 @@ ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
+ARG DEBUG=
+ENV DEBUG=$DEBUG
 WORKDIR /work
 COPY --from=go-build /out/ratls-node /work/node/ratls-node
 COPY --from=go-build /out/rqlited /work/node/rqlited
@@ -224,7 +222,6 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       done; \
     fi \
  && gramine-manifest \
-      -Dnode_id=$NODE_ID -Draft_adv=$RAFT_ADV \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \

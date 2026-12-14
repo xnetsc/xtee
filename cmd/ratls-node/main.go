@@ -10,13 +10,20 @@
 // The command line is rqlited's, passed through unchanged (the
 // manifest's loader.argv); the gateway is configured through
 // its environment (the manifest's loader.env), exactly as when
-// the two halves ran as separate programs. The database half
-// starts first; the gateway starts once the database socket
-// accepts connections, which is after the database's startup
-// gate (contract reachable, configuration resolved) has passed,
-// so the node serves app clients only when the whole node is
-// up. A fatal failure in either half ends the process, as it
-// did under the former supervisor.
+// the two halves ran as separate programs. The two per-node
+// values, the node ID and the advertised Raft address, arrive
+// through the environment instead: the manifest declares
+// RATLS_NODE_ID and RATLS_RAFT_ADV as passthrough variables, so
+// the operator supplies them at start time, they never enter
+// the signed manifest, and every node of a deployment presents
+// the same measurement. main turns them into the database's
+// -node-id and -raft-adv-addr flags. The database half starts
+// first; the gateway starts once the database socket accepts
+// connections, which is after the database's startup gate
+// (contract reachable, configuration resolved) has passed, so
+// the node serves app clients only when the whole node is up.
+// A fatal failure in either half ends the process, as it did
+// under the former supervisor.
 package main
 
 import (
@@ -42,7 +49,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go rqlitedsvc.Run(ctx, os.Args[1:])
+	go rqlitedsvc.Run(ctx, databaseArgs())
 
 	if err := waitForSocket(ctx, hostCfg.DBSocket); err != nil {
 		log.Fatalf("ratls-node: %v", err)
@@ -51,6 +58,23 @@ func main() {
 	if err := host.Run(ctx, hostCfg); err != nil {
 		log.Fatalf("ratls-node: framework host: %v", err)
 	}
+}
+
+// databaseArgs assembles the database half's argument list:
+// the per-node flags derived from the passthrough environment
+// (see the package comment), followed by the manifest's own
+// arguments. An unset variable adds no flag, and the database
+// applies its own defaults (the node ID defaults to the
+// advertised Raft address, which defaults to the bind address).
+func databaseArgs() []string {
+	args := []string{}
+	if v := os.Getenv("RATLS_NODE_ID"); v != "" {
+		args = append(args, "-node-id", v)
+	}
+	if v := os.Getenv("RATLS_RAFT_ADV"); v != "" {
+		args = append(args, "-raft-adv-addr", v)
+	}
+	return append(args, os.Args[1:]...)
 }
 
 // waitForSocket waits until the database's Unix socket accepts

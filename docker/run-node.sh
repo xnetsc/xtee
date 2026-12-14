@@ -8,6 +8,14 @@
 #                  testing, with no SGX protection of any kind
 set -e
 cd /app
+# Per-node identity: the manifest declares RATLS_NODE_ID and
+# RATLS_RAFT_ADV as passthrough environment variables, so the
+# values come from the container's environment at start time
+# and never enter the signed manifest. NODE_ID and RAFT_ADV are
+# accepted as the operator-facing names for the same values.
+RATLS_NODE_ID="${RATLS_NODE_ID:-${NODE_ID:-}}"
+RATLS_RAFT_ADV="${RATLS_RAFT_ADV:-${RAFT_ADV:-}}"
+export RATLS_NODE_ID RATLS_RAFT_ADV
 if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
   echo "ratls-node: DIRECT test mode (no SGX protection)"
   PLUGIN_FILE="${PLUGIN:-/app/business.so}"
@@ -24,7 +32,6 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     printf '%s,' "$(basename "$f")"
   done)
   DIRECT=1 DATA_KEY_MODE=plain gramine-manifest \
-    -Dnode_id="${NODE_ID:-db1}" -Draft_adv="${RAFT_ADV:-localhost:4002}" \
     -Dregistry_rpc="${REGISTRY_RPC:-http://127.0.0.1:8545}" \
     -Dcontract_addr="${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}" \
     -Dchain_id="${CHAIN_ID:-31337}" \

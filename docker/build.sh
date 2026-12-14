@@ -24,14 +24,21 @@
 # standard Docker images. With a working Docker daemon,
 # `docker buildx build` over the same Dockerfile works too.
 #
-# Configuration is baked into the manifest at build time. Values
-# come from .env in the repository root when it exists (an example
-# with unsafe local values is committed), or from the environment:
+# Deployment configuration is baked into the manifest at build
+# time. Values come from .env in the repository root when it
+# exists (an example with unsafe local values is committed), or
+# from the environment:
 #   CONTRACT_ADDR   registry contract address (deploy the contract first)
 #   REGISTRY_RPC    chain RPC endpoint written into the manifest
 #   CHAIN_ID        chain id
-#   RAFT_ADV        advertised node-to-node address of the node
 #   GOOGLE_IDS/APPLE_IDS  accepted OAuth audiences (comma-separated)
+#
+# The per-node values are not build inputs: NODE_ID and
+# RAFT_ADV (or RATLS_NODE_ID and RATLS_RAFT_ADV directly) are
+# supplied in the container's environment at start time and
+# reach the node through the manifest's passthrough variables,
+# so one built image serves every node of a deployment with a
+# single measurement.
 #
 # One command from a fresh clone:  bash docker/build.sh
 # The output directory docker/dist is self-contained: the image
@@ -67,7 +74,6 @@ fi
 ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg REGISTRY_RPC="$REGISTRY_RPC"
       --build-arg CHAIN_ID="$CHAIN_ID"
-      --build-arg RAFT_ADV="${RAFT_ADV:-ratls-node:4002}"
       --build-arg GOOGLE_IDS="${GOOGLE_IDS:-}"
       --build-arg APPLE_IDS="${APPLE_IDS:-}"
       --build-arg TCB_POLICY="${TCB_POLICY:-}"
