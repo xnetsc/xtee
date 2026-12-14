@@ -19,20 +19,21 @@ FROM docker.io/library/golang:1.27-bookworm AS go-build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod go.sum ./
-# The module cache is staged into the build context by
-# docker/build.sh (docker/.gomodcache), and this stage builds
-# in module mode against it. It must not build in vendor mode:
-# a vendored build compiles the plugin contract package
-# (pluginapi) out of the vendor copy, while a Go plugin
-# compiles it out of the source directory its own module's
-# replace names, and plugin.Open's build-identity check then
-# refuses the plugin as built against a different version of
-# the package. In module mode the host and the plugin resolve
-# the contract to the same source directory and the identity
-# holds, exactly as in every non-image build of this tree.
-ENV GOPROXY=off GOFLAGS=-mod=mod GOMODCACHE=/src/docker/.gomodcache
 COPY . .
+# The module graph is downloaded inside this build, so the
+# machine running docker/build.sh needs no Go toolchain of its
+# own; after the download, the stage builds offline in module
+# mode. It must not build in vendor mode: a vendored build
+# compiles the plugin contract package (pluginapi) out of the
+# vendor copy, while a Go plugin compiles it out of the source
+# directory its own module's replace names, and plugin.Open's
+# build-identity check then refuses the plugin as built against
+# a different version of the package. In module mode the host
+# and the plugin resolve the contract to the same source
+# directory and the identity holds, exactly as in every
+# non-image build of this tree.
+RUN go mod download
+ENV GOPROXY=off GOFLAGS=-mod=mod
 # The business library is produced in the form the one plugin
 # mechanism declaration names (RATLS_HOST_PLUGIN_MECHANISM,
 # passed by docker/build.sh from the deployment configuration;
@@ -44,12 +45,14 @@ COPY . .
 # plugin.Open admits a plugin only from a host built with the
 # same toolchain against the same contract source. The plugin
 # project is its own module, so its build resolves its own
-# module graph (-mod=mod) against the staged module cache,
+# module graph (-mod=mod) against this stage's module cache,
 # the same module mode the host above builds in.
 ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG RATLS_HOST_PLUGIN_SOURCE=
 RUN go build -o /out/ratls-node ./cmd/ratls-node \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
+ && go build -o /out/contract-calls ./tools/contract-calls \
+ && go build -o /out/contract-deploy ./tools/contract-deploy \
  && if [ "$RATLS_HOST_PLUGIN_MECHANISM" = "goplugin" ]; then \
       if [ -z "$RATLS_HOST_PLUGIN_SOURCE" ]; then \
         echo "RATLS_HOST_PLUGIN_MECHANISM=goplugin requires RATLS_HOST_PLUGIN_SOURCE to name the plugin source directory" >&2; exit 1; \
@@ -72,14 +75,49 @@ RUN mkdir -p /out/deps \
 # ---------------------------------------------------------------------------
 # Contract build: the deployable MeasurementRegistry artifact (ABI + bytecode)
 # ---------------------------------------------------------------------------
-# The contract artifact is compiled on the host before the image
-# build (docker/build.sh runs `npx hardhat compile`); this stage
-# only packages it.
+# The contract is compiled inside the build, so the machine
+# running docker/build.sh needs no Node.js of its own either.
+FROM docker.io/library/node:24-bookworm-slim AS contracts-compile
+WORKDIR /contracts
+COPY contracts/package.json contracts/package-lock.json ./
+RUN npm install --no-audit --no-fund
+COPY contracts/ ./
+RUN rm -rf artifacts cache && npx hardhat compile
+
 FROM scratch AS contracts-build
-COPY contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.json /out/MeasurementRegistry.json
+COPY --from=contracts-compile /contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.json /out/MeasurementRegistry.json
 
 FROM scratch AS contracts-out
 COPY --from=contracts-build /out/ /
+
+# ---------------------------------------------------------------------------
+# Contract deployment payload: the registry's creation payload
+# (deployment bytecode with the ABI-encoded constructor argument
+# appended), rendered by the contract-calls tool from the compiled
+# artifact and annotated for review. The operator signs and
+# broadcasts it with their own wallet (through the contract-deploy
+# tool); no build step holds a private key. Extracted by
+# docker/build.sh on every build.
+# ---------------------------------------------------------------------------
+FROM go-build AS deploy-gen
+ARG INITIAL_CONFIG_VERSION=0
+COPY --from=contracts-build /out/MeasurementRegistry.json /work/MeasurementRegistry.json
+RUN mkdir -p /out-deploy \
+ && /out/contract-calls deploy --artifact /work/MeasurementRegistry.json \
+      --initial-config-version "$INITIAL_CONFIG_VERSION" \
+      > /out-deploy/contract-deploy.json
+
+FROM scratch AS deploy-out
+COPY --from=deploy-gen /out-deploy/ /
+
+# ---------------------------------------------------------------------------
+# Operator tooling: the contract-deploy binary, extracted by
+# docker/build.sh into docker/dist on every build, so deploying
+# the contract and applying its setup calls need no Go toolchain
+# on the operator's machine either.
+# ---------------------------------------------------------------------------
+FROM scratch AS tools-out
+COPY --from=go-build /out/contract-deploy /
 
 # ---------------------------------------------------------------------------
 # Gramine base (Ubuntu 24.04 + the patched Gramine tree)
@@ -245,6 +283,12 @@ FROM gramine-base AS artifacts-build
 ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
 ARG REGISTRY_RPC=http://127.0.0.1:8545
 ARG CHAIN_ID=31337
+# NODES is not a manifest input either; the artifacts stage
+# takes it only as the input to the setup-calls rendering
+# below, where it becomes the ratls.config.nodes list the calls
+# write into the contract. It is the one source of the node
+# list for a deployment.
+ARG NODES=
 ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
@@ -261,6 +305,7 @@ ENV DEBUG=$DEBUG
 WORKDIR /work
 COPY --from=go-build /out/ratls-node /work/node/ratls-node
 COPY --from=go-build /out/business.so /work/node/business.so
+COPY --from=go-build /out/contract-calls /work/contract-calls
 # The manifest template names the binaries by their runtime paths
 # under /app (see sgx.trusted_files in the template), so the same
 # files must also exist at those paths in this stage, or
@@ -309,7 +354,21 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && gramine-sgx-sign --manifest node.manifest --key /work/enclave-key.pem --output node.manifest.sgx \
  && cp /work/node/node.manifest.sgx /work/node/node.sig /work/out/ \
  && python3 /work/measure.py /work/node/node.sig > /work/out/measurements.json \
- && cat /work/out/measurements.json
+ && cat /work/out/measurements.json \
+ # The setup calls the operator broadcasts after this finalize
+ # (through the contract-deploy tool) are rendered only when the
+ # run was given a real contract address; with the placeholder
+ # address there is no contract to set up yet, so no calls file
+ # is produced at all.
+ && if [ "$CONTRACT_ADDR" != "0x0000000000000000000000000000000000000001" ]; then \
+      /work/contract-calls calls \
+        --contract-addr "$CONTRACT_ADDR" --chain-id "$CHAIN_ID" \
+        --measurements /work/out/measurements.json \
+        --rpc "$REGISTRY_RPC" --nodes "$NODES" \
+        --tcb-policy "$TCB_POLICY" --ntp-servers "$NTP_SERVERS" \
+        --collateral-url "$COLLATERAL_URL" \
+        > /work/out/contract-calls.json; \
+    fi
 
 FROM scratch AS artifacts
 COPY --from=artifacts-build /work/out/ /

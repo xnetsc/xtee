@@ -1,28 +1,55 @@
 #!/usr/bin/env bash
 # Build all deployment artifacts into docker/dist/:
 #   ratls-node.tar            combined node image (docker save format)
+#   ratls-node.tar.sha256     checksum of the image file
 #   MeasurementRegistry.json  deployable contract artifact (ABI + bytecode)
+#   contract-deploy.json      the contract deployment payload (bytecode
+#                             with the ABI-encoded constructor argument
+#                             appended), annotated for review; the
+#                             operator signs and broadcasts it with
+#                             their own wallet, through contract-deploy
+#   contract-deploy           the operator-side deployment tool binary
 #   start-*.sh                paired start scripts, copied into docker/dist
 #   .env                      the configuration this build used
+#
+# No build step uses a private key. Contract deployment and
+# contract setup are unsigned payloads in these JSON artifacts;
+# signing and broadcasting them is the operator's step, with the
+# operator's own key, through the contract-deploy tool in this
+# same directory.
 #
 # This build does not sign the manifest and produces no
 # measurement: the contract parameters in .env are placeholders
 # until the contract is deployed. Signing, the measurement and
 # the final image are produced by docker/finalize.sh, which reruns
 # this script with FINALIZE=1 once the real contract address, RPC
-# endpoint and chain id are written into .env. Only a FINALIZE=1
+# endpoint and chain id are written into .env (the contract-deploy
+# tool writes them there after a deployment). Only a FINALIZE=1
 # run additionally produces:
 #   measurements.json         the node's one MRENCLAVE
 #   *.manifest.sgx, *.sig     signed SGX manifest used for the measurement
+#   contract-calls.json       the ordered contract setup calls
+#                             (register the measurement, then write
+#                             the deployment configuration),
+#                             annotated for review, for the operator
+#                             to broadcast in order through
+#                             contract-deploy; produced only when
+#                             the finalize was given a real contract
+#                             address, never for the placeholder
 #   enclave-key.pem           enclave signing key generated on first
 #                             finalize (production: replace with your
 #                             own key and finalize again)
 #
-# Builds run through buildah with chroot isolation and the vfs
-# storage driver, so they work in environments where a Docker
-# daemon cannot create containers; the resulting images are
-# standard Docker images. With a working Docker daemon,
-# `docker buildx build` over the same Dockerfile works too.
+# The build is driven through Docker (docker buildx over the
+# Dockerfile) when a Docker daemon answers; where none does but
+# buildah is present, buildah runs the same stages with chroot
+# isolation and the vfs storage driver. Either way the resulting
+# images are standard Docker images. Everything else the build
+# needs it arranges itself: the Go module tree is vendored and
+# the contract is compiled inside the image build, and the
+# patched Gramine tree is downloaded and checksum-verified
+# below, so the build machine needs no Go or Node.js toolchain
+# and no pre-fetched artifacts.
 #
 # Deployment configuration is baked into the manifest at build
 # time. Values come from .env in the repository root when it
@@ -32,6 +59,11 @@
 #   REGISTRY_RPC    chain RPC endpoint written into the manifest
 #   CHAIN_ID        chain id
 #   GOOGLE_IDS/APPLE_IDS  accepted OAuth audiences (comma-separated)
+#   NODES           the deployment's node list, a JSON array of
+#                   {"id","raft"} entries; the finalize run's setup
+#                   calls write it into the contract as
+#                   ratls.config.nodes, the one list every node
+#                   reads and follows from the contract
 #
 # The per-node value is not a build input: RAFT_ADV (or
 # RATLS_RAFT_ADV directly) is supplied in the container's
@@ -43,13 +75,13 @@
 #
 # One command from a fresh clone:  bash docker/build.sh
 # The output directory docker/dist is self-contained: the image
-# tar, the start-node.sh script that runs it, the deployable
-# contract artifact, measurements.json, and a copy of .env.
+# tar and its checksum, the start-node.sh script that runs it,
+# the deployable contract artifact and deployment payload, the
+# deployment tool, measurements.json, and a copy of .env.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DIST=docker/dist
 mkdir -p "$DIST"
-B="buildah --storage-driver vfs"
 
 if [ -f .env ]; then
   set -a
@@ -94,6 +126,61 @@ case "$RATLS_HOST_PLUGIN_MECHANISM" in
     exit 1
     ;;
 esac
+
+# The image builder: Docker when a daemon answers (Docker is
+# the one machine-level prerequisite of the build), buildah
+# where no daemon does. Both drivers run the same Dockerfile
+# stages and produce the same artifacts.
+if docker info >/dev/null 2>&1; then
+  DRIVER=docker
+elif command -v buildah >/dev/null 2>&1; then
+  DRIVER=buildah
+  B="buildah --storage-driver vfs"
+else
+  echo "error: no image builder is available: this build needs Docker (see the README prerequisites) or buildah" >&2
+  exit 1
+fi
+echo "image builder: $DRIVER"
+
+# build_target <stage> <tag>: build one Dockerfile stage into a
+# tagged image.
+build_target() {
+  local target=$1 tag=$2
+  if [ "$DRIVER" = docker ]; then
+    docker buildx build --network host -f docker/Dockerfile \
+      "${SECRET_FLAGS[@]}" \
+      --target "$target" "${ARGS[@]}" -t "$tag" --load .
+  else
+    $B bud --isolation chroot --network host -f docker/Dockerfile \
+      "${SECRET_FLAGS[@]}" \
+      --target "$target" "${ARGS[@]}" -t "$tag" .
+  fi
+}
+
+# extract_stage <stage> <tag>: build one stage and materialise
+# its root filesystem into a fresh temporary directory, whose
+# path is printed. The caller copies what it needs out of it
+# and removes it.
+extract_stage() {
+  local target=$1 tag=$2 tmp cid mnt
+  tmp=$(mktemp -d)
+  if [ "$DRIVER" = docker ]; then
+    docker buildx build --network host -f docker/Dockerfile \
+      "${SECRET_FLAGS[@]}" \
+      --target "$target" "${ARGS[@]}" \
+      --output "type=local,dest=$tmp" .
+  else
+    $B bud --isolation chroot --network host -f docker/Dockerfile \
+      "${SECRET_FLAGS[@]}" \
+      --target "$target" "${ARGS[@]}" -t "$tag" .
+    cid=$($B from "$tag")
+    mnt=$($B mount "$cid")
+    cp -a "$mnt/." "$tmp/"
+    $B umount "$cid" || true
+    $B rm "$cid" || true
+  fi
+  printf '%s\n' "$tmp"
+}
 
 # ---------------------------------------------------------------------------
 # Patched Gramine: download the compiled tree published for
@@ -150,35 +237,34 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg NTP_SERVERS="${NTP_SERVERS:-}"
       --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
       --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}"
+      --build-arg NODES="${NODES:-}"
+      --build-arg INITIAL_CONFIG_VERSION="${INITIAL_CONFIG_VERSION:-0}"
       --build-arg RATLS_HOST_PLUGIN_MECHANISM="$RATLS_HOST_PLUGIN_MECHANISM"
       --build-arg RATLS_HOST_PLUGIN_SOURCE="${RATLS_HOST_PLUGIN_SOURCE:-}")
 
-# Stage the Go module cache and the host CA bundle so the image
-# build needs no module downloads and can verify TLS through the
-# host's egress proxy. The staged inputs (the module cache, the
-# CA bundle and the patched Gramine tree) are removed again when
-# the build ends. The image build compiles in module mode from
-# this cache, never from a vendor tree: a vendor tree build
-# compiles the shared plugin contract package out of the vendor
-# copy, and plugin.Open then refuses every Go plugin as built
-# against a different version of that package (see the go-build
-# stage of docker/Dockerfile).
-GO_BIN=$(command -v go || echo "$HOME/workspace/envs/go/bin/go")
-mkdir -p docker/.gomodcache
-GOMODCACHE="$PWD/docker/.gomodcache" "$GO_BIN" mod download
+# Stage the host CA bundle so the image build can verify TLS
+# through the host's egress proxy. The staged inputs (the CA
+# bundle and the patched Gramine tree) are removed again when
+# the build ends.
 mkdir -p docker/.ca
 cp /etc/ssl/certs/ca-certificates.crt docker/.ca/ca-certificates.crt
-trap 'rm -rf docker/.gomodcache docker/.ca docker/.gramine' EXIT
+trap 'rm -rf docker/.ca docker/.gramine' EXIT
 
-# Contract dependencies are build-time only and never enter the
-# repository; install them on a fresh clone, then compile.
-(cd contracts && { [ -d node_modules ] || npm install --no-audit --no-fund; } && npx hardhat compile)
-cp contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.json \
-   "$DIST/MeasurementRegistry.json"
+# The contract artifact, the deployment payload and the
+# deployment tool all come out of the image build; extract
+# them into dist.
+stage=$(extract_stage contracts-out ratls-contracts:tmp)
+cp "$stage/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
+rm -rf "$stage"
+stage=$(extract_stage deploy-out ratls-deploy:tmp)
+cp "$stage/contract-deploy.json" "$DIST/contract-deploy.json"
+rm -rf "$stage"
+stage=$(extract_stage tools-out ratls-tools:tmp)
+cp "$stage/contract-deploy" "$DIST/contract-deploy"
+chmod +x "$DIST/contract-deploy"
+rm -rf "$stage"
 
-$B bud --isolation chroot --network host -f docker/Dockerfile \
-  "${SECRET_FLAGS[@]}" \
-  --target node "${ARGS[@]}" -t ratls-node:latest .
+build_target node ratls-node:latest
 # Gate the node image on its packaged business library set and
 # its entrypoint binary: in a stage derived from the node image
 # itself (its own loader and system libraries), simulate the
@@ -188,24 +274,30 @@ $B bud --isolation chroot --network host -f docker/Dockerfile \
 # the packaged set cannot be loaded, or a dependency resolves
 # outside the trusted files, this step fails and aborts the
 # build with the specific reason.
-$B bud --isolation chroot --network host -f docker/Dockerfile \
-  --target node-loadcheck "${ARGS[@]}" -t ratls-node-loadcheck:tmp .
+build_target node-loadcheck ratls-node-loadcheck:tmp
 echo "plugin load check passed: the packaged business library set loads and its dependency closure is in the manifest trusted files"
 echo "binary checks passed: the dependency closure of ratls-node is in the manifest trusted files"
-rm -f "$DIST/ratls-node.tar"
-$B push ratls-node:latest "docker-archive:$DIST/ratls-node.tar:ratls-node:latest"
+if [ "$DRIVER" = docker ]; then
+  docker save -o "$DIST/ratls-node.tar" ratls-node:latest
+else
+  rm -f "$DIST/ratls-node.tar"
+  $B push ratls-node:latest "docker-archive:$DIST/ratls-node.tar:ratls-node:latest"
+fi
+(cd "$DIST" && sha256sum ratls-node.tar > ratls-node.tar.sha256)
 
 if [ "${FINALIZE:-0}" = "1" ]; then
-  $B bud --isolation chroot --network host -f docker/Dockerfile \
-    "${SECRET_FLAGS[@]}" \
-    --target artifacts "${ARGS[@]}" -t ratls-artifacts:tmp .
-  cid=$($B from ratls-artifacts:tmp)
-  mnt=$($B mount "$cid")
-  cp "$mnt/measurements.json" "$DIST/measurements.json"
-  cp "$mnt/"*.manifest.sgx "$mnt/"*.sig "$DIST/"
-  cp "$mnt/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
-  $B umount "$cid" || true
-  $B rm "$cid" || true
+  stage=$(extract_stage artifacts ratls-artifacts:tmp)
+  cp "$stage/measurements.json" "$DIST/measurements.json"
+  cp "$stage/"*.manifest.sgx "$stage/"*.sig "$DIST/"
+  cp "$stage/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
+  # The setup calls exist only when this finalize was given a
+  # real contract address; remove any stale file so the dist
+  # never carries calls for a contract this run did not finalize.
+  rm -f "$DIST/contract-calls.json"
+  if [ -f "$stage/contract-calls.json" ]; then
+    cp "$stage/contract-calls.json" "$DIST/contract-calls.json"
+  fi
+  rm -rf "$stage"
 fi
 
 cp docker/start-node.sh docker/start-node-direct.sh "$DIST/"
