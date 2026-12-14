@@ -1,3 +1,32 @@
+diff --git a/libos/include/libos_accept_driver.h b/libos/include/libos_accept_driver.h
+new file mode 100644
+index 00000000..22292347
+--- /dev/null
++++ b/libos/include/libos_accept_driver.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: LGPL-3.0-or-later */
++/* Copyright (C) 2021 Intel Corporation
++ *                    Borys Popławski <borysp@invisiblethingslab.com>
++ */
++#pragma once
++
++#include "pal.h"
++
++/*
++ * The LibOS accept driver: a LibOS-internal thread (created at init, like the
++ * IPC worker thread) that produces accept-readiness for the listening pipe
++ * handles registered with it. See `libos/src/libos_accept_driver.c` for the
++ * full rationale.
++ *
++ * `libos_accept_driver_register()` is called for every listening pipe handle
++ * the LibOS creates (named UNIX sockets at `bind()`, and the server ends from
++ * `create_pipe()`); `libos_accept_driver_unregister()` is called before such
++ * a handle is destroyed, and returns only once no drive is in flight on it.
++ * Unregistering a handle that was never registered is a no-op.
++ */
++int init_accept_driver(void);
++void libos_accept_driver_register(PAL_HANDLE srv);
++void libos_accept_driver_unregister(PAL_HANDLE srv);
 diff --git a/libos/include/libos_handle.h b/libos/include/libos_handle.h
 index d0920cff..fdcd6c1d 100644
 --- a/libos/include/libos_handle.h
@@ -17,10 +46,27 @@ index d0920cff..fdcd6c1d 100644
      char* uri; /* PAL URI for this handle (if any). Does not change. */
  
 diff --git a/libos/src/fs/socket/fs.c b/libos/src/fs/socket/fs.c
-index 6542de55..88cd5a97 100644
+index 6542de55..239c14c1 100644
 --- a/libos/src/fs/socket/fs.c
 +++ b/libos/src/fs/socket/fs.c
-@@ -111,6 +111,14 @@ static int setflags(struct libos_handle* handle, unsigned int flags, unsigned in
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "api.h"
++#include "libos_accept_driver.h"
+ #include "libos_fs.h"
+ #include "libos_lock.h"
+ #include "libos_socket.h"
+@@ -23,6 +24,8 @@ static int close(struct libos_handle* handle) {
+     free(handle->info.sock.peek.buf);
+     /* No need for atomics - we are releasing the last reference, nothing can access it anymore. */
+     if (handle->info.sock.pal_handle) {
++        /* A no-op unless this was a listening socket registered at `bind()`. */
++        libos_accept_driver_unregister(handle->info.sock.pal_handle);
+         PalObjectDestroy(handle->info.sock.pal_handle);
+     }
+     return 0;
+@@ -111,6 +114,14 @@ static int setflags(struct libos_handle* handle, unsigned int flags, unsigned in
          goto out_set_flags;
      }
  
@@ -35,7 +81,7 @@ index 6542de55..88cd5a97 100644
      PAL_STREAM_ATTR attr;
      ret = PalStreamAttributesQueryByHandle(pal_handle, &attr);
      if (ret < 0) {
-@@ -227,7 +235,12 @@ static int checkin(struct libos_handle* handle) {
+@@ -227,7 +238,12 @@ static int checkin(struct libos_handle* handle) {
  static void post_poll(struct libos_handle* hdl, pal_wait_flags_t* pal_ret_events) {
      assert(hdl->type == TYPE_SOCK);
  
@@ -49,11 +95,350 @@ index 6542de55..88cd5a97 100644
          bool error_event = !!(*pal_ret_events & (PAL_WAIT_ERROR | PAL_WAIT_HANG_UP));
          check_connect_inprogress_on_poll(hdl, error_event);
      }
+diff --git a/libos/src/libos_accept_driver.c b/libos/src/libos_accept_driver.c
+new file mode 100644
+index 00000000..6ec13157
+--- /dev/null
++++ b/libos/src/libos_accept_driver.c
+@@ -0,0 +1,247 @@
++/* SPDX-License-Identifier: LGPL-3.0-or-later */
++/* Copyright (C) 2021 Intel Corporation
++ *                    Borys Popławski <borysp@invisiblethingslab.com>
++ */
++
++/*
++ * The LibOS accept driver.
++ *
++ * On the SGX PAL, accepting a connection on a listening pipe is only half of
++ * the work: the accepted end's secure-session handshake must also complete
++ * before the connection is accept-ready and can be handed out (a connection
++ * that is not accept-ready must be indistinguishable from a connection to a
++ * path nobody listens on). That accept-side work has to be produced even for
++ * connections nobody has called an accept for yet:
++ *
++ * - a blocking connect returns only once its connection is accept-ready, but
++ *   the accepting application thread may be the very thread that connects
++ *   only afterwards (connect-then-accept in one thread), or may accept only
++ *   after a readiness wait;
++ * - a readiness wait on a listener can only report a connection once the
++ *   connection was accepted and its handshake half completed, so a
++ *   poll-driven acceptor (the shape language runtimes use) never gets woken
++ *   for a connection that still sits in the host backlog.
++ *
++ * The work is therefore driven from here: a LibOS-internal thread (created at
++ * init through the same machinery as the IPC worker thread, running with a
++ * LibOS TCB, so every call it makes enters the PAL through the LibOS). The
++ * PAL itself starts no thread for this. The thread waits on the registered
++ * listeners' host fds through `PalStreamsWaitEvents()` and drives each
++ * listener through `PalStreamWaitForClient()` with `PAL_OPTION_DRIVE_ONLY`,
++ * which performs the host accepts and starts the handshakes without claiming
++ * anything; claiming stays with the existing accept paths.
++ */
++
++#include "api.h"
++#include "libos_accept_driver.h"
++#include "libos_internal.h"
++#include "libos_pollable_event.h"
++#include "libos_thread.h"
++#include "log.h"
++#include "pal.h"
++
++#define LOG_PREFIX "accept driver: "
++
++struct accept_driver_entry {
++    PAL_HANDLE srv;
++    /* Number of driver loop iterations currently between snapshot and drive
++     * for this entry. Only touched under `g_accept_driver_lock`, except that
++     * `libos_accept_driver_unregister()` polls it (under the lock, in a yield
++     * loop) after removing the entry from the registry. */
++    size_t inflight;
++};
++
++static spinlock_t g_accept_driver_lock = INIT_SPINLOCK_UNLOCKED;
++static struct accept_driver_entry** g_accept_driver_entries = NULL;
++static size_t g_accept_driver_count = 0;
++static size_t g_accept_driver_capacity = 0;
++
++static struct libos_thread* g_accept_driver_thread = NULL;
++
++void libos_accept_driver_register(PAL_HANDLE srv) {
++    if (!srv)
++        return;
++
++    struct accept_driver_entry* entry = malloc(sizeof(*entry));
++    if (!entry) {
++        log_error(LOG_PREFIX "failed to allocate a registry entry");
++        return;
++    }
++    entry->srv = srv;
++    entry->inflight = 0;
++
++    spinlock_lock(&g_accept_driver_lock);
++    for (size_t i = 0; i < g_accept_driver_count; i++) {
++        if (g_accept_driver_entries[i]->srv == srv) {
++            spinlock_unlock(&g_accept_driver_lock);
++            free(entry);
++            return;
++        }
++    }
++    if (g_accept_driver_count == g_accept_driver_capacity) {
++        size_t new_capacity = g_accept_driver_capacity ? g_accept_driver_capacity * 2 : 8;
++        struct accept_driver_entry** new_entries =
++            malloc(new_capacity * sizeof(*new_entries));
++        if (!new_entries) {
++            spinlock_unlock(&g_accept_driver_lock);
++            log_error(LOG_PREFIX "failed to grow the registry");
++            free(entry);
++            return;
++        }
++        memcpy(new_entries, g_accept_driver_entries,
++               g_accept_driver_count * sizeof(*new_entries));
++        free(g_accept_driver_entries);
++        g_accept_driver_entries = new_entries;
++        g_accept_driver_capacity = new_capacity;
++    }
++    g_accept_driver_entries[g_accept_driver_count++] = entry;
++    spinlock_unlock(&g_accept_driver_lock);
++
++    /* Wake the driver thread so it rebuilds its wait set with this listener
++     * included. Registration can predate the thread (the IPC listener is
++     * created first); the thread's first snapshot covers that case. */
++    if (g_accept_driver_thread)
++        set_pollable_event(&g_accept_driver_thread->pollable_event);
++}
++
++void libos_accept_driver_unregister(PAL_HANDLE srv) {
++    struct accept_driver_entry* entry = NULL;
++
++    spinlock_lock(&g_accept_driver_lock);
++    for (size_t i = 0; i < g_accept_driver_count; i++) {
++        if (g_accept_driver_entries[i]->srv == srv) {
++            entry = g_accept_driver_entries[i];
++            memmove(&g_accept_driver_entries[i], &g_accept_driver_entries[i + 1],
++                    (g_accept_driver_count - i - 1) * sizeof(*g_accept_driver_entries));
++            g_accept_driver_count--;
++            break;
++        }
++    }
++    if (!entry) {
++        spinlock_unlock(&g_accept_driver_lock);
++        return;
++    }
++    /* The entry is out of the registry, so no new drive can pick it up; wait
++     * for a drive already in flight on it to finish. The caller destroys the
++     * handle right after this returns. */
++    while (entry->inflight > 0) {
++        spinlock_unlock(&g_accept_driver_lock);
++        PalThreadYieldExecution();
++        spinlock_lock(&g_accept_driver_lock);
++    }
++    spinlock_unlock(&g_accept_driver_lock);
++    free(entry);
++
++    if (g_accept_driver_thread)
++        set_pollable_event(&g_accept_driver_thread->pollable_event);
++}
++
++static noreturn void accept_driver_main(void) {
++    PAL_HANDLE* handles = NULL;
++    pal_wait_flags_t* events = NULL;
++    pal_wait_flags_t* ret_events = NULL;
++    struct accept_driver_entry** snapshot = NULL;
++    size_t capacity = 0;
++
++    while (1) {
++        /* Snapshot the registry; slot 0 of the wait set is this thread's own
++         * pollable event, poked on every registry change. The snapshot holds
++         * each entry in flight (see `libos_accept_driver_unregister()`). */
++        spinlock_lock(&g_accept_driver_lock);
++        size_t count = g_accept_driver_count;
++        if (count > capacity) {
++            spinlock_unlock(&g_accept_driver_lock);
++            free(handles);
++            free(events);
++            free(ret_events);
++            free(snapshot);
++            handles = malloc((count + 1) * sizeof(*handles));
++            events = malloc((count + 1) * sizeof(*events));
++            ret_events = malloc((count + 1) * sizeof(*ret_events));
++            snapshot = malloc(count * sizeof(*snapshot));
++            if (!handles || !events || !ret_events || !snapshot) {
++                log_error(LOG_PREFIX "arrays allocation failed");
++                PalProcessExit(1);
++            }
++            capacity = count;
++            continue;
++        }
++        for (size_t i = 0; i < count; i++) {
++            snapshot[i] = g_accept_driver_entries[i];
++            snapshot[i]->inflight++;
++        }
++        spinlock_unlock(&g_accept_driver_lock);
++
++        handles[0] = g_accept_driver_thread->pollable_event.read_handle;
++        events[0] = PAL_WAIT_READ;
++        for (size_t i = 0; i < count; i++) {
++            handles[i + 1] = snapshot[i]->srv;
++            events[i + 1] = PAL_WAIT_READ;
++        }
++        memset(ret_events, 0, (count + 1) * sizeof(*ret_events));
++
++        /* The wait is event-driven: a connection arriving on any registered
++         * listener reports its host fd readable at once. The timeout only
++         * bounds how long a listener with a wedged handshake can keep this
++         * wait in its internal re-check slices, so the loop comes back here
++         * and the drive below sweeps the wedged connection out. */
++        uint64_t timeout_us = 100000;
++        int ret = PalStreamsWaitEvents(count + 1, handles, events, ret_events, &timeout_us);
++        if (ret < 0 && ret != PAL_ERROR_INTERRUPTED && ret != PAL_ERROR_TRYAGAIN) {
++            log_error(LOG_PREFIX "PalStreamsWaitEvents failed: %s", pal_strerror(ret));
++        }
++
++        if (ret_events[0])
++            clear_pollable_event(&g_accept_driver_thread->pollable_event);
++
++        /* Drive every registered listener, not only the ones the wait
++         * reported: a connection that arrived just after the wait snapshot is
++         * equally cheap to drive (the drive is nonblocking and ends at the
++         * first would-block), and a listener whose handshake just resolved
++         * needs no drive at all, which the drive call finds out itself. The
++         * result is not interesting here: accept errors are recorded on the
++         * PAL listener and surface to the claiming callers. */
++        for (size_t i = 0; i < count; i++) {
++            PAL_HANDLE dummy = NULL;
++            PalStreamWaitForClient(snapshot[i]->srv, &dummy,
++                                   PAL_OPTION_NONBLOCK | PAL_OPTION_DRIVE_ONLY);
++        }
++
++        spinlock_lock(&g_accept_driver_lock);
++        for (size_t i = 0; i < count; i++)
++            snapshot[i]->inflight--;
++        spinlock_unlock(&g_accept_driver_lock);
++    }
++}
++
++static int accept_driver_wrapper(void* arg) {
++    __UNUSED(arg);
++    assert(g_accept_driver_thread);
++
++    libos_tcb_init();
++    set_cur_thread(g_accept_driver_thread);
++
++    log_setprefix(libos_get_tcb());
++
++    log_debug(LOG_PREFIX "started");
++    accept_driver_main();
++    /* Unreachable. */
++}
++
++int init_accept_driver(void) {
++    g_accept_driver_thread = get_new_internal_thread();
++    if (!g_accept_driver_thread) {
++        return -ENOMEM;
++    }
++
++    PAL_HANDLE handle = NULL;
++    int ret = PalThreadCreate(accept_driver_wrapper, NULL, &handle);
++    if (ret < 0) {
++        put_thread(g_accept_driver_thread);
++        g_accept_driver_thread = NULL;
++        return pal_to_unix_errno(ret);
++    }
++
++    g_accept_driver_thread->pal_handle = handle;
++    return 0;
++}
+diff --git a/libos/src/libos_init.c b/libos/src/libos_init.c
+index 9c0d4ccc..290a71ee 100644
+--- a/libos/src/libos_init.c
++++ b/libos/src/libos_init.c
+@@ -15,6 +15,7 @@
+ #include "libos_fs_lock.h"
+ #include "libos_handle.h"
+ #include "libos_internal.h"
++#include "libos_accept_driver.h"
+ #include "libos_ipc.h"
+ #include "libos_lock.h"
+ #include "libos_process.h"
+@@ -474,6 +475,7 @@ noreturn void libos_init(const char* const* argv, const char* const* envp) {
+     RUN_INIT(init_elf_objects);
+     RUN_INIT(init_signal_handling);
+     RUN_INIT(init_ipc_worker);
++    RUN_INIT(init_accept_driver);
+ 
+     if (g_pal_public_state->parent_process) {
+         int ret = connect_to_process(g_process_ipc_ids.parent_vmid);
+@@ -597,6 +599,12 @@ int create_pipe(char* name, char* uri, size_t size, PAL_HANDLE* hdl, bool use_vm
+             return pal_to_unix_errno(ret);
+         }
+ 
++        /* Every server end created here is a listening pipe; register it with
++         * the accept driver (see `libos_accept_driver.c`). Callers unregister
++         * it before destroying it (the IPC worker's own listener lives for the
++         * whole process and is never unregistered). */
++        libos_accept_driver_register(pipe);
++
+         break; /* succeeded in creating the pipe with random/vmid name */
+     }
+ 
+diff --git a/libos/src/libos_pollable_event.c b/libos/src/libos_pollable_event.c
+index 1c317469..baa22662 100644
+--- a/libos/src/libos_pollable_event.c
++++ b/libos/src/libos_pollable_event.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "api.h"
++#include "libos_accept_driver.h"
+ #include "libos_internal.h"
+ #include "libos_pollable_event.h"
+ #include "libos_utils.h"
+@@ -49,6 +50,7 @@ int create_pollable_event(struct libos_pollable_event* event) {
+     ret = 0;
+ 
+ out:;
++    libos_accept_driver_unregister(srv_handle);
+     int tmp_ret = pal_to_unix_errno(PalStreamDelete(srv_handle, PAL_DELETE_ALL));
+     PalObjectDestroy(srv_handle);
+     if (!ret && tmp_ret) {
+diff --git a/libos/src/meson.build b/libos/src/meson.build
+index 8a461b2d..1bfd5a45 100644
+--- a/libos/src/meson.build
++++ b/libos/src/meson.build
+@@ -57,6 +57,7 @@ libos_sources = files(
+     'ipc/libos_ipc_sync.c',
+     'ipc/libos_ipc_vmid.c',
+     'ipc/libos_ipc_worker.c',
++    'libos_accept_driver.c',
+     'libos_async.c',
+     'libos_call.c',
+     'libos_checkpoint.c',
 diff --git a/libos/src/net/unix.c b/libos/src/net/unix.c
-index a8a1bf7f..2355e8fb 100644
+index a8a1bf7f..8ea8446c 100644
 --- a/libos/src/net/unix.c
 +++ b/libos/src/net/unix.c
-@@ -266,7 +266,15 @@ static int connect(struct libos_handle* handle, void* addr, size_t addrlen, bool
+@@ -16,6 +16,7 @@
+ 
+ #include "crypto.h"
+ #include "hex.h"
++#include "libos_accept_driver.h"
+ #include "libos_fs.h"
+ #include "libos_internal.h"
+ #include "libos_socket.h"
+@@ -154,6 +155,12 @@ static int bind(struct libos_handle* handle, void* addr, size_t addrlen) {
+ 
+     __atomic_store_n(&handle->info.sock.pal_handle, pal_handle, __ATOMIC_RELEASE);
+ 
++    /* From here on this handle is a listening pipe: register it with the
++     * accept driver, which produces accept-readiness for its connections
++     * (see `libos_accept_driver.c`). Unregistered in the socket `close` op
++     * before the PAL handle is destroyed. */
++    libos_accept_driver_register(pal_handle);
++
+     static_assert(sizeof(struct sockaddr_un) < sizeof(sock->local_addr),
+                   "need additional space for a nullbyte");
+     sock->local_addrlen = addrlen;
+@@ -266,7 +273,15 @@ static int connect(struct libos_handle* handle, void* addr, size_t addrlen, bool
      }
  
      interrupt_epolls(handle);
@@ -166,8 +551,93 @@ index b3e7a058..321d05cb 100644
              }
  
              if (items[i]->events & EPOLLONESHOT) {
+diff --git a/libos/src/sys/libos_pipe.c b/libos/src/sys/libos_pipe.c
+index 53af9d5e..9776a3fc 100644
+--- a/libos/src/sys/libos_pipe.c
++++ b/libos/src/sys/libos_pipe.c
+@@ -5,6 +5,7 @@
+  * Implementation of system calls "pipe", "pipe2", "mknod", and "mknodat".
+  */
+ 
++#include "libos_accept_driver.h"
+ #include "libos_flags_conv.h"
+ #include "libos_fs.h"
+ #include "libos_handle.h"
+@@ -34,8 +35,18 @@ static int create_pipes(struct libos_handle* srv, struct libos_handle* cli, int
+         return ret;
+     }
+ 
++    /* The connecting end is opened as a nonblocking (in-progress) PAL attempt,
++     * even for a blocking pipe: a blocking PAL connect waits for the pipe
++     * handshake, whose accept half only the `PalStreamWaitForClient()` below -
++     * on this same thread - can drive, so a blocking connect here could never
++     * resolve before the accept call that happens after it returns. With the
++     * attempt in flight, the accept call drives the accept side of the
++     * rendezvous, and the connecting end's outcome is confirmed afterwards
++     * (before the pair is handed out, so nothing about the pair's readiness is
++     * deferred to its first use). */
+     ret = PalStreamOpen(uri, PAL_ACCESS_RDWR, /*share_flags=*/0, PAL_CREATE_IGNORED,
+-                        LINUX_OPEN_FLAGS_TO_PAL_OPTIONS(flags), &hdl2);
++                        LINUX_OPEN_FLAGS_TO_PAL_OPTIONS(flags) | PAL_OPTION_NONBLOCK,
++                        &hdl2);
+     if (ret < 0) {
+         ret = pal_to_unix_errno(ret);
+         log_error("pipe connection failure");
+@@ -51,6 +62,32 @@ static int create_pipes(struct libos_handle* srv, struct libos_handle* cli, int
+         goto out;
+     }
+ 
++    /* The accepted end is accept-ready, which means the rendezvous completed;
++     * confirm the connecting end's outcome through the PAL wait, whose
++     * per-handle handshake wait resolves (or reports the attempt's error)
++     * within the PAL's handshake bound. */
++    {
++        pal_wait_flags_t events     = PAL_WAIT_WRITE;
++        pal_wait_flags_t ret_events = 0;
++        uint64_t timeout_us         = 0;
++        ret = PalStreamsWaitEvents(1, &hdl2, &events, &ret_events, &timeout_us);
++        if (ret < 0) {
++            ret = pal_to_unix_errno(ret);
++            log_error("pipe connection confirmation failure");
++            goto out;
++        }
++        if (ret_events & PAL_WAIT_ERROR) {
++            ret = pal_to_unix_errno(PAL_ERROR_CONNFAILED);
++            log_error("pipe connection failure");
++            goto out;
++        }
++        if (!(ret_events & PAL_WAIT_WRITE)) {
++            ret = -EIO;
++            log_error("pipe connection confirmation failure");
++            goto out;
++        }
++    }
++
+     assert(!srv->pal_handle);
+     assert(!cli->pal_handle);
+     srv->pal_handle = hdl1;
+@@ -74,11 +111,19 @@ static int create_pipes(struct libos_handle* srv, struct libos_handle* cli, int
+         if (ret < 0) {
+             goto out;
+         }
++    } else {
++        /* The connecting end was opened as a nonblocking PAL attempt (see
++         * above); restore the blocking mode the caller asked for. The accepted
++         * end already carries it (the accept call above applied it). */
++        ret = set_handle_nonblocking(cli, /*on=*/false);
++        if (ret < 0)
++            goto out;
+     }
+ 
+     ret = 0;
+ 
+ out:;
++    libos_accept_driver_unregister(hdl0);
+     int tmp_ret = PalStreamDelete(hdl0, PAL_DELETE_ALL);
+     PalObjectDestroy(hdl0);
+     if (ret || tmp_ret) {
 diff --git a/libos/src/sys/libos_socket.c b/libos/src/sys/libos_socket.c
-index db8e07a5..3911ef5e 100644
+index db8e07a5..b90969f9 100644
 --- a/libos/src/sys/libos_socket.c
 +++ b/libos/src/sys/libos_socket.c
 @@ -111,7 +111,13 @@ void check_connect_inprogress_on_poll(struct libos_handle* handle, bool error_ev
@@ -224,7 +694,94 @@ index db8e07a5..3911ef5e 100644
  long libos_syscall_socket(int family, int type, int protocol) {
      switch (family) {
          case AF_UNIX:
-@@ -1449,6 +1487,12 @@ long libos_syscall_getsockopt(int fd, int level, int optname, char* optval, int*
+@@ -246,21 +284,41 @@ long libos_syscall_socketpair(int family, int type, int protocol, int* sv) {
+     sock1->local_addrlen = sizeof(sock1->local_addr.ss_family);
+     unlock(&sock1->lock);
+ 
++    /* The connect below is performed as an in-progress (nonblocking PAL)
++     * attempt: a blocking PAL connect waits for the pipe handshake, whose
++     * accept half only the accept call further below - on this same thread -
++     * can drive, so a blocking connect here could never resolve before the
++     * accept that happens after it returns. The connecting socket is
++     * therefore temporarily marked nonblocking (it has no PAL handle yet, so
++     * this only saves the flag), the accept drives the rendezvous, and the
++     * attempt is completed through the usual in-progress completion check
++     * before the pair is handed out. */
++    ret = set_handle_nonblocking(handle2, /*on=*/true);
++    if (ret < 0) {
++        goto out;
++    }
++
+     lock(&sock2->lock);
+     ret = sock2->ops->create(handle2);
+     if (ret < 0) {
+         unlock(&sock2->lock);
+         goto out;
+     }
+-    bool inprogress_unused;
+-    ret = sock2->ops->connect(handle2, &addr, sizeof(addr), &inprogress_unused);
++    bool inprogress = false;
++    ret = sock2->ops->connect(handle2, &addr, sizeof(addr), &inprogress);
+     if (ret < 0) {
+         unlock(&sock2->lock);
+         goto out;
+     }
+-    sock2->state = SOCK_CONNECTED;
+-    sock2->can_be_read = true;
+-    sock2->can_be_written = true;
++    if (inprogress) {
++        sock2->state = SOCK_CONNECTING;
++        __atomic_store_n(&sock2->connecting_in_progress, true, __ATOMIC_RELEASE);
++        sock2->last_error = EINPROGRESS;
++    } else {
++        sock2->state = SOCK_CONNECTED;
++        sock2->can_be_read = true;
++        sock2->can_be_written = true;
++    }
+     /* Socketpair UNIX sockets have no meaningful addresses, but correct domain. */
+     sock2->remote_addr.ss_family = AF_UNIX;
+     sock2->remote_addrlen = sizeof(sock2->remote_addr.ss_family);
+@@ -273,11 +331,39 @@ long libos_syscall_socketpair(int family, int type, int protocol, int* sv) {
+         goto out;
+     }
+ 
++    if (inprogress) {
++        /* The accepted end is accept-ready, which means the rendezvous
++         * completed; resolve the connecting end's outcome through the same
++         * probe the SO_ERROR query path uses: on a pipe handle,
++         * `PalStreamsWaitEvents()` first performs the PAL's bounded handshake
++         * wait, so the probe reports the attempt's final outcome and the
++         * completion check moves the socket to its end state. (The probe takes
++         * the socket lock itself; this handle is not published yet, so no
++         * other thread can observe the intermediate state.) */
++        update_connect_state_on_query(handle2);
++        lock(&sock2->lock);
++        if (sock2->state != SOCK_CONNECTED) {
++            ret = sock2->last_error && sock2->last_error != EINPROGRESS
++                      ? -((int)sock2->last_error)
++                      : -EIO;
++            unlock(&sock2->lock);
++            goto out;
++        }
++        unlock(&sock2->lock);
++    }
++
+     if (is_nonblocking) {
+         ret = set_handle_nonblocking(handle2, is_nonblocking);
+         if (ret < 0) {
+             goto out;
+         }
++    } else if (inprogress) {
++        /* Restore the blocking mode the caller asked for (the connect above
++         * was temporarily marked nonblocking). */
++        ret = set_handle_nonblocking(handle2, /*on=*/false);
++        if (ret < 0) {
++            goto out;
++        }
+     }
+ 
+     int fd1 = set_new_fd_handle(handle2, is_cloexec ? FD_CLOEXEC : 0, NULL);
+@@ -1449,6 +1535,12 @@ long libos_syscall_getsockopt(int fd, int level, int optname, char* optval, int*
  
      struct libos_sock_handle* sock = &handle->info.sock;
  
@@ -237,23 +794,56 @@ index db8e07a5..3911ef5e 100644
      lock(&sock->lock);
      switch (level) {
          case SOL_SOCKET:
+diff --git a/pal/include/pal/pal.h b/pal/include/pal/pal.h
+index 0e2229f9..df82714e 100644
+--- a/pal/include/pal/pal.h
++++ b/pal/include/pal/pal.h
+@@ -333,7 +333,12 @@ enum pal_create_mode {
+ typedef uint32_t pal_stream_options_t; /* bitfield */
+ #define PAL_OPTION_EFD_SEMAPHORE   0x1 /*!< specific to `eventfd` syscall */
+ #define PAL_OPTION_NONBLOCK        0x2
+-#define PAL_OPTION_MASK            0x3
++/* Only meaningful for `PalStreamWaitForClient()`: drive the listening handle's
++ * accept side (accept pending host connections and start their per-connection
++ * setup) without claiming a connection; `*client` is left NULL. Used by the
++ * LibOS accept-driver thread. */
++#define PAL_OPTION_DRIVE_ONLY      0x4
++#define PAL_OPTION_MASK            0x7
+ 
+ /*!
+  * \brief Open/create a stream resource specified by `uri`.
+@@ -369,6 +374,13 @@ int PalStreamOpen(const char* typed_uri, enum pal_access access, pal_share_flags
+  * \param      options  Flags to set on \p client handle.
+  *
+  * This API is only available for handles that are opened with `pipe.srv:...`.
++ *
++ * With `PAL_OPTION_DRIVE_ONLY` in `options`, no connection is claimed and
++ * `*client` stays NULL: the call only drives the listening handle's accept
++ * side (accepts the host connections currently pending and starts their
++ * per-connection setup, so that a later claiming call can hand them out once
++ * they are accept-ready), then returns 0 if it accepted at least one
++ * connection and `PAL_ERROR_TRYAGAIN` if there was nothing to do.
+  */
+ int PalStreamWaitForClient(PAL_HANDLE handle, PAL_HANDLE* client, pal_stream_options_t options);
+ 
 diff --git a/pal/src/host/linux-sgx/pal_host.h b/pal/src/host/linux-sgx/pal_host.h
-index 388c969a..3633f36a 100644
+index 388c969a..6514575c 100644
 --- a/pal/src/host/linux-sgx/pal_host.h
 +++ b/pal/src/host/linux-sgx/pal_host.h
-@@ -29,6 +29,21 @@ struct pal_handle_thread {
+@@ -29,6 +29,22 @@ struct pal_handle_thread {
  /* RPC streams are encrypted with 256-bit AES keys */
  typedef uint8_t PAL_SESSION_KEY[32];
  
 +/*
-+ * One accept-ready-but-not-yet-claimed connection of a listening pipe
-+ * (PAL_TYPE_PIPESRV). An entry is queued by the listener's accept driver thread (see
-+ * `pipe_listen()` in pal_pipes.c) only once the accept side's work for that connection
-+ * is entirely done, i.e. its half of the pipe handshake has completed successfully;
-+ * host-accept alone, handle creation alone, or a started-but-unfinished handshake do
-+ * not make a connection ready, and such connections never appear in this queue.
-+ * Entries are consumed by `pipe_waitforclient()` in arrival order. `client_handle` is
-+ * a PAL_HANDLE of type PAL_TYPE_PIPECLI.
++ * One accepted connection of a listening pipe (PAL_TYPE_PIPESRV), tracked from
++ * host-accept until it is handed out. An entry sits on the listener's pending list
++ * while the accept side's work for that connection is still in flight, and moves to
++ * the ready queue only once that work is entirely done, i.e. its half of the pipe
++ * handshake has completed successfully; host-accept alone, handle creation alone,
++ * or a started-but-unfinished handshake do not make a connection ready, and such
++ * connections never appear in the ready queue. Entries are consumed by
++ * `pipe_waitforclient()` in arrival order. `client_handle` is a PAL_HANDLE of type
++ * PAL_TYPE_PIPECLI.
 + */
 +struct pipe_accepted_entry {
 +    void* client_handle;
@@ -263,7 +853,7 @@ index 388c969a..3633f36a 100644
  typedef struct {
      /*
       * Here we define the internal structure of PAL_HANDLE.
-@@ -57,8 +72,19 @@ typedef struct {
+@@ -57,8 +73,19 @@ typedef struct {
              bool is_server;
              PAL_SESSION_KEY session_key;
              bool handshake_done;
@@ -283,38 +873,32 @@ index 388c969a..3633f36a 100644
              /*
               * This lock guards accesses to ssl_ctx (a wrapper around mbedTLS SSL/TLS context; the
               * only crypto adapter currently used in Gramine). By design, an mbedTLS SSL/TLS context
-@@ -84,6 +110,30 @@ typedef struct {
+@@ -84,6 +111,24 @@ typedef struct {
               * simultaneously operating on the pipe is a rare scenario.
               */
              spinlock_t lock;
 +            /*
-+             * Listening-pipe (PAL_TYPE_PIPESRV) accept driver state; unused for other
-+             * pipe types. `srv_driver_thread_hdl` is the PAL handle of the driver
-+             * thread started by `pipe_listen()`; `srv_driver_clear_on_exit` is 1 while
-+             * that thread runs and is stored 0 by the PAL thread-exit machinery (the
-+             * `clear_child_tid` mechanism) once it has exited, which is how
-+             * `pipe_destroy()` knows the driver no longer touches this handle.
-+             * `srv_stopped` asks the driver to exit (set by `pipe_destroy()`);
-+             * `srv_accept_error` records a fatal accept error that ended the driver
-+             * early (a negative PAL error code, 0 while the driver is healthy) so that
-+             * `pipe_waitforclient()` can report it instead of waiting forever. The
-+             * `srv_accepted_*` queue holds accept-ready connections (accept side's
-+             * half handshake completed) in arrival order and is guarded by `lock`
-+             * above.
++             * Listening-pipe (PAL_TYPE_PIPESRV) accept state; unused for other pipe
++             * types. There is no background accept thread: `pipe_waitforclient()`
++             * drives the accept work (host accept plus the accepted end's handshake
++             * half) on its caller's thread, and the two lists below are the hand-off
++             * between such calls. `srv_pending_*` holds connections that were
++             * accepted but whose handshake half is still in flight; `srv_accepted_*`
++             * holds accept-ready connections (accept side's half handshake
++             * completed) in arrival order. Both lists are guarded by `lock` above.
++             * `srv_accept_error` records a fatal host accept error (a negative PAL
++             * error code, 0 while none happened) so that `pipe_waitforclient()` can
++             * report it instead of waiting for connections that can never arrive.
 +             */
-+            void* srv_driver_thread_hdl;
-+            int srv_driver_clear_on_exit;
-+            bool srv_stopped;
 +            int srv_accept_error;
++            struct pipe_accepted_entry* srv_pending_head;
++            struct pipe_accepted_entry* srv_pending_tail;
 +            struct pipe_accepted_entry* srv_accepted_head;
 +            struct pipe_accepted_entry* srv_accepted_tail;
-+            /* PAL event handle the driver sleeps on between accept cycles (with a
-+             * short timeout); `pipe_destroy()` sets it to wake the driver at once. */
-+            void* srv_wake_event;
          } pipe;
  
          struct {
-@@ -178,3 +228,22 @@ typedef struct {
+@@ -178,3 +223,22 @@ typedef struct {
  #define PAL_HANDLE_FD_ERROR     4
  /* Set if a hang-up was seen on this handle. */
  #define PAL_HANDLE_FD_HANG_UP   8
@@ -338,7 +922,7 @@ index 388c969a..3633f36a 100644
 + */
 +bool pipe_handshake_wait(PAL_HANDLE handle);
 diff --git a/pal/src/host/linux-sgx/pal_object.c b/pal/src/host/linux-sgx/pal_object.c
-index 4c4146dc..e1b93662 100644
+index 4c4146dc..f79b7463 100644
 --- a/pal/src/host/linux-sgx/pal_object.c
 +++ b/pal/src/host/linux-sgx/pal_object.c
 @@ -34,6 +34,8 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
@@ -375,30 +959,34 @@ index 4c4146dc..e1b93662 100644
                  }
              }
          } else {
-@@ -61,49 +75,148 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
+@@ -61,49 +75,165 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
          }
      }
  
 -    int ret = ocall_poll(fds, count, timeout_us);
-+    /* A listening pipe handle (PAL_TYPE_PIPESRV) with an accept driver can hold
-+     * completed, deliverable connections in its ready queue while its host fd
-+     * shows nothing: the driver consumed the host connection and finished the
-+     * accept-side work in the background. Readiness for such a handle is a
-+     * state (its queue is non-empty), not a host-fd edge. A poll-driven accept
-+     * loop (the shape language runtimes use: wait for readability, accept,
-+     * wait again) must observe the queued connection on every wait, or the
-+     * completed connection is stranded and the peer's request is never
-+     * served. When such a handle is in the set, slice the host poll and
-+     * re-check the queues between slices, so a connection completed during
-+     * the wait is also presented, within one slice of its completion. Each
-+     * slice blocks in the host poll; this is not a spin. */
-+    bool have_driver_srv = false;
++    /* A listening pipe handle (PAL_TYPE_PIPESRV) can hold accepted connections
++     * in its pending and ready lists while its host fd shows nothing: an accept
++     * call consumed the host connection and its handshake half completes in the
++     * background (on a helper thread), invisible to the host poll. Readiness
++     * for such a handle is a state (a connection completed), not a host-fd
++     * edge. A poll-driven accept loop (the shape language runtimes use: wait
++     * for readability, accept, wait again) must observe the completed
++     * connection on every wait, or it is stranded and the peer's request is
++     * never served. When such a handle has connections in flight, slice the
++     * host poll and re-check the lists between slices, so a connection
++     * completed during the wait is also presented, within one slice of its
++     * completion. Each slice blocks in the host poll; this is not a spin. */
++    bool have_pending_srv = false;
 +    for (size_t i = 0; i < count; i++) {
 +        PAL_HANDLE handle = handle_array[i];
-+        if (handle && handle->hdr.type == PAL_TYPE_PIPESRV &&
-+            handle->pipe.srv_driver_thread_hdl) {
-+            have_driver_srv = true;
-+            break;
++        if (handle && handle->hdr.type == PAL_TYPE_PIPESRV) {
++            spinlock_lock(&handle->pipe.lock);
++            bool pending = handle->pipe.srv_pending_head != NULL;
++            spinlock_unlock(&handle->pipe.lock);
++            if (pending) {
++                have_pending_srv = true;
++                break;
++            }
 +        }
 +    }
  
@@ -413,14 +1001,14 @@ index 4c4146dc..e1b93662 100644
 +    /* Last remaining time on the caller's budget observed inside the sliced
 +     * wait, for the write-back at `out` below. */
 +    uint64_t last_remaining_us = 0;
-+    if (have_driver_srv) {
++    if (have_pending_srv) {
 +        uint64_t now_us;
 +        if (_PalSystemTimeQuery(&now_us) == 0) {
 +            deadline_us = timeout_us ? now_us + *timeout_us : UINT64_MAX;
 +            last_remaining_us = timeout_us ? *timeout_us : 0;
 +        } else {
 +            /* Cannot slice without a clock: fall back to a single wait. */
-+            have_driver_srv = false;
++            have_pending_srv = false;
 +        }
      }
  
@@ -430,7 +1018,7 @@ index 4c4146dc..e1b93662 100644
 +    while (true) {
 +        uint64_t slice_us = 0;
 +        uint64_t* wait_timeout = timeout_us;
-+        if (have_driver_srv) {
++        if (have_pending_srv) {
 +            uint64_t now_us;
 +            if (_PalSystemTimeQuery(&now_us) != 0 || now_us >= deadline_us) {
 +                ret = PAL_ERROR_TRYAGAIN;
@@ -494,14 +1082,27 @@ index 4c4146dc..e1b93662 100644
 +            if (handle->flags & PAL_HANDLE_FD_HANG_UP)
 +                ret_events[i] |= PAL_WAIT_HANG_UP;
 +
-+            /* A driver-backed listener with a completed connection queued is
-+             * readable, whatever its (drained) host fd says. */
++            /* A listener with a completed connection (queued, or still on the
++             * pending list with its handshake done) is readable, whatever its
++             * (drained) host fd says; the accept call that follows sweeps the
++             * pending list and hands the connection out. */
 +            if (handle->hdr.type == PAL_TYPE_PIPESRV && (events[i] & PAL_WAIT_READ) &&
 +                !(ret_events[i] & PAL_WAIT_READ)) {
 +                spinlock_lock(&handle->pipe.lock);
-+                bool queued = handle->pipe.srv_accepted_head != NULL;
++                bool ready = handle->pipe.srv_accepted_head != NULL;
++                if (!ready) {
++                    struct pipe_accepted_entry* e = handle->pipe.srv_pending_head;
++                    while (e) {
++                        PAL_HANDLE clnt = (PAL_HANDLE)e->client_handle;
++                        if (__atomic_load_n(&clnt->pipe.handshake_done, __ATOMIC_ACQUIRE)) {
++                            ready = true;
++                            break;
++                        }
++                        e = e->next;
++                    }
++                }
 +                spinlock_unlock(&handle->pipe.lock);
-+                if (queued)
++                if (ready)
 +                    ret_events[i] |= PAL_WAIT_READ;
 +            }
  
@@ -522,18 +1123,18 @@ index 4c4146dc..e1b93662 100644
 +            ret = 0;
 +            goto out;
 +        }
-+        if (!have_driver_srv) {
++        if (!have_pending_srv) {
 +            /* timed out */
 +            ret = PAL_ERROR_TRYAGAIN;
 +            goto out;
 +        }
-+        /* Nothing yet, and a driver-backed listener is in the set: wait
-+         * another slice and re-check the queues, until the caller's
++        /* Nothing yet, and a listener with connections in flight is in the
++         * set: wait another slice and re-check its lists, until the caller's
 +         * deadline. */
 +    }
  
  out:
-+    if (have_driver_srv && timeout_us) {
++    if (have_pending_srv && timeout_us) {
 +        /* The sliced wait above polls on a local per-slice timeout, so the
 +         * remaining-time write-back that ocall_poll performs on the
 +         * single-wait path (where it receives the caller's own pointer)
@@ -556,7 +1157,7 @@ index 4c4146dc..e1b93662 100644
          free(fds);
      }
 diff --git a/pal/src/host/linux-sgx/pal_pipes.c b/pal/src/host/linux-sgx/pal_pipes.c
-index 7847d376..4bdd3bd6 100644
+index 7847d376..44c19100 100644
 --- a/pal/src/host/linux-sgx/pal_pipes.c
 +++ b/pal/src/host/linux-sgx/pal_pipes.c
 @@ -5,14 +5,17 @@
@@ -675,11 +1276,11 @@ index 7847d376..4bdd3bd6 100644
  
 -    /* parent thread associates this child thread with the pipe handle during `pipe_connect()` */
 +    /* parent thread associates this child thread with the pipe handle during `pipe_connect()`
-+     * or in the listener accept driver (for accepted ends) */
++     * or in `pipe_waitforclient()` (for accepted ends) */
      while (!__atomic_load_n(&handle->pipe.handshake_helper_thread_hdl, __ATOMIC_ACQUIRE))
          CPU_RELAX();
  
-@@ -94,11 +152,215 @@ static noreturn int thread_handshake_func(void* param) {
+@@ -94,11 +152,216 @@ static noreturn int thread_handshake_func(void* param) {
      LISTP_ADD_TAIL(thread, &g_handshake_helper_thread_list, list);
      spinlock_unlock(&g_handshake_helper_thread_list_lock);
  
@@ -735,168 +1336,169 @@ index 7847d376..4bdd3bd6 100644
 +}
 +
 +/*!
-+ * \brief Accept driver thread of a listening pipe: accept host connections as they arrive.
++ * \brief Sweep a listening pipe's pending list: queue resolved connections, destroy failed ones.
 + *
-+ * \param param  PAL handle of type `pipesrv` created by `pipe_listen()`.
++ * \param srv  PAL handle of type `pipesrv`.
 + *
-+ * Runs until `pipe_destroy()` sets `srv_stopped` (or a fatal accept error ends the
-+ * listener). A host connection is *accept-ready* only once the accept side's work is
-+ * entirely done: the connection was accepted here and its half of the secure-session
-+ * handshake completed successfully. Only accept-ready connections enter the listener's
-+ * claim queue, in arrival order, for `pipe_waitforclient()` to hand out. A connection
-+ * whose accept errored or whose half handshake failed never enters the queue, and the
-+ * connecting end of such a connection observes a plain connect failure, exactly as if
-+ * the port/path were not listened on at all; a half handshake that never completes
-+ * leaves the connecting end to hit the handshake backstop and fail the same way. The
-+ * host-level accept alone never makes a connecting end succeed: it only moves the
-+ * connection into this thread's pending list, invisible to everyone else.
-+ *
-+ * Accepting and completing the handshake here, rather than inside the application's
-+ * accept call, is what decouples the pipe handshake rendezvous from the application's
-+ * accept timing: a connecting end's handshake can complete before the application
-+ * ever accepts (in particular, a blocking `pipe_connect()` can wait for and observe
-+ * the outcome), and one slow application accept can no longer stall the handshakes of
-+ * the connections queued behind it.
-+ *
-+ * The host fd is kept nonblocking (re-asserted every cycle, because
-+ * `pipe_attrsetbyhdl()` may flip it), so the accept below never blocks: each cycle
-+ * it accepts at most one pending connection, moves every connection whose handshake
-+ * resolved out of the pending list (completed ones to the claim queue, failed ones
-+ * to destruction), sleeps briefly on the listener's wake event, and re-checks the
-+ * stop flag, which is what lets `pipe_destroy()` stop this thread deterministically.
++ * Connections accepted by `pipe_waitforclient()` whose handshake half is still in flight sit
++ * on the listener's pending list. This sweep is the only place they leave it: a connection
++ * whose half completed moves to the ready queue (in arrival order), a connection whose half
++ * failed is destroyed. A connection still handshaking stays pending. The lists are
++ * manipulated under the listener's spinlock; destructions (which may wait, bounded by the
++ * handshake backstop) happen outside it.
 + */
-+static noreturn int pipesrv_accept_thread(void* param) {
-+    PAL_HANDLE srv = (PAL_HANDLE)param;
++static void pipe_srv_sweep(PAL_HANDLE srv) {
++    /* Detach the pending list; entries still handshaking are re-parked below. */
++    spinlock_lock(&srv->pipe.lock);
++    struct pipe_accepted_entry* pending = srv->pipe.srv_pending_head;
++    srv->pipe.srv_pending_head = NULL;
++    srv->pipe.srv_pending_tail = NULL;
++    spinlock_unlock(&srv->pipe.lock);
 +
-+    assert(srv);
-+    assert(srv->hdr.type == PAL_TYPE_PIPESRV);
-+
-+    /* Connections accepted here whose handshake half is still in flight. Only this
-+     * thread touches this list. */
-+    struct pipe_accepted_entry* pending = NULL;
-+
-+    while (!__atomic_load_n(&srv->pipe.srv_stopped, __ATOMIC_ACQUIRE)) {
-+        /* The host fd must stay nonblocking for the accept below to never block; the
-+         * application may have flipped it via `pipe_attrsetbyhdl()`, so re-assert. */
-+        ocall_fsetnonblock(srv->pipe.fd, /*nonblocking=*/1);
-+
-+        {
-+            int fd = ocall_accept(srv->pipe.fd, /*addr=*/NULL, /*addrlen=*/NULL,
-+                                  /*local_addr=*/NULL, /*local_addrlen=*/NULL,
-+                                  SOCK_CLOEXEC);
-+            if (fd >= 0) {
-+                PAL_HANDLE clnt = calloc(1, HANDLE_SIZE(pipe));
-+                if (!clnt) {
-+                    log_error("failed to allocate the accepted pipe handle");
-+                    ocall_close(fd);
-+                } else {
-+                    init_handle_hdr(clnt, PAL_TYPE_PIPECLI);
-+                    clnt->flags |= PAL_HANDLE_FD_READABLE | PAL_HANDLE_FD_WRITABLE;
-+                    clnt->pipe.fd          = fd;
-+                    clnt->pipe.nonblocking = srv->pipe.nonblocking;
-+
-+                    /* create the SSL pre-shared key for this end of the pipe */
-+                    spinlock_init(&clnt->pipe.lock);
-+                    clnt->pipe.handshake_helper_thread_hdl = NULL;
-+                    clnt->pipe.ssl_ctx        = NULL;
-+                    clnt->pipe.is_server      = false;
-+                    clnt->pipe.handshake_done = false;
-+                    clnt->pipe.handshake_failed = false;
-+                    clnt->pipe.handshake_refs = 1;
-+                    COPY_ARRAY(clnt->pipe.session_key, srv->pipe.session_key);
-+
-+                    struct pipe_accepted_entry* entry = NULL;
-+                    if (pipe_start_handshake(clnt) < 0) {
-+                        /* No helper thread exists for this handle, so nothing can
-+                         * touch it anymore; tear it down directly. */
-+                        ocall_close(clnt->pipe.fd);
-+                        free(clnt);
-+                    } else if (!(entry = malloc(sizeof(*entry)))) {
-+                        log_error("failed to allocate the accepted pipe queue entry");
-+                        /* The handle is not visible anywhere yet; destroying it
-+                         * waits for its handshake to resolve (or the backstop)
-+                         * before freeing, the same teardown as for any pipe
-+                         * handle. */
-+                        _PalObjectDestroy(clnt);
-+                    } else {
-+                        entry->client_handle = clnt;
-+                        entry->next          = NULL;
-+                        struct pipe_accepted_entry** tail = &pending;
-+                        while (*tail)
-+                            tail = &(*tail)->next;
-+                        *tail = entry;
-+                    }
-+                }
-+            } else if (fd != -EAGAIN && fd != -EWOULDBLOCK && fd != -EINTR
-+                       && fd != -ECONNABORTED) {
-+                /* Any other accept error is fatal for this listener (e.g. it was
-+                 * shut down via `pipe_delete()`): record it so that
-+                 * `pipe_waitforclient()` reports it instead of waiting for
-+                 * connections that can never arrive, and exit. The error store is
-+                 * this thread's last access to the srv handle. */
-+                __atomic_store_n(&srv->pipe.srv_accept_error, unix_to_pal_error(fd),
-+                                 __ATOMIC_RELEASE);
-+                break;
-+            }
-+            /* -EAGAIN here means the pending connection was aborted between the
-+             * poll and the accept; simply continue. */
-+        }
-+
-+        /* Move every pending connection whose handshake resolved: completed ones to
-+         * the claim queue (accept-ready, in arrival order), failed ones to
-+         * destruction. A connection still handshaking stays pending; its connecting
-+         * end observes the outcome through its own wait (or the backstop). */
-+        struct pipe_accepted_entry** link = &pending;
-+        while (*link) {
-+            struct pipe_accepted_entry* entry = *link;
-+            PAL_HANDLE clnt = (PAL_HANDLE)entry->client_handle;
-+            if (__atomic_load_n(&clnt->pipe.handshake_failed, __ATOMIC_ACQUIRE)) {
-+                *link = entry->next;
-+                _PalObjectDestroy(clnt);
-+                free(entry);
-+            } else if (__atomic_load_n(&clnt->pipe.handshake_done, __ATOMIC_ACQUIRE)) {
-+                *link = entry->next;
-+                entry->next = NULL;
-+                spinlock_lock(&srv->pipe.lock);
-+                if (srv->pipe.srv_accepted_tail) {
-+                    srv->pipe.srv_accepted_tail->next = entry;
-+                } else {
-+                    srv->pipe.srv_accepted_head = entry;
-+                }
-+                srv->pipe.srv_accepted_tail = entry;
-+                spinlock_unlock(&srv->pipe.lock);
-+            } else {
-+                link = &entry->next;
-+            }
-+        }
-+
-+        /* Sleep until the next cycle; `pipe_destroy()` sets the wake event to cut
-+         * the sleep short. (A plain `ocall_poll()` on the listening fd cannot be
-+         * used here: it faults when called from a PAL-internal thread like this
-+         * one - measured on the SGX test machine, an enclave memory fault inside
-+         * `ocall_poll` during LibOS init - so the cadence is this timed wait.) */
-+        uint64_t timeout_us = 1000;
-+        (void)_PalEventWait((PAL_HANDLE)srv->pipe.srv_wake_event, &timeout_us);
-+    }
-+
-+    /* No connection still handshaking may outlive this thread unobserved: destroy the
-+     * remaining pending handles (their destruction waits for their helpers' last
-+     * access to them, bounded by the handshake backstop), then exit. */
 +    while (pending) {
 +        struct pipe_accepted_entry* entry = pending;
 +        pending = entry->next;
-+        _PalObjectDestroy((PAL_HANDLE)entry->client_handle);
-+        free(entry);
-+    }
++        entry->next = NULL;
++        PAL_HANDLE clnt = (PAL_HANDLE)entry->client_handle;
 +
-+    _PalThreadExit(/*clear_child_tid=*/&srv->pipe.srv_driver_clear_on_exit);
-+    /* UNREACHABLE */
++        if (__atomic_load_n(&clnt->pipe.handshake_failed, __ATOMIC_ACQUIRE)) {
++            _PalObjectDestroy(clnt);
++            free(entry);
++            continue;
++        }
++
++        spinlock_lock(&srv->pipe.lock);
++        if (__atomic_load_n(&clnt->pipe.handshake_done, __ATOMIC_ACQUIRE)) {
++            if (srv->pipe.srv_accepted_tail) {
++                srv->pipe.srv_accepted_tail->next = entry;
++            } else {
++                srv->pipe.srv_accepted_head = entry;
++            }
++            srv->pipe.srv_accepted_tail = entry;
++        } else {
++            if (srv->pipe.srv_pending_tail) {
++                srv->pipe.srv_pending_tail->next = entry;
++            } else {
++                srv->pipe.srv_pending_head = entry;
++            }
++            srv->pipe.srv_pending_tail = entry;
++        }
++        spinlock_unlock(&srv->pipe.lock);
++    }
++}
++
++/*!
++ * \brief Park a freshly accepted connection on a listening pipe's pending list.
++ *
++ * \param srv    PAL handle of type `pipesrv`.
++ * \param entry  Entry wrapping the accepted `pipecli` handle, whose handshake half
++ *               has been started (see `pipe_start_handshake()`).
++ */
++static void pipe_srv_park(PAL_HANDLE srv, struct pipe_accepted_entry* entry) {
++    entry->next = NULL;
++    spinlock_lock(&srv->pipe.lock);
++    if (srv->pipe.srv_pending_tail) {
++        srv->pipe.srv_pending_tail->next = entry;
++    } else {
++        srv->pipe.srv_pending_head = entry;
++    }
++    srv->pipe.srv_pending_tail = entry;
++    spinlock_unlock(&srv->pipe.lock);
++}
++
++/*!
++ * \brief Accept the host connections currently pending on a listening pipe.
++ *
++ * \param srv  PAL handle of type `pipesrv`.
++ *
++ * \returns The number of connections accepted (>= 0), or a negative PAL error
++ *          on a fatal accept error (also recorded in the listener's
++ *          `srv_accept_error`).
++ *
++ * Each accepted connection gets its `pipecli` handle, has its handshake half
++ * started (`pipe_start_handshake()`) and is parked on the listener's pending
++ * list; from there `pipe_srv_sweep()` moves it to the ready queue once its
++ * half completes. This is the whole of the listener's accept-side work, and it
++ * runs on whatever LibOS thread called in: an accepting application's thread
++ * (from `pipe_waitforclient()`), or the LibOS accept-driver thread (through
++ * the `PAL_OPTION_DRIVE_ONLY` call mode). It never blocks: the host fd is
++ * re-asserted nonblocking first (`pipe_attrsetbyhdl()` may have flipped it),
++ * and the accept loop ends at the first would-block.
++ */
++static int pipe_srv_drain(PAL_HANDLE srv) {
++    int ret = ocall_fsetnonblock(srv->pipe.fd, /*nonblocking=*/1);
++    if (ret < 0)
++        return unix_to_pal_error(ret);
++
++    int accepted = 0;
++    while (true) {
++        int fd = ocall_accept(srv->pipe.fd, /*addr=*/NULL, /*addrlen=*/NULL,
++                              /*local_addr=*/NULL, /*local_addrlen=*/NULL,
++                              SOCK_CLOEXEC);
++        if (fd < 0) {
++            if (fd == -EAGAIN || fd == -EWOULDBLOCK || fd == -EINTR)
++                break;
++            if (fd == -ECONNABORTED)
++                continue;
++            /* Any other accept error is fatal for this listener (e.g. it was
++             * shut down via `pipe_delete()`): record it so that claiming
++             * callers report it instead of waiting for connections that can
++             * never arrive, and return it. */
++            int err = unix_to_pal_error(fd);
++            __atomic_store_n(&srv->pipe.srv_accept_error, err, __ATOMIC_RELEASE);
++            return accepted > 0 ? accepted : err;
++        }
++
++        PAL_HANDLE clnt = calloc(1, HANDLE_SIZE(pipe));
++        if (!clnt) {
++            log_error("failed to allocate the accepted pipe handle");
++            ocall_close(fd);
++            continue;
++        }
++
++        init_handle_hdr(clnt, PAL_TYPE_PIPECLI);
++        clnt->flags |= PAL_HANDLE_FD_READABLE | PAL_HANDLE_FD_WRITABLE;
++        clnt->pipe.fd          = fd;
++        clnt->pipe.nonblocking = srv->pipe.nonblocking;
++
++        /* create the SSL pre-shared key for this end of the pipe */
++        spinlock_init(&clnt->pipe.lock);
++        clnt->pipe.handshake_helper_thread_hdl = NULL;
++        clnt->pipe.ssl_ctx        = NULL;
++        clnt->pipe.is_server      = false;
++        clnt->pipe.handshake_done = false;
++        clnt->pipe.handshake_failed = false;
++        clnt->pipe.handshake_refs = 1;
++        COPY_ARRAY(clnt->pipe.session_key, srv->pipe.session_key);
++
++        struct pipe_accepted_entry* new_entry = malloc(sizeof(*new_entry));
++        if (!new_entry) {
++            log_error("failed to allocate the accepted pipe queue entry");
++            ocall_close(clnt->pipe.fd);
++            free(clnt);
++            continue;
++        }
++
++        if (pipe_start_handshake(clnt) < 0) {
++            /* No helper thread exists for this handle, so nothing can touch it
++             * anymore; tear it down directly. */
++            free(new_entry);
++            ocall_close(clnt->pipe.fd);
++            free(clnt);
++            continue;
++        }
++
++        new_entry->client_handle = clnt;
++        pipe_srv_park(srv, new_entry);
++        accepted++;
++    }
++    return accepted;
 +}
 +
  /*!
   * \brief Create a listening abstract UNIX socket as preparation for connecting two ends of a pipe.
   *
-@@ -146,6 +408,7 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
+@@ -146,6 +409,7 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
      hdl->pipe.ssl_ctx        = NULL;
      hdl->pipe.is_server      = false;
      hdl->pipe.handshake_done = true; /* pipesrv doesn't do any handshake so consider it done */
@@ -904,25 +1506,18 @@ index 7847d376..4bdd3bd6 100644
  
      ret = pipe_session_key(name, strlen(name) + 1, &hdl->pipe.session_key);
      if (ret < 0) {
-@@ -154,6 +417,47 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
+@@ -154,6 +418,27 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
          return PAL_ERROR_DENIED;
      }
  
-+    /* Start the accept driver thread (see `pipesrv_accept_thread()`): it accepts host
-+     * connections and completes their handshake halves as they arrive, independently
-+     * of when the application calls `pipe_waitforclient()`. The driver loop contains
-+     * no blocking call, so the host fd is made nonblocking here regardless of the
-+     * handle's logical `nonblocking` flag (which `pipe_waitforclient()` consults for
-+     * its own would-block behavior); the driver also re-asserts the host fd's
-+     * nonblocking mode every cycle, because `pipe_attrsetbyhdl()` may flip it. */
-+    hdl->pipe.srv_driver_thread_hdl  = NULL;
-+    hdl->pipe.srv_driver_clear_on_exit = 1;
-+    hdl->pipe.srv_stopped            = false;
-+    hdl->pipe.srv_accept_error       = 0;
-+    hdl->pipe.srv_accepted_head      = NULL;
-+    hdl->pipe.srv_accepted_tail      = NULL;
-+    hdl->pipe.srv_wake_event         = NULL;
-+
++    /* The host fd is kept nonblocking from here on (the accept paths re-assert
++     * it, because `pipe_attrsetbyhdl()` may flip it): no PAL accept path ever
++     * blocks in the host accept itself, waiting is done explicitly in
++     * `pipe_waitforclient()`. The handle's `nonblocking` flag is a separate,
++     * LibOS-facing attribute (also flipped by `pipe_attrsetbyhdl()`) and keeps
++     * its own meaning for the accept paths' would-block behavior. No
++     * background accept thread is started: the accept work is driven by
++     * `pipe_waitforclient()` calls, on LibOS threads (see there). */
 +    ret = ocall_fsetnonblock(hdl->pipe.fd, /*nonblocking=*/1);
 +    if (ret < 0) {
 +        ocall_close(hdl->pipe.fd);
@@ -930,31 +1525,21 @@ index 7847d376..4bdd3bd6 100644
 +        return unix_to_pal_error(ret);
 +    }
 +
-+    PAL_HANDLE wake_event;
-+    ret = _PalEventCreate(&wake_event, /*init_signaled=*/false, /*auto_clear=*/true);
-+    if (ret < 0) {
-+        ocall_close(hdl->pipe.fd);
-+        free(hdl);
-+        return ret;
-+    }
-+    hdl->pipe.srv_wake_event = wake_event;
-+
-+    PAL_HANDLE thread_hdl;
-+    ret = _PalThreadCreate(&thread_hdl, pipesrv_accept_thread, /*param=*/hdl);
-+    if (ret < 0) {
-+        _PalObjectDestroy(wake_event);
-+        ocall_close(hdl->pipe.fd);
-+        free(hdl);
-+        return PAL_ERROR_DENIED;
-+    }
-+    hdl->pipe.srv_driver_thread_hdl = thread_hdl;
++    hdl->pipe.srv_accept_error  = 0;
++    hdl->pipe.srv_pending_head  = NULL;
++    hdl->pipe.srv_pending_tail  = NULL;
++    hdl->pipe.srv_accepted_head = NULL;
++    hdl->pipe.srv_accepted_tail = NULL;
 +
      *out_handle = hdl;
      return 0;
  }
-@@ -180,56 +484,65 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* out_client,
+@@ -178,58 +463,172 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* out_client,
+     if (handle->hdr.type != PAL_TYPE_PIPESRV)
+         return PAL_ERROR_NOTSERVER;
  
-     assert(WITHIN_MASK(options, PAL_OPTION_NONBLOCK));
+-    assert(WITHIN_MASK(options, PAL_OPTION_NONBLOCK));
++    assert(WITHIN_MASK(options, PAL_OPTION_NONBLOCK | PAL_OPTION_DRIVE_ONLY));
      bool nonblocking = options & PAL_OPTION_NONBLOCK;
 -    /* We do not take `nonblocking` into account here - it will be set after the TLS handshake below
 -     * if needed. */
@@ -962,12 +1547,57 @@ index 7847d376..4bdd3bd6 100644
 -                           /*local_addrlen=*/NULL, SOCK_CLOEXEC);
 -    if (ret < 0)
 -        return unix_to_pal_error(ret);
--
+ 
 -    PAL_HANDLE clnt = calloc(1, HANDLE_SIZE(pipe));
 -    if (!clnt) {
 -        ocall_close(ret);
 -        return PAL_ERROR_NOMEM;
--    }
++    /* The accept work (host accept plus the accepted end's half of the
++     * secure-session handshake) is driven by this function, on the caller's
++     * thread; the PAL starts no thread for it. A connection is handed out only
++     * once it is accept-ready: its half of the handshake completed
++     * successfully, so the returned `pipecli` handle is fully usable. A
++     * connection whose accept errored or whose half handshake failed never
++     * reaches the caller, and its connecting end observes a plain connect
++     * failure, exactly as if the port/path were not listened on at all; a half
++     * handshake that never completes leaves the connecting end to hit the
++     * handshake backstop and fail the same way. The host-level accept alone
++     * never makes a connecting end succeed: it only moves the connection to
++     * this listener's pending list.
++     *
++     * Accept-readiness must also be produced for connections nobody has called
++     * an accept for yet (a blocking connect returns only once its connection
++     * is accept-ready, and a poll-driven acceptor claims only after its
++     * readiness wait fired, which requires the connection to have been
++     * accepted and its half completed first). That production is the LibOS
++     * accept-driver thread's job: it calls this function with
++     * `PAL_OPTION_DRIVE_ONLY` on every listener the LibOS registered with it,
++     * which performs the accept work (see `pipe_srv_drain()`) without claiming
++     * anything.
++     *
++     * Whether a claiming call may wait follows the *listener's* nonblocking
++     * flag, not this call's option (the option only sets the accepted handle's
++     * flag, applied below): a nonblocking listener reports `PAL_ERROR_TRYAGAIN`
++     * when nothing is ready, a blocking listener waits for the next ready
++     * connection even if this call passes `PAL_OPTION_NONBLOCK` (the LibOS
++     * pollable-event setup relies on exactly that). */
++    bool may_wait = !handle->pipe.nonblocking;
++
++    if (options & PAL_OPTION_DRIVE_ONLY) {
++        /* Drive-only call (the LibOS accept-driver thread): sweep resolved
++         * connections to the ready queue, surface a recorded fatal accept
++         * error, accept the host connections currently pending. Never claims,
++         * never waits. */
++        pipe_srv_sweep(handle);
++        int accept_error = __atomic_load_n(&handle->pipe.srv_accept_error,
++                                           __ATOMIC_ACQUIRE);
++        if (accept_error)
++            return accept_error;
++        int drained = pipe_srv_drain(handle);
++        if (drained < 0)
++            return drained;
++        return drained > 0 ? 0 : PAL_ERROR_TRYAGAIN;
+     }
  
 -    init_handle_hdr(clnt, PAL_TYPE_PIPECLI);
 -    clnt->flags |= PAL_HANDLE_FD_READABLE | PAL_HANDLE_FD_WRITABLE;
@@ -992,18 +1622,9 @@ index 7847d376..4bdd3bd6 100644
 -        if (ret < 0) {
 -            ret = unix_to_pal_error(ret);
 -            goto out_err;
-+    /* Connections are accepted and their handshake halves are completed by the
-+     * listener's accept driver thread (see `pipesrv_accept_thread()`); this function
-+     * only claims the oldest accept-ready connection from the driver's queue. A
-+     * connection is handed out only after its half of the handshake completed
-+     * successfully, so the returned `pipecli` handle is fully usable. The blocking
-+     * behavior matches what the host accept produced before: it follows the
-+     * *listener's* nonblocking flag, not this call's option (the option only sets
-+     * the accepted handle's flag, applied below) - a nonblocking listener reports
-+     * `PAL_ERROR_TRYAGAIN` when nothing is ready, a blocking listener waits for the
-+     * next ready connection even if this call passes `PAL_OPTION_NONBLOCK` (the
-+     * LibOS pollable-event setup relies on exactly that). */
 +    while (true) {
++        pipe_srv_sweep(handle);
++
 +        spinlock_lock(&handle->pipe.lock);
 +        struct pipe_accepted_entry* entry = handle->pipe.srv_accepted_head;
 +        if (entry) {
@@ -1018,8 +1639,8 @@ index 7847d376..4bdd3bd6 100644
 +            free(entry);
 +
 +            /* Apply this accept call's nonblocking option to the accepted handle
-+             * (the driver created it with the listener's own flag): adjust the host
-+             * fd and the handle flag if they differ. */
++             * (it was created with the listener's own flag): adjust the host fd
++             * and the handle flag if they differ. */
 +            if (clnt->pipe.nonblocking != nonblocking) {
 +                int ret = ocall_fsetnonblock(clnt->pipe.fd, nonblocking);
 +                if (ret < 0) {
@@ -1034,37 +1655,103 @@ index 7847d376..4bdd3bd6 100644
          }
 -    }
 -    __atomic_store_n(&clnt->pipe.handshake_done, true, __ATOMIC_RELEASE);
--
+ 
 -    *out_client = clnt;
 -    return 0;
- 
--out_err:
--    ocall_close(clnt->pipe.fd);
--    if (clnt->pipe.ssl_ctx) {
--        _PalStreamSecureFree(clnt->pipe.ssl_ctx);
 +        int accept_error = __atomic_load_n(&handle->pipe.srv_accept_error,
 +                                           __ATOMIC_ACQUIRE);
 +        if (accept_error)
 +            return accept_error;
 +
-+        if (handle->pipe.nonblocking)
++        /* Connections still handshaking: a caller that may wait waits for the
++         * oldest one to resolve (the bounded, yielding `pipe_handshake_wait()`);
++         * the next sweep then claims it, or destroys it if its half failed. If
++         * the wait hit the backstop with the helper still inside its attempt,
++         * the connection is unlinked and destroyed (the backstop has spoken for
++         * it), so a wedged connection cannot starve the connections queued
++         * behind it. A caller that may not wait skips this and only tries to
++         * accept more work below. */
++        spinlock_lock(&handle->pipe.lock);
++        struct pipe_accepted_entry* oldest = handle->pipe.srv_pending_head;
++        PAL_HANDLE oldest_clnt = oldest ? (PAL_HANDLE)oldest->client_handle : NULL;
++        if (oldest_clnt) {
++            /* Hold a handshake reference across the wait below: another caller
++             * may sweep this entry off the list and destroy the connection
++             * while this thread waits on its outcome, and the reference keeps
++             * the handle alive until the wait is over (the handle is finalized
++             * by whoever drops the last reference, see
++             * `pipe_drop_handshake_ref()`). */
++            __atomic_add_fetch(&oldest_clnt->pipe.handshake_refs, 1, __ATOMIC_ACQ_REL);
++        }
++        spinlock_unlock(&handle->pipe.lock);
++        if (oldest_clnt && may_wait) {
++            bool resolved = pipe_handshake_wait(oldest_clnt);
++            bool failed = __atomic_load_n(&oldest_clnt->pipe.handshake_failed,
++                                          __ATOMIC_ACQUIRE);
++            pipe_drop_handshake_ref(oldest_clnt);
++            if (!resolved && !failed) {
++                /* Unlink the timed-out connection's entry (located by its
++                 * handle, not by the entry pointer, which a concurrent sweep
++                 * may have recycled) and destroy the connection. If another
++                 * caller already unlinked it, there is nothing to do. */
++                struct pipe_accepted_entry* victim = NULL;
++                spinlock_lock(&handle->pipe.lock);
++                struct pipe_accepted_entry** link = &handle->pipe.srv_pending_head;
++                struct pipe_accepted_entry* prev = NULL;
++                while (*link) {
++                    if ((PAL_HANDLE)(*link)->client_handle == oldest_clnt) {
++                        victim = *link;
++                        *link = victim->next;
++                        if (handle->pipe.srv_pending_tail == victim)
++                            handle->pipe.srv_pending_tail = prev;
++                        break;
++                    }
++                    prev = *link;
++                    link = &(*link)->next;
++                }
++                spinlock_unlock(&handle->pipe.lock);
++                if (victim) {
++                    _PalObjectDestroy(oldest_clnt);
++                    free(victim);
++                }
++            }
++            continue;
++        }
+ 
+-out_err:
+-    ocall_close(clnt->pipe.fd);
+-    if (clnt->pipe.ssl_ctx) {
+-        _PalStreamSecureFree(clnt->pipe.ssl_ctx);
++        /* Accept the host connections currently pending on this listener
++         * (starting each one's handshake half) and loop; the sweep at the top
++         * claims the ones that resolved in the meantime. */
++        int drained = pipe_srv_drain(handle);
++        if (drained < 0)
++            return drained;
++        if (drained > 0)
++            continue;
++
++        if (!may_wait)
 +            return PAL_ERROR_TRYAGAIN;
 +
-+        /* Nothing ready yet: sleep on the host side until a host connection arrives
-+         * or a short interval passes (handshake completion produces no host event
-+         * on the listening fd, so the interval bounds the claim latency after a
-+         * connection becomes ready), then re-check the queue. */
-+        pal_wait_flags_t events     = PAL_WAIT_READ;
-+        pal_wait_flags_t ret_events = 0;
-+        uint64_t timeout_us         = 1000;
-+        (void)_PalStreamsWaitEvents(1, &handle, &events, &ret_events, &timeout_us);
++        /* Nothing is ready and nothing is in flight (a caller that may wait
++         * and has a connection in flight waits on it above, and never gets
++         * here): sleep until the host listener reports a connection, in
++         * bounded slices, re-checking the pending and ready lists between
++         * slices, because another thread (the LibOS accept-driver thread) may
++         * have accepted the connection into the pending list meanwhile, in
++         * which case the host fd no longer reports it. Each slice blocks in
++         * the host poll; this is not a spin. */
++        struct pollfd pfd = { .fd = handle->pipe.fd, .events = POLLIN };
++        uint64_t slice_us = 10000;
++        (void)ocall_poll(&pfd, /*nfds=*/1, &slice_us);
      }
 -    free(clnt);
 -    return ret;
  }
  
  /*!
-@@ -288,21 +601,63 @@ static int pipe_connect(PAL_HANDLE* out_handle, const char* name, pal_stream_opt
+@@ -288,21 +687,67 @@ static int pipe_connect(PAL_HANDLE* out_handle, const char* name, pal_stream_opt
      hdl->pipe.ssl_ctx        = NULL;
      hdl->pipe.is_server      = true;
      hdl->pipe.handshake_done = false;
@@ -1104,14 +1791,18 @@ index 7847d376..4bdd3bd6 100644
 +         * the same error the host connect to a nonexistent path produces
 +         * (`PAL_ERROR_CONNFAILED`).
 +         *
-+         * Waiting here cannot deadlock against the accept side: the listener's
-+         * accept driver thread accepts the connection and runs the peer half of
-+         * the handshake independently of the accepting application (see
-+         * `pipesrv_accept_thread()`). This matters concretely for the LibOS, whose
-+         * `create_pipes()` and `socketpair()` first connect and only afterwards
-+         * call `pipe_waitforclient()` on the same thread: without the driver, a
-+         * blocking connect could never resolve before the accept call that only
-+         * happens after it returns.
++         * Waiting here cannot deadlock against the accept side: the accept work
++         * is driven by `pipe_waitforclient()` on its caller's thread, and every
++         * LibOS call sequence that connects to a listener it owns has a LibOS
++         * thread driving that accept (an accepting application thread, the IPC
++         * worker thread, or the sequence's own accept call). The one shape that
++         * would self-deadlock - connect first, accept afterwards, on the same
++         * thread - is defused in the LibOS itself: its `create_pipes()` and
++         * `socketpair()` helpers perform the connect as a nonblocking,
++         * in-progress attempt, drive the accept, and only then wait for the
++         * connect outcome. A blocking connect to a listener whose owner never
++         * accepts is driven by nobody and fails at the backstop, which is
++         * exactly the not-accept-ready case this wait exists to report.
 +         *
 +         * The teardown mirrors `pipe_destroy()`: drop this thread's handshake
 +         * reference and report the failure. If the wait returned because the
@@ -1138,7 +1829,7 @@ index 7847d376..4bdd3bd6 100644
  
      *out_handle = hdl;
      return 0;
-@@ -349,6 +704,40 @@ static int pipe_open(PAL_HANDLE* handle, const char* type, const char* uri, enum
+@@ -349,6 +794,40 @@ static int pipe_open(PAL_HANDLE* handle, const char* type, const char* uri, enum
      return PAL_ERROR_INVAL;
  }
  
@@ -1179,7 +1870,7 @@ index 7847d376..4bdd3bd6 100644
  /*!
   * \brief Read from pipe.
   *
-@@ -424,20 +813,45 @@ static void pipe_destroy(PAL_HANDLE handle) {
+@@ -424,20 +903,61 @@ static void pipe_destroy(PAL_HANDLE handle) {
      assert(handle->hdr.type == PAL_TYPE_PIPESRV || handle->hdr.type == PAL_TYPE_PIPECLI
              || handle->hdr.type == PAL_TYPE_PIPE);
  
@@ -1188,30 +1879,25 @@ index 7847d376..4bdd3bd6 100644
 -
 -    if (handle->pipe.ssl_ctx) {
 -        _PalStreamSecureFree((LIB_SSL_CONTEXT*)handle->pipe.ssl_ctx);
--    }
--
--    int ret = ocall_close(handle->pipe.fd);
--    if (ret < 0) {
--        log_error("closing pipe host fd %d failed: %s", handle->pipe.fd, unix_strerror(ret));
--        /* We cannot do anything about it anyway... */
-+    if (handle->hdr.type == PAL_TYPE_PIPESRV && handle->pipe.srv_driver_thread_hdl) {
-+        /* Stop the accept driver thread before anything else: set the stop flag and
-+         * wait (yielding) until the PAL's clear-child-tid machinery reports its
-+         * exit, which guarantees the driver never touches this handle again (its
-+         * loop never blocks, see `pipesrv_accept_thread()`). Then release its
-+         * thread handle and destroy every accept-ready connection that was queued
-+         * but never claimed. */
-+        __atomic_store_n(&handle->pipe.srv_stopped, true, __ATOMIC_RELEASE);
-+        _PalEventSet((PAL_HANDLE)handle->pipe.srv_wake_event);
-+        while (__atomic_load_n(&handle->pipe.srv_driver_clear_on_exit, __ATOMIC_ACQUIRE)) {
-+            _PalThreadYieldExecution();
++    if (handle->hdr.type == PAL_TYPE_PIPESRV) {
++        /* No background thread touches this listener's lists (the accept work is
++         * driven by `pipe_waitforclient()` callers), so there is nothing to stop:
++         * destroy every connection that was accepted but never claimed, whether
++         * still handshaking (pending) or accept-ready (queued). Each destruction
++         * is reference-counted against its helper thread, and a handshake still
++         * in flight is shut down first (see below), so it resolves as a failure
++         * rather than completing under the teardown. */
++        struct pipe_accepted_entry* entry = handle->pipe.srv_pending_head;
++        while (entry) {
++            struct pipe_accepted_entry* next = entry->next;
++            _PalObjectDestroy((PAL_HANDLE)entry->client_handle);
++            free(entry);
++            entry = next;
 +        }
-+        _PalObjectDestroy(handle->pipe.srv_driver_thread_hdl);
-+        handle->pipe.srv_driver_thread_hdl = NULL;
-+        _PalObjectDestroy((PAL_HANDLE)handle->pipe.srv_wake_event);
-+        handle->pipe.srv_wake_event = NULL;
++        handle->pipe.srv_pending_head = NULL;
++        handle->pipe.srv_pending_tail = NULL;
 +
-+        struct pipe_accepted_entry* entry = handle->pipe.srv_accepted_head;
++        entry = handle->pipe.srv_accepted_head;
 +        while (entry) {
 +            struct pipe_accepted_entry* next = entry->next;
 +            _PalObjectDestroy((PAL_HANDLE)entry->client_handle);
@@ -1220,6 +1906,25 @@ index 7847d376..4bdd3bd6 100644
 +        }
 +        handle->pipe.srv_accepted_head = NULL;
 +        handle->pipe.srv_accepted_tail = NULL;
+     }
+ 
+-    int ret = ocall_close(handle->pipe.fd);
+-    if (ret < 0) {
+-        log_error("closing pipe host fd %d failed: %s", handle->pipe.fd, unix_strerror(ret));
+-        /* We cannot do anything about it anyway... */
++    /* If the handshake is still in flight, shut the host fd down first: the
++     * helper's reads and writes then error out and its attempt resolves as a
++     * failure at once. Without this, the wait below would double as a
++     * completion wait (tearing a connection down must fail it, not give its
++     * handshake a grace period in which the connecting end succeeds), and a
++     * wedged peer could stall the destruction for the whole backstop. The
++     * handle's memory is untouched by this; it stays reference-counted as
++     * described below. A listening handle never has a handshake in flight
++     * (`handshake_done` is set at its creation), so this only fires for the
++     * two connection ends. */
++    if (!__atomic_load_n(&handle->pipe.handshake_done, __ATOMIC_ACQUIRE) &&
++        !__atomic_load_n(&handle->pipe.handshake_failed, __ATOMIC_ACQUIRE)) {
++        ocall_shutdown(handle->pipe.fd, SHUT_RDWR);
      }
  
 -    free(handle);
@@ -1237,7 +1942,7 @@ index 7847d376..4bdd3bd6 100644
  }
  
  /*!
-@@ -464,10 +878,14 @@ static int pipe_delete(PAL_HANDLE handle, enum pal_delete_mode delete_mode) {
+@@ -464,10 +984,14 @@ static int pipe_delete(PAL_HANDLE handle, enum pal_delete_mode delete_mode) {
              return PAL_ERROR_INVAL;
      }
  
@@ -1256,3 +1961,21 @@ index 7847d376..4bdd3bd6 100644
  
      ocall_shutdown(handle->pipe.fd, shutdown);
      return 0;
+diff --git a/pal/src/host/linux/pal_pipes.c b/pal/src/host/linux/pal_pipes.c
+index c9f05841..ee422284 100644
+--- a/pal/src/host/linux/pal_pipes.c
++++ b/pal/src/host/linux/pal_pipes.c
+@@ -96,6 +96,13 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* client, pal_stream_
+     if (handle->hdr.type != PAL_TYPE_PIPESRV)
+         return PAL_ERROR_NOTSERVER;
+ 
++    if (options & PAL_OPTION_DRIVE_ONLY) {
++        /* Nothing to drive in this PAL: a host connection completes natively
++         * (there is no per-connection setup to start ahead of the claiming
++         * accept), so there is never accept-side work to do early. */
++        return PAL_ERROR_TRYAGAIN;
++    }
++
+     static_assert(O_NONBLOCK == SOCK_NONBLOCK, "assumed below");
+     int flags = PAL_OPTION_TO_LINUX_OPEN(options) | SOCK_CLOEXEC;
+     int newfd = DO_SYSCALL(accept4, handle->pipe.fd, NULL, NULL, flags);
