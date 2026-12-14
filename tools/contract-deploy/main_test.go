@@ -135,7 +135,7 @@ func TestReadEnvValue(t *testing.T) {
 	dir := t.TempDir()
 	path := dir + "/.env"
 	content := "# comment\nREGISTRY_RPC=http://127.0.0.1:8545\nCHAIN_ID=31337\n" +
-		"NODES=[{\"id\":\"node-1\",\"raft\":\"node-1:4002\"}]\nQUOTED=\"some value\"\n"
+		"NODES=[{\\\"id\\\":\\\"node-1\\\",\\\"raft\\\":\\\"node-1:4002\\\"}]\nQUOTED=\"some value\"\n"
 	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		t.Fatal(err)
 	}

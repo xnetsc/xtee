@@ -446,7 +446,12 @@ func nodeListsMatch(a, b []nodeListEntry) bool {
 
 // readEnvValue returns the value of one KEY= line in an env
 // file, or "" when the key is absent. One pair of surrounding
-// double quotes is stripped, matching how the file is written.
+// double quotes is stripped, and escaped double quotes are
+// unescaped: the env file is sourced as shell by the build
+// scripts, so a value carrying JSON (the NODES list) is written
+// with its double quotes escaped, exactly as the template
+// writes it, and this reader must hand back the value the
+// shell would produce.
 func readEnvValue(path, key string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -461,7 +466,7 @@ func readEnvValue(path, key string) (string, error) {
 		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 			v = v[1 : len(v)-1]
 		}
-		return v, nil
+		return strings.ReplaceAll(v, `\"`, `"`), nil
 	}
 	return "", nil
 }

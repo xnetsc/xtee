@@ -47,7 +47,7 @@ while [ $# -gt 0 ]; do
     --google-ids)    set_env GOOGLE_IDS "$2"; shift 2 ;;
     --apple-ids)     set_env APPLE_IDS "$2"; shift 2 ;;
     --plugin-sha256) set_env PLUGIN_SHA256 "$2"; shift 2 ;;
-    --nodes)         set_env NODES "$2"; shift 2 ;;
+    --nodes)         set_env NODES "$(printf '%s' "$2" | sed 's/"/\\"/g')"; shift 2 ;;
     *) echo "finalize: unknown argument $1" >&2; exit 1 ;;
   esac
 done

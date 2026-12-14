@@ -90,6 +90,23 @@ if [ -f .env ]; then
   set +a
 fi
 
+# The NODES value is a JSON list and is written in .env with
+# its double quotes escaped (the template writes it that way,
+# as it does for TCB_POLICY), because this file is sourced as
+# shell: written bare, the quotes are consumed by the shell and
+# the list is silently mangled before anything can parse it.
+# Refuse that state by name instead of building on it.
+if [ -n "${NODES:-}" ]; then
+  case "$NODES" in
+    *'"id"'*) ;;
+    *)
+      echo "error: the NODES value read from .env is not the JSON node list (no quoted \"id\" key survived): $NODES" >&2
+      echo "Write the value in .env with its double quotes escaped, as the template's NODES line shows." >&2
+      exit 1
+      ;;
+  esac
+fi
+
 CONTRACT_ADDR=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
 REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
 CHAIN_ID=${CHAIN_ID:-31337}
