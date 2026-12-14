@@ -25,6 +25,7 @@ ENV GOPROXY=off GOFLAGS=-mod=vendor
 COPY . .
 RUN go build -o /out/ratls-node ./cmd/ratls-node \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
+ && go build -o /out/contract-calls ./tools/contract-calls \
  && go build -buildmode=c-shared -o /out/business.so ./examples/business-plugin
 # Collect the business library's resolved dependency libraries.
 # The image stage copies the ones named by PLUGIN_DEPS next to the
@@ -43,6 +44,25 @@ COPY contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.j
 
 FROM scratch AS contracts-out
 COPY --from=contracts-build /out/ /
+
+# ---------------------------------------------------------------------------
+# Contract deployment payload: the registry's creation payload
+# (deployment bytecode with the ABI-encoded constructor argument
+# appended), rendered by the contract-calls tool from the compiled
+# artifact. The operator signs and broadcasts it with their own
+# wallet; no build step holds a private key. Extracted by
+# docker/build.sh on every build.
+# ---------------------------------------------------------------------------
+FROM go-build AS deploy-gen
+ARG INITIAL_CONFIG_VERSION=0
+COPY --from=contracts-build /out/MeasurementRegistry.json /work/MeasurementRegistry.json
+RUN mkdir -p /out-deploy \
+ && /out/contract-calls deploy --artifact /work/MeasurementRegistry.json \
+      --initial-config-version "$INITIAL_CONFIG_VERSION" \
+      > /out-deploy/contract-deploy.json
+
+FROM scratch AS deploy-out
+COPY --from=deploy-gen /out-deploy/ /
 
 # ---------------------------------------------------------------------------
 # Gramine base (Ubuntu 24.04 + Gramine from the official package repository)
@@ -200,6 +220,7 @@ ENV DEBUG=$DEBUG
 WORKDIR /work
 COPY --from=go-build /out/ratls-node /work/node/ratls-node
 COPY --from=go-build /out/business.so /work/node/business.so
+COPY --from=go-build /out/contract-calls /work/contract-calls
 # The manifest template names the binaries by their runtime paths
 # under /app (see sgx.trusted_files in the template), so the same
 # files must also exist at those paths in this stage, or
@@ -247,7 +268,20 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && gramine-sgx-sign --manifest node.manifest --key /work/enclave-key.pem --output node.manifest.sgx \
  && cp /work/node/node.manifest.sgx /work/node/node.sig /work/out/ \
  && python3 /work/measure.py /work/node/node.sig > /work/out/measurements.json \
- && cat /work/out/measurements.json
+ && cat /work/out/measurements.json \
+ # The setup calls for the operator to sign and broadcast are
+ # rendered only when this finalize was given a real contract
+ # address; with the placeholder address there is no contract to
+ # set up yet, so no calls file is produced at all.
+ && if [ "$CONTRACT_ADDR" != "0x0000000000000000000000000000000000000001" ]; then \
+      /work/contract-calls calls \
+        --contract-addr "$CONTRACT_ADDR" --chain-id "$CHAIN_ID" \
+        --measurements /work/out/measurements.json \
+        --rpc "$REGISTRY_RPC" --raft-adv "$RAFT_ADV" \
+        --tcb-policy "$TCB_POLICY" --ntp-servers "$NTP_SERVERS" \
+        --collateral-url "$COLLATERAL_URL" \
+        > /work/out/contract-calls.json; \
+    fi
 
 FROM scratch AS artifacts
 COPY --from=artifacts-build /work/out/ /

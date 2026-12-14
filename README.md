@@ -58,6 +58,7 @@ One command produces every build artifact in `docker/dist/`:
 |---|---|
 | `ratls-node.tar` | combined node image |
 | `MeasurementRegistry.json` | deployable registry contract (ABI and bytecode) |
+| `contract-deploy.json` | contract deployment payload: the bytecode with the ABI-encoded constructor argument appended, annotated with its function and decoded parameters for review before signing |
 | `start-node.sh` | SGX mode start script |
 | `start-node-direct.sh` | direct test mode start script |
 | `.env` | the configuration this build used |
@@ -66,7 +67,9 @@ This build does not sign the manifest and produces no measurement. The contract 
 
 ## Deploy and finalize
 
-1. Deploy the contract from `docker/dist/MeasurementRegistry.json`.
+No build step uses a private key. Contract deployment and contract setup are unsigned payloads in JSON artifacts; the operator signs and broadcasts them with their own wallet.
+
+1. Deploy the contract: sign and broadcast the `deploymentData` payload from `docker/dist/contract-deploy.json` as a contract-creation transaction. The file also carries the plain bytecode and the constructor argument (the initial configuration version, `INITIAL_CONFIG_VERSION` in `.env`) as separate fields, and annotates the payload with the function it invokes and its decoded parameters, so what gets signed can be reviewed first. Note the deployed contract address.
 2. Finalize the artifacts with the deployed contract's parameters:
 
 ```sh
@@ -75,7 +78,7 @@ bash docker/finalize.sh --contract-addr 0x... --rpc https://... --chain-id 1
 
 Finalize writes the parameters into `.env` and rebuilds with signing enabled. Only this run generates the enclave signing key (kept in `docker/dist/`, replace it with your own key and finalize again for production), signs the manifest, and produces `docker/dist/measurements.json` with the node's one final measurement. Only now is the enclave actually built.
 
-3. Register the measurement in the contract's node list, using the owner key or the passkey.
+3. Set the contract up: sign and broadcast the calls in `docker/dist/contract-calls.json` in order, with the contract owner's key. The calls register the final measurement in the contract's node list and write the deployment configuration: the RPC endpoint, the chain id, the node list, and the TCB policy, NTP server list and collateral URL when configured. Each call is annotated with its function, a description of what it does, and its decoded parameters. The file exists exactly when the finalize run was given a real contract address; a finalize run without one produces no calls file, and measurements and the signed manifest are produced either way.
 4. Start the node from `docker/dist/`:
 
 ```sh
@@ -89,6 +92,7 @@ The SGX start script requires SGX hardware and refuses to start without it. The 
 | Key | Meaning |
 |---|---|
 | `CONTRACT_ADDR` | registry contract address (placeholder until deployed) |
+| `INITIAL_CONFIG_VERSION` | configuration version a fresh contract deployment starts from, written into `contract-deploy.json` as the constructor argument. A first deployment uses 0; a successor deployment uses the predecessor's current `configVersion`, so the version sequence continues across the migration chain. |
 | `REGISTRY_RPC` | chain RPC endpoint |
 | `CHAIN_ID` | chain id |
 | `RAFT_ADV` | advertised node-to-node address of the node, bare `host:port` |

@@ -12,9 +12,13 @@
 # only this run signs the manifest and produces the measurement, so
 # every image and manifest in docker/dist is regenerated with the
 # real contract address, RPC endpoint and chain id baked in, and
-# measurements.json carries the final measurement. Register that
-# measurement in the contract (the node list), then start the node
-# with the script in docker/dist:
+# measurements.json carries the final measurement. The run also
+# produces docker/dist/contract-calls.json: the ordered setup
+# calls that register the measurement in the contract's node list
+# and write the deployment configuration, annotated for review.
+# Sign and broadcast those calls in order with the contract
+# owner's key (no build step uses a private key), then start the
+# node with the script in docker/dist:
 #
 #   ./start-node.sh     the combined node
 #
@@ -60,6 +64,6 @@ echo "=== finalized ==="
 echo "Artifacts in docker/dist are now built against the contract in .env."
 echo "Final measurement:"
 cat docker/dist/measurements.json
-echo "Next: register the measurement in the contract (the node list),"
-echo "then start the node from docker/dist:"
+echo "Next: sign and broadcast the setup calls in docker/dist/contract-calls.json"
+echo "in order, with the contract owner's key, then start the node from docker/dist:"
 echo "  ./start-node.sh"

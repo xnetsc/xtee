@@ -2,8 +2,18 @@
 # Build all deployment artifacts into docker/dist/:
 #   ratls-node.tar            combined node image (docker save format)
 #   MeasurementRegistry.json  deployable contract artifact (ABI + bytecode)
+#   contract-deploy.json      the contract deployment payload (bytecode
+#                             with the ABI-encoded constructor argument
+#                             appended), annotated for review; the
+#                             operator signs and broadcasts it with
+#                             their own wallet
 #   start-*.sh                paired start scripts, copied into docker/dist
 #   .env                      the configuration this build used
+#
+# No build step uses a private key. Contract deployment and
+# contract setup are unsigned payloads in these JSON artifacts;
+# signing and broadcasting them is the operator's step, with the
+# operator's own wallet.
 #
 # This build does not sign the manifest and produces no
 # measurement: the contract parameters in .env are placeholders
@@ -17,6 +27,14 @@
 #   enclave-key.pem           enclave signing key generated on first
 #                             finalize (production: replace with your
 #                             own key and finalize again)
+#   contract-calls.json       the ordered contract setup calls
+#                             (register the measurement, then write
+#                             the deployment configuration), annotated
+#                             for review, for the operator to sign
+#                             and broadcast in order; produced only
+#                             when the finalize was given a real
+#                             contract address, never for the
+#                             placeholder address
 #
 # Builds run through buildah with chroot isolation and the vfs
 # storage driver, so they work in environments where a Docker
@@ -82,7 +100,8 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg APPLE_JWKS_URL="${APPLE_JWKS_URL:-}"
       --build-arg NTP_SERVERS="${NTP_SERVERS:-}"
       --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
-      --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}")
+      --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}"
+      --build-arg INITIAL_CONFIG_VERSION="${INITIAL_CONFIG_VERSION:-0}")
 
 # Vendor the Go modules and stage the host CA bundle so the image
 # build needs no module downloads and can verify TLS through the
@@ -98,6 +117,16 @@ trap 'rm -rf vendor docker/.ca' EXIT
 (cd contracts && { [ -d node_modules ] || npm install --no-audit --no-fund; } && npx hardhat compile)
 cp contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.json \
    "$DIST/MeasurementRegistry.json"
+
+# Render the contract deployment payload from the compiled
+# artifact, inside the build like every other generated artifact.
+$B bud --isolation chroot --network host -f docker/Dockerfile \
+  --target deploy-out "${ARGS[@]}" -t ratls-deploy:tmp .
+cid=$($B from ratls-deploy:tmp)
+mnt=$($B mount "$cid")
+cp "$mnt/contract-deploy.json" "$DIST/contract-deploy.json"
+$B umount "$cid" || true
+$B rm "$cid" || true
 
 $B bud --isolation chroot --network host -f docker/Dockerfile \
   "${SECRET_FLAGS[@]}" \
@@ -127,6 +156,13 @@ if [ "${FINALIZE:-0}" = "1" ]; then
   cp "$mnt/measurements.json" "$DIST/measurements.json"
   cp "$mnt/"*.manifest.sgx "$mnt/"*.sig "$DIST/"
   cp "$mnt/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
+  # The setup calls exist only when this finalize was given a
+  # real contract address; remove any stale file so the dist
+  # never carries calls for a contract this run did not finalize.
+  rm -f "$DIST/contract-calls.json"
+  if [ -f "$mnt/contract-calls.json" ]; then
+    cp "$mnt/contract-calls.json" "$DIST/contract-calls.json"
+  fi
   $B umount "$cid" || true
   $B rm "$cid" || true
 fi
