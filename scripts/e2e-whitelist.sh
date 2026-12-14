@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Single-list admission end-to-end run, in file-registry mode.
 # There is one measurement list, the node list, and it governs
 # node-to-node admission: a node whose measurement is not the

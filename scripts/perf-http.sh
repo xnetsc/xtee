@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # HTTP service performance run: one combined node (database plus
 # its gateway with the example business library), benchmarked by
 # tools/perf-http (auth throughput, session-envelope POST/GET

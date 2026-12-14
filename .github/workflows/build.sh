@@ -1,4 +1,7 @@
 #!/bin/bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 
 function is_semver() {
   local version_string="$1"

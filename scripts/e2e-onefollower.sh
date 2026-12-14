@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # One-follower-per-node end-to-end run: the combined node's two
 # programs (database and host) share ONE config cache file, so
 # the host consumes the same persisted record and anti-rollback

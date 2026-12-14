@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Upgrade transition end-to-end run, in file-registry mode. The
 # registry names an upgrade target; nodes with the current
 # measurement run the cluster, and a node with the target

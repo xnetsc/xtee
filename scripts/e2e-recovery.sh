@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Node ID and cold-restart recovery end-to-end run, in local
 # software form: real database nodes (cmd/rqlited, RA-TLS
 # software quote source) against a real local chain (Hardhat

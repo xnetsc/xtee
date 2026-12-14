@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Collateral negative test: the software authority constructs its
 # collateral document set with the platform's own TCB level marked
 # OutOfDate. Collateral is fetched and evaluated on every

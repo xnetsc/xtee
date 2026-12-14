@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Database performance run: a 3-node RA-TLS cluster (file registry,
 # software quotes) benchmarked through the leader node's internal
 # database socket (the combined node's database API; node-to-node

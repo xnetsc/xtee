@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Contract-mode end-to-end run: the real combined nodes against a
 # real local chain (Hardhat node), with the registry contract as
 # the only configuration source. Exercises, in order:

@@ -16,6 +16,17 @@
 # rule that follows from this).
 # ---------------------------------------------------------------------------
 FROM docker.io/library/golang:1.27-bookworm AS go-build
+# The archive hosts are swapped for a fast mirror before the
+# first apt-get: same suites and paths, only the host changes
+# (mirrors.aliyun.com serves the debian and debian-security
+# trees under the same paths deb.debian.org and
+# security.debian.org use).
+RUN set -e; for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+      if [ -f "$f" ]; then \
+        sed -i -e 's|http://deb.debian.org|http://mirrors.aliyun.com|g' \
+               -e 's|http://security.debian.org|http://mirrors.aliyun.com|g' "$f"; \
+      fi; \
+    done
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 # The host's CA bundle, staged by docker/build.sh next to the
@@ -39,6 +50,9 @@ COPY . .
 # and the plugin resolve the contract to the same source
 # directory and the identity holds, exactly as in every
 # non-image build of this tree.
+# The download goes through a fast module proxy; after it,
+# GOPROXY is switched off below and the stage builds offline.
+ENV GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 ENV GOPROXY=off GOFLAGS=-mod=mod
 # The business library is produced in the form the one plugin
@@ -160,6 +174,18 @@ COPY --from=go-build /out/demo-collateral /
 # distribution; the staged tree is then copied over the root.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/ubuntu:24.04 AS gramine-base
+# The archive hosts are swapped for a fast mirror before the
+# first apt-get: same suites and paths, only the host changes
+# (mirrors.aliyun.com serves the ubuntu tree, including the
+# security pocket, under the same path archive.ubuntu.com and
+# security.ubuntu.com use). Every stage derived from this one
+# (node, loadcheck-build, artifacts-build) inherits the swap.
+RUN set -e; for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+      if [ -f "$f" ]; then \
+        sed -i -e 's|http://archive.ubuntu.com|http://mirrors.aliyun.com|g' \
+               -e 's|http://security.ubuntu.com|http://mirrors.aliyun.com|g' "$f"; \
+      fi; \
+    done
 COPY docker/.ca/ca-certificates.crt /usr/local/share/ca-certificates/host-egress-ca.crt
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates lsb-release libcurl4 libprotobuf-c1 python3 python3-click python3-cryptography python3-jinja2 python3-pyelftools python3-tomli python3-tomli-w python3-voluptuous \
  && update-ca-certificates \

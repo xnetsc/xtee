@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Local end-to-end run of two combined nodes (each one rqlited
 # plus its ratls-host gateway), without Gramine or SGX hardware.
 # Exercises: software-quote RA-TLS between the nodes (WSS),

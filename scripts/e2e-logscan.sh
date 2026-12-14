@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Log hygiene end-to-end run. The rule under test: printed service
 # logs contain no sensitive information. The run stands up the same
 # stack as scripts/e2e.sh (two combined nodes, example business

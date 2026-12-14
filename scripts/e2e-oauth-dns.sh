@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # OAuth through the production endpoint path: the framework host
 # runs with NO JWKS URL overrides, so its verifier fetches the
 # providers' real default URLs (https://www.googleapis.com/oauth2

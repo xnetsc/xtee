@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Attestation negative test: the app client verifies the /auth
 # response's attestation binding at session establishment (node
 # identity certificate quote chain, measurement against the

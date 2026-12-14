@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Replay protection of the app session channel, end to end: the
 # app client seals one POST /notes request and submits it twice
 # verbatim; the node's gateway must accept the first submission

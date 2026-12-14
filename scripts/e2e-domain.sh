@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Domain-name variant of scripts/e2e.sh: every node-to-node
 # address in the whole run is a domain name in bare host:port
 # form, resolved through /etc/hosts (db1 = localhost, db2 = this

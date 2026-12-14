@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Go module downloads go through a fast proxy (the same
+# GOPROXY the image build sets in docker/Dockerfile).
+export GOPROXY=https://goproxy.cn,direct
 # Coordinated-clock re-initialisation end-to-end run: the NTP
 # server set is contract configuration, and when the accepted set
 # changes, the framework host's clock re-initialises with the
