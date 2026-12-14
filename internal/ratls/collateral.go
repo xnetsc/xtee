@@ -112,12 +112,12 @@ func ParsePCKExtensions(cert *x509.Certificate) (*PCKExtensions, bool) {
 					haveFMSPC = true
 				}
 			case e.OID.Equal(oidSGXTCB):
-				vals, err := parseTCBSequence(e.Value)
-				if err != nil || len(vals) != 17 {
+				comps, pcesvn, ok := parseTCBComponents(e.Value)
+				if !ok {
 					continue
 				}
-				copy(out.TCBComponents[:], vals[:16])
-				out.PCESVN = vals[16]
+				out.TCBComponents = comps
+				out.PCESVN = pcesvn
 				haveTCB = true
 			}
 		}
@@ -129,19 +129,48 @@ func ParsePCKExtensions(cert *x509.Certificate) (*PCKExtensions, bool) {
 	return nil, false
 }
 
-// parseTCBSequence parses the TCB extension value: an octet string
-// wrapping a sequence of seventeen integers (sixteen component SVNs
-// followed by the PCESVN). A bare sequence is also accepted.
-func parseTCBSequence(v asn1.RawValue) ([]int, error) {
-	der := v.Bytes
-	if v.Tag != 4 { // not an octet string: use the full encoding
-		der = v.FullBytes
+// parseTCBComponents parses the TCB extension value as Intel
+// encodes it in a PCK certificate: a sequence of (OID, integer)
+// component entries below the TCB OID, where the entry OID's final
+// arc is the component number. Arcs 1 to 16 are the SGX TCB
+// component SVNs and arc 17 is the PCESVN. Any other arc (a real
+// certificate also carries the combined TCB SVN string at arc 18)
+// is ignored. The parse fails unless all sixteen components and
+// the PCESVN are present.
+func parseTCBComponents(v asn1.RawValue) (components [16]int, pcesvn int, ok bool) {
+	var entries []struct {
+		OID   asn1.ObjectIdentifier
+		Value asn1.RawValue
 	}
-	var vals []int
-	if _, err := asn1.Unmarshal(der, &vals); err != nil {
-		return nil, err
+	if _, err := asn1.Unmarshal(v.FullBytes, &entries); err != nil {
+		return components, 0, false
 	}
-	return vals, nil
+	var have [18]bool
+	for _, e := range entries {
+		if len(e.OID) != len(oidSGXTCB)+1 || !e.OID[:len(oidSGXTCB)].Equal(oidSGXTCB) {
+			continue
+		}
+		n := e.OID[len(oidSGXTCB)]
+		if n < 1 || n > 17 {
+			continue
+		}
+		var val int
+		if _, err := asn1.Unmarshal(e.Value.FullBytes, &val); err != nil {
+			return components, 0, false
+		}
+		if n == 17 {
+			pcesvn = val
+		} else {
+			components[n-1] = val
+		}
+		have[n] = true
+	}
+	for n := 1; n <= 17; n++ {
+		if !have[n] {
+			return components, 0, false
+		}
+	}
+	return components, pcesvn, true
 }
 
 // CollateralProvider supplies the DCAP collateral documents (TCB

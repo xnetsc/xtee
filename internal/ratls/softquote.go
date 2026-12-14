@@ -166,22 +166,40 @@ func (s SoftSpec) withDefaults() SoftSpec {
 }
 
 // sgxExtensionValue builds the DER value of the SGX extensions
-// extension (OID 1.2.840.113741.1.13.1) for a PCK certificate: a
-// sequence of (OID, value) entries holding the TCB sequence (an
-// octet string wrapping a sequence of seventeen integers), the
+// extension (OID 1.2.840.113741.1.13.1) for a PCK certificate,
+// in the entry shapes a hardware PCK certificate carries: a
+// sequence of (OID, value) entries holding the TCB (a sequence
+// of (OID, integer) component entries: arcs 1 to 16 below the
+// TCB OID are the component SVNs, arc 17 is the PCESVN), the
 // PCEID (an octet string of two bytes), the FMSPC (an octet
 // string of six bytes) and the SGX type (an enumerated value,
-// 0 for Standard), mirroring the entry set a hardware PCK
-// certificate carries.
+// 0 for Standard).
 func sgxExtensionValue(spec SoftSpec) ([]byte, error) {
 	type entry struct {
 		OID   asn1.ObjectIdentifier
-		Value []byte
+		Value asn1.RawValue
 	}
-	tcbInts := make([]int, 0, 17)
-	tcbInts = append(tcbInts, spec.TCBComponents[:]...)
-	tcbInts = append(tcbInts, spec.PCESVN)
-	tcbSeq, err := asn1.Marshal(tcbInts)
+	type component struct {
+		OID   asn1.ObjectIdentifier
+		Value int
+	}
+	raw := func(der []byte) (asn1.RawValue, error) {
+		var rv asn1.RawValue
+		_, err := asn1.Unmarshal(der, &rv)
+		return rv, err
+	}
+	comps := make([]component, 0, 17)
+	for i, svn := range spec.TCBComponents {
+		oid := append(asn1.ObjectIdentifier{}, oidSGXTCB...)
+		comps = append(comps, component{OID: append(oid, i+1), Value: svn})
+	}
+	pceOID := append(append(asn1.ObjectIdentifier{}, oidSGXTCB...), 17)
+	comps = append(comps, component{OID: pceOID, Value: spec.PCESVN})
+	tcbSeq, err := asn1.Marshal(comps)
+	if err != nil {
+		return nil, err
+	}
+	tcbRaw, err := raw(tcbSeq)
 	if err != nil {
 		return nil, err
 	}
@@ -189,11 +207,15 @@ func sgxExtensionValue(spec SoftSpec) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	sgxTypeRaw, err := raw(sgxType)
+	if err != nil {
+		return nil, err
+	}
 	return asn1.Marshal([]entry{
-		{OID: oidSGXTCB, Value: tcbSeq},
-		{OID: oidSGXPCEID, Value: spec.PCEID[:]},
-		{OID: oidSGXFMSPC, Value: spec.FMSPC},
-		{OID: oidSGXType, Value: sgxType},
+		{OID: oidSGXTCB, Value: tcbRaw},
+		{OID: oidSGXPCEID, Value: asn1.RawValue{Tag: 4, Bytes: spec.PCEID[:]}},
+		{OID: oidSGXFMSPC, Value: asn1.RawValue{Tag: 4, Bytes: spec.FMSPC}},
+		{OID: oidSGXType, Value: sgxTypeRaw},
 	})
 }
 
