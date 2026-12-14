@@ -174,6 +174,32 @@ build_target() {
   fi
 }
 
+# image_file <image> <path> <dest>: copy one file out of a built
+# image into dest. Fails when the image does not carry the path.
+image_file() {
+  local image=$1 path=$2 dest=$3 cid mnt
+  if [ "$DRIVER" = docker ]; then
+    cid=$(docker create "$image" 2>/dev/null) || return 1
+    if ! docker cp "$cid:$path" "$dest" >/dev/null 2>&1; then
+      docker rm -f "$cid" >/dev/null 2>&1 || true
+      return 1
+    fi
+    docker rm -f "$cid" >/dev/null 2>&1 || true
+  else
+    cid=$($B from "$image") || return 1
+    mnt=$($B mount "$cid") || { $B rm "$cid" >/dev/null 2>&1 || true; return 1; }
+    if [ -f "$mnt$path" ]; then
+      cp "$mnt$path" "$dest"
+    else
+      $B umount "$cid" >/dev/null 2>&1 || true
+      $B rm "$cid" >/dev/null 2>&1 || true
+      return 1
+    fi
+    $B umount "$cid" >/dev/null 2>&1 || true
+    $B rm "$cid" >/dev/null 2>&1 || true
+  fi
+}
+
 # extract_stage <stage> <tag>: build one stage and materialise
 # its root filesystem into a fresh temporary directory, whose
 # path is printed. The caller copies what it needs out of it
@@ -285,6 +311,28 @@ chmod +x "$DIST/contract-deploy" "$DIST/contract-calls" "$DIST/ratls-softauth"
 rm -rf "$stage"
 
 build_target node ratls-node:latest
+if [ "${FINALIZE:-0}" = "1" ]; then
+  # A finalize promises a signed node image, and the promise is
+  # verified against the built image itself, never assumed from
+  # the build having run: the node stage's signing step is a
+  # no-op layer in an unsigned build (no key is mounted), and a
+  # later finalize whose other inputs are unchanged can be
+  # served that unsigned layer from the builder cache, because
+  # the mounted key is not part of any cache key. Extract the
+  # signed manifest back out of the image; its absence fails
+  # the build here, before any artifact is taken from the
+  # image. The artifacts block below additionally compares the
+  # extracted manifest byte for byte with the one this run's
+  # artifacts stage signed, so a stale signing fails too.
+  SIGCHECK_TMP=$(mktemp -d)
+  if ! image_file ratls-node:latest /app/node.manifest.sgx "$SIGCHECK_TMP/node.manifest.sgx"; then
+    echo "error: the finalized node image does not contain /app/node.manifest.sgx: the manifest signing step did not run for this image (an unsigned build's cached layer was likely reused; the mounted signing key is not a cache input)." >&2
+    echo "Clear the builder cache (docker buildx prune, or the buildah equivalent) and rerun the finalize; this check fails the build rather than let an unsigned image through." >&2
+    rm -rf "$SIGCHECK_TMP"
+    exit 1
+  fi
+  echo "finalized node image verified: /app/node.manifest.sgx is present in the image"
+fi
 # Gate the node image on its packaged business library set and
 # its entrypoint binary: in a stage derived from the node image
 # itself (its own loader and system libraries), simulate the
@@ -309,6 +357,19 @@ if [ "${FINALIZE:-0}" = "1" ]; then
   stage=$(extract_stage artifacts ratls-artifacts:tmp)
   cp "$stage/measurements.json" "$DIST/measurements.json"
   cp "$stage/"*.manifest.sgx "$stage/"*.sig "$DIST/"
+  # The signed manifest inside the node image must be the one
+  # this run's artifacts stage signed: the two are produced
+  # from the same rendered manifest and the same key, so any
+  # difference means the image carries a signing from another
+  # state (see the cache hazard at the image check above).
+  if ! cmp -s "$SIGCHECK_TMP/node.manifest.sgx" "$stage/"*.manifest.sgx; then
+    echo "error: the signed manifest inside the node image differs from the one this finalize signed in its artifacts stage: the image carries a stale signing." >&2
+    echo "Clear the builder cache (docker buildx prune, or the buildah equivalent) and rerun the finalize." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
+  rm -rf "$SIGCHECK_TMP"
+  echo "finalized node image verified: its signed manifest matches this run's artifacts"
   cp "$stage/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
   # The setup calls exist only when this finalize was given a
   # real contract address; remove any stale file so the dist
