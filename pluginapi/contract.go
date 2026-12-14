@@ -80,6 +80,18 @@ type Framework interface {
 	// the host delivers no further events for it (not even
 	// close), and further sends for it fail.
 	ClientSend(clientID uint64, data []byte) error
+
+	// FrameworkReady reports whether the framework is
+	// initialised: it returns true once the database is
+	// started and the framework's SQL channel can accept
+	// business calls, so that a call like the schema
+	// creation a library performs in its start function
+	// would actually land; it returns false while that is
+	// not so (the database still starting, the cluster
+	// still forming and its write gate closed, the store
+	// not ready). It may be called at any time. It is the
+	// Go form of framework_ready.
+	FrameworkReady() bool
 }
 
 // QueryResult is the result of DBQuery: the Go form of the JSON

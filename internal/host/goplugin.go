@@ -92,6 +92,10 @@ func (goFramework) ClientSend(clientID uint64, data []byte) error {
 	return nil
 }
 
+func (goFramework) FrameworkReady() bool {
+	return frameworkReady()
+}
+
 // goEvents adapts a Go plugin's pluginapi.Events to the
 // transport's return-code form: a non-nil error from open or
 // data becomes the non-zero code that refuses or kills the
@@ -119,16 +123,16 @@ func (e goEvents) close(clientID uint64) int {
 	return 0
 }
 
-// loadAndStartGoPlugin loads the Go plugin at path, looks up
-// its RatlsPluginStart symbol, and calls it with the framework
-// services. The symbol may be an exported function of type
+// loadGoPlugin loads the Go plugin at path with plugin.Open
+// and resolves its RatlsPluginStart symbol, without calling
+// it. The symbol may be an exported function of type
 // pluginapi.StartFunc or an exported variable of that type;
 // anything else is refused with an error naming what was
 // found. Dependency libraries (RATLS_HOST_PLUGIN_DEPS) do not
 // apply to this mechanism: a Go plugin's dependencies are part
 // of its own module build, resolved when the plugin was built,
 // not loaded by the host.
-func loadAndStartGoPlugin(path string) (*pluginTransport, error) {
+func loadGoPlugin(path string) (*LoadedPlugin, error) {
 	p, err := plugin.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open Go plugin %s: %w", path, err)
@@ -147,12 +151,25 @@ func loadAndStartGoPlugin(path string) (*pluginTransport, error) {
 		return nil, fmt.Errorf("Go plugin %s: %s has type %T, want pluginapi.StartFunc",
 			path, pluginapi.StartSymbol, sym)
 	}
-	events, err := start(goFramework{})
+	return &LoadedPlugin{startFn: func() (*pluginTransport, error) {
+		events, err := start(goFramework{})
+		if err != nil {
+			return nil, fmt.Errorf("%s in %s: %w", pluginapi.StartSymbol, path, err)
+		}
+		if events == nil {
+			return nil, fmt.Errorf("%s in %s returned no event callbacks", pluginapi.StartSymbol, path)
+		}
+		return &pluginTransport{events: goEvents{ev: events}}, nil
+	}}, nil
+}
+
+// loadAndStartGoPlugin loads the Go plugin at path and calls
+// its start entry point: the load and the start as one step,
+// for callers that run the library in place.
+func loadAndStartGoPlugin(path string) (*pluginTransport, error) {
+	lib, err := loadGoPlugin(path)
 	if err != nil {
-		return nil, fmt.Errorf("%s in %s: %w", pluginapi.StartSymbol, path, err)
+		return nil, err
 	}
-	if events == nil {
-		return nil, fmt.Errorf("%s in %s returned no event callbacks", pluginapi.StartSymbol, path)
-	}
-	return &pluginTransport{events: goEvents{ev: events}}, nil
+	return lib.start()
 }

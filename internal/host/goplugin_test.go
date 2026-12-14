@@ -130,9 +130,13 @@ func TestGoPluginLoadAndServe(t *testing.T) {
 	frameworkServices.net = &http.Client{Timeout: 10 * time.Second}
 	frameworkServices.now = func() time.Time { return time.Unix(0, 424242) }
 
-	transport, err := loadPlugin(path, PluginMechanismGoPlugin, nil)
+	loaded, err := loadPlugin(path, PluginMechanismGoPlugin, nil)
 	if err != nil {
 		t.Fatalf("load Go plugin: %v", err)
+	}
+	transport, err := loaded.start()
+	if err != nil {
+		t.Fatalf("start Go plugin: %v", err)
 	}
 	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
 	resp, err := client.Get("http://business/time")
@@ -236,9 +240,13 @@ func TestGoPluginExampleProject(t *testing.T) {
 	frameworkServices.net = &http.Client{Timeout: 10 * time.Second}
 	frameworkServices.now = time.Now
 
-	transport, err := loadPlugin(out, PluginMechanismGoPlugin, nil)
+	loaded, err := loadPlugin(out, PluginMechanismGoPlugin, nil)
 	if err != nil {
 		t.Fatalf("load example Go plugin: %v", err)
+	}
+	transport, err := loaded.start()
+	if err != nil {
+		t.Fatalf("start example Go plugin: %v", err)
 	}
 	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
 
@@ -317,5 +325,95 @@ func TestGoPluginVersionMismatch(t *testing.T) {
 	if !strings.Contains(err.Error(), "different version of package") ||
 		!strings.Contains(err.Error(), "pluginapi") {
 		t.Fatalf("mismatch refusal does not name the differing package: %v", err)
+	}
+}
+
+// readyFixtureMain is a plugin project whose start function
+// answers every request with the framework's readiness, read
+// through FrameworkReady at request time.
+const readyFixtureMain = `
+package main
+
+import (
+	"fmt"
+
+	"github.com/rqlite/rqlite/v10/pluginapi"
+)
+
+type readyFixtureEvents struct{ api pluginapi.Framework }
+
+func (e readyFixtureEvents) OnClientOpen(clientID uint64) error { return nil }
+
+func (e readyFixtureEvents) OnClientData(clientID uint64, data []byte) error {
+	if len(data) != 0 {
+		return nil
+	}
+	body := fmt.Sprintf("ready=%v", e.api.FrameworkReady())
+	resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	if err := e.api.ClientSend(clientID, []byte(resp)); err != nil {
+		return err
+	}
+	return e.api.ClientSend(clientID, nil)
+}
+
+func (e readyFixtureEvents) OnClientClose(clientID uint64) {}
+
+func start(api pluginapi.Framework) (pluginapi.Events, error) {
+	return readyFixtureEvents{api: api}, nil
+}
+
+var RatlsPluginStart pluginapi.StartFunc = start
+
+func main() {}
+`
+
+// The Go form of the readiness query: the plugin reads
+// FrameworkReady at request time while the test walks the
+// host through the states Run passes through (no SQL channel,
+// an unproven channel, the channel proven by the session
+// schema creation). The answers must be false, false, then
+// true, as in the C form's test.
+func TestGoPluginFrameworkReady(t *testing.T) {
+	path := buildPluginProject(t, contractDir(t), readyFixtureMain)
+
+	frameworkServices.db = nil
+	frameworkServices.ready.Store(false)
+	defer func() {
+		frameworkServices.db = nil
+		frameworkServices.ready.Store(false)
+	}()
+
+	loaded, err := loadPlugin(path, PluginMechanismGoPlugin, nil)
+	if err != nil {
+		t.Fatalf("load Go plugin: %v", err)
+	}
+	transport, err := loaded.start()
+	if err != nil {
+		t.Fatalf("start Go plugin: %v", err)
+	}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	report := func() string {
+		resp, err := client.Get("http://business/ready")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(body))
+	}
+
+	if got := report(); got != "ready=false" {
+		t.Fatalf("with no SQL channel the library was told %q, want ready=false", got)
+	}
+	frameworkServices.db = appgw.NewUnixDBClient(filepath.Join(t.TempDir(), "db.sock"))
+	if got := report(); got != "ready=false" {
+		t.Fatalf("with an unproven SQL channel the library was told %q, want ready=false", got)
+	}
+	frameworkServices.ready.Store(true)
+	if got := report(); got != "ready=true" {
+		t.Fatalf("once the schema creation has landed the library was told %q, want ready=true", got)
 	}
 }

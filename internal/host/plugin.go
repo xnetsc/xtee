@@ -14,16 +14,18 @@ extern int hostHTTPRequest(char *method, char *url, char *headers_json, char *bo
 extern void hostFreeString(char *s);
 extern int64_t hostNowUnixNano(void);
 extern int hostClientSend(uint64_t client_id, void *data, size_t len);
+extern int hostFrameworkReady(void);
 
 static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	static RatlsFrameworkAPI api;
-	api.version = 2;
+	api.version = 3;
 	api.db_execute = (int (*)(const char *, const char *, char **))hostDBExecute;
 	api.db_query = (int (*)(const char *, const char *, char **, char **))hostDBQuery;
 	api.http_request = (int (*)(const char *, const char *, const char *, const char *, char **, char **))hostHTTPRequest;
 	api.free_string = hostFreeString;
 	api.now_unix_nano = hostNowUnixNano;
 	api.client_send = (RatlsStreamFunc)hostClientSend;
+	api.framework_ready = hostFrameworkReady;
 	return &api;
 }
 
@@ -63,13 +65,19 @@ import (
 )
 
 // frameworkServices backs the C callbacks handed to the business
-// library. It is set once before the library is loaded.
+// library. It is set once before the library is started.
 var frameworkServices struct {
 	db  appgw.DBClient
 	net *http.Client
 	// now supplies the coordinated time for the now_unix_nano
 	// framework callback: the host's coordinated clock.
 	now func() time.Time
+	// ready is what the framework_ready query reports. Run
+	// sets it once the SQL channel has accepted a business
+	// call (the session schema creation landed), which is
+	// the moment the framework is initialised for the
+	// business library; before that it reads false.
+	ready atomic.Bool
 }
 
 func setErr(errOut **C.char, err error) {
@@ -194,6 +202,27 @@ func hostNowUnixNano() C.int64_t {
 		return C.int64_t(time.Now().UnixNano())
 	}
 	return C.int64_t(frameworkServices.now().UnixNano())
+}
+
+//export hostFrameworkReady
+func hostFrameworkReady() C.int {
+	if frameworkReady() {
+		return 1
+	}
+	return 0
+}
+
+// frameworkReady reports whether the framework is initialised
+// for the business library: the database is started and the
+// framework's SQL channel can accept business calls. Run sets
+// the ready flag at the one point that proves the channel
+// accepts such a call (the session schema creation landed);
+// before that point, and in any partially assembled state, the
+// answer is false. It backs both mechanisms' readiness query:
+// the hostFrameworkReady callback above and the Framework
+// object's FrameworkReady method in goplugin.go.
+func frameworkReady() bool {
+	return frameworkServices.db != nil && frameworkServices.ready.Load()
 }
 
 // pluginClient is one in-flight forwarded request on the plugin
@@ -412,10 +441,30 @@ func (t *pluginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-// loadAndStartPlugin loads the business library at path and calls
-// its RatlsPluginStart entry point with the framework API. The
-// library returns its event callbacks, which the returned
-// transport drives.
+// LoadedPlugin is a business library that has been loaded into
+// this process: its code (and, for the C API mechanism, the
+// dependency libraries it was packaged with) is mapped and its
+// start entry point is resolved, but the entry point has not
+// been called. Loading is the host's first startup step and
+// depends on nothing but the mechanism declaration and the
+// library path, so a library that cannot be loaded is refused
+// before any other part of the node starts. Starting the
+// library happens later, once the framework services it uses
+// are ready (see Run in host.go).
+type LoadedPlugin struct {
+	startFn func() (*pluginTransport, error)
+}
+
+// start calls the library's start entry point with the
+// framework services. The library returns its event callbacks,
+// which the returned transport drives.
+func (l *LoadedPlugin) start() (*pluginTransport, error) {
+	return l.startFn()
+}
+
+// loadCAPIPlugin loads the C API business library at path with
+// dlopen and resolves its RatlsPluginStart entry point with
+// dlsym, without calling it.
 //
 // Dependency resolution: the dependency libraries named in deps are
 // packaged next to the business library. They are loaded by full
@@ -428,7 +477,7 @@ func (t *pluginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // changes, which the dependency test in this package demonstrates
 // the need to avoid.) Preloaded dependencies are matched by their
 // SONAME, which dependency libraries carry in practice.
-func loadAndStartPlugin(path string, deps []string) (*pluginTransport, error) {
+func loadCAPIPlugin(path string, deps []string) (*LoadedPlugin, error) {
 	dir := filepath.Dir(path)
 	for _, dep := range deps {
 		depPath := filepath.Join(dir, dep)
@@ -456,26 +505,41 @@ func loadAndStartPlugin(path string, deps []string) (*pluginTransport, error) {
 	if fn == nil {
 		return nil, fmt.Errorf("library %s does not export %s", path, C.RATLS_PLUGIN_START_NAME)
 	}
-	var events *C.RatlsPluginEvents
-	if rc := C.ratlsCallStart(fn, C.ratlsMakeAPI(), &events); rc != 0 {
-		return nil, fmt.Errorf("%s in %s returned %d", C.RATLS_PLUGIN_START_NAME, path, int(rc))
+	return &LoadedPlugin{startFn: func() (*pluginTransport, error) {
+		var events *C.RatlsPluginEvents
+		if rc := C.ratlsCallStart(fn, C.ratlsMakeAPI(), &events); rc != 0 {
+			return nil, fmt.Errorf("%s in %s returned %d", C.RATLS_PLUGIN_START_NAME, path, int(rc))
+		}
+		if events == nil || events.onClientOpen == nil || events.onClientData == nil || events.onClientClose == nil {
+			return nil, fmt.Errorf("%s in %s returned no usable event callbacks", C.RATLS_PLUGIN_START_NAME, path)
+		}
+		return &pluginTransport{events: capiEvents{ev: events}}, nil
+	}}, nil
+}
+
+// loadAndStartPlugin loads the C API business library at path
+// and calls its start entry point: the load and the start as
+// one step, for callers that run the library in place.
+func loadAndStartPlugin(path string, deps []string) (*pluginTransport, error) {
+	lib, err := loadCAPIPlugin(path, deps)
+	if err != nil {
+		return nil, err
 	}
-	if events == nil || events.onClientOpen == nil || events.onClientData == nil || events.onClientClose == nil {
-		return nil, fmt.Errorf("%s in %s returned no usable event callbacks", C.RATLS_PLUGIN_START_NAME, path)
-	}
-	return &pluginTransport{events: capiEvents{ev: events}}, nil
+	return lib.start()
 }
 
 // loadPlugin loads the business library at path by the loading
-// mechanism the configuration names, and starts it. The two
-// mechanisms produce the same transport; which one loaded the
-// library is invisible to everything downstream.
-func loadPlugin(path, mechanism string, deps []string) (*pluginTransport, error) {
+// mechanism the configuration names and resolves its start
+// entry point, without calling it. The two mechanisms load
+// differently; what a loaded library is, and how it is later
+// started, is the same for both, and which mechanism loaded
+// the library is invisible to everything downstream.
+func loadPlugin(path, mechanism string, deps []string) (*LoadedPlugin, error) {
 	switch mechanism {
 	case PluginMechanismCAPI:
-		return loadAndStartPlugin(path, deps)
+		return loadCAPIPlugin(path, deps)
 	case PluginMechanismGoPlugin:
-		return loadAndStartGoPlugin(path)
+		return loadGoPlugin(path)
 	default:
 		return nil, fmt.Errorf("unknown plugin mechanism %q (accepted values: %s, %s)",
 			mechanism, PluginMechanismCAPI, PluginMechanismGoPlugin)

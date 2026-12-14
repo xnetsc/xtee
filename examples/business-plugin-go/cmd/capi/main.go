@@ -44,6 +44,13 @@ static int64_t callNowUnixNano(const RatlsFrameworkAPI *api) {
 static int callClientSend(const RatlsFrameworkAPI *api, uint64_t client_id, const void *data, size_t len) {
 	return api->client_send(client_id, data, len);
 }
+static int callFrameworkReady(const RatlsFrameworkAPI *api) {
+	// framework_ready was appended in API version 3; a host
+	// reporting an older version does not provide it, and the
+	// framework is then not initialised for this purpose.
+	if (api->version < 3) return 0;
+	return api->framework_ready();
+}
 
 static const RatlsPluginEvents *ratlsMakeEvents(void) {
 	static RatlsPluginEvents ev;
@@ -183,6 +190,10 @@ func (f capiFramework) HTTPRequest(method, url string, headers map[string]string
 
 func (f capiFramework) NowUnixNano() int64 {
 	return int64(C.callNowUnixNano(f.api))
+}
+
+func (f capiFramework) FrameworkReady() bool {
+	return C.callFrameworkReady(f.api) != 0
 }
 
 func (f capiFramework) ClientSend(clientID uint64, data []byte) error {

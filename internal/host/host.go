@@ -230,9 +230,29 @@ func ConfigFromEnv() (*Config, error) {
 	return c, nil
 }
 
-// Run starts the framework host and blocks until ctx is done or a
-// component fails.
-func Run(ctx context.Context, cfg *Config) error {
+// LoadPlugin loads the business library the configuration
+// names, by the mechanism the configuration declares, and
+// resolves its start entry point. This is the host's first
+// startup step: it reads only the mechanism declaration and
+// the library path from the configuration, and depends on no
+// other part of the node (not the contract, not the followed
+// configuration, not the database, not the coordinated
+// clock), so a library that cannot be loaded ends the process
+// before anything else starts. The library is not started
+// here: Run calls its start entry point once the framework
+// services are ready.
+func LoadPlugin(cfg *Config) (*LoadedPlugin, error) {
+	return loadPlugin(cfg.Plugin, cfg.PluginMechanism, cfg.PluginDeps)
+}
+
+// Run starts the framework host around the business library
+// lib, already loaded by LoadPlugin, and blocks until ctx is
+// done or a component fails. The library's start entry point
+// is called at the point the framework services it uses are
+// ready, below; everything before that point (the contract
+// gate in Setup, the session schema) is this HTTP half's own
+// startup, which the library's start depends on.
+func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	startTime := time.Now()
 	// The host runs the same Setup as the database program: the
 	// node's one contract-reachability gate is in there (first
@@ -330,10 +350,15 @@ func Run(ctx context.Context, cfg *Config) error {
 	frameworkServices.db = dbClient
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}
 	frameworkServices.now = boot.Clock.Now
+	// The session schema creation above landed through the
+	// SQL channel, so the channel accepts business calls:
+	// from here the framework reports itself initialised to
+	// the business library (the framework_ready query).
+	frameworkServices.ready.Store(true)
 
-	pluginTransport, err := loadPlugin(cfg.Plugin, cfg.PluginMechanism, cfg.PluginDeps)
+	pluginTransport, err := lib.start()
 	if err != nil {
-		return fmt.Errorf("load business library: %w", err)
+		return fmt.Errorf("start business library: %w", err)
 	}
 	// There is no socket on this hop: the library returned its
 	// event callbacks from its start entry point, and the gateway

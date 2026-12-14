@@ -74,7 +74,7 @@ typedef int (*RatlsStreamFunc)(uint64_t client_id, const void *data,
                                size_t len);
 
 typedef struct RatlsFrameworkAPI {
-  /* API version. Currently 2. New fields are only ever appended. */
+  /* API version. Currently 3. New fields are only ever appended. */
   uint32_t version;
 
   /* Execute a write SQL statement. params_json is a JSON array of
@@ -118,6 +118,16 @@ typedef struct RatlsFrameworkAPI {
    * further events for it (not even close), and the business
    * logic must not send for it again; further sends fail. */
   RatlsStreamFunc client_send;
+
+  /* Whether the framework is initialised. Returns non-zero
+   * once the database is started and the framework's SQL
+   * channel can accept business calls, so that a call like
+   * the schema creation a library performs in its start entry
+   * point would actually land; returns 0 while that is not
+   * so (the database still starting, the cluster still
+   * forming and its write gate closed, the store not ready).
+   * May be called at any time. */
+  int (*framework_ready)(void);
 } RatlsFrameworkAPI;
 
 /* The event callbacks the business logic returns from

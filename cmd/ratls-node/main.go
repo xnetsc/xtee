@@ -17,12 +17,15 @@
 // the operator supplies them at start time, they never enter
 // the signed manifest, and every node of a deployment presents
 // the same measurement. main turns them into the database's
-// -node-id and -raft-adv-addr flags. The database half starts
-// first; the gateway starts once the database half signals
-// in-process that its socket server is serving, which is after
-// the database's startup gate (contract reachable,
-// configuration resolved) has passed, so the node serves app
-// clients only when the whole node is up.
+// -node-id and -raft-adv-addr flags. Startup order is fixed:
+// the business library is loaded first (a library that cannot
+// be loaded ends the process before anything else starts),
+// then the database half starts, and the gateway starts last,
+// once the database half signals in-process that its socket
+// server is serving, which is after the database's startup
+// gate (contract reachable, configuration resolved) has
+// passed, so the node serves app clients only when the whole
+// node is up.
 // A fatal failure in either half ends the process, as it did
 // under the former supervisor.
 package main
@@ -46,6 +49,15 @@ func main() {
 		log.Fatalf("ratls-node: configuration: %v", err)
 	}
 
+	// First startup step: load the business library. A library
+	// that cannot be loaded ends the process here, before the
+	// database starts.
+	lib, err := host.LoadPlugin(hostCfg)
+	if err != nil {
+		log.Fatalf("ratls-node: load business library: %v", err)
+	}
+	log.Printf("ratls-node: business library %s loaded (plugin mechanism %s)", hostCfg.Plugin, hostCfg.PluginMechanism)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -55,7 +67,7 @@ func main() {
 		log.Fatalf("ratls-node: %v", err)
 	}
 	log.Printf("ratls-node: database is up, starting the gateway")
-	if err := host.Run(ctx, hostCfg); err != nil {
+	if err := host.Run(ctx, hostCfg, lib); err != nil {
 		log.Fatalf("ratls-node: framework host: %v", err)
 	}
 }

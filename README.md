@@ -120,7 +120,7 @@ There is no socket between the host and the business library. The host calls the
 
 Event order is guaranteed per client id. Events for different clients may arrive concurrently, so the callbacks must be safe under concurrent calls.
 
-The framework services are the same in both forms: execute a write SQL statement, query with a read SQL statement (parameters bound to `?` placeholders; a query returns column names and rows), perform an outbound HTTP request, read the coordinated time (business logic that needs absolute time takes it from here, never from the system clock), and the client send entry above. The library holds no database credentials; the SQL interface is its storage.
+The framework services are the same in both forms: execute a write SQL statement, query with a read SQL statement (parameters bound to `?` placeholders; a query returns column names and rows), perform an outbound HTTP request, read the coordinated time (business logic that needs absolute time takes it from here, never from the system clock), ask whether the framework is initialised (the database is started and the SQL channel can accept business calls), and the client send entry above. The library holds no database credentials; the SQL interface is its storage.
 
 ### The C API form
 

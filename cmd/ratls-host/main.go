@@ -20,9 +20,16 @@ func main() {
 	if err != nil {
 		log.Fatalf("configuration: %v", err)
 	}
+	// The business library is loaded first, before anything
+	// else starts: a library that cannot be loaded ends the
+	// process here.
+	lib, err := host.LoadPlugin(cfg)
+	if err != nil {
+		log.Fatalf("load business library: %v", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := host.Run(ctx, cfg); err != nil {
+	if err := host.Run(ctx, cfg, lib); err != nil {
 		log.Fatalf("framework host: %v", err)
 	}
 }
