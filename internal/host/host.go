@@ -333,19 +333,40 @@ func Run(ctx context.Context, cfg *Config) error {
 	return nil
 }
 
-// schemaNotReady reports whether a schema-creation error is the
-// database store not being usable yet because the cluster has
-// no leader (it is still forming, or this node is a follower
-// whose write cannot be forwarded yet), as opposed to a genuine
-// failure. The store surfaces leader absence in exactly these
-// two forms: the HTTP layer's "leader not found" response and
-// the execute path's "not leader" result error. The formation
-// write gate's refusal is the third not-ready form: while the
-// database half's cluster formation has not settled it refuses
-// every write, and that refusal, too, ends on its own once
-// formation settles.
+// schemaNotReady reports whether a schema-creation error means
+// the database store cannot serve the operation right now, in
+// a way that resolves by itself once cluster formation
+// settles, leadership stabilises, or a momentary stall passes,
+// as opposed to a genuine failure. The class is defined by the
+// error's semantics, in three groups:
+//
+//   - Leadership is absent or in transition: the store
+//     answered that there is no leader ("leader not found",
+//     the HTTP layer's form), that this node is not the leader
+//     ("not leader", the execute path's form), or that
+//     leadership it held was lost while the operation was
+//     being committed ("leadership lost while committing
+//     log": the commit raced a step-down).
+//   - Formation has not settled: while the database half's
+//     cluster formation has not settled its write gate refuses
+//     every write, and that refusal, too, ends on its own once
+//     formation settles (ratlsboot.IsFormationPending).
+//   - The request never reached the store: the database
+//     client is HTTP over the in-process unix socket, and the
+//     hop itself failed ("dial unix ...: connect: ...", the
+//     connect failure presented in the LibOS's own form) or
+//     the store did not answer within the client timeout
+//     ("context deadline exceeded") because the database half
+//     is still forming or is momentarily stalled.
+//
+// The plugin classifies its own start-time schema creation by
+// the same family (storeNotReady in the example library).
 func schemaNotReady(err error) bool {
-	return strings.Contains(err.Error(), "leader not found") ||
-		strings.Contains(err.Error(), "not leader") ||
+	s := err.Error()
+	return strings.Contains(s, "leader not found") ||
+		strings.Contains(s, "not leader") ||
+		strings.Contains(s, "leadership lost") ||
+		strings.Contains(s, "dial unix") ||
+		strings.Contains(s, "context deadline exceeded") ||
 		ratlsboot.IsFormationPending(err)
 }

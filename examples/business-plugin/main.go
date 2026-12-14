@@ -125,18 +125,47 @@ func dbExecute(sql string, params []any) error {
 	return nil
 }
 
-// leaderAbsence reports whether a framework database error
-// is the store not being usable yet because the cluster has
-// no leader (it is still forming, or this node is a follower
-// whose write cannot be forwarded yet), as opposed to a
-// genuine failure. The store surfaces leader absence in
-// exactly these two forms: the HTTP layer's "leader not
-// found" response and the execute path's "not leader"
-// result error. The host's schemaNotReady classifies the
-// host's own schema creation by the same two forms.
-func leaderAbsence(err error) bool {
-	return strings.Contains(err.Error(), "leader not found") ||
-		strings.Contains(err.Error(), "not leader")
+// storeNotReady reports whether a framework database error
+// means the store cannot serve the operation right now, in a
+// way that resolves by itself once cluster formation settles,
+// leadership stabilises, or a momentary stall passes, as
+// opposed to a genuine failure of the operation itself. The
+// class is defined by the error's semantics, in three groups:
+//
+//   - Leadership is absent or in transition: the store
+//     answered that there is no leader ("leader not found",
+//     the HTTP layer's form), that this node is not the leader
+//     ("not leader", the execute path's form), or that
+//     leadership it held was lost while the operation was
+//     being committed ("leadership lost while committing
+//     log": the commit raced a step-down).
+//   - Formation has not settled: the database half's write
+//     gate refuses every write until formation settles
+//     ("cluster formation has not settled", the gate's
+//     FormationPendingText, which the host checks through
+//     ratlsboot.IsFormationPending).
+//   - The request never reached the store: the framework's
+//     database client is HTTP over the in-process unix
+//     socket, and the hop itself failed ("dial unix ...:
+//     connect: ...", the connect failure presented in the
+//     LibOS's own form) or the store did not answer within
+//     the client timeout ("context deadline exceeded")
+//     because the database half is still forming or is
+//     momentarily stalled.
+//
+// A genuine failure (a syntax error, a constraint violation,
+// a statement the store executed and rejected) matches none
+// of these and aborts the start at once. The host's
+// schemaNotReady classifies the host's own schema creation
+// by the same family.
+func storeNotReady(err error) bool {
+	s := err.Error()
+	return strings.Contains(s, "leader not found") ||
+		strings.Contains(s, "not leader") ||
+		strings.Contains(s, "leadership lost") ||
+		strings.Contains(s, "cluster formation has not settled") ||
+		strings.Contains(s, "dial unix") ||
+		strings.Contains(s, "context deadline exceeded")
 }
 
 // queryResult is the JSON shape db_query returns on success:
@@ -353,15 +382,16 @@ func RatlsPluginStart(frameworkAPI *C.RatlsFrameworkAPI, eventsOut **C.RatlsPlug
 	// loaded, and a leader that was present can be lost again
 	// mid-startup (a two-voter cluster loses quorum whenever
 	// one node is briefly unreachable): for all of that time
-	// the store answers writes with a leader-absence error.
-	// That state is not a failure, so the schema creation is
-	// retried until the store is usable, however long the
-	// window lasts; when formation truly fails the database
-	// half of the node exits fatally and ends the process,
-	// so this wait cannot outlive it. The host classifies
-	// its own session-schema creation exactly the same way.
-	// Any other error is a genuine failure and aborts the
-	// start at once.
+	// the store is not ready, and a momentary stall can also
+	// make the in-process hop to it fail or time out. None of
+	// that is a failure of this library, so the schema
+	// creation is retried until the store is usable, however
+	// long the window lasts; when formation truly fails the
+	// database half of the node exits fatally and ends the
+	// process, so this wait cannot outlive it. The host
+	// classifies its own session-schema creation exactly the
+	// same way. Any other error is a genuine failure and
+	// aborts the start at once.
 	waitingForLeader := false
 	for {
 		err := dbExecute(`CREATE TABLE IF NOT EXISTS app_notes (
@@ -373,7 +403,7 @@ func RatlsPluginStart(frameworkAPI *C.RatlsFrameworkAPI, eventsOut **C.RatlsPlug
 		if err == nil {
 			break
 		}
-		if !leaderAbsence(err) {
+		if !storeNotReady(err) {
 			fmt.Println("business-plugin: create table:", err)
 			return 1
 		}
