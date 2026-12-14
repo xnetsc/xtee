@@ -145,6 +145,11 @@ type Boot struct {
 	lastCollateralURL atomic.Pointer[string]
 	lastPolicy        atomic.Pointer[ratls.TCBPolicy]
 
+	// debugPolicyLogged records that the debug-enclave
+	// relaxation (see noteDebugPolicy) has been logged, so it
+	// is announced once, not on every verification.
+	debugPolicyLogged atomic.Bool
+
 	// Source-error and detection logging state: a failure or a
 	// detection is logged once per distinct value, so a hot
 	// verification path cannot flood the log while nothing is
@@ -197,6 +202,17 @@ func (b *Boot) NoteUpgradePeer(id, addr string, measurement [32]byte) {
 // distinct error text for that source. The sources are consulted
 // on hot paths (every verification), so an unchanging failure
 // must not flood the log; it must not be silent either.
+// noteDebugPolicy announces, once, that the TCB policy in
+// force accepts debug enclaves. The relaxation is a test-only
+// opt-in carried by the policy itself (TCBPolicy.AllowDebug);
+// the default policy rejects debug enclaves, so seeing this
+// line means the deployment deliberately configured it.
+func (b *Boot) noteDebugPolicy(p ratls.TCBPolicy) {
+	if p.AllowDebug && b.debugPolicyLogged.CompareAndSwap(false, true) {
+		log.Printf("RA-TLS: TCB policy allows debug enclaves (allowDebug): debug enclave quotes will be ACCEPTED by this node; the default policy rejects them")
+	}
+}
+
 func (b *Boot) logSourceError(kind string, err error) {
 	msg := err.Error()
 	b.srcErrMu.Lock()
@@ -588,6 +604,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 			return nil, fmt.Errorf("parse bootstrap TCB policy: %w", err)
 		}
 		bootstrapPolicy = &bp
+		b.noteDebugPolicy(bp)
 	}
 	policyFn := func() (ratls.TCBPolicy, bool) {
 		if b.follower != nil {
@@ -598,6 +615,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 				b.logSourceError("TCB policy", err)
 			} else if ok {
 				b.lastPolicy.Store(&pol)
+				b.noteDebugPolicy(pol)
 				return pol, true
 			}
 		}

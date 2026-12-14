@@ -36,6 +36,12 @@ import (
 type TCBPolicy struct {
 	AllowedStatuses   []string `json:"allowedStatuses"`
 	QEAllowedStatuses []string `json:"qeAllowedStatuses"`
+	// AllowDebug opts in to accepting enclaves running in
+	// debug mode. It is false unless a deployment's policy
+	// explicitly sets it: the default is that a debug
+	// enclave's quote is rejected. Only a test deployment
+	// whose nodes are all debug builds should ever set it.
+	AllowDebug bool `json:"allowDebug"`
 }
 
 // DefaultTCBPolicy is the policy applied when no policy is
@@ -883,12 +889,7 @@ func (v *Verifier) checkCollateral(q *Quote, pckLeaf *x509.Certificate, pckChain
 	if !ok {
 		return errors.New("ratls: PCK certificate carries no SGX extensions, so collateral cannot be evaluated")
 	}
-	policy := DefaultTCBPolicy()
-	if v.Policy != nil {
-		if p, ok := v.Policy(); ok {
-			policy = p
-		}
-	}
+	policy := v.effectivePolicy()
 	ctx := context.Background()
 
 	if err := v.checkRevocation(ctx, pckChain); err != nil {

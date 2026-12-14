@@ -119,9 +119,11 @@ const (
 
 // checkEnclaveAttributes applies the enclave attribute rules to an
 // ISV report body attributes field: the enclave must be
-// initialized and in 64-bit mode, it must not be a debug enclave,
-// and its XFRM must include the legacy x87 and SSE bits.
-func checkEnclaveAttributes(attrs [16]byte) error {
+// initialized and in 64-bit mode, and its XFRM must include the
+// legacy x87 and SSE bits. A debug enclave is rejected unless
+// allowDebug is set, which only a test deployment's TCB policy
+// opts in to (see TCBPolicy.AllowDebug).
+func checkEnclaveAttributes(attrs [16]byte, allowDebug bool) error {
 	flags := binary.LittleEndian.Uint64(attrs[0:8])
 	xfrm := binary.LittleEndian.Uint64(attrs[8:16])
 	if flags&attrFlagInitted == 0 {
@@ -130,7 +132,7 @@ func checkEnclaveAttributes(attrs [16]byte) error {
 	if flags&attrFlagMode64Bit == 0 {
 		return errors.New("ratls: enclave is not in 64-bit mode")
 	}
-	if flags&attrFlagDebug != 0 {
+	if flags&attrFlagDebug != 0 && !allowDebug {
 		return errors.New("ratls: debug enclave is not allowed (DEBUG attribute is set)")
 	}
 	if xfrm&attrXFRMLegacy != attrXFRMLegacy {

@@ -58,6 +58,18 @@ type Verifier struct {
 	Now func() time.Time
 }
 
+// effectivePolicy returns the TCB policy a verification is
+// judged against: the Policy hook's policy when it supplies
+// one, DefaultTCBPolicy otherwise.
+func (v *Verifier) effectivePolicy() TCBPolicy {
+	if v.Policy != nil {
+		if p, ok := v.Policy(); ok {
+			return p
+		}
+	}
+	return DefaultTCBPolicy()
+}
+
 // now returns the time for validity judgements: Now when set, the
 // system wall clock otherwise.
 func (v *Verifier) now() time.Time {
@@ -212,7 +224,7 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	if err != nil {
 		return zero, err
 	}
-	if err := checkEnclaveAttributes(q.Attributes); err != nil {
+	if err := checkEnclaveAttributes(q.Attributes, v.effectivePolicy().AllowDebug); err != nil {
 		return zero, err
 	}
 	rd, err := ReportDataForKey(leaf.PublicKey)

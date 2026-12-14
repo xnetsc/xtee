@@ -100,6 +100,19 @@ func TestParseTCBPolicy(t *testing.T) {
 	if !p.AllowsQE("ConfigurationNeeded") || p.AllowsQE("OutOfDate") {
 		t.Fatalf("QE statuses = %+v", p)
 	}
+	// allowDebug is opt-in: absent means debug enclaves stay
+	// rejected (the production default); only an explicit true
+	// in the deployment's policy lifts the rejection.
+	if p.AllowDebug {
+		t.Fatal("policy without allowDebug must not allow debug enclaves")
+	}
+	p, err = ParseTCBPolicy([]byte(`{"allowDebug": true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.AllowDebug {
+		t.Fatal("allowDebug true was not parsed")
+	}
 	// An empty policy object is valid JSON and allows nothing.
 	p, err = ParseTCBPolicy([]byte(`{}`))
 	if err != nil {
