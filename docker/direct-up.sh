@@ -92,43 +92,53 @@ echo "direct-up: building (first pass)"
 bash docker/build.sh
 
 # --- the local chain --------------------------------------------
+# The chain is always this driver's own container: the node
+# reaches it by its container name, so a foreign chain that
+# happens to answer on the host port cannot stand in for it.
+# When the host port is taken, the container publishes a
+# different host port; inside the network it is always 8545.
 docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
-case "$(chain_id_now)" in
-  *'"result":"0x7a69"'*)
-    echo "direct-up: a chain with id $CHAIN_ID already answers at $RPC_HOST; using it"
-    ;;
-  *'"result":"0x'*)
-    echo "direct-up: something already answers at $RPC_HOST but it is not chain id $CHAIN_ID; the local test mode needs port 8545 free or serving its own local chain" >&2
+if docker ps --format '{{.Names}}' | grep -qx "$CHAIN_CONTAINER"; then
+  HOST_PORT=$(docker port "$CHAIN_CONTAINER" 8545 | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
+  RPC_HOST="http://127.0.0.1:$HOST_PORT"
+  echo "direct-up: the local chain container is already running (host port $HOST_PORT)"
+else
+  docker rm -f "$CHAIN_CONTAINER" >/dev/null 2>&1 || true
+  HOST_PORT=8545
+  if [ -n "$(chain_id_now)" ]; then
+    HOST_PORT=18545
+    echo "direct-up: port 8545 is taken by another service; the local chain publishes $HOST_PORT on the host instead"
+  fi
+  RPC_HOST="http://127.0.0.1:$HOST_PORT"
+  echo "direct-up: starting the repository's Hardhat local chain"
+  docker volume create ratls-direct-node-modules >/dev/null
+  docker run -d --name "$CHAIN_CONTAINER" --network ratls-net \
+    -p "$HOST_PORT:8545" \
+    -v "$ROOT/contracts:/contracts" \
+    -v ratls-direct-node-modules:/contracts/node_modules \
+    -w /contracts "$NODE_IMAGE" \
+    sh -c "npm install --no-audit --no-fund && npx hardhat node --hostname 0.0.0.0 --port 8545" >/dev/null
+fi
+waited=0
+while :; do
+  case "$(chain_id_now)" in
+    *'"result":"0x7a69"'*) break ;;
+    *'"result":"0x'*)
+      echo "direct-up: the chain at $RPC_HOST does not answer with chain id $CHAIN_ID" >&2
+      exit 1
+      ;;
+  esac
+  if [ "$waited" -ge 600 ]; then
+    echo "direct-up: the local chain did not come up within 600 seconds; its last log lines:" >&2
+    docker logs --tail 20 "$CHAIN_CONTAINER" >&2 || true
     exit 1
-    ;;
-  *)
-    echo "direct-up: starting the repository's Hardhat local chain"
-    docker rm -f "$CHAIN_CONTAINER" >/dev/null 2>&1 || true
-    docker volume create ratls-direct-node-modules >/dev/null
-    docker run -d --name "$CHAIN_CONTAINER" --network ratls-net \
-      -p 8545:8545 \
-      -v "$ROOT/contracts:/contracts" \
-      -v ratls-direct-node-modules:/contracts/node_modules \
-      -w /contracts "$NODE_IMAGE" \
-      sh -c "npm install --no-audit --no-fund && npx hardhat node --hostname 0.0.0.0 --port 8545" >/dev/null
-    waited=0
-    while :; do
-      case "$(chain_id_now)" in
-        *'"result":"0x7a69"'*) break ;;
-      esac
-      if [ "$waited" -ge 600 ]; then
-        echo "direct-up: the local chain did not come up within 600 seconds; its last log lines:" >&2
-        docker logs --tail 20 "$CHAIN_CONTAINER" >&2 || true
-        exit 1
-      fi
-      sleep 5; waited=$((waited + 5))
-      if [ $((waited % 60)) -eq 0 ]; then
-        echo "direct-up: waiting for the local chain (${waited}s)"
-      fi
-    done
-    echo "direct-up: local chain is up at $RPC_HOST"
-    ;;
-esac
+  fi
+  sleep 5; waited=$((waited + 5))
+  if [ $((waited % 60)) -eq 0 ]; then
+    echo "direct-up: waiting for the local chain (${waited}s)"
+  fi
+done
+echo "direct-up: local chain is up at $RPC_HOST (chain id $CHAIN_ID)"
 
 # --- the key ------------------------------------------------------
 # The Hardhat local node's published test account 0 key (the
