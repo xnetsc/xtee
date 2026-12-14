@@ -78,7 +78,7 @@ already filled in; just click through the steps.</p>
 <nav class="tree" aria-label="Progress">
   <h2>Progress</h2>
   <ol>
-    <li id="tree-1" class="current">1. Settings<span class="t" id="tree-st-1">current step</span></li>
+    <li id="tree-1" class="current">1. Settings<span class="t" id="tree-st-1">not started</span></li>
     <li id="tree-2">2. Make a PQC key<span class="t" id="tree-st-2">not started</span></li>
     <li id="tree-3">3. Sign in<span class="t" id="tree-st-3">not started</span></li>
     <li id="tree-4">4. OAuth<span class="t" id="tree-st-4">not started</span></li>
@@ -223,7 +223,7 @@ shown below the button is a value the contract just returned.</p></details>
 <section class="step todo" id="step-8">
 <h2>Step 8. Write and read a data <span class="step-status" id="st-8">not started</span></h2>
 <div class="step-body">
-<p>Notes travel through the sealed connection, there and back.</p>
+<p>Data travels through the sealed connection, there and back.</p>
 <details class="fold"><summary>How the sealed messages travel</summary>
 <p>Writes carry the envelope in the request body, as every client does.
 Reads carry the same sealed bytes in the <code>X-Envelope</code> request
@@ -232,11 +232,11 @@ GET requests, and the header is the one carrier a browser can attach to
 any method. The node accepts either carrier; the sealed message, its
 sequence number and its binding to method and target are identical in
 both.</p></details>
-<label for="note">Note text</label>
+<label for="note">Data text</label>
 <input type="text" id="note" value="hello from the demo client">
 <button id="btn-health" disabled>Check the service</button>
-<button id="btn-write" disabled>Write the note</button>
-<button id="btn-read" disabled>Read the notes back</button>
+<button id="btn-write" disabled>Write the data</button>
+<button id="btn-read" disabled>Read the data back</button>
 <div id="biz-log"></div>
 
 </div>
@@ -36090,6 +36090,47 @@ function verdict(ok, text) {
 
 function fail(msg) { return '<p class="err">' + esc(msg) + '</p>'; }
 
+// displayTerms rewrites the proof checker's own wording into
+// the words this page uses everywhere else, at the moment a
+// result is rendered. The checker is inlined exactly as
+// published and is not edited; only the text the reader sees
+// is translated, the same way the rest of the page already
+// says code fingerprint for what the checker calls a
+// measurement. Data values (hex, URLs, document keys) carry
+// none of these words in these spellings and pass through
+// unchanged.
+function displayTerms(text) {
+  if (!text) return text;
+  var phrases = [
+    ['Measurement (MRENCLAVE) carried by the quote', 'Code fingerprint carried by the proof'],
+    ['Platform TCB level derivation', 'Machine security state level derivation'],
+    ['Collateral fetch (TCB info, QE identity, CRLs)', 'Proof documents fetch (machine security state info, QE identity, CRLs)'],
+    ['TCB info signature and issuer chain', 'Machine security state info signature and issuer chain'],
+    ['QE identity match against collateral', 'QE identity match against proof documents'],
+    ['Quote signature (attestation key)', 'Proof signature (hardware proof key)'],
+    ['QE report data binding (attestation key into QE report)', 'QE report data binding (hardware proof key into QE report)'],
+    ['Measurement policy (library enclave identities)', 'Code fingerprint policy (library enclave identities)']
+  ];
+  var words = [
+    ['MRENCLAVE', 'code fingerprint'],
+    ['MRSIGNER', 'signer fingerprint'],
+    ['Measurement', 'Code fingerprint'],
+    ['measurement', 'code fingerprint'],
+    ['Attestation', 'Hardware proof'],
+    ['attestation', 'hardware proof'],
+    ['Collateral', 'Proof documents'],
+    ['collateral', 'proof documents'],
+    ['Quote', 'Proof'],
+    ['quote', 'proof'],
+    ['TCB', 'machine security state']
+  ];
+  var out = String(text);
+  phrases.concat(words).forEach(function (pair) {
+    out = out.split(pair[0]).join(pair[1]);
+  });
+  return out;
+}
+
 function gateway() { return $('gw').value.replace(/\/+$/, ''); }
 
 function randomHex(n) {
@@ -36285,7 +36326,13 @@ $('btn-token').addEventListener('click', parseToken);
   renderAuthzPreview();
   if (frag.error) {
     show('token-out', fail('The provider returned an error: ' + frag.error));
+    // The key in step 2 was made and restored, whatever the
+    // provider answered: the tree says so, and step 3 is
+    // where the flow continues.
+    setStep(2, 'pass', 'done');
+    markDone(2);
     setStep(3, 'fail', 'the provider returned an error; sign in again from here');
+    setCurrent(3);
     document.querySelector('h2#step3-head').scrollIntoView({ block: 'start' });
     return;
   }
@@ -36304,6 +36351,12 @@ $('btn-token').addEventListener('click', parseToken);
     // the reader back to the point of continuation: step 4 is
     // the current step, marked as such and scrolled into view;
     // the steps already done keep their passed badges above.
+    // Step 2 finished before the redirect left; its button
+    // handler is what normally writes its status text, so the
+    // restore writes it here (markDone alone only moves the
+    // highlight classes and would leave "not started" standing
+    // next to a step the reader already completed).
+    setStep(2, 'pass', 'done');
     markDone(2);
     setStep(4, 'run', 'continue here');
     setCurrent(4);
@@ -36387,7 +36440,7 @@ $('btn-auth').addEventListener('click', async function () {
       ', DEBUG=' + (quote.body.debug ? 'set' : 'clear') +
       ', MODE64=' + ((quote.body.attributesFlags & 4) ? 'set' : 'clear')],
     ['Code fingerprint', mono(C.hex(quote.body.mrenclave))],
-    ['MRSIGNER', mono(C.hex(quote.body.mrsigner))],
+    ['Signer fingerprint', mono(C.hex(quote.body.mrsigner))],
     ['ISV product id / SVN', quote.body.isvProdId + ' / ' + quote.body.isvSvn],
     ['REPORTDATA', mono(C.hex(quote.body.reportData))],
     ['Certification data type', quote.certDataType + ' (5 = PCK certificate chain, PEM, ' + quote.certData.length + ' bytes)']
@@ -36435,8 +36488,8 @@ $('btn-verify').addEventListener('click', async function () {
     });
     var html = '<table class="kv">';
     result.steps.forEach(function (s) {
-      html += '<tr><th>' + esc(s.title) + '</th><td>' + verdict(s.ok, '') +
-        (s.detail ? mono(s.detail) : '') + '</td></tr>';
+      html += '<tr><th>' + esc(displayTerms(s.title)) + '</th><td>' + verdict(s.ok, '') +
+        (s.detail ? mono(displayTerms(s.detail)) : '') + '</td></tr>';
     });
     html += '</table>';
     // The /auth response signature is verified as part of the
@@ -36666,7 +36719,7 @@ async function callBusiness(method, path, payloadText) {
     resp = await fetch(gateway() + path, init);
   } catch (e) {
     block.innerHTML += fail('Fetch failed: ' + e.message);
-    setStep(8, 'fail', 'a note request failed to reach the node');
+    setStep(8, 'fail', 'a data request failed to reach the node');
     return;
   }
   var text = await resp.text();

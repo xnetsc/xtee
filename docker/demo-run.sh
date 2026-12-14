@@ -136,6 +136,15 @@ done
 mkdir -p "$WORK"
 
 EXPECTED_ADDR=$(cat "$PKG/contract-address.txt")
+# The address is validated before anything uses it: the page
+# rendering below substitutes it into the page and then greps
+# the rendered page for the same value, so an empty or
+# malformed address would make the substitution and the
+# check agree on the same wrong value and pass vacuously.
+printf '%s' "$EXPECTED_ADDR" | grep -Eq '^0x[0-9a-fA-F]{40}$' || {
+  echo "demo-run: contract-address.txt does not carry a contract address (read \"$EXPECTED_ADDR\"); the pack stage records the registry address there" >&2
+  exit 1
+}
 MEASUREMENT=$(sed -n 's/.*"node": *"\(0x[0-9a-fA-F]*\)".*/\1/p' "$PKG/measurements.json" | head -n 1)
 [ -n "$MEASUREMENT" ] || { echo "demo-run: measurements.json in the package carries no node measurement" >&2; exit 1; }
 
@@ -376,7 +385,11 @@ COLLATERAL_URL="http://$PUBLIC_HOST:$COLLATERAL_PORT/sgx/certification/v4/"
 # collateral at the Intel PCS endpoint, no
 # extra trusted root (on hardware the quote chain anchors at
 # the Intel SGX Root CA), and the TCB policy preset to accept
-# the cloud baseline status ConfigurationAndSWHardeningNeeded.
+# the cloud baseline status ConfigurationAndSWHardeningNeeded:
+# the verifier treats that combined status as needing both
+# its configuration and its software-hardening allowance, so
+# the preset checks both boxes (the node's own default
+# policy accepts the same status).
 # Every substitution is verified before the page is served.
 mkdir -p "$WORK/web"
 cp "$PKG/demo-client.html" "$WORK/web/demo-client.html"
@@ -388,6 +401,7 @@ sed -i \
   -e "s|\(id=\"issuerbase\" value=\"\)[^\"]*\"|\1http://$PUBLIC_HOST:$ISSUER_PORT\"|" \
   -e "s|issuerBase: 'http://127.0.0.1:$ISSUER_PORT'|issuerBase: 'http://$PUBLIC_HOST:$ISSUER_PORT'|" \
   -e "s|<input type=\"checkbox\" id=\"pol-config\">|<input type=\"checkbox\" id=\"pol-config\" checked>|" \
+  -e "s|<input type=\"checkbox\" id=\"pol-swhardening\">|<input type=\"checkbox\" id=\"pol-swhardening\" checked>|" \
   "$WORK/web/demo-client.html"
 awk '
   /<textarea id="rootpem"/ {
@@ -418,6 +432,8 @@ if grep -q '127\.0\.0\.1' "$WORK/web/demo-client.html"; then
 fi
 grep -q 'id="pol-config" checked' "$WORK/web/demo-client.html" \
   || { echo "demo-run: the rendered page does not carry the TCB policy preset" >&2; exit 1; }
+grep -q 'id="pol-swhardening" checked' "$WORK/web/demo-client.html" \
+  || { echo "demo-run: the rendered page does not carry the TCB policy preset (software hardening)" >&2; exit 1; }
 grep -A1 '<textarea id="rootpem"' "$WORK/web/demo-client.html" | grep -q 'BEGIN CERTIFICATE' \
   && { echo "demo-run: the rendered page still carries an extra trusted root" >&2; exit 1; }
 

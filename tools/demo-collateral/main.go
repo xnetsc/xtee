@@ -8,8 +8,17 @@
 // headers, so a browser cannot fetch them from it directly.
 // This service fetches nothing on its own initiative and
 // stores nothing: it forwards each request to the Intel PCS
-// endpoint unchanged, returns the answer unchanged, and adds
-// Access-Control-Allow-Origin so the demo page can read it.
+// endpoint unchanged, returns the answer with its status,
+// headers and body unchanged, and adds the CORS headers so
+// the demo page can read it. The headers are part of the
+// answer, not decoration: two of the documents carry their
+// issuer chain in a response header (TCB-Info-Issuer-Chain
+// on the TCB info, SGX-Enclave-Identity-Issuer-Chain on the
+// QE identity) instead of in the body, so a proxy that
+// dropped headers would drop the chains, and the chains
+// additionally have to be named in
+// Access-Control-Expose-Headers before a page script may
+// read them.
 // It is part of the demo, not of the node: clients that are
 // not browsers (the node itself, the Go app client) keep
 // fetching collateral from the Intel endpoint directly.
@@ -26,6 +35,23 @@ import (
 )
 
 const pcsBase = "https://api.trustedservices.intel.com"
+
+// hopByHop names the response headers that belong to one
+// transport hop and are never forwarded; Content-Length is
+// the receiving side's own framing and is left to it as
+// well. Every other header the Intel endpoint sends passes
+// through, including the issuer-chain headers above.
+var hopByHop = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"Te":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+	"Content-Length":      true,
+}
 
 func main() {
 	if len(os.Args) != 2 {
@@ -58,9 +84,16 @@ func main() {
 			return
 		}
 		defer resp.Body.Close()
-		if ct := resp.Header.Get("Content-Type"); ct != "" {
-			w.Header().Set("Content-Type", ct)
+		for name, values := range resp.Header {
+			if hopByHop[http.CanonicalHeaderKey(name)] {
+				continue
+			}
+			for _, value := range values {
+				w.Header().Add(name, value)
+			}
 		}
+		w.Header().Set("Access-Control-Expose-Headers",
+			"TCB-Info-Issuer-Chain, SGX-Enclave-Identity-Issuer-Chain, SGX-PCK-Certificate-Issuer-Chain")
 		w.WriteHeader(resp.StatusCode)
 		_, _ = io.Copy(w, resp.Body)
 	})
