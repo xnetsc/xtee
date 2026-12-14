@@ -22,6 +22,11 @@
 # the manifest's quote source reads. The local test mode's
 # driver supplies it. Without it the node has no quote file and
 # cannot attest.
+#
+# The container runs with the seccomp profile unconfined:
+# gramine-direct's PAL sets the process personality at load
+# time, which the default profile denies (the SGX start script
+# needs no such thing; this is a local testing container).
 set -e
 cd "$(dirname "$0")"
 
@@ -109,6 +114,7 @@ fi
 echo "ratls-node: DIRECT test mode (no SGX protection)"
 if [ -n "$SOFT_NODE_FILE" ]; then
   exec docker run --rm --name "$NAME" --network ratls-net \
+    --security-opt seccomp=unconfined \
     -e RATLS_MODE=direct \
     -e RATLS_RAFT_ADV="$RAFT_ADV" \
     -p "$PORT:3000" -p "$RAFT_PORT:4002" \
@@ -117,6 +123,7 @@ if [ -n "$SOFT_NODE_FILE" ]; then
     ratls-node:latest
 fi
 exec docker run --rm --name "$NAME" --network ratls-net \
+  --security-opt seccomp=unconfined \
   -e RATLS_MODE=direct \
   -e RATLS_RAFT_ADV="$RAFT_ADV" \
   -p "$PORT:3000" -p "$RAFT_PORT:4002" \
