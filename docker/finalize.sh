@@ -25,7 +25,8 @@
 # file a run machine receives.
 #
 # Optional parameters mirror the .env keys: --google-ids,
-# --apple-ids, --plugin-sha256, --nodes. Any parameter not given
+# --apple-ids, --demo-ids, --demo-jwks-url, --demo-issuer,
+# --plugin-sha256, --nodes. Any parameter not given
 # keeps its current .env value.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -46,6 +47,9 @@ while [ $# -gt 0 ]; do
     --chain-id)      set_env CHAIN_ID "$2"; shift 2 ;;
     --google-ids)    set_env GOOGLE_IDS "$2"; shift 2 ;;
     --apple-ids)     set_env APPLE_IDS "$2"; shift 2 ;;
+    --demo-ids)      set_env DEMO_IDS "$2"; shift 2 ;;
+    --demo-jwks-url) set_env DEMO_JWKS_URL "$2"; shift 2 ;;
+    --demo-issuer)   set_env DEMO_ISSUER "$2"; shift 2 ;;
     --plugin-sha256) set_env PLUGIN_SHA256 "$2"; shift 2 ;;
     --nodes)         set_env NODES "$(printf '%s' "$2" | sed 's/"/\\"/g')"; shift 2 ;;
     *) echo "finalize: unknown argument $1" >&2; exit 1 ;;

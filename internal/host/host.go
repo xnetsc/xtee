@@ -86,6 +86,11 @@
 //	RATLS_APPLE_CLIENT_IDS       accepted Apple OAuth audiences
 //	RATLS_GOOGLE_JWKS_URL        Google JWKS URL override
 //	RATLS_APPLE_JWKS_URL         Apple JWKS URL override
+//	RATLS_DEMO_CLIENT_IDS        accepted audiences of the demo
+//	                             deployment's own OAuth provider
+//	RATLS_DEMO_JWKS_URL          that provider's JWKS URL
+//	RATLS_DEMO_ISSUER            that provider's issuer identifier
+//	                             (its own service address)
 //	RATLS_SESSION_TTL_SECONDS    session lifetime (default 86400)
 package host
 
@@ -139,6 +144,9 @@ type Config struct {
 	AppleClientIDs  []string
 	GoogleJWKSURL   string
 	AppleJWKSURL    string
+	DemoClientIDs   []string
+	DemoJWKSURL     string
+	DemoIssuer      string
 	SessionTTL      time.Duration
 }
 
@@ -179,6 +187,9 @@ func ConfigFromEnv() (*Config, error) {
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
 		GoogleJWKSURL:   os.Getenv("RATLS_GOOGLE_JWKS_URL"),
 		AppleJWKSURL:    os.Getenv("RATLS_APPLE_JWKS_URL"),
+		DemoClientIDs:   splitCSV(os.Getenv("RATLS_DEMO_CLIENT_IDS")),
+		DemoJWKSURL:     os.Getenv("RATLS_DEMO_JWKS_URL"),
+		DemoIssuer:      os.Getenv("RATLS_DEMO_ISSUER"),
 		SessionTTL:      24 * time.Hour,
 	}
 	if v := os.Getenv("RATLS_CHAIN_ID"); v != "" {
@@ -377,6 +388,9 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	if cfg.AppleJWKSURL != "" {
 		verifier.AppleJWKSURL = cfg.AppleJWKSURL
 	}
+	verifier.DemoClientIDs = cfg.DemoClientIDs
+	verifier.DemoJWKSURL = cfg.DemoJWKSURL
+	verifier.DemoIssuer = cfg.DemoIssuer
 	// The gateway reads sessions through an in-memory cache over
 	// the database store, so serving a request does not query the
 	// database every time. The database remains the system of

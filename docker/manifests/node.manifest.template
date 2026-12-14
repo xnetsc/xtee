@@ -128,6 +128,9 @@ loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
 loader.env.RATLS_GOOGLE_JWKS_URL = "{{ google_jwks_url }}"
 loader.env.RATLS_APPLE_JWKS_URL = "{{ apple_jwks_url }}"
+loader.env.RATLS_DEMO_CLIENT_IDS = "{{ demo_ids }}"
+loader.env.RATLS_DEMO_JWKS_URL = "{{ demo_jwks_url }}"
+loader.env.RATLS_DEMO_ISSUER = "{{ demo_issuer }}"
 {% if env.get('DIRECT') == '1' %}
 loader.env.RATLS_SOFT_NODE_FILE = "/app/node.json"
 {% endif %}

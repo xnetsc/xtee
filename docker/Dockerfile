@@ -60,6 +60,10 @@ RUN go build -o /out/ratls-node ./cmd/ratls-node \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
  && go build -o /out/contract-calls ./tools/contract-calls \
  && go build -o /out/contract-deploy ./tools/contract-deploy \
+ && go build -o /out/e2e-jwks ./tools/e2e-jwks \
+ && go build -o /out/e2e-appclient ./tools/e2e-appclient \
+ && go build -o /out/demo-oauth ./tools/demo-oauth \
+ && go build -o /out/demo-collateral ./tools/demo-collateral \
  && if [ "$RATLS_HOST_PLUGIN_MECHANISM" = "goplugin" ]; then \
       if [ -z "$RATLS_HOST_PLUGIN_SOURCE" ]; then \
         echo "RATLS_HOST_PLUGIN_MECHANISM=goplugin requires RATLS_HOST_PLUGIN_SOURCE to name the plugin source directory" >&2; exit 1; \
@@ -127,12 +131,19 @@ COPY --from=deploy-gen /out-deploy/ /
 # Operator tooling: the contract-deploy binary, extracted by
 # docker/build.sh into docker/dist on every build, so deploying
 # the contract and applying its setup calls need no Go toolchain
-# on the operator's machine either.
+# on the operator's machine either. The stage also carries the
+# two e2e helpers the hardware demo driver runs (the test
+# issuer and the reference app client), so that flow needs no
+# Go toolchain either.
 # ---------------------------------------------------------------------------
 FROM scratch AS tools-out
 COPY --from=go-build /out/contract-deploy /
 COPY --from=go-build /out/contract-calls /
 COPY --from=go-build /out/ratls-softauth /
+COPY --from=go-build /out/e2e-jwks /
+COPY --from=go-build /out/e2e-appclient /
+COPY --from=go-build /out/demo-oauth /
+COPY --from=go-build /out/demo-collateral /
 
 # ---------------------------------------------------------------------------
 # Gramine base (Ubuntu 24.04 + the patched Gramine tree)
@@ -204,6 +215,9 @@ ARG COLLATERAL_URL=
 ARG PCCS_URL=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
+ARG DEMO_IDS=
+ARG DEMO_JWKS_URL=
+ARG DEMO_ISSUER=
 ARG NTP_SERVERS=
 # The deployment's node list, rendered into the manifest as the
 # node's initial local list: the same NODES value the finalize
@@ -270,6 +284,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dpccs_url=$PCCS_URL -Dntp_servers=$NTP_SERVERS \
       -Dnodes="$NODES" \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
+      -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
@@ -355,6 +370,9 @@ ARG COLLATERAL_URL=
 ARG PCCS_URL=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
+ARG DEMO_IDS=
+ARG DEMO_JWKS_URL=
+ARG DEMO_ISSUER=
 ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
@@ -408,6 +426,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dpccs_url=$PCCS_URL -Dntp_servers=$NTP_SERVERS \
       -Dnodes="$NODES" \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
+      -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \

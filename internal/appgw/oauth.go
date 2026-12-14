@@ -25,11 +25,20 @@ const defaultJWKSRefetchInterval = 5 * time.Second
 // OAuthVerifier verifies Google and Apple identity tokens (JWTs
 // signed with RS256) against the providers' published JWKS, checking
 // issuer, audience, and expiry. The verified subject is the user id.
+// It also verifies the demo deployment's own OAuth provider
+// (provider name "demo"): that provider is not a public service,
+// so its issuer, audiences and JWKS URL are configuration, set
+// from the deployment's DemoIssuer, DemoClientIDs and
+// DemoJWKSURL fields; an unconfigured demo provider verifies
+// nothing.
 type OAuthVerifier struct {
 	GoogleClientIDs []string
 	AppleClientIDs  []string
 	GoogleJWKSURL   string
 	AppleJWKSURL    string
+	DemoClientIDs   []string
+	DemoJWKSURL     string
+	DemoIssuer      string
 	HTTP            *http.Client
 	// JWKSRefetchInterval is the minimum interval between JWKS
 	// fetches per provider on cache misses. Zero (or negative)
@@ -78,8 +87,8 @@ func b64urlDecode(s string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(s)
 }
 
-// Verify checks an identity token from the named provider ("google"
-// or "apple") and returns the user id (the token subject) and the
+// Verify checks an identity token from the named provider ("google",
+// "apple" or "demo") and returns the user id (the token subject) and the
 // token's nonce claim. The nonce is how the client's key-negotiation
 // public key participates in the OAuth flow: the client places the
 // SHA-256 hash of its ML-KEM encapsulation key in the nonce when it
@@ -99,6 +108,13 @@ func (v *OAuthVerifier) Verify(ctx context.Context, provider, token string) (str
 		issuers = []string{"https://appleid.apple.com"}
 		audiences = v.AppleClientIDs
 		jwksURL = v.AppleJWKSURL
+	case "demo":
+		if v.DemoIssuer == "" || v.DemoJWKSURL == "" {
+			return "", "", fmt.Errorf("the demo provider is not configured for this deployment")
+		}
+		issuers = []string{v.DemoIssuer}
+		audiences = v.DemoClientIDs
+		jwksURL = v.DemoJWKSURL
 	default:
 		return "", "", fmt.Errorf("unsupported provider %q", provider)
 	}
