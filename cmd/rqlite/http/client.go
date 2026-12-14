@@ -2,12 +2,12 @@ package http
 
 import (
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"maps"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 )
@@ -66,7 +66,7 @@ func NewClient(client *http.Client, hosts []string, configFuncs ...ConfigFunc) *
 		scheme:      "http",
 		maxRedirect: 21,
 		Prefix:      "/",
-		logger:      log.New(os.Stderr, "[client] ", log.LstdFlags),
+		logger:      log.New(clock.LogWriter(), "[client] ", 0),
 	}
 
 	for _, f := range configFuncs {

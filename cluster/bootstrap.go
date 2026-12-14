@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
-	"os"
 	"sync"
 	"time"
 
@@ -96,7 +96,7 @@ func NewBootstrapper(p AddressProvider, client *Client) *Bootstrapper {
 	bs := &Bootstrapper{
 		provider: p,
 		client:   client,
-		logger:   log.New(os.Stderr, "[cluster-bootstrap] ", log.LstdFlags),
+		logger:   log.New(clock.LogWriter(), "[cluster-bootstrap] ", 0),
 		Interval: bootCheckInterval,
 	}
 	return bs

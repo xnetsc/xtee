@@ -5,10 +5,10 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"net"
-	"os"
 	"sync"
 	"time"
 
@@ -108,7 +108,7 @@ func NewMux(ln net.Listener, adv net.Addr) (*Mux, error) {
 		m:       make(map[byte]*listener),
 		conns:   make(map[*trackedConn]struct{}),
 		Timeout: DefaultTimeout,
-		Logger:  log.New(os.Stderr, "[mux] ", log.LstdFlags),
+		Logger:  log.New(clock.LogWriter(), "[mux] ", 0),
 	}, nil
 }
 

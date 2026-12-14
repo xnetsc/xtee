@@ -2,6 +2,7 @@ package snapshot
 
 import (
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
 	"os"
 	"path/filepath"
@@ -37,7 +38,7 @@ type StagingDir struct {
 func NewStagingDir(dir string) *StagingDir {
 	return &StagingDir{
 		dir:    dir,
-		logger: log.New(log.Writer(), "[snapshot-staging] ", log.LstdFlags),
+		logger: log.New(clock.LogWriter(), "[snapshot-staging] ", 0),
 	}
 }
 

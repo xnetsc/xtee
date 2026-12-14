@@ -4,6 +4,7 @@ import (
 	"context"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"os"
@@ -97,7 +98,7 @@ func NewUploader(storageClient StorageClient, dataProvider DataProvider, interva
 		interval:      interval,
 		nRetries:      10,
 		retryInterval: 500 * time.Millisecond,
-		logger:        log.New(os.Stderr, "[uploader] ", log.LstdFlags),
+		logger:        log.New(clock.LogWriter(), "[uploader] ", 0),
 	}
 }
 

@@ -3,8 +3,8 @@ package cluster
 import (
 	"context"
 	"errors"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
-	"os"
 	"time"
 
 	"github.com/rqlite/rqlite/v10/cluster/proto"
@@ -41,7 +41,7 @@ func NewJoiner(client *Client, numAttempts int, attemptInterval time.Duration) *
 		client:          client,
 		numAttempts:     numAttempts,
 		attemptInterval: attemptInterval,
-		logger:          log.New(os.Stderr, "[cluster-join] ", log.LstdFlags),
+		logger:          log.New(clock.LogWriter(), "[cluster-join] ", 0),
 	}
 }
 

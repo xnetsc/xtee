@@ -5,6 +5,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"os"
@@ -257,7 +258,7 @@ func NewStore(dir string) (*Store, error) {
 		return nil, err
 	}
 
-	logger := log.New(os.Stderr, "[snapshot-store] ", log.LstdFlags)
+	logger := log.New(clock.LogWriter(), "[snapshot-store] ", 0)
 	str := &Store{
 		dir:            dir,
 		fullNeededPath: filepath.Join(dir, fullNeededFile),

@@ -76,6 +76,7 @@ package cdc
 import (
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
 	"os"
 	"path/filepath"
@@ -278,7 +279,7 @@ func NewService(nodeID, dir string, clstr Cluster, in <-chan *proto.CDCIndexedEv
 		snapshotCh:            make(chan chan struct{}),
 		hwmObCh:               make(chan uint64, leaderChanLen),
 		done:                  make(chan struct{}),
-		logger:                log.New(os.Stderr, "[cdc-service] ", log.LstdFlags),
+		logger:                log.New(clock.LogWriter(), "[cdc-service] ", 0),
 	}
 
 	if cfg.TransmitMaxRetries == nil {

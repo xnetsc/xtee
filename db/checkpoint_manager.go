@@ -3,6 +3,7 @@ package db
 import (
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"os"
@@ -80,7 +81,7 @@ func NewCheckpointManager(db *DB) (*CheckpointManager, error) {
 		dbPath:     db.Path(),
 		resetWatch: &WALResetWatch{},
 		walPath:    db.WALPath(),
-		logger:     log.New(log.Writer(), "[db-checkpoint] ", log.LstdFlags),
+		logger:     log.New(clock.LogWriter(), "[db-checkpoint] ", 0),
 	}, nil
 }
 

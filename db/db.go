@@ -8,6 +8,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"io/fs"
 	"log"
@@ -286,7 +287,7 @@ func Open(dbPath string, fkEnabled, wal bool) (retDB *DB, retErr error) {
 // do not exist. The configuration and its extension paths are copied on open.
 func OpenWithConfig(dbPath string, cfg *Config) (retDB *DB, retErr error) {
 	cfg = cfg.clone()
-	logger := log.New(log.Writer(), "[db] ", log.LstdFlags)
+	logger := log.New(clock.LogWriter(), "[db] ", 0)
 	startTime := time.Now()
 	defer func() {
 		if retErr != nil {

@@ -2,8 +2,8 @@ package disco
 
 import (
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
-	"os"
 	"sync"
 	"time"
 
@@ -92,7 +92,7 @@ func NewService(c Client, s Store, suf Suffrage) *Service {
 		suf:              suf,
 		RegisterInterval: 3 * time.Second,
 		ReportInterval:   10 * time.Second,
-		logger:           log.New(os.Stderr, "[disco] ", log.LstdFlags),
+		logger:           log.New(clock.LogWriter(), "[disco] ", 0),
 	}
 }
 

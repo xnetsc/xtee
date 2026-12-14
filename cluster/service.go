@@ -8,10 +8,10 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"net"
-	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -234,7 +234,7 @@ func New(ln net.Listener, db Database, m Manager, credentialStore CredentialStor
 		addr:            ln.Addr(),
 		db:              db,
 		mgr:             m,
-		logger:          log.New(os.Stderr, "[cluster] ", log.LstdFlags),
+		logger:          log.New(clock.LogWriter(), "[cluster] ", 0),
 		credentialStore: credentialStore,
 		connTimeout:     connReadTimeout,
 		connLimit:       maxConcurrentConns,

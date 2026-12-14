@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"os"
@@ -66,7 +67,7 @@ type Sink struct {
 // and the snapshot metadata. closeCh, if non-nil, will receive a non-blocking
 // signal after a successful Close.
 func NewSink(dir string, meta *raft.SnapshotMeta, stc snapshotTypeController, closeCh chan<- struct{}) *Sink {
-	logger := log.New(log.Writer(), "[snapshot-sink] ", log.LstdFlags)
+	logger := log.New(clock.LogWriter(), "[snapshot-sink] ", 0)
 	return &Sink{
 		dir:     dir,
 		meta:    meta,

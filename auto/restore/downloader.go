@@ -6,6 +6,7 @@ import (
 	"context"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"os"
@@ -97,7 +98,7 @@ type Downloader struct {
 func NewDownloader(storageClient StorageClient) *Downloader {
 	return &Downloader{
 		storageClient: storageClient,
-		logger:        log.New(os.Stderr, "[downloader] ", log.LstdFlags),
+		logger:        log.New(clock.LogWriter(), "[downloader] ", 0),
 	}
 }
 

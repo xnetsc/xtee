@@ -2,16 +2,16 @@ package store
 
 import (
 	"expvar"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
-	"os"
 	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/rqlite/rqlite/v10/snapshot"
 )
 
-var fsmSnapshotErrLogger = log.New(os.Stderr, "[fsm-snapshot] ", log.LstdFlags)
+var fsmSnapshotErrLogger = log.New(clock.LogWriter(), "[fsm-snapshot] ", 0)
 
 // FSM is a wrapper around the Store which implements raft.FSM.
 type FSM struct {

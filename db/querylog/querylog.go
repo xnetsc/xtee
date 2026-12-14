@@ -1,8 +1,8 @@
 package querylog
 
 import (
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
-	"os"
 	"sync"
 	"time"
 
@@ -34,7 +34,7 @@ type pendingStmt struct {
 
 // New creates a QueryLogger from cfg.
 func New(cfg *Config) *QueryLogger {
-	return newWithLogger(cfg, log.New(os.Stderr, "[db-query] ", log.LstdFlags))
+	return newWithLogger(cfg, log.New(clock.LogWriter(), "[db-query] ", 0))
 }
 
 // Close is a no-op placeholder reserved for when file-based log output

@@ -1,10 +1,10 @@
 package store
 
 import (
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -104,7 +104,7 @@ func NewNodeTransport(transport *raft.NetworkTransport, compressSnap bool) *Node
 		dstCh:            make(chan raft.RPC),
 		srcCh:            transport.Consumer(),
 		done:             make(chan struct{}),
-		logger:           log.New(os.Stderr, "[transport] ", log.LstdFlags),
+		logger:           log.New(clock.LogWriter(), "[transport] ", 0),
 		progress:         make(map[raft.ServerID]uint64),
 		progressAt:       make(map[raft.ServerID]time.Time),
 	}

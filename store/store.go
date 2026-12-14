@@ -11,6 +11,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"net"
@@ -472,7 +473,7 @@ type Store struct {
 func New(c *Config, ly Layer) *Store {
 	logger := c.Logger
 	if logger == nil {
-		logger = log.New(os.Stderr, "[store] ", log.LstdFlags)
+		logger = log.New(clock.LogWriter(), "[store] ", 0)
 	}
 
 	dbPath := filepath.Join(c.Dir, sqliteFile)
@@ -592,8 +593,18 @@ func (s *Store) Open() (retErr error) {
 		}
 	}
 
-	// Create Raft-compatible network layer.
-	nt := raft.NewNetworkTransport(NewTransport(s.ly), connectionPoolCount, connectionTimeout, nil)
+	// Create Raft-compatible network layer. The transport logger is
+	// the one NewNetworkTransport would build (name "raft-net",
+	// default level), except that its output goes through the
+	// process log chokepoint and its own timestamps are disabled:
+	// the chokepoint's timestamp is the only one a log line carries.
+	ntLogger := hclog.New(&hclog.LoggerOptions{
+		Name:        "raft-net",
+		Level:       hclog.DefaultLevel,
+		Output:      clock.LogWriter(),
+		DisableTime: true,
+	})
+	nt := raft.NewNetworkTransportWithLogger(NewTransport(s.ly), connectionPoolCount, connectionTimeout, ntLogger)
 	s.raftTn = NewNodeTransport(nt, s.CompressSnapTransport)
 
 	// Don't allow control over trailing logs directly, just implement a policy.
@@ -2617,7 +2628,7 @@ func (s *Store) raftConfig() *raft.Config {
 	opts := hclog.DefaultOptions
 	opts.Name = ""
 	opts.Level = s.hcLogLevel()
-	config.Logger = hclog.FromStandardLogger(log.New(os.Stderr, "[raft] ", log.LstdFlags), opts)
+	config.Logger = hclog.FromStandardLogger(log.New(clock.LogWriter(), "[raft] ", 0), opts)
 	return config
 }
 

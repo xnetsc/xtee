@@ -8,8 +8,8 @@ package otlp
 import (
 	"context"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
-	"os"
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/rsync"
@@ -42,7 +42,7 @@ func NewService(cfg Config) *Service {
 	return &Service{
 		cfg:     cfg,
 		running: rsync.NewAtomicBool(),
-		logger:  log.New(os.Stderr, "[otlp-metrics] ", log.LstdFlags),
+		logger:  log.New(clock.LogWriter(), "[otlp-metrics] ", 0),
 	}
 }
 

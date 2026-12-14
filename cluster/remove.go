@@ -2,8 +2,8 @@ package cluster
 
 import (
 	"context"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"log"
-	"os"
 	"time"
 
 	"github.com/rqlite/rqlite/v10/cluster/proto"
@@ -37,7 +37,7 @@ func NewRemover(client *Client, timeout time.Duration, control Control) *Remover
 		client:  client,
 		timeout: timeout,
 		control: control,
-		log:     log.New(os.Stderr, "[cluster-remove] ", log.LstdFlags),
+		log:     log.New(clock.LogWriter(), "[cluster-remove] ", 0),
 	}
 }
 

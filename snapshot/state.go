@@ -3,6 +3,7 @@ package snapshot
 import (
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"path/filepath"
@@ -99,7 +100,7 @@ type StateReader struct {
 func NewStateReader(rc io.ReadCloser) *StateReader {
 	return &StateReader{
 		rc:     rc,
-		logger: log.New(log.Writer(), "[snapshot] ", log.LstdFlags),
+		logger: log.New(clock.LogWriter(), "[snapshot] ", 0),
 	}
 }
 

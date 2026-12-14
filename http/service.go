@@ -10,6 +10,7 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/clock"
 	"io"
 	"log"
 	"net"
@@ -339,7 +340,7 @@ func New(addr string, store Store, cluster Cluster, pxy *proxy.Proxy, credential
 		start:               time.Now(),
 		statuses:            make(map[string]StatusReporter),
 		credentialStore:     credentials,
-		logger:              log.New(os.Stderr, "[http] ", log.LstdFlags),
+		logger:              log.New(clock.LogWriter(), "[http] ", 0),
 	}
 	s.queueRetry.Store(defaultQueueRetry)
 	s.uiHandler = http.StripPrefix("/console/", http.FileServerFS(console.Assets))
