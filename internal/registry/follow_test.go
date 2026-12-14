@@ -311,6 +311,104 @@ func TestFollowPCCSURL(t *testing.T) {
 	}
 }
 
+// A re-walk over an unchanged contract state re-adopts the
+// level without re-reading its configuration entries, so the
+// re-adopted record takes its entries from the record already
+// adopted (the same-state carry-over in adoptLevel). Every
+// entry the adopted record holds must survive that carry-over:
+// a dropped entry reads absent to the getters from then on,
+// and the consumer falls back to its bootstrap value. This
+// asserts the full entry set — the node list, the NTP servers,
+// the TCB policy, the collateral URL and the PCCS URL — across
+// repeated resolutions of the same state.
+func TestFollowSameStateRewalkKeepsAllItems(t *testing.T) {
+	ctx := context.Background()
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 7,
+			nodesRaw: []byte(`["10.0.0.1:4002","10.0.0.2:4002"]`),
+			ntpRaw:   []byte(`["time.example.com","10.0.0.3"]`),
+			tcbRaw:   []byte(`{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}`),
+			collat:   "http://127.0.0.1:19001",
+			pccs:     "http://127.0.0.1:19002/sgx/certification/v4/",
+			db:       [][32]byte{meas(0xa1)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+
+	sink := &memSink{}
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	f.SetConfigSink(sink)
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+	// Complete the adopted record's entries through a getter,
+	// then take the record as the reference state.
+	if _, _, err := f.PCCSURL(ctx); err != nil {
+		t.Fatalf("PCCSURL: %v", err)
+	}
+	before, ok := f.Resolved()
+	if !ok {
+		t.Fatal("no resolved configuration")
+	}
+	if !before.ItemsRead {
+		t.Fatalf("adopted record does not carry its entries: %+v", before)
+	}
+	for _, chk := range []struct {
+		name string
+		ok   bool
+	}{
+		{"nodes", len(before.Nodes) == 2},
+		{"NTP servers", before.HasNTPServers && len(before.NTPServers) == 2},
+		{"TCB policy", before.HasTCBPolicy && before.TCBPolicy != ""},
+		{"collateral URL", before.HasCollateralURL && before.CollateralURL == "http://127.0.0.1:19001"},
+		{"PCCS URL", before.HasPCCSURL && before.PCCSURL == "http://127.0.0.1:19002/sgx/certification/v4/"},
+	} {
+		if !chk.ok {
+			t.Fatalf("adopted record is missing its %s entry: %+v", chk.name, before)
+		}
+	}
+
+	// Re-walk the unchanged state: the record must come through
+	// each pass identical in full, entries included.
+	for i := 0; i < 3; i++ {
+		if err := f.Resolve(ctx); err != nil {
+			t.Fatalf("Resolve (re-walk %d): %v", i, err)
+		}
+		after, ok := f.Resolved()
+		if !ok {
+			t.Fatalf("no resolved configuration after re-walk %d", i)
+		}
+		if !after.sameRecordAs(before) {
+			t.Fatalf("record after re-walk %d = %+v, want the adopted record unchanged %+v", i, after, before)
+		}
+	}
+
+	// The getters still serve the adopted entries, and the
+	// persisted record keeps them too.
+	u, ok, err := f.PCCSURL(ctx)
+	if err != nil || !ok || u != "http://127.0.0.1:19002/sgx/certification/v4/" {
+		t.Fatalf("PCCSURL after re-walks = %q, %v, %v; want the contract value, true, nil", u, ok, err)
+	}
+	cu, ok, err := f.CollateralURL(ctx)
+	if err != nil || !ok || cu != "http://127.0.0.1:19001" {
+		t.Fatalf("CollateralURL after re-walks = %q, %v, %v; want the contract value, true, nil", cu, ok, err)
+	}
+	servers, ok, err := f.NTPServers(ctx)
+	if err != nil || !ok || len(servers) != 2 {
+		t.Fatalf("NTPServers after re-walks = %v, %v, %v; want the contract list, true, nil", servers, ok, err)
+	}
+	if _, ok, err := f.TCBPolicy(ctx); err != nil || !ok {
+		t.Fatalf("TCBPolicy after re-walks = %v, %v; want a policy, true, nil", ok, err)
+	}
+	nodes, err := f.Nodes(ctx)
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("Nodes after re-walks = %v, %v; want the contract list, nil", nodes, err)
+	}
+	if sink.saved == nil || !sink.saved.sameRecordAs(before) {
+		t.Fatalf("persisted record = %+v, want the adopted record unchanged %+v", sink.saved, before)
+	}
+}
+
 // A -> B -> C, where C is an address with no contract code: the
 // walk adopts A, adopts B, stalls at C, and settles on B.
 func TestFollowStallSettlesOnLastAdoptedLevel(t *testing.T) {

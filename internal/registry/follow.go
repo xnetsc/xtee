@@ -1443,6 +1443,7 @@ func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, sav
 			resolved.NTPServers, resolved.HasNTPServers = src.NTPServers, src.HasNTPServers
 			resolved.TCBPolicy, resolved.HasTCBPolicy = src.TCBPolicy, src.HasTCBPolicy
 			resolved.CollateralURL, resolved.HasCollateralURL = src.CollateralURL, src.HasCollateralURL
+			resolved.PCCSURL, resolved.HasPCCSURL = src.PCCSURL, src.HasPCCSURL
 			resolved.ItemsRead = true
 			break
 		}
