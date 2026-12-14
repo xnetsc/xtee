@@ -31,8 +31,9 @@
 # plugin_deps, tcb_policy, collateral_url, ntp_servers,
 # trusted_files (the exact trusted-file entries for this
 # image, generated at build time by
-# docker/gen-trusted-files.py: the shipped programs, their
-# full DT_NEEDED closure, and nothing else). When
+# docker/gen-trusted-files.py: the entrypoint and the
+# business library, their full DT_NEEDED closure as the
+# enclave's loader resolves it, and nothing else). When
 # rendered with DIRECT=1 in the environment, the software quote
 # source file is named for both programs (used only when no
 # SGX hardware is present) and, with DATA_KEY_MODE=plain, /data

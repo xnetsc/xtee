@@ -3,19 +3,29 @@
 # for the combined node image and print it as manifest entries,
 # one `"file:<path>",` line per file, on stdout.
 #
-# The set is, by the deployment's protected-set rule:
-#   * the shipped programs themselves (the node entrypoint, the
-#     database, the framework host, the business library, and any
-#     dependency libraries packaged next to the business library),
+# The set is, by the deployment's protected-set rule, exactly
+# the files the delivered runtime depends on, and nothing else:
+#   * the programs the node actually runs: the entrypoint the
+#     manifest names, and the shared libraries packaged with it
+#     (the business library and any dependency libraries packaged
+#     next to it, which the host loads by full path). Programs
+#     that are built but never executed or loaded by the
+#     delivered node are not in the image and not in the set.
 #   * the full transitive DT_NEEDED closure of those programs,
-#     resolved against every directory the enclave's loader can
-#     consult, with every existing copy of a needed library
-#     included (the loader's search order decides which copy is
-#     opened; the set must cover the opened one, and the surplus
-#     copies cost nothing next to a directory-wide trust entry),
-#   * the ELF interpreter of each shipped executable, likewise
-#     with every existing copy included (Gramine's LibOS searches
-#     for the interpreter by basename in the library paths, see
+#     with each needed library resolved the way the enclave's
+#     own loader resolves it, and only the resolved copy
+#     included: the runtime's dynamic linker carries exactly
+#     one compiled-in default directory, its own Gramine
+#     runtime directory, so a needed library is the copy in
+#     that directory (a library packaged in the app directory
+#     is already a root, loaded by path, and satisfies the
+#     name itself). Copies at other paths are never opened
+#     and are not included; a name that resolves nowhere fails
+#     the build, it does not widen the set.
+#   * the ELF interpreter of each shipped executable, resolved
+#     the way Gramine's LibOS resolves it: by basename in the
+#     library paths, whose defaults are /lib (the Gramine
+#     runtime directory) and then /lib64, first hit only (see
 #     find_interp in the LibOS runtime linker),
 #   * any extra files named with --extra, which exist only for
 #     files the runtime is measured to open beyond the dependency
@@ -106,6 +116,11 @@ def main():
                          "(mounted at /lib in the enclave)")
     ap.add_argument("--app-dir", default="/app",
                     help="directory holding the shipped programs")
+    ap.add_argument("--program", default="ratls-node",
+                    help="the entrypoint program the manifest runs "
+                         "(default: ratls-node); the only executable "
+                         "root, alongside the shared libraries "
+                         "packaged in the app directory")
     ap.add_argument("--extra", action="append", default=[],
                     help="extra file to trust (repeatable); only for "
                          "files a diagnostic run measured the "
@@ -113,37 +128,38 @@ def main():
     args = ap.parse_args()
 
     app_dir = args.app_dir
-    # The shipped programs: the three framework binaries and the
-    # business library are named; every other shared library in
-    # the directory is a packaged dependency of the business
-    # library (the packaging copies exactly those there).
+    # The roots: the one entrypoint program the manifest runs,
+    # and every shared library packaged in the app directory
+    # (the business library and the dependency libraries the
+    # packaging copies next to it, which the host loads by full
+    # path). Any other file in the directory is not a root:
+    # a program nothing executes or loads is not a runtime
+    # dependency.
     roots = []
+    program = os.path.join(app_dir, args.program)
+    if os.path.isfile(program):
+        roots.append(program)
     for name in sorted(os.listdir(app_dir)):
         path = os.path.join(app_dir, name)
         if not os.path.isfile(path):
             continue
-        if name in ("ratls-node", "rqlited", "ratls-host", "business.so") \
-                or name.endswith(".so") or ".so." in name:
+        if name.endswith(".so") or ".so." in name:
             roots.append(path)
     if not roots:
         print("gen-trusted-files: no shipped programs found in %s" % app_dir,
               file=sys.stderr)
         return 1
 
-    # Directories the enclave's loader can consult, as image host
-    # paths, in the order the packaging wants them considered.
-    # Every existing copy of a needed library is included, so the
-    # exact search order does not decide correctness.
-    search_dirs = [
-        app_dir,
-        args.runtime_dir,
-        "/lib64",
-        "/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib",
-        "/usr/local/lib",
-        "/usr/local/lib/x86_64-linux-gnu",
-    ]
+    # Resolution follows the enclave's own loader, and only the
+    # resolved copy is included. For a DT_NEEDED name, the
+    # runtime's dynamic linker consults its one compiled-in
+    # default directory, the Gramine runtime directory; a name
+    # matching a library packaged in the app directory is
+    # satisfied by that root (the host loads it by path before
+    # the business library). For the ELF interpreter, Gramine's
+    # LibOS searches by basename in /lib (the runtime directory)
+    # and then /lib64. Directories are image host paths.
+    interp_dirs = [args.runtime_dir, "/lib64"]
 
     trusted = set()       # paths as printed (image host paths)
     walked = set()        # realpaths whose DT_NEEDED were walked
@@ -156,15 +172,27 @@ def main():
             trusted.add(real)
         return real
 
-    def candidates(name):
+    def resolve_needed(name):
+        """The one file the enclave's loader opens for a
+        DT_NEEDED name, or None when it resolves nowhere."""
         if "/" in name:
-            return [name] if os.path.isfile(name) else []
-        found = []
-        for d in search_dirs:
-            cand = os.path.join(d, name)
+            return name if os.path.isfile(name) else None
+        packaged = os.path.join(app_dir, name)
+        if os.path.isfile(packaged):
+            return packaged
+        in_runtime = os.path.join(args.runtime_dir, name)
+        if os.path.isfile(in_runtime):
+            return in_runtime
+        return None
+
+    def resolve_interp(basename):
+        """The one interpreter file Gramine's LibOS opens: the
+        first hit of the basename in /lib, then /lib64."""
+        for d in interp_dirs:
+            cand = os.path.join(d, basename)
             if os.path.isfile(cand):
-                found.append(cand)
-        return found
+                return cand
+        return None
 
     queue = list(roots)
     for path in roots:
@@ -186,19 +214,20 @@ def main():
         needed, interp = parse_elf(real)
         if needed is None:
             continue
-        names = list(needed)
-        if interp:
-            # The interpreter is searched by basename in the
-            # library paths; include it by its basename.
-            names.append(os.path.basename(interp))
-        for name in names:
-            found = candidates(name)
-            if not found:
+        for name in needed:
+            hit = resolve_needed(name)
+            if hit is None:
                 unresolved.append((name, path))
                 continue
-            for cand in found:
-                add(cand)
-                queue.append(cand)
+            add(hit)
+            queue.append(hit)
+        if interp:
+            hit = resolve_interp(os.path.basename(interp))
+            if hit is None:
+                unresolved.append((interp, path))
+                continue
+            add(hit)
+            queue.append(hit)
 
     if unresolved:
         for name, requirer in unresolved:

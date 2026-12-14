@@ -1,6 +1,6 @@
-# Deployment packaging for the combined node (rqlited and the
-# framework host gateway in one enclave). Build from the
-# repository root:
+# Deployment packaging for the combined node (the database and
+# the framework host gateway in one process, in one enclave).
+# Build from the repository root:
 #
 #   docker build -f docker/Dockerfile --target node -t ratls-node:latest .
 #
@@ -8,8 +8,12 @@
 # artifacts and the deployable contract.
 
 # ---------------------------------------------------------------------------
-# Go build: node entrypoint, database service, framework host,
-# tools, example business library
+# Go build: node entrypoint, tools, example business library.
+# The standalone database and host programs are not built here:
+# the combined entrypoint assembles both halves in its own
+# process, and the delivered image carries only what the node
+# runs (see docker/gen-trusted-files.py for the protected-set
+# rule that follows from this).
 # ---------------------------------------------------------------------------
 FROM docker.io/library/golang:1.27-bookworm AS go-build
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
@@ -20,8 +24,6 @@ COPY go.mod go.sum ./
 ENV GOPROXY=off GOFLAGS=-mod=vendor
 COPY . .
 RUN go build -o /out/ratls-node ./cmd/ratls-node \
- && go build -o /out/rqlited ./cmd/rqlited \
- && go build -o /out/ratls-host ./cmd/ratls-host \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
  && go build -buildmode=c-shared -o /out/business.so ./examples/business-plugin
 # Collect the business library's resolved dependency libraries.
@@ -79,8 +81,6 @@ ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     DEBUG=$DEBUG
 WORKDIR /app
 COPY --from=go-build /out/ratls-node /app/ratls-node
-COPY --from=go-build /out/rqlited /app/rqlited
-COPY --from=go-build /out/ratls-host /app/ratls-host
 COPY --from=go-build /out/business.so /app/business.so
 COPY --from=go-build /out/deps /tmp/plugin-deps
 COPY docker/manifests/node.manifest.template /app/node.manifest.template
@@ -140,9 +140,9 @@ ENTRYPOINT ["/app/run.sh"]
 # checker repeats the framework host's load sequence for the
 # packaged business library set and audits the set's full
 # dependency closure against the rendered manifest's trusted
-# files. The same stage audits the three framework binaries: the
-# DT_NEEDED closures of ratls-node, rqlited and ratls-host against
-# the one manifest's trusted files. docker/build.sh builds this
+# files. The same stage audits the node entrypoint binary: the
+# DT_NEEDED closure of ratls-node against the one manifest's
+# trusted files. docker/build.sh builds this
 # target on every run (plain and finalize alike) and the build
 # fails here, with the loader's or the audit's specific reason,
 # when the packaged set cannot be loaded or any of the programs
@@ -163,8 +163,6 @@ COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadchec
 RUN set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
     /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest "$PLUGIN" "$@"
 RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only /app/ratls-node
-RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only /app/rqlited
-RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only /app/ratls-host
 
 # ---------------------------------------------------------------------------
 # Artifacts: the signed SGX manifest and the node's one
@@ -189,16 +187,12 @@ ARG DEBUG=
 ENV DEBUG=$DEBUG
 WORKDIR /work
 COPY --from=go-build /out/ratls-node /work/node/ratls-node
-COPY --from=go-build /out/rqlited /work/node/rqlited
-COPY --from=go-build /out/ratls-host /work/node/ratls-host
 COPY --from=go-build /out/business.so /work/node/business.so
 # The manifest template names the binaries by their runtime paths
 # under /app (see sgx.trusted_files in the template), so the same
 # files must also exist at those paths in this stage, or
 # gramine-manifest cannot hash them when expanding trusted files.
 COPY --from=go-build /out/ratls-node /app/ratls-node
-COPY --from=go-build /out/rqlited /app/rqlited
-COPY --from=go-build /out/ratls-host /app/ratls-host
 COPY --from=go-build /out/business.so /app/business.so
 COPY --from=go-build /out/deps /work/node-deps
 COPY docker/manifests/ /work/manifests/

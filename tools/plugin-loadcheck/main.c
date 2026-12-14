@@ -374,9 +374,14 @@ static char *search_path_list(const char *list, const char *name, const char *or
 }
 
 // The image's library directories, in the order the loader
-// consults them: /etc/ld.so.conf order for this image (the
-// ld.so.cache indexes these), then the compiled-in defaults.
+// this audit answers for consults them. That loader is the
+// enclave's: the Gramine runtime's dynamic linker resolves a
+// DT_NEEDED name in its own runtime directory (its one
+// compiled-in default directory), so that directory comes
+// first; the remaining entries keep this image's /etc/ld.so.conf
+// order for any name the runtime does not carry.
 static const char *const g_sysdirs[] = {
+    "/usr/lib/x86_64-linux-gnu/gramine/runtime/glibc",
     "/usr/local/lib",
     "/usr/local/lib/x86_64-linux-gnu",
     "/lib/x86_64-linux-gnu",

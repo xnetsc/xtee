@@ -103,18 +103,18 @@ $B bud --isolation chroot --network host -f docker/Dockerfile \
   "${SECRET_FLAGS[@]}" \
   --target node "${ARGS[@]}" -t ratls-node:latest .
 # Gate the node image on its packaged business library set and
-# its framework binaries: in a stage derived from the node image
+# its entrypoint binary: in a stage derived from the node image
 # itself (its own loader and system libraries), simulate the
 # gateway's load of the library, audit the library's dependency
 # closure against the rendered manifest's trusted files, and
-# audit the dependency closures of ratls-node, rqlited and
-# ratls-host the same way. If the packaged set cannot be loaded,
-# or a dependency resolves outside the trusted files, this step
-# fails and aborts the build with the specific reason.
+# audit the dependency closure of ratls-node the same way. If
+# the packaged set cannot be loaded, or a dependency resolves
+# outside the trusted files, this step fails and aborts the
+# build with the specific reason.
 $B bud --isolation chroot --network host -f docker/Dockerfile \
   --target node-loadcheck "${ARGS[@]}" -t ratls-node-loadcheck:tmp .
 echo "plugin load check passed: the packaged business library set loads and its dependency closure is in the manifest trusted files"
-echo "binary checks passed: the dependency closures of ratls-node, rqlited and ratls-host are in the manifest trusted files"
+echo "binary checks passed: the dependency closure of ratls-node is in the manifest trusted files"
 rm -f "$DIST/ratls-node.tar"
 $B push ratls-node:latest "docker-archive:$DIST/ratls-node.tar:ratls-node:latest"
 
