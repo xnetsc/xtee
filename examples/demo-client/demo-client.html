@@ -224,13 +224,26 @@ shown below the button is a value the contract just returned.</p></details>
 <div class="step-body">
 <p>Data travels through the sealed connection, there and back.</p>
 <details class="fold"><summary>How the sealed messages travel</summary>
-<p>Writes carry the envelope in the request body, as every client does.
-Reads carry the same sealed bytes in the <code>X-Envelope</code> request
-header instead, with an empty body: the Fetch standard forbids a body on
-GET requests, and a header is the one place a browser can attach them to
-any request. The node accepts the envelope either way; the sealed message, its
-sequence number and its binding to method and target are identical in
-both.</p></details>
+<p>With One whole message, a write carries its envelope in the request
+body, as every client does, and the reply is one envelope likewise.
+With Streaming, a write's body is a line of pieces: the sequence number
+first, in the clear, then one separately sealed piece after another,
+and the reply streams back in pieces the same way; the node opens each
+piece and passes it on as it arrives. This page produces a write's
+body as one piece, so a streamed write is that one piece plus the
+empty piece that marks the end. Reads travel as one whole message
+under both settings: the Fetch standard forbids a body on GET
+requests, a stream travels in a body, and a header is the one place a
+browser can attach the sealed bytes to a GET, so a read carries its
+envelope in the <code>X-Envelope</code> request header instead, with
+an empty body. The node accepts every one of these forms; the sealed
+content, its sequence number and its binding to method and target are
+the same in all of them.</p></details>
+<div class="modepick">
+<span>How each request travels:</span>
+<label><input type="radio" name="travel-mode" id="mode-stream" value="stream" checked> Streaming</label>
+<label><input type="radio" name="travel-mode" id="mode-message" value="message"> One whole message</label>
+</div>
 <label for="note">Data text</label>
 <input type="text" id="note" value="hello from the demo client">
 <button id="btn-health" disabled>Check the service</button>
@@ -34978,7 +34991,10 @@ var NoblePQ = (() => {
 //   - the session key is HKDF-SHA256 of the ML-KEM shared secret
 //     and the session id, and later traffic is AES-256-GCM
 //     envelopes under that key, each bound to its sequence
-//     number, method and target.
+//     number, method and target. A request may instead declare
+//     the streaming envelope (internal/appgw stream.go): the
+//     same key and the same bindings, with the one encryption
+//     layer cut into separately sealed frames.
 //
 // The core is environment-agnostic: it uses the NoblePQ bundle
 // (ML-KEM, ML-DSA, SHA-2, HKDF), the SGX quote verifier
@@ -35470,6 +35486,193 @@ async function openResponse(keyBytes, wantSeq, wireText) {
 }
 
 // ----------------------------------------------------------------
+// Streaming envelopes (internal/appgw stream.go): the second
+// wire mode of the session channel, declared per request by the
+// outer X-Envelope-Stream header carrying "1"; without the
+// header a request is the message mode above, unchanged. A
+// stream body is the sequence number as 8-byte big-endian in
+// the clear (the preamble), then frames. A frame is a 5-byte
+// header — a flags byte (bit 0 marks the final frame) and the
+// big-endian ciphertext length — followed by one AES-256-GCM
+// ciphertext under the session key. There is exactly one
+// encryption layer, cut into frame-sized pieces: a frame's
+// nonce is HMAC-SHA256 under the session key over a domain
+// separator, the direction byte (1 for requests, 2 for
+// responses), the sequence and the frame index, truncated to
+// 12 bytes and never sent; a frame's additional data is the
+// message mode's base additional data for the same operation
+// (requestAD for a request, the sequence alone for a response),
+// extended with the direction, the frame index and the frame
+// header. A stream whose final frame never arrives is refused
+// as a whole.
+
+var STREAM_HEADER = 'X-Envelope-Stream';
+var STREAM_DIR_REQUEST = 1;
+var STREAM_DIR_RESPONSE = 2;
+var STREAM_FINAL_FLAG = 1;
+var STREAM_MAX_FRAME_CIPHERTEXT = 1 << 20;
+
+// hmacSha256 is HMAC-SHA256 (RFC 2104) built on the bundle's
+// SHA-256: the NoblePQ bundle exports no HMAC of its own.
+function hmacSha256(keyBytes, message) {
+  var key = keyBytes.length > 64 ? NP.sha256(keyBytes) : keyBytes;
+  var inner = new Uint8Array(64 + message.length);
+  var outer = new Uint8Array(64 + 32);
+  for (var i = 0; i < 64; i++) {
+    var b = i < key.length ? key[i] : 0;
+    inner[i] = b ^ 0x36;
+    outer[i] = b ^ 0x5c;
+  }
+  inner.set(message, 64);
+  outer.set(NP.sha256(inner), 64);
+  return NP.sha256(outer);
+}
+
+// streamNonce derives a frame's GCM nonce: HMAC-SHA256 of the
+// session key over the domain separator, the direction, the
+// sequence and the frame index (the two numbers in the same
+// 8-byte big-endian form sequenceAD produces), cut to 12 bytes.
+function streamNonce(keyBytes, dir, seq, index) {
+  var domain = utf8('ratls-envelope-stream-nonce-v1');
+  var msg = new Uint8Array(domain.length + 1 + 8 + 8);
+  msg.set(domain, 0);
+  msg[domain.length] = dir;
+  msg.set(sequenceAD(seq), domain.length + 1);
+  msg.set(sequenceAD(index), domain.length + 9);
+  return hmacSha256(keyBytes, msg).subarray(0, 12);
+}
+
+function streamFrameHeader(final, ctLen) {
+  var h = new Uint8Array(5);
+  h[0] = final ? STREAM_FINAL_FLAG : 0;
+  h[1] = Math.floor(ctLen / 16777216) % 256;
+  h[2] = (ctLen >>> 16) & 0xff;
+  h[3] = (ctLen >>> 8) & 0xff;
+  h[4] = ctLen & 0xff;
+  return h;
+}
+
+// streamFrameAD is a frame's additional data: the base
+// additional data, the direction, the frame index and the
+// frame's own header.
+function streamFrameAD(baseAD, dir, index, header) {
+  var ad = new Uint8Array(baseAD.length + 1 + 8 + header.length);
+  ad.set(baseAD, 0);
+  ad[baseAD.length] = dir;
+  ad.set(sequenceAD(index), baseAD.length + 1);
+  ad.set(header, baseAD.length + 9);
+  return ad;
+}
+
+async function sealStreamFrame(keyBytes, dir, seq, baseAD, index, plaintext, final) {
+  if (plaintext.length + 16 > STREAM_MAX_FRAME_CIPHERTEXT) {
+    throw new Error('stream frame of ' + plaintext.length + ' plaintext bytes exceeds the frame bound');
+  }
+  var header = streamFrameHeader(final, plaintext.length + 16);
+  var nonce = streamNonce(keyBytes, dir, seq, index);
+  var ad = streamFrameAD(baseAD, dir, index, header);
+  var ct = await gcmEncrypt(keyBytes, nonce, ad, plaintext);
+  var wire = new Uint8Array(header.length + ct.length);
+  wire.set(header, 0);
+  wire.set(ct, header.length);
+  return {
+    index: index, final: final, header: header, nonce: nonce, ad: ad,
+    ciphertext: ct.subarray(0, ct.length - 16),
+    tag: ct.subarray(ct.length - 16),
+    plaintext: plaintext, wire: wire
+  };
+}
+
+// sealRequestStream seals a request payload as a stream: the
+// preamble, then one frame per piece of the payload, then an
+// empty final frame. This page produces a request body as one
+// piece, so the body seals as one frame (an empty body as
+// none); only a body past one frame's bound is cut, at the
+// bound. The result carries the wire bytes and the pieces a
+// reader needs to see what was constructed.
+async function sealRequestStream(keyBytes, seq, method, target, payload) {
+  var baseAD = requestAD(seq, method, target);
+  var maxPlain = STREAM_MAX_FRAME_CIPHERTEXT - 16;
+  var frames = [];
+  var parts = [sequenceAD(seq)];
+  var index = 0;
+  for (var off = 0; off < payload.length; off += maxPlain) {
+    var f = await sealStreamFrame(keyBytes, STREAM_DIR_REQUEST, seq, baseAD, index,
+      payload.subarray(off, Math.min(off + maxPlain, payload.length)), false);
+    frames.push(f); parts.push(f.wire); index++;
+  }
+  var last = await sealStreamFrame(keyBytes, STREAM_DIR_REQUEST, seq, baseAD, index,
+    new Uint8Array(0), true);
+  frames.push(last); parts.push(last.wire);
+  var total = 0;
+  for (var i = 0; i < parts.length; i++) total += parts[i].length;
+  var wire = new Uint8Array(total);
+  var pos = 0;
+  for (var j = 0; j < parts.length; j++) { wire.set(parts[j], pos); pos += parts[j].length; }
+  return { wire: wire, preamble: sequenceAD(seq), frames: frames };
+}
+
+// openResponseStream opens a response stream: the preamble's
+// sequence must answer the request's, every frame must verify
+// in its position, and the final frame must have arrived — a
+// stream that ends early is refused whole, never read as a
+// shorter complete one. The opened payload is the two-byte
+// big-endian status followed by the body, as in the message
+// mode's response.
+async function openResponseStream(keyBytes, wantSeq, wire) {
+  if (wire.length < 8) throw new Error('response stream is shorter than its opening bytes');
+  var seq = 0;
+  for (var i = 0; i < 8; i++) seq = seq * 256 + wire[i];
+  if (seq !== wantSeq) {
+    throw new Error('response stream sequence ' + seq + ' does not match request sequence ' + wantSeq);
+  }
+  var baseAD = sequenceAD(seq);
+  var frames = [];
+  var plainParts = [];
+  var pos = 8, index = 0, sawFinal = false;
+  while (!sawFinal) {
+    if (pos + 5 > wire.length) throw new Error('response stream ended before its final frame');
+    var header = wire.subarray(pos, pos + 5);
+    if (header[0] & ~STREAM_FINAL_FLAG) {
+      throw new Error('response stream frame carries unknown flags ' + header[0]);
+    }
+    var ctLen = header[1] * 16777216 + (header[2] << 16) + (header[3] << 8) + header[4];
+    if (ctLen < 16 || ctLen > STREAM_MAX_FRAME_CIPHERTEXT) {
+      throw new Error('response stream frame length ' + ctLen + ' is outside the frame bound');
+    }
+    if (pos + 5 + ctLen > wire.length) throw new Error('response stream ended before its final frame');
+    var ct = wire.subarray(pos + 5, pos + 5 + ctLen);
+    var plain = await gcmDecrypt(keyBytes,
+      streamNonce(keyBytes, STREAM_DIR_RESPONSE, seq, index),
+      streamFrameAD(baseAD, STREAM_DIR_RESPONSE, index, header), ct);
+    var isFinal = (header[0] & STREAM_FINAL_FLAG) !== 0;
+    frames.push({
+      index: index, final: isFinal, header: header,
+      ciphertext: ct.subarray(0, ct.length - 16),
+      tag: ct.subarray(ct.length - 16),
+      plaintext: plain
+    });
+    plainParts.push(plain);
+    sawFinal = isFinal;
+    pos += 5 + ctLen;
+    index++;
+  }
+  var totalPlain = 0;
+  for (var k = 0; k < plainParts.length; k++) totalPlain += plainParts[k].length;
+  var payload = new Uint8Array(totalPlain);
+  var ppos = 0;
+  for (var m = 0; m < plainParts.length; m++) { payload.set(plainParts[m], ppos); ppos += plainParts[m].length; }
+  if (payload.length < 2) throw new Error('response stream payload carries no status code');
+  return {
+    status: (payload[0] << 8) | payload[1],
+    body: payload.subarray(2),
+    payload: payload,
+    frames: frames,
+    preamble: wire.subarray(0, 8)
+  };
+}
+
+// ----------------------------------------------------------------
 // Collateral supply for the quote verifier. The verifier library
 // reads collateral through its cache callbacks; this supplies the
 // cache from the configured PCS endpoint or from documents the
@@ -35914,6 +36117,8 @@ global.XTCore = {
   envelopeHeaderValue: envelopeHeaderValue,
   authResponseDigest: authResponseDigest, deriveSessionKey: deriveSessionKey,
   sealRequest: sealRequest, openResponse: openResponse,
+  sealRequestStream: sealRequestStream, openResponseStream: openResponseStream,
+  STREAM_HEADER: STREAM_HEADER,
   requestAD: requestAD, sequenceAD: sequenceAD,
   verifyAttestation: verifyAttestation, verifyAuthSignature: verifyAuthSignature,
   MLDSA65_SPKI_OID: MLDSA65_SPKI_OID, QUOTE_EXTENSION_OID: QUOTE_EXTENSION_OID,
@@ -35961,7 +36166,8 @@ var state = {
   quote: null,
   verified: false,
   sessionKey: null,
-  seq: 0
+  seq: 0,
+  streamMode: 'stream'   // step 8 switch: 'stream' or 'message'
 };
 
 // The providers section 3 can run. wire is the provider name the
@@ -36226,6 +36432,7 @@ function persistFlow() {
     rpc: $('rpc').value, contract: $('contract').value,
     rootpem: $('rootpem').value, clientid: $('clientid').value,
     issuerbase: $('issuerbase').value,
+    travelMode: state.streamMode,
     policy: {
       outdated: $('pol-outdated').checked, config: $('pol-config').checked,
       swhardening: $('pol-swhardening').checked, debug: $('pol-debug').checked
@@ -36323,6 +36530,11 @@ $('btn-token').addEventListener('click', parseToken);
   $('pol-debug').checked = !!rec.policy.debug;
   $('provider').value = rec.providerKey;
   state.providerKey = rec.providerKey;
+  if (rec.travelMode === 'message' || rec.travelMode === 'stream') {
+    state.streamMode = rec.travelMode;
+    $('mode-stream').checked = rec.travelMode === 'stream';
+    $('mode-message').checked = rec.travelMode === 'message';
+  }
   var cfg = providerCfg();
   $('provider-note').textContent = cfg.note;
   $('clientid').value = rec.clientid;
@@ -36675,11 +36887,51 @@ $('btn-session').addEventListener('click', function () {
 // ------------------------------------------------------------
 // Step 6: business requests, one block per request
 //
-// Writes carry the envelope in the request body. Reads carry
-// the same envelope in the X-Envelope header with an empty body:
-// the Fetch standard forbids a body on GET, and the header is
-// the carrier a browser can always send (the gateway accepts it
-// when the body is empty; see internal/appgw EnvelopeHeader).
+// The switch in this section picks how each request travels.
+// One whole message: writes carry the envelope in the request
+// body; reads carry the same envelope in the X-Envelope header
+// with an empty body — the Fetch standard forbids a body on
+// GET, and the header is the carrier a browser can always send
+// (the gateway accepts it when the body is empty; see
+// internal/appgw EnvelopeHeader). Streaming: a write's body is
+// a stream of separately sealed pieces, declared by the
+// X-Envelope-Stream header, and the reply streams back the
+// same way (internal/appgw stream.go). A read cannot stream
+// from a browser — a stream travels in a body, and a GET has
+// none — so reads take the message form under both switch
+// positions, and their blocks say so.
+
+$('mode-stream').addEventListener('change', function () {
+  if (this.checked) state.streamMode = 'stream';
+});
+$('mode-message').addEventListener('change', function () {
+  if (this.checked) state.streamMode = 'message';
+});
+
+// frameRows renders one stream piece per row, in the block
+// style of the message form's rows. noun names what the pieces
+// carry ('request body' or 'reply').
+function frameRows(frames, noun) {
+  var rows = [];
+  for (var i = 0; i < frames.length; i++) {
+    var f = frames[i];
+    var lines = 'frame header (hex): ' + C.hex(f.header);
+    if (f.nonce) {
+      lines += '\nIV / nonce (12 bytes, worked out from the session key, the direction, ' +
+        'the sequence and this piece\'s number; never sent): ' + C.hex(f.nonce);
+    }
+    lines += '\nciphertext (hex): ' + C.hex(f.ciphertext) +
+      '\nseal check value (GCM tag, 16 bytes, hex): ' + C.hex(f.tag);
+    if (f.final) {
+      lines += '\nthe final piece: it carries ' + f.plaintext.length +
+        ' bytes and marks the end of the stream';
+    } else {
+      lines += '\ncarries ' + f.plaintext.length + ' bytes of the ' + noun;
+    }
+    rows.push(['Piece ' + f.index, mono(lines)]);
+  }
+  return rows;
+}
 
 async function callBusiness(method, path, payloadText) {
   var log = $('biz-log');
@@ -36688,49 +36940,82 @@ async function callBusiness(method, path, payloadText) {
   log.appendChild(block);
   var seq = ++state.seq;
   var payload = payloadText ? C.utf8(payloadText) : new Uint8Array(0);
-  var sealed = await C.sealRequest(state.sessionKey, seq, method, path, payload);
   var headerCarried = (method === 'GET' || method === 'HEAD');
-  var headerValue = headerCarried ? C.envelopeHeaderValue(sealed.wire) : null;
+  var streaming = !headerCarried && state.streamMode === 'stream';
   var html = '<h4>Request #' + seq + ': ' + esc(method) + ' ' + esc(path) + '</h4>';
   var rows = [
     ['Plaintext request body', payloadText ? mono(payloadText) : '(empty)'],
-    ['Sequence number', String(seq)],
-    ['GCM additional data (request)', mono('seq(8B BE) = ' + C.hex(C.sequenceAD(seq)) + ', then 0x00, method, 0x00, target')],
-    ['Additional data bytes', mono(C.hex(sealed.ad))],
-    ['Random bytes (IV, 12 bytes, carried base64 in the envelope)', mono(C.hex(sealed.nonce))],
-    ['Ciphertext (hex)', mono(C.hex(sealed.ciphertext))],
-    ['Seal check value (GCM tag, 16 bytes, hex)', mono(C.hex(sealed.tag))],
-    ['Envelope (JSON)', mono(sealed.wire)]
+    ['Sequence number', String(seq)]
   ];
-  if (headerCarried) {
-    rows.push(['How the envelope travels', 'in the X-Envelope request header (the envelope JSON, base64 encoded); the request body is empty — the form a browser can send on a ' + method]);
-    rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nX-Envelope: ' + headerValue)]);
+  var init = { method: method, headers: { 'X-Session-Id': state.auth.sessionId } };
+  if (streaming) {
+    var ssealed = await C.sealRequestStream(state.sessionKey, seq, method, path, payload);
+    rows.push(['How this request travels', 'as a stream: the request body is the sequence number in the clear, then separately sealed pieces; the node opens each piece and passes it on as it arrives']);
+    rows.push(['Stream opening bytes (the sequence number, 8 bytes big-endian, in the clear; every piece is bound to it)', mono(C.hex(ssealed.preamble))]);
+    rows = rows.concat(frameRows(ssealed.frames, 'request body'));
+    rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\n' + C.STREAM_HEADER + ': 1\nContent-Type: application/octet-stream')]);
+    init.headers[C.STREAM_HEADER] = '1';
+    init.headers['Content-Type'] = 'application/octet-stream';
+    init.body = ssealed.wire;
   } else {
-    rows.push(['How the envelope travels', 'in the request body, as sent by every client']);
-    rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nContent-Type: application/json')]);
+    var sealed = await C.sealRequest(state.sessionKey, seq, method, path, payload);
+    rows.push(['GCM additional data (request)', mono('seq(8B BE) = ' + C.hex(C.sequenceAD(seq)) + ', then 0x00, method, 0x00, target')]);
+    rows.push(['Additional data bytes', mono(C.hex(sealed.ad))]);
+    rows.push(['Random bytes (IV, 12 bytes, carried base64 in the envelope)', mono(C.hex(sealed.nonce))]);
+    rows.push(['Ciphertext (hex)', mono(C.hex(sealed.ciphertext))]);
+    rows.push(['Seal check value (GCM tag, 16 bytes, hex)', mono(C.hex(sealed.tag))]);
+    rows.push(['Envelope (JSON)', mono(sealed.wire)]);
+    if (headerCarried) {
+      var headerValue = C.envelopeHeaderValue(sealed.wire);
+      var travelText = 'in the X-Envelope request header (the envelope JSON, base64 encoded); the request body is empty — the form a browser can send on a ' + method;
+      if (state.streamMode === 'stream') {
+        travelText += '. The Streaming switch above cannot change this request: a stream travels in a request body, and a browser may not put a body on a ' + method + ', so a read goes as one whole message in both switch positions';
+      }
+      rows.push(['How the envelope travels', travelText]);
+      rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nX-Envelope: ' + headerValue)]);
+      init.headers['X-Envelope'] = headerValue;
+    } else {
+      rows.push(['How the envelope travels', 'in the request body, as sent by every client']);
+      rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nContent-Type: application/json')]);
+      init.headers['Content-Type'] = 'application/json';
+      init.body = sealed.wire;
+    }
   }
   html += kv(rows);
   block.innerHTML = html;
   var resp;
   try {
-    var init = {
-      method: method,
-      headers: { 'X-Session-Id': state.auth.sessionId }
-    };
-    if (headerCarried) {
-      init.headers['X-Envelope'] = headerValue;
-    } else {
-      init.headers['Content-Type'] = 'application/json';
-      init.body = sealed.wire;
-    }
     resp = await fetch(gateway() + path, init);
   } catch (e) {
     block.innerHTML += fail('Request failed: ' + e.message);
     setStep(8, 'fail', 'a data request failed to reach the node');
     return;
   }
-  var text = await resp.text();
   html = '<h4>Response (HTTP ' + resp.status + ')</h4>';
+  if (streaming && (resp.headers.get('Content-Type') || '').indexOf('application/octet-stream') >= 0) {
+    var wire = new Uint8Array(await resp.arrayBuffer());
+    html += kv([['Stream received (HTTP body, ' + wire.length + ' bytes, hex)', mono(C.hex(wire))]]);
+    try {
+      var sopened = await C.openResponseStream(state.sessionKey, seq, wire);
+      var srows = [
+        ['How this reply travels', 'as a stream: the sequence number in the clear, then separately sealed pieces; this page verified and opened each piece before trusting any of it'],
+        ['Stream opening bytes (the sequence number of the request it answers)', mono(C.hex(sopened.preamble))]
+      ];
+      srows = srows.concat(frameRows(sopened.frames, 'reply'));
+      srows.push(['Opened payload', mono('status (2B BE) = ' + sopened.status + ', body = ' + new TextDecoder().decode(sopened.body))]);
+      srows.push(['Business status (inside the opened reply)', String(sopened.status)]);
+      srows.push(['Business body', mono(new TextDecoder().decode(sopened.body))]);
+      html += kv(srows);
+      setStep(8, 'pass', 'working');
+      markDone(8);
+    } catch (e) {
+      html += fail('Response stream did not open: ' + e.message);
+      setStep(8, 'fail', 'a response stream did not open');
+    }
+    block.innerHTML += html;
+    return;
+  }
+  var text = await resp.text();
   html += kv([['Envelope received (HTTP body)', mono(text)]]);
   try {
     var opened = await C.openResponse(state.sessionKey, seq, text);
