@@ -36232,7 +36232,16 @@ function esc(s) {
   });
 }
 
-function show(id, html) { var el = $(id); el.innerHTML = html; el.style.display = 'block'; }
+function show(id, html) {
+  var el = $(id);
+  // Fresh output must not inherit a finished fold: cancel
+  // any fold animation still filling on the element before
+  // the new content goes in, or the new content would sit
+  // under the old animation's end state and stay invisible.
+  if (el.getAnimations) el.getAnimations().forEach(function (a) { a.cancel(); });
+  el.innerHTML = html;
+  el.style.display = 'block';
+}
 
 function kv(rows) {
   var s = '<table class="kv">';
@@ -36267,8 +36276,25 @@ function markDone(n) {
   e.querySelectorAll('.out').forEach(function (o) {
     if (o.style.display === 'block') outs.push(o);
   });
-  if (!outs.length || reducedMotion()) {
+  // The folded end state is written onto the outputs
+  // themselves: the fold animation is cancelled and each
+  // output is set to display:none, so a finished step stays
+  // folded on the element's own state. It cannot rest on
+  // the animation's fill, which a later render could
+  // outlive, nor on the stylesheet's .step.done .out rule:
+  // show() sets an inline display, and an inline style
+  // outranks that rule, so the class alone never hid a
+  // shown output.
+  var land = function () {
+    outs.forEach(function (o) {
+      if (o.getAnimations) o.getAnimations().forEach(function (a) { a.cancel(); });
+      o.style.overflow = '';
+      o.style.display = 'none';
+    });
     e.classList.add('done');
+  };
+  if (!outs.length || reducedMotion()) {
+    land();
     foldInFlight = Promise.resolve();
     return;
   }
@@ -36283,10 +36309,7 @@ function markDone(n) {
       { height: '0px', opacity: '0', marginTop: '0px', marginBottom: '0px' }
     ], { duration: FOLD_MS, easing: 'ease-in-out', fill: 'forwards' }).finished.catch(function () { /* a cancelled fold still ends in the same place */ });
   });
-  foldInFlight = Promise.all(anims).then(function () {
-    outs.forEach(function (o) { o.style.overflow = ''; });
-    e.classList.add('done');
-  });
+  foldInFlight = Promise.all(anims).then(land);
 }
 
 // Step changes are guided, never instant: a finished step
@@ -36478,13 +36501,17 @@ function renderKem() {
 $('btn-kem').addEventListener('click', function () {
   state.kem = C.kemKeygen();
   setStep(2, 'pass', 'done');
-  markDone(2); setCurrent(3);
   state.ekBytes = state.kem.publicKey;
   state.oauthState = randomHex(16);
   renderKem();
   $('btn-token').disabled = false;
   $('btn-login').disabled = providerCfg().flow !== 'redirect';
   renderAuthzPreview();
+  // Marked done only after the key output above is
+  // rendered: the fold has to cover what renderKem wrote,
+  // and marking first would fold an empty output and let
+  // the render that follows it reopen the finished step.
+  markDone(2); setCurrent(3);
 });
 
 // ------------------------------------------------------------
@@ -36746,8 +36773,6 @@ $('btn-auth').addEventListener('click', async function () {
     setStep(4, 'fail', 'the node refused the sign-in (HTTP ' + resp.status + ')');
     return;
   }
-  setStep(4, 'pass', 'answered');
-  markDone(4); setCurrent(5);
   var auth = JSON.parse(state.authRawText);
   state.auth = auth;
   var certDER = C.unb64(auth.hostCertificate);
@@ -36771,6 +36796,8 @@ $('btn-auth').addEventListener('click', async function () {
   if (!quoteRaw) {
     html += fail('The certificate carries no hardware proof (' + C.QUOTE_EXTENSION_OID + '); verification will fail.');
     show('auth-out', $('auth-out').innerHTML + html);
+    setStep(4, 'pass', 'answered');
+    markDone(4); setCurrent(5);
     $('btn-verify').disabled = false;
     return;
   }
@@ -36801,6 +36828,11 @@ $('btn-auth').addEventListener('click', async function () {
                                      : 'does not equal the proof REPORTDATA')]
   ]);
   show('auth-out', $('auth-out').innerHTML + html);
+  // Marked done only now, after the last of the output is
+  // rendered: the fold covers the whole of it, the identity
+  // and proof tables above included.
+  setStep(4, 'pass', 'answered');
+  markDone(4); setCurrent(5);
   $('btn-verify').disabled = false;
 });
 
@@ -36851,11 +36883,14 @@ $('btn-verify').addEventListener('click', async function () {
     ]);
     var allOk = result.ok && sig.ok;
     setStep(5, allOk ? 'pass' : 'fail', allOk ? 'every check passed' : 'a check failed; the connection is refused');
-    if (allOk) { markDone(5); setCurrent(6); }
     html += '<p>' + verdict(allOk, allOk
       ? 'every check passed: the session key below is negotiated with the checked node'
       : 'at least one check failed: the connection is refused, exactly as the framework\'s Go client library refuses it') + '</p>';
     show('verify-out', html);
+    // Marked done only after the results are rendered:
+    // the fold covers the full table, not the placeholder
+    // that stood in this output while the checks ran.
+    if (allOk) { markDone(5); setCurrent(6); }
     state.verified = allOk;
     state.cert = result.cert;
     $('btn-session').disabled = !allOk;
@@ -36973,12 +37008,15 @@ $('btn-contract').addEventListener('click', async function () {
       setStep(6, inList ? 'pass' : 'fail', inList
         ? 'on the list'
         : 'not on the list');
-      if (inList) { markDone(6); setCurrent(7); }
     } else {
       html += '<p>' + verdict(null, 'no proof yet: run steps 2 to 4 first, then read the official list again to compare its code fingerprint') + '</p>';
       setStep(6, 'run', 'list read; do steps 2 to 4 first');
     }
     show('contract-out', html);
+    // Marked done only after the comparison is rendered:
+    // the fold covers the table, not the placeholder that
+    // stood in this output while the list was being read.
+    if (state.quote && inList) { markDone(6); setCurrent(7); }
   } catch (e) {
     show('contract-out', fail('Reading the contract failed: ' + e.message));
     setStep(6, 'fail', 'reading the contract failed');
