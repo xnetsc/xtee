@@ -25,9 +25,18 @@ import (
 	"github.com/coder/websocket"
 )
 
+// stringAddr is a net.Addr carrying a plain host:port string:
+// the node's advertised address, which is a name peers dial,
+// not a socket the node listens on.
+type stringAddr string
+
+func (a stringAddr) Network() string { return "tcp" }
+func (a stringAddr) String() string  { return string(a) }
+
 // Server is a WSS server sharing one TLS listener across endpoints.
 type Server struct {
 	ln        net.Listener
+	adv       net.Addr
 	tlsCfg    *tls.Config // server side
 	clientCfg *tls.Config // used by the Layers' dialers
 	onPeer    func(remoteAddr string, state *tls.ConnectionState)
@@ -41,15 +50,29 @@ type Server struct {
 
 // NewServer listens on addr (TCP) and prepares a WSS server using
 // serverCfg for accepted connections and clientCfg for connections
-// the Layers dial. onPeer, if set, is called for each upgraded
-// connection with its remote address and TLS state.
-func NewServer(addr string, serverCfg, clientCfg *tls.Config, onPeer func(string, *tls.ConnectionState)) (*Server, error) {
+// the Layers dial. advAddr is the node's advertised address (the
+// host:port peers dial, e.g. the Raft advertised address): the
+// Layers report it as their local address, because the Raft
+// transport takes the node's own server address from it, exactly
+// as the TCP mux layer reports the advertised address it is built
+// with. Reporting the raw listener address instead (a wildcard
+// bind) would record the wildcard as the node's Raft address, and
+// a peer resolving the leader to that address would dial itself.
+// An empty advAddr falls back to the listener address. onPeer, if
+// set, is called for each upgraded connection with its remote
+// address and TLS state.
+func NewServer(addr string, advAddr string, serverCfg, clientCfg *tls.Config, onPeer func(string, *tls.ConnectionState)) (*Server, error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+	adv := ln.Addr()
+	if advAddr != "" {
+		adv = stringAddr(advAddr)
+	}
 	s := &Server{
 		ln:        ln,
+		adv:       adv,
 		tlsCfg:    serverCfg,
 		clientCfg: clientCfg,
 		onPeer:    onPeer,
@@ -83,7 +106,7 @@ func (s *Server) Layer(path string) *Layer {
 		return l
 	}
 	l := &Layer{
-		addr:   s.ln.Addr(),
+		addr:   s.adv,
 		conns:  make(chan net.Conn, 16),
 		closed: make(chan struct{}),
 		dialer: &Dialer{TLSConfig: s.clientCfg, Path: path, OnPeer: func(address string, state *tls.ConnectionState) {

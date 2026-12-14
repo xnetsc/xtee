@@ -155,7 +155,7 @@ func Run(ctx context.Context, argv []string) {
 	var wsSrv *wstransport.Server
 	if cfg.RATLSEnable {
 		var err error
-		wsSrv, err = wstransport.NewServer(cfg.RaftAddr, ratlsBoot.NodeServerConfig(), ratlsBoot.NodeClientConfig(), ratlsBoot.WSPeerCallback())
+		wsSrv, err = wstransport.NewServer(cfg.RaftAddr, cfg.RaftAdv, ratlsBoot.NodeServerConfig(), ratlsBoot.NodeClientConfig(), ratlsBoot.WSPeerCallback())
 		if err != nil {
 			log.Fatalf("failed to start WSS node server: %s", err.Error())
 		}
