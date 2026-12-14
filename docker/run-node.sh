@@ -52,4 +52,26 @@ if [ ! -f /app/node.manifest.sgx ]; then
   echo "ratls-node: /app/node.manifest.sgx is missing; this is an unfinalized image, run docker/finalize.sh to produce the finalized one" >&2
   exit 1
 fi
+# The AESM service ships inside this image and runs in this
+# container, outside the enclave: the enclave loader reaches
+# it through its socket. Start it and wait for the socket
+# before the node starts; no host AESM service is involved.
+AESM_DIR=/opt/intel/sgx-aesm-service/aesm
+if [ ! -x "$AESM_DIR/aesm_service" ]; then
+  echo "ratls-node: $AESM_DIR/aesm_service is missing; the image does not carry the AESM service" >&2
+  exit 1
+fi
+mkdir -p /var/run/aesmd /var/opt/aesmd
+"$AESM_DIR/linksgx.sh" >/dev/null 2>&1 || true
+NAME=aesm_service AESM_PATH="$AESM_DIR" LD_LIBRARY_PATH="$AESM_DIR" \
+  "$AESM_DIR/aesm_service" &
+waited=0
+while [ ! -S /var/run/aesmd/aesm.socket ]; do
+  waited=$((waited + 1))
+  if [ "$waited" -gt 30 ]; then
+    echo "ratls-node: the AESM service did not create /var/run/aesmd/aesm.socket within 30 seconds" >&2
+    exit 1
+  fi
+  sleep 1
+done
 exec gramine-sgx node

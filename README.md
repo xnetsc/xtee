@@ -244,7 +244,7 @@ Every value that differs per node is a parameter of the start script; a missing 
 | `--port` | no, default `3000` | host port published to the node's gateway port |
 | `--name` | no, default `ratls-node` | container name |
 
-The script verifies the image file against `ratls-node.tar.sha256`, loads it with `docker load` (the loaded image's tag is `ratls-node:latest`, exactly what the tar carries), and creates the `ratls-net` docker network when missing. Nothing is built, rendered or signed on the run machine: the signed manifest is inside the image. One bundle serves every node of the deployment, with the same measurement: repeat the same start on each node, with that node's own `--raft-adv` and `--data-dir` (and its own `--port` and `--name` when several nodes share one host).
+The script verifies the image file against `ratls-node.tar.sha256`, loads it with `docker load` (the loaded image's tag is `ratls-node:latest`, exactly what the tar carries), and creates the `ratls-net` docker network when missing. Nothing is built, rendered or signed on the run machine: the signed manifest is inside the image. The image also carries the AESM service: the entrypoint starts it inside the container before the node, so the run machine provides the SGX devices only and no host AESM service is expected. One bundle serves every node of the deployment, with the same measurement: repeat the same start on each node, with that node's own `--raft-adv` and `--data-dir` (and its own `--port` and `--name` when several nodes share one host).
 
 The start script requires SGX hardware and refuses to start without it.
 

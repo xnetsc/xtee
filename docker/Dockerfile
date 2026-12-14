@@ -159,6 +159,18 @@ COPY docker/.gramine/ /
 # Combined node image
 # ---------------------------------------------------------------------------
 FROM gramine-base AS node
+# The AESM service ships inside the image: the enclave loader
+# reaches it through its socket when the node starts, and the
+# entrypoint starts it inside the container before the node.
+# A run machine provides the SGX devices only; no host AESM
+# service is expected. The packages come from Intel's SGX
+# repository for this image's Ubuntu base.
+RUN mkdir -p /etc/apt/keyrings \
+ && curl -fsSL https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key | gpg --dearmor -o /etc/apt/keyrings/intel-sgx.gpg \
+ && echo "deb [signed-by=/etc/apt/keyrings/intel-sgx.gpg] https://download.01.org/intel-sgx/sgx_repo/ubuntu noble main" > /etc/apt/sources.list.d/intel-sgx.list \
+ && apt-get update && apt-get install -y --no-install-recommends \
+      sgx-aesm-service libsgx-aesm-pce-plugin libsgx-aesm-ecdsa-plugin libsgx-aesm-quote-ex-plugin \
+ && rm -rf /var/lib/apt/lists/*
 ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
 ARG REGISTRY_RPC=http://127.0.0.1:8545
 ARG CHAIN_ID=31337

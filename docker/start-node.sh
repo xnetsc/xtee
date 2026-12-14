@@ -116,5 +116,4 @@ exec docker run --rm --name "$NAME" --network ratls-net \
   -e RATLS_RAFT_ADV="$RAFT_ADV" \
   -p "$PORT:3000" -p "$RAFT_PORT:4002" \
   -v "$DATA_DIR:/data" \
-  -v /var/run/aesmd:/var/run/aesmd \
   ratls-node:latest
