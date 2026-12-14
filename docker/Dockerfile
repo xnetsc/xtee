@@ -20,8 +20,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY go.mod go.sum ./
-# modules are vendored into the build context by docker/build.sh
-ENV GOPROXY=off GOFLAGS=-mod=vendor
+# The module cache is staged into the build context by
+# docker/build.sh (docker/.gomodcache), and this stage builds
+# in module mode against it. It must not build in vendor mode:
+# a vendored build compiles the plugin contract package
+# (pluginapi) out of the vendor copy, while a Go plugin
+# compiles it out of the source directory its own module's
+# replace names, and plugin.Open's build-identity check then
+# refuses the plugin as built against a different version of
+# the package. In module mode the host and the plugin resolve
+# the contract to the same source directory and the identity
+# holds, exactly as in every non-image build of this tree.
+ENV GOPROXY=off GOFLAGS=-mod=mod GOMODCACHE=/src/docker/.gomodcache
 COPY . .
 # The business library is produced in the form the one plugin
 # mechanism declaration names (RATLS_HOST_PLUGIN_MECHANISM,
@@ -34,7 +44,8 @@ COPY . .
 # plugin.Open admits a plugin only from a host built with the
 # same toolchain against the same contract source. The plugin
 # project is its own module, so its build resolves its own
-# module graph (-mod=mod), not the host's vendored tree.
+# module graph (-mod=mod) against the staged module cache,
+# the same module mode the host above builds in.
 ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG RATLS_HOST_PLUGIN_SOURCE=
 RUN go build -o /out/ratls-node ./cmd/ratls-node \

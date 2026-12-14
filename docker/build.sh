@@ -152,16 +152,22 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg RATLS_HOST_PLUGIN_MECHANISM="$RATLS_HOST_PLUGIN_MECHANISM"
       --build-arg RATLS_HOST_PLUGIN_SOURCE="${RATLS_HOST_PLUGIN_SOURCE:-}")
 
-# Vendor the Go modules and stage the host CA bundle so the image
+# Stage the Go module cache and the host CA bundle so the image
 # build needs no module downloads and can verify TLS through the
-# host's egress proxy. The staged inputs (the vendor tree, the CA
-# bundle and the patched Gramine tree) are removed again when the
-# build ends.
+# host's egress proxy. The staged inputs (the module cache, the
+# CA bundle and the patched Gramine tree) are removed again when
+# the build ends. The image build compiles in module mode from
+# this cache, never from a vendor tree: a vendor tree build
+# compiles the shared plugin contract package out of the vendor
+# copy, and plugin.Open then refuses every Go plugin as built
+# against a different version of that package (see the go-build
+# stage of docker/Dockerfile).
 GO_BIN=$(command -v go || echo "$HOME/workspace/envs/go/bin/go")
-"$GO_BIN" mod vendor
+mkdir -p docker/.gomodcache
+GOMODCACHE="$PWD/docker/.gomodcache" "$GO_BIN" mod download
 mkdir -p docker/.ca
 cp /etc/ssl/certs/ca-certificates.crt docker/.ca/ca-certificates.crt
-trap 'rm -rf vendor docker/.ca docker/.gramine' EXIT
+trap 'rm -rf docker/.gomodcache docker/.ca docker/.gramine' EXIT
 
 # Contract dependencies are build-time only and never enter the
 # repository; install them on a fresh clone, then compile.
