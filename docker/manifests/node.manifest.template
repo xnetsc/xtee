@@ -16,7 +16,17 @@
 #     the database data (in /data/db, which also holds the node's
 #     one configuration cache file and the database Unix socket),
 #     sealed with the MRENCLAVE key,
-#   - there are no other writable or encrypted paths.
+#   - there are no other writable or encrypted paths. The one
+#     plain host mount beyond the program files is /qcnl (SGX
+#     form only): a narrow control channel carrying a single
+#     public value, the PCCS URL for quote generation, from the
+#     node to the container entrypoint, which owns the AESM
+#     service the quote provider runs in. The mount is neither
+#     encrypted nor measured, and nothing the node reads back
+#     from it is trusted as configuration: the URL the node
+#     publishes always comes from its own adopted configuration,
+#     and the entrypoint's applied marker on the same mount is
+#     only a status signal (see internal/ratlsboot/pccs.go).
 #
 # Deployment configuration is written here, in the manifest: the
 # database takes its configuration from the entrypoint's argv
@@ -36,7 +46,7 @@
 # library), protected by this manifest.
 # Rendered with gramine-manifest; defines: registry_rpc,
 # contract_addr, chain_id, google_ids, apple_ids, plugin,
-# plugin_deps, plugin_mechanism, tcb_policy, collateral_url, ntp_servers, nodes,
+# plugin_deps, plugin_mechanism, tcb_policy, collateral_url, pccs_url, ntp_servers, nodes,
 # trusted_files (the exact trusted-file entries for this
 # image, generated at build time by
 # docker/gen-trusted-files.py: the entrypoint and the
@@ -70,6 +80,7 @@ loader.argv = [
   "-ratls-chain-id", "{{ chain_id }}",
   "-ratls-tcb-policy", '{{ tcb_policy }}',
   "-ratls-collateral-url", "{{ collateral_url }}",
+  "-ratls-pccs-url", "{{ pccs_url }}",
   "-ratls-ntp-servers", "{{ ntp_servers }}",
 {% if env.get('DIRECT') == '1' %}
   "-ratls-soft-node-file", "/app/node.json",
@@ -97,6 +108,15 @@ loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
 loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
 loader.env.RATLS_TCB_POLICY = '{{ tcb_policy }}'
 loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
+loader.env.RATLS_PCCS_URL = "{{ pccs_url }}"
+{% if env.get('DIRECT') != '1' %}
+# The request file of the PCCS control channel (see the
+# filesystem layout above): the node publishes the PCCS URL in
+# force here, and the container entrypoint applies it to the
+# AESM service. Direct mode has no AESM service and no channel:
+# the variable is absent, and publishing is disabled.
+loader.env.RATLS_PCCS_URL_FILE = "/qcnl/pccs_url"
+{% endif %}
 loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
 # The deployment's node list as this node's initial local list,
 # the same value the deployment's setup calls write into the
@@ -120,6 +140,9 @@ fs.mounts = [
   { path = "/app", uri = "file:/app" },
   { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:/etc/ssl/certs/ca-certificates.crt" },
   { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
+{% if env.get('DIRECT') != '1' %}
+  { path = "/qcnl", uri = "file:/qcnl" },
+{% endif %}
 {% if env.get('DATA_KEY_MODE') == 'plain' %}
   { path = "/data", uri = "file:/data" },
 {% else %}
@@ -142,6 +165,13 @@ sgx.trusted_files = [
 # a property of the container runtime, not of the node.
 sgx.allowed_files = [
   "file:/etc/resolv.conf",
+{% if env.get('DIRECT') != '1' %}
+  # The PCCS control channel: the node must be able to create
+  # and replace the request file (and read the entrypoint's
+  # applied marker) under the /qcnl mount, none of which is
+  # integrity-protected, by the channel's design (see above).
+  "file:/qcnl/",
+{% endif %}
 {% if env.get('DIRECT') == '1' %}
   # In direct mode the LibOS applies these lists too: without
   # the entries below the node can neither read its software

@@ -92,6 +92,23 @@ var (
 	// is always fetched and evaluated; this entry only names the
 	// endpoint it is fetched from.
 	KeyCollateralURL = crypto.Keccak256Hash([]byte("ratls.config.collateralUrl"))
+	// KeyPCCSURL holds the PCCS URL DCAP quotes are generated
+	// against (UTF-8 string): the endpoint the quote provider
+	// library fetches the platform's PCK certificate chain from,
+	// for example the Intel PCS endpoint's certification API
+	// root. It is a separate entry from the collateral URL, not
+	// the same entry reused: the two name the same service for
+	// two different consumers in two different shapes. The
+	// collateral entry is a base URL the node's own verifier
+	// appends the collateral document paths to; this entry is
+	// the full versioned API root the quote provider (which
+	// runs outside the enclave, inside the container's AESM
+	// service) is configured with, and adopting it takes effect
+	// by re-pointing that service, not by rebuilding an
+	// in-process resource. It is otherwise an ordinary
+	// configuration entry: manifest or environment at bootstrap,
+	// the contract once read.
+	KeyPCCSURL = crypto.Keccak256Hash([]byte("ratls.config.pccsUrl"))
 )
 
 // SetLocalNodes installs the locally configured node list: the
@@ -272,6 +289,42 @@ func ParseCollateralURL(b []byte) (string, error) {
 	return s, nil
 }
 
+// ParsePCCSURL parses a contract PCCS URL value: a single URL
+// string, under the same rule as the collateral URL. A malformed
+// entry must fail loudly rather than point quote generation at
+// the wrong endpoint.
+func ParsePCCSURL(b []byte) (string, error) {
+	s := string(b)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("parse contract PCCS URL: invalid value %q", s)
+	}
+	return s, nil
+}
+
+// PCCSURL returns the PCCS URL of the adopted configuration:
+// the endpoint quote generation fetches the PCK certificate
+// chain from. The second result is false when the adopted
+// contract state carries no PCCS URL entry, in which case the
+// caller keeps its bootstrap value.
+func (f *FollowingRegistry) PCCSURL(ctx context.Context) (string, bool, error) {
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return "", false, err
+		}
+	}
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
+		return "", false, nil
+	}
+	if it.pccsErr != nil {
+		return "", false, it.pccsErr
+	}
+	if !it.pccsSet {
+		return "", false, nil
+	}
+	return it.pccs, true, nil
+}
+
 // CollateralURL returns the PCS endpoint base URL of the
 // adopted configuration. The second result is false when the
 // adopted contract state carries no collateral URL entry, in
@@ -295,9 +348,9 @@ func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, er
 	return it.coll, true, nil
 }
 
-// configItems is the outcome of reading the four configuration
+// configItems is the outcome of reading the five configuration
 // entries (node list, NTP server list, TCB policy, collateral
-// URL) from one contract state. Each entry's outcome is
+// URL, PCCS URL) from one contract state. Each entry's outcome is
 // independent: the parsed value and its presence, or the error
 // its read or parse produced. An entry read that failed (the
 // per-entry Read flag) is a transient outcome — the next read
@@ -324,11 +377,16 @@ type configItems struct {
 	collSet  bool
 	collErr  error
 	collRead bool
+
+	pccs     string
+	pccsSet  bool
+	pccsErr  error
+	pccsRead bool
 }
 
 // readFailed reports whether any entry's read failed.
 func (it *configItems) readFailed() bool {
-	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead
+	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead
 }
 
 // firstReadFailure returns the entry name and error of the
@@ -341,8 +399,10 @@ func (it *configItems) firstReadFailure() (string, error) {
 		return "NTP server list", it.ntpErr
 	case it.tcbRead:
 		return "TCB policy", it.tcbErr
-	default:
+	case it.collRead:
 		return "collateral URL", it.collErr
+	default:
+		return "PCCS URL", it.pccsErr
 	}
 }
 
@@ -351,10 +411,10 @@ func (it *configItems) firstReadFailure() (string, error) {
 // adopted record's own (see adoptedItems).
 func (it *configItems) clean() bool {
 	return !it.readFailed() &&
-		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil
+		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil
 }
 
-// readItems reads the four configuration entries from one
+// readItems reads the five configuration entries from one
 // contract binding and parses each. Every entry is attempted
 // independently: one entry's failure never masks another's
 // outcome.
@@ -400,6 +460,16 @@ func readItems(ctx context.Context, reg *EthRegistry) *configItems {
 			it.coll, it.collSet = u, true
 		}
 	}
+	if b, err := reg.GetConfig(ctx, KeyPCCSURL); err != nil {
+		it.pccsErr, it.pccsRead = err, true
+	} else if len(b) > 0 {
+		u, err := ParsePCCSURL(b)
+		if err != nil {
+			it.pccsErr = err
+		} else {
+			it.pccs, it.pccsSet = u, true
+		}
+	}
 	return it
 }
 
@@ -425,6 +495,10 @@ func (it *configItems) applyTo(cfg *ResolvedConfig) {
 		cfg.CollateralURL = it.coll
 		cfg.HasCollateralURL = true
 	}
+	if it.pccsSet {
+		cfg.PCCSURL = it.pccs
+		cfg.HasPCCSURL = true
+	}
 }
 
 // itemsFromRecord reconstructs the entry outcomes of a record
@@ -445,6 +519,9 @@ func itemsFromRecord(cfg *ResolvedConfig) *configItems {
 	}
 	if cfg.HasCollateralURL {
 		it.coll, it.collSet = cfg.CollateralURL, true
+	}
+	if cfg.HasPCCSURL {
+		it.pccs, it.pccsSet = cfg.PCCSURL, true
 	}
 	return it
 }
@@ -479,8 +556,8 @@ type ResolvedConfig struct {
 	// governs (see Nodes).
 	Nodes []string `json:"nodes,omitempty"`
 	// The remaining configuration entries adopted with this
-	// configuration: the NTP server list, the TCB policy and
-	// the collateral URL, each with its presence flag (an entry
+	// configuration: the NTP server list, the TCB policy, the
+	// collateral URL and the PCCS URL, each with its presence flag (an entry
 	// the contract does not carry is absent, and the consumer
 	// keeps its bootstrap or last resolved value, exactly as a
 	// live read reporting absence would leave it). The entries
@@ -495,6 +572,8 @@ type ResolvedConfig struct {
 	HasTCBPolicy     bool     `json:"hasTcbPolicy,omitempty"`
 	CollateralURL    string   `json:"collateralUrl,omitempty"`
 	HasCollateralURL bool     `json:"hasCollateralUrl,omitempty"`
+	PCCSURL          string   `json:"pccsUrl,omitempty"`
+	HasPCCSURL       bool     `json:"hasPccsUrl,omitempty"`
 	// ItemsRead records that the configuration entries above
 	// were read from the contract state this record names (its
 	// contract at its version) and are complete as read: every
@@ -527,6 +606,8 @@ func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 		c.HasTCBPolicy == o.HasTCBPolicy &&
 		c.CollateralURL == o.CollateralURL &&
 		c.HasCollateralURL == o.HasCollateralURL &&
+		c.PCCSURL == o.PCCSURL &&
+		c.HasPCCSURL == o.HasPCCSURL &&
 		c.ItemsRead == o.ItemsRead
 }
 
@@ -618,6 +699,7 @@ func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string
 		item("NTP servers", optStringText(prev.HasNTPServers, stringListText(prev.NTPServers)), optStringText(next.HasNTPServers, stringListText(next.NTPServers)))
 		item("TCB policy", tcbPolicyText(prev.HasTCBPolicy, prev.TCBPolicy), tcbPolicyText(next.HasTCBPolicy, next.TCBPolicy))
 		item("collateral URL", optStringText(prev.HasCollateralURL, endpointText(prev.CollateralURL)), optStringText(next.HasCollateralURL, endpointText(next.CollateralURL)))
+		item("PCCS URL", optStringText(prev.HasPCCSURL, endpointText(prev.PCCSURL)), optStringText(next.HasPCCSURL, endpointText(next.PCCSURL)))
 	}
 }
 
@@ -802,11 +884,13 @@ type FollowingRegistry struct {
 	// (see logFillMiss) to once per adopted state.
 	fillLogged bool
 	fillLogKey itemsKey
-	// probeNTP and probeCollateral are the candidate adoption
-	// gate's live usability probes (see validateCandidate).
-	// They are fields so tests can stand in for the network.
+	// probeNTP, probeCollateral and probePCCS are the candidate
+	// adoption gate's live usability probes (see
+	// validateCandidate). They are fields so tests can stand in
+	// for the network.
 	probeNTP        func(servers []string) error
 	probeCollateral func(ctx context.Context, url string) error
+	probePCCS       func(ctx context.Context, url string) error
 	// maxVersion is the highest configuration version ever adopted
 	// (or loaded from the sink). A resolution below it is a
 	// rollback and is never adopted.
@@ -861,17 +945,18 @@ func NewFollowingRegistry(rpcURL string, chainID uint64, addr common.Address) *F
 		bootstrapContract: addr,
 		probeNTP:          clock.ProbeServers,
 		probeCollateral:   probeCollateralEndpoint,
+		probePCCS:         probeCollateralEndpoint,
 	}
 }
 
-// probeCollateralEndpoint reports whether the collateral
-// endpoint answers an HTTP request at all: any response, of
+// probeCollateralEndpoint reports whether the endpoint a URL
+// entry names answers an HTTP request at all: any response, of
 // any status, proves the endpoint is live; a transport failure
-// is the unusable case. The collateral documents themselves
-// are fetched and evaluated by the collateral provider on
-// every verification; what a candidate configuration must
-// prove here is only that the endpoint it names exists and
-// answers.
+// is the unusable case. It serves both URL entries (collateral
+// and PCCS). The documents themselves are fetched and
+// evaluated by their consumers on every use; what a candidate
+// configuration must prove here is only that the endpoint it
+// names exists and answers.
 func probeCollateralEndpoint(ctx context.Context, baseURL string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
 	if err != nil {
@@ -1867,7 +1952,9 @@ func (e *candidateRejection) Error() string {
 //   - the TCB policy must parse (the verifier consumes it in
 //     parsed form; there is no external thing to probe);
 //   - the collateral URL must parse, and the endpoint it names
-//     must answer an HTTP request.
+//     must answer an HTTP request;
+//   - the PCCS URL must parse, and the endpoint it names must
+//     answer an HTTP request.
 //
 // A check that fails rejects the whole candidate: nothing is
 // adopted and nothing is partially adopted. On success the
@@ -1941,6 +2028,9 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethc
 	if items.collErr != nil {
 		return nil, &candidateRejection{"collateral URL", "shape", items.collErr}
 	}
+	if items.pccsErr != nil {
+		return nil, &candidateRejection{"PCCS URL", "shape", items.pccsErr}
+	}
 	if items.ntpSet && len(items.ntp) > 0 {
 		if err := f.probeNTP(items.ntp); err != nil {
 			return nil, &candidateRejection{"NTP server list", "at least one server answers", err}
@@ -1949,6 +2039,11 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethc
 	if items.collSet {
 		if err := f.probeCollateral(ctx, items.coll); err != nil {
 			return nil, &candidateRejection{"collateral URL", "the endpoint answers", err}
+		}
+	}
+	if items.pccsSet {
+		if err := f.probePCCS(ctx, items.pccs); err != nil {
+			return nil, &candidateRejection{"PCCS URL", "the endpoint answers", err}
 		}
 	}
 	cand.items = items

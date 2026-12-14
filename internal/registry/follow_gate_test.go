@@ -38,6 +38,7 @@ func gateFollower(t *testing.T, contract *fakeContract) (*FollowingRegistry, *me
 func benignProbes(f *FollowingRegistry) {
 	f.probeNTP = func([]string) error { return nil }
 	f.probeCollateral = func(context.Context, string) error { return nil }
+	f.probePCCS = func(context.Context, string) error { return nil }
 }
 
 func mustAdoptV1(t *testing.T, f *FollowingRegistry) {
@@ -364,5 +365,37 @@ func TestGateRejectsCandidateWithDeadCollateralEndpoint(t *testing.T) {
 	}
 	if url, ok, err := f.CollateralURL(ctx); err != nil || !ok || url != "http://collat-good" {
 		t.Fatalf("CollateralURL after rejection = %q, %v, %v; want the v1 URL still in force", url, ok, err)
+	}
+}
+
+func TestGateRejectsCandidateWithDeadPCCSEndpoint(t *testing.T) {
+	contract := &fakeContract{chainID: 31337, hasChain: true, version: 1,
+		db:   [][32]byte{meas(0xa1)},
+		pccs: "http://pccs-good/sgx/certification/v4/"}
+	f, _, _ := gateFollower(t, contract)
+	f.probeNTP = func([]string) error { return nil }
+	f.probePCCS = func(_ context.Context, url string) error {
+		if url == "http://pccs-dead/sgx/certification/v4/" {
+			return fmt.Errorf("connection refused")
+		}
+		return nil
+	}
+	ctx := context.Background()
+	mustAdoptV1(t, f)
+	if url, ok, err := f.PCCSURL(ctx); err != nil || !ok || url != "http://pccs-good/sgx/certification/v4/" {
+		t.Fatalf("PCCSURL at v1 = %q, %v, %v; want the v1 URL", url, ok, err)
+	}
+
+	contract.pccs = "http://pccs-dead/sgx/certification/v4/"
+	contract.version = 2
+	backdate(f)
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure with a dead-PCCS candidate: %v", err)
+	}
+	if cfg, _ := f.Resolved(); cfg.Version != 1 {
+		t.Fatalf("resolved version = %d, want 1: the dead-PCCS candidate must not be adopted", cfg.Version)
+	}
+	if url, ok, err := f.PCCSURL(ctx); err != nil || !ok || url != "http://pccs-good/sgx/certification/v4/" {
+		t.Fatalf("PCCSURL after rejection = %q, %v, %v; want the v1 URL still in force", url, ok, err)
 	}
 }

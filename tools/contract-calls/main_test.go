@@ -124,12 +124,13 @@ func TestSetupCalls(t *testing.T) {
 		`{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}`,
 		"time.google.com, time.cloudflare.com",
 		"https://api.trustedservices.intel.com",
+		"https://api.trustedservices.intel.com/sgx/certification/v4/",
 	)
 	if err != nil {
 		t.Fatalf("setupEntries: %v", err)
 	}
-	if len(entries) != 6 {
-		t.Fatalf("entries = %d, want 6", len(entries))
+	if len(entries) != 7 {
+		t.Fatalf("entries = %d, want 7", len(entries))
 	}
 	addr := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	doc, err := setupCalls(addr, chainID, measurements, entries)
@@ -249,7 +250,7 @@ func TestSetupCalls(t *testing.T) {
 
 func TestSetupEntriesSkipEmpty(t *testing.T) {
 	chainID := big.NewInt(1)
-	entries, err := setupEntries("https://rpc.example", chainID, `["node:4002"]`, "", "", "")
+	entries, err := setupEntries("https://rpc.example", chainID, `["node:4002"]`, "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +262,7 @@ func TestSetupEntriesSkipEmpty(t *testing.T) {
 			t.Errorf("entry %s written empty", e.name)
 		}
 	}
-	entries, err = setupEntries("", chainID, "", "", "", "")
+	entries, err = setupEntries("", chainID, "", "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}

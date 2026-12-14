@@ -76,6 +76,8 @@ type Config struct {
 	RATLSTCBPolicy string
 	// Base URL of the PCS endpoint DCAP collateral is fetched from and always evaluated against (the contract value replaces it once read; empty means the default Intel PCS endpoint)
 	RATLSCollateralURL string
+	// Bootstrap PCCS URL for DCAP quote generation: the endpoint the quote provider fetches the PCK certificate chain from (the contract value replaces it once read; empty means the default Intel PCS endpoint)
+	RATLSPCCSURL string
 	// Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read
 	RATLSNTPServers string
 	// Locally configured node list JSON (the contract node list's shape); it governs only until a contract node list is adopted and persisted, and is never read again after that
@@ -224,6 +226,7 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.DurationVar(&config.RATLSRefresh, "ratls-refresh", mustParseDuration("30s"), "How often to refresh the measurement lists")
 	fs.StringVar(&config.RATLSTCBPolicy, "ratls-tcb-policy", "", "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read")
 	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the PCS endpoint DCAP collateral is fetched from and always evaluated against (the contract value replaces it once read; empty means the default Intel PCS endpoint)")
+	fs.StringVar(&config.RATLSPCCSURL, "ratls-pccs-url", "", "Bootstrap PCCS URL for DCAP quote generation: the endpoint the quote provider fetches the PCK certificate chain from (the contract value replaces it once read; empty means the default Intel PCS endpoint)")
 	fs.StringVar(&config.RATLSNTPServers, "ratls-ntp-servers", "", "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read")
 	fs.StringVar(&config.RATLSNodes, "ratls-nodes", "", "Locally configured node list JSON; governs only until a contract node list is adopted and persisted, and is never read again after that")
 	fs.StringVar(&config.RATLSDBSocket, "ratls-db-socket", "", "Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock")

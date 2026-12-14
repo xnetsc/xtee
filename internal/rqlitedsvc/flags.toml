@@ -289,6 +289,14 @@ short_help = "Base URL of the PCS endpoint DCAP collateral is fetched from and a
 default = ""
 
 [[flags]]
+name = "RATLSPCCSURL"
+cli = "ratls-pccs-url"
+section = "RA-TLS"
+type = "string"
+short_help = "Bootstrap PCCS URL for DCAP quote generation: the endpoint the quote provider fetches the PCK certificate chain from (the contract value replaces it once read; empty means the default Intel PCS endpoint)"
+default = ""
+
+[[flags]]
 name = "RATLSNTPServers"
 cli = "ratls-ntp-servers"
 section = "RA-TLS"

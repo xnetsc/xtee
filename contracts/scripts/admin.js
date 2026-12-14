@@ -42,9 +42,9 @@ function configEntries() {
     ethers.toUtf8Bytes(process.env.NODES_JSON),
     ethers.toUtf8Bytes(process.env.TCB_POLICY_JSON),
   ];
-  // The NTP server list and the collateral endpoint are ordinary
-  // configuration entries under the same rules; they are written
-  // when the caller supplies them.
+  // The NTP server list, the collateral endpoint and the PCCS
+  // endpoint are ordinary configuration entries under the same
+  // rules; they are written when the caller supplies them.
   if (process.env.NTP_SERVERS_JSON) {
     keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.ntpServers")));
     values.push(ethers.toUtf8Bytes(process.env.NTP_SERVERS_JSON));
@@ -52,6 +52,10 @@ function configEntries() {
   if (process.env.COLLATERAL_URL) {
     keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.collateralUrl")));
     values.push(ethers.toUtf8Bytes(process.env.COLLATERAL_URL));
+  }
+  if (process.env.PCCS_URL) {
+    keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.pccsUrl")));
+    values.push(ethers.toUtf8Bytes(process.env.PCCS_URL));
   }
   return { keys, values };
 }
@@ -73,6 +77,7 @@ const CONFIG_ENTRY_NAMES = [
   "ratls.config.tcbPolicy",
   "ratls.config.ntpServers",
   "ratls.config.collateralUrl",
+  "ratls.config.pccsUrl",
 ];
 
 // envEntries is configEntries without the requirement that the
@@ -88,6 +93,7 @@ function envEntries() {
   if (process.env.TCB_POLICY_JSON) put("ratls.config.tcbPolicy", ethers.toUtf8Bytes(process.env.TCB_POLICY_JSON));
   if (process.env.NTP_SERVERS_JSON) put("ratls.config.ntpServers", ethers.toUtf8Bytes(process.env.NTP_SERVERS_JSON));
   if (process.env.COLLATERAL_URL) put("ratls.config.collateralUrl", ethers.toUtf8Bytes(process.env.COLLATERAL_URL));
+  if (process.env.PCCS_URL) put("ratls.config.pccsUrl", ethers.toUtf8Bytes(process.env.PCCS_URL));
   return out;
 }
 

@@ -158,6 +158,7 @@ func Run(ctx context.Context, argv []string) {
 			RefreshPeriod:     cfg.RATLSRefresh,
 			TCBPolicyJSON:     cfg.RATLSTCBPolicy,
 			CollateralBaseURL: cfg.RATLSCollateralURL,
+			PCCSURL:           cfg.RATLSPCCSURL,
 			NTPServers:        ratlsboot.SplitList(cfg.RATLSNTPServers),
 			NodesJSON:         cfg.RATLSNodes,
 			// The configuration cache is a JSON file in this

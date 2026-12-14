@@ -77,6 +77,16 @@ type Params struct {
 	// under the same resolution rules. Empty everywhere leaves
 	// the provider on the default Intel PCS endpoint.
 	CollateralBaseURL string
+	// PCCSURL is the bootstrap PCCS URL for DCAP quote
+	// generation: the endpoint the quote provider fetches the
+	// platform's PCK certificate chain from. Like every other
+	// bootstrap value it only stands until the contract has
+	// been read: the contract's PCCS URL entry replaces it,
+	// under the same resolution rules. Empty everywhere leaves
+	// quote generation on DefaultPCCSURL, the Intel PCS
+	// endpoint baked into the delivered image's QCNL
+	// configuration.
+	PCCSURL string
 	// NTPServers is the bootstrap NTP server list for the
 	// coordinated clock (host or host:port entries). Like every
 	// other bootstrap value it only stands until the contract has
@@ -136,6 +146,15 @@ type Boot struct {
 	// Setup before the refresher starts, and by the refresher
 	// alone afterwards.
 	ntpApplied []string
+
+	// pccs is the channel to the container entrypoint for the
+	// PCCS URL (see pccs.go); nil outside the delivered
+	// container form. pccsInForce is the PCCS URL the
+	// entrypoint last confirmed applying. Both are written by
+	// Setup before the refresher starts, and by the refresher
+	// alone afterwards.
+	pccs        *pccsPublisher
+	pccsInForce string
 
 	// Software reports whether quotes come from the software source.
 	// HardwareErr is the error the hardware attempt produced.
@@ -373,6 +392,9 @@ func envFallback(p *Params) error {
 	if p.CollateralBaseURL == "" {
 		p.CollateralBaseURL = os.Getenv("RATLS_COLLATERAL_URL")
 	}
+	if p.PCCSURL == "" {
+		p.PCCSURL = os.Getenv("RATLS_PCCS_URL")
+	}
 	if len(p.NTPServers) == 0 {
 		p.NTPServers = SplitList(os.Getenv("RATLS_NTP_SERVERS"))
 	}
@@ -590,6 +612,23 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	b.Clock = clk
 	b.ntpApplied = append([]string(nil), ntpServers...)
 
+	// The PCCS URL in force is handed to the container
+	// entrypoint before the identity is generated, so in the
+	// normal case (the entrypoint confirms the application,
+	// which publishPCCS waits for) the node's first quote is
+	// already generated against the adopted endpoint. The
+	// boundary is the wait's expiry: a quote generated before
+	// the entrypoint applies a value — at this first issuance
+	// when the confirmation does not arrive in time, or on a
+	// later re-issuance racing an application — is generated
+	// against the endpoint the AESM service is then configured
+	// with (the baked-in default, the deployment's initial
+	// value, or the previously adopted contract value), and
+	// the endpoint applies from the entrypoint's restart of
+	// the AESM service onward.
+	b.pccs = pccsPublisherFromEnv()
+	b.publishPCCS(ctx)
+
 	source := &ratls.HardwareFirstSource{
 		Hardware: ratls.GramineQuoteSource{},
 		Software: soft,
@@ -713,6 +752,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 				if err := b.Holder.Refresh(ctx); err == nil {
 					b.RegistryErr = nil
 					b.logFollowerDetections()
+					b.publishPCCS(ctx)
 					b.maybeRotate(ctx)
 					b.reinitClockIfChanged(ctx)
 				} else {

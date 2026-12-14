@@ -165,12 +165,35 @@ FROM gramine-base AS node
 # A run machine provides the SGX devices only; no host AESM
 # service is expected. The packages come from Intel's SGX
 # repository for this image's Ubuntu base.
+#
+# The DCAP quote provider library ships too: it is the library
+# the AESM service's quote plugin loads to fetch the platform's
+# PCK certificate chain and produce a quote carrying that
+# chain. Without it the service can only return quotes with no
+# chain, which verifiers reject; the package also carries the
+# QCNL configuration the library reads.
 RUN mkdir -p /etc/apt/keyrings \
  && curl -fsSL https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key | gpg --dearmor -o /etc/apt/keyrings/intel-sgx.gpg \
  && echo "deb [signed-by=/etc/apt/keyrings/intel-sgx.gpg] https://download.01.org/intel-sgx/sgx_repo/ubuntu noble main" > /etc/apt/sources.list.d/intel-sgx.list \
  && apt-get update && apt-get install -y --no-install-recommends \
       sgx-aesm-service libsgx-aesm-pce-plugin libsgx-aesm-ecdsa-plugin libsgx-aesm-quote-ex-plugin \
+      libsgx-dcap-default-qpl \
  && rm -rf /var/lib/apt/lists/*
+# The QCNL configuration is baked in, pointing at the Intel
+# PCS endpoint: the quote provider reads the PCCS URL from
+# these files when the AESM service starts, and the package's
+# own default names a local PCCS that does not exist. Both
+# files carry the URL (the QCNL reads the first; the quote
+# provider library reads the second). A deployment's initial
+# PCCS_URL, and later the contract's PCCS URL entry, replace
+# this baked value at container runtime through the
+# entrypoint, never by rebuilding the image; the baked value
+# governs until then. The grep makes the build fail loudly if
+# the package's shipped file no longer carries the value this
+# step rewrites.
+RUN sed -i -E 's|"pccs_url": "[^"]*"|"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"|' /etc/sgx_default_qcnl.conf \
+ && grep -q '"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"' /etc/sgx_default_qcnl.conf \
+ && cp /etc/sgx_default_qcnl.conf /etc/sgx_default_qpl.conf
 ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
 ARG REGISTRY_RPC=http://127.0.0.1:8545
 ARG CHAIN_ID=31337
@@ -178,6 +201,7 @@ ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
 ARG COLLATERAL_URL=
+ARG PCCS_URL=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
 ARG NTP_SERVERS=
@@ -194,7 +218,7 @@ ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG DEBUG=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
-    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL NTP_SERVERS=$NTP_SERVERS \
+    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL PCCS_URL=$PCCS_URL NTP_SERVERS=$NTP_SERVERS \
     NODES=$NODES \
     GOOGLE_JWKS_URL=$GOOGLE_JWKS_URL APPLE_JWKS_URL=$APPLE_JWKS_URL \
     DEBUG=$DEBUG
@@ -243,7 +267,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
-      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
+      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dpccs_url=$PCCS_URL -Dntp_servers=$NTP_SERVERS \
       -Dnodes="$NODES" \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
@@ -328,6 +352,7 @@ ARG GOOGLE_IDS=
 ARG APPLE_IDS=
 ARG TCB_POLICY=
 ARG COLLATERAL_URL=
+ARG PCCS_URL=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
 ARG NTP_SERVERS=
@@ -380,7 +405,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
-      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
+      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dpccs_url=$PCCS_URL -Dntp_servers=$NTP_SERVERS \
       -Dnodes="$NODES" \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
@@ -402,7 +427,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
         --measurements /work/out/measurements.json \
         --rpc "$REGISTRY_RPC" --nodes "$NODES" \
         --tcb-policy "$TCB_POLICY" --ntp-servers "$NTP_SERVERS" \
-        --collateral-url "$COLLATERAL_URL" \
+        --collateral-url "$COLLATERAL_URL" --pccs-url "$PCCS_URL" \
         > /work/out/contract-calls.json; \
     fi
 

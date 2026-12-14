@@ -28,6 +28,7 @@ type fakeContract struct {
 	hasChain  bool
 	rpc       string
 	collat    string
+	pccs      string
 	version   uint64
 	db        [][32]byte
 	upgrade   [32]byte
@@ -185,6 +186,10 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 				if c.collat != "" {
 					val = []byte(c.collat)
 				}
+			case KeyPCCSURL:
+				if c.pccs != "" {
+					val = []byte(c.pccs)
+				}
 			}
 			return m.Outputs.Pack(val)
 		case "successor":
@@ -269,6 +274,40 @@ func TestFollowCollateralURL(t *testing.T) {
 	f2 := NewFollowingRegistry(srv2.URL, 31337, addrA)
 	if _, ok, err := f2.CollateralURL(ctx); err != nil || ok {
 		t.Fatalf("CollateralURL without an entry = %v, %v; want false, nil", ok, err)
+	}
+}
+
+// The PCCS URL is an ordinary contract configuration entry,
+// separate from the collateral URL: the follower's getter
+// returns the value the adopted contract carries, and reports
+// absence when the contract carries none.
+func TestFollowPCCSURL(t *testing.T) {
+	ctx := context.Background()
+
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1, pccs: "http://127.0.0.1:19002/sgx/certification/v4/",
+			db: [][32]byte{meas(0xa1)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	u, ok, err := f.PCCSURL(ctx)
+	if err != nil {
+		t.Fatalf("PCCSURL: %v", err)
+	}
+	if !ok || u != "http://127.0.0.1:19002/sgx/certification/v4/" {
+		t.Fatalf("PCCSURL = %q, %v; want the contract value, true", u, ok)
+	}
+
+	chain2 := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1,
+			db: [][32]byte{meas(0xa1)}},
+	})
+	srv2 := httptest.NewServer(chain2)
+	defer srv2.Close()
+	f2 := NewFollowingRegistry(srv2.URL, 31337, addrA)
+	if _, ok, err := f2.PCCSURL(ctx); err != nil || ok {
+		t.Fatalf("PCCSURL without an entry = %v, %v; want false, nil", ok, err)
 	}
 }
 
