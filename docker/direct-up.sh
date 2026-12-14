@@ -282,12 +282,19 @@ nohup ./docker/start-node-direct.sh \
   > "$WORK/node.log" 2>&1 &
 
 waited=0
+seen=0
 while :; do
   code=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ 2>/dev/null || true)
   if [ -n "$code" ] && [ "$code" != "000" ]; then
     break
   fi
-  if ! docker ps --format '{{.Names}}' | grep -qx "$RAFT_HOST"; then
+  # The container counts as stopped only once it has been seen
+  # running and is then gone: before its first appearance the
+  # start script is still loading and inspecting the image,
+  # which is not a stop.
+  if docker ps --format '{{.Names}}' | grep -qx "$RAFT_HOST"; then
+    seen=1
+  elif [ "$seen" -eq 1 ]; then
     echo "direct-up: the node container stopped before serving; its log tail:" >&2
     tail -n 30 "$WORK/node.log" >&2 || true
     exit 1
