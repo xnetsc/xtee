@@ -424,11 +424,11 @@ func Run(ctx context.Context, argv []string) {
 	formed := false
 	if cfg.RATLSEnable && cfg.JoinAddrs == "" {
 		if list := ratlsBoot.Nodes(); len(list) > 0 {
-			others := contractListOthers(list, cfg.RaftAdv)
+			others := contractListOthers(list, cfg.NodeID)
 			switch {
 			case len(nodes) > 0:
 				if len(others) > 0 {
-					cfg.JoinAddrs = strings.Join(others, ",")
+					cfg.JoinAddrs = strings.Join(nodeEntryAddrs(others), ",")
 					log.Printf("RA-TLS: using contract node list for join: %s", cfg.JoinAddrs)
 				}
 			case len(others) == 0:
@@ -911,18 +911,35 @@ const (
 	formationJoinInterval          = 4 * time.Second
 )
 
-// contractListOthers returns the advertised Raft addresses of
-// a contract node list other than this node's own. Entries
-// with an empty Raft address name no reachable node and take
-// no part.
-func contractListOthers(list []registry.NodeEntry, self string) []string {
-	var others []string
+// contractListOthers returns the contract node list entries
+// other than this node's own. This node recognises its own
+// entry by node ID alone (selfID is this node's ID): never by
+// address, because the same node is reachable under a name and
+// under an IP, so no address comparison can say whether an
+// entry names this node — and an entry carrying this node's
+// advertised address under a different ID is another node,
+// however equal the strings are. Entries with an empty Raft
+// address name no reachable node and take no part.
+func contractListOthers(list []registry.NodeEntry, selfID string) []registry.NodeEntry {
+	var others []registry.NodeEntry
 	for _, n := range list {
-		if n.Raft != "" && n.Raft != self {
-			others = append(others, n.Raft)
+		if n.Raft != "" && n.ID != selfID {
+			others = append(others, n)
 		}
 	}
 	return others
+}
+
+// nodeEntryAddrs returns the advertised Raft addresses of the
+// given node list entries, in list order. Addresses are dial
+// targets only; which entries they came from was decided by
+// node ID before this projection.
+func nodeEntryAddrs(entries []registry.NodeEntry) []string {
+	addrs := make([]string, 0, len(entries))
+	for _, n := range entries {
+		addrs = append(addrs, n.Raft)
+	}
+	return addrs
 }
 
 // runFormationFlow runs the follow-and-announce formation flow
@@ -936,12 +953,12 @@ func contractListOthers(list []registry.NodeEntry, self string) []string {
 // stays closed throughout, so an unsettled node serves no
 // writes however many cycles it takes.
 func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
-	httpServ *httpd.Service, credStr *auth.CredentialsStore, others []string) bool {
+	httpServ *httpd.Service, credStr *auth.CredentialsStore, others []registry.NodeEntry) bool {
 	for {
 		// Follow: any cluster that already exists, including
 		// one a fellow fresh node is in the middle of
 		// forming, answers a join inside the deadline.
-		if followJoinCluster(ctx, cfg, client, str, credStr, others) {
+		if followJoinCluster(ctx, cfg, client, str, credStr, nodeEntryAddrs(others)) {
 			log.Printf("RA-TLS formation: joined an existing cluster during the follow phase")
 			return true
 		}
@@ -1067,7 +1084,7 @@ func joinClusterTarget(ctx context.Context, cfg *Config, client *cluster.Client,
 // mattering once this node's configuration holds another
 // server; the announcer's own predicate checks that on every
 // tick.
-func singletonAnnounceLoop(ctx context.Context, str *store.Store, others []string) {
+func singletonAnnounceLoop(ctx context.Context, str *store.Store, others []registry.NodeEntry) {
 	t := time.NewTicker(formationReannounceInterval)
 	defer t.Stop()
 	for {

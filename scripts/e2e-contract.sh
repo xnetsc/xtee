@@ -62,8 +62,8 @@ trap cleanup EXIT
 RPC=http://127.0.0.1:8545
 CHAIN_ID=31337
 M=0x1111111111111111111111111111111111111111111111111111111111111111
-NODES_ONE="[{\"raft\":\"localhost:4002\"}]"
-NODES_FULL="[{\"raft\":\"localhost:4002\"},{\"raft\":\"localhost:4102\"},{\"raft\":\"localhost:4202\"}]"
+NODES_ONE="[{\"id\":\"db1\",\"raft\":\"localhost:4002\"}]"
+NODES_FULL="[{\"id\":\"db1\",\"raft\":\"localhost:4002\"},{\"id\":\"db2\",\"raft\":\"localhost:4102\"},{\"id\":\"db3n\",\"raft\":\"localhost:4202\"}]"
 TCB_POLICY_JSON='{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}'
 
 go build -o "$W/rqlited" ./cmd/rqlited

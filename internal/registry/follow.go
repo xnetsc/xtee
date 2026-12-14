@@ -32,13 +32,20 @@ var (
 	// chain.
 	KeyChainID = crypto.Keccak256Hash([]byte("ratls.config.chainId"))
 	// KeyNodes holds the node list (UTF-8 JSON): an array of
-	// {"raft": "host:port"} entries naming the cluster nodes.
-	// Node addresses never carry a scheme in configuration:
-	// node-to-node synchronisation is always WSS, supplied by the
-	// programs. Like every configuration entry it
-	// follows the same resolution rules: the manifest at bootstrap,
-	// the contract once read, the local cache file as the persisted
-	// record.
+	// {"id": "node-id", "raft": "host:port"} entries naming the
+	// cluster nodes. The id is the node's unique node ID (the
+	// value it runs with as its Raft node ID); the raft field is
+	// its advertised address. A node recognises its own entry
+	// by ID only, never by address: the same node is reachable
+	// under a name and under an IP, and another node may sit at
+	// an address string equal to this node's own, so an address
+	// can name a connection target but can never say which entry
+	// is this node. Node addresses never carry a scheme in
+	// configuration: node-to-node synchronisation is always WSS,
+	// supplied by the programs. Like every configuration entry
+	// it follows the same resolution rules: the manifest at
+	// bootstrap, the contract once read, the local cache file
+	// as the persisted record.
 	KeyNodes = crypto.Keccak256Hash([]byte("ratls.config.nodes"))
 	// KeyTCBPolicy holds the TCB policy for DCAP collateral
 	// verification (UTF-8 JSON, the ratls.TCBPolicy shape). It is
@@ -66,10 +73,14 @@ var (
 	KeyCollateralURL = crypto.Keccak256Hash([]byte("ratls.config.collateralUrl"))
 )
 
-// NodeEntry is one entry of the contract's node list. The field
-// is a bare host:port address without a scheme; the host part may
-// be a domain name or an IP.
+// NodeEntry is one entry of the contract's node list. ID is the
+// node's unique node ID; it is the only field that identifies
+// which node the entry names. Raft is the node's advertised
+// address, a bare host:port without a scheme whose host part may
+// be a domain name or an IP; it names where the node is dialed,
+// never which node it is.
 type NodeEntry struct {
+	ID   string `json:"id"`
 	Raft string `json:"raft"`
 }
 
@@ -90,15 +101,25 @@ func (f *FollowingRegistry) Nodes(ctx context.Context) ([]NodeEntry, error) {
 	return ParseNodeList(b)
 }
 
-// ParseNodeList parses the contract node list value. Entries are
-// opaque address strings: the host part may be a domain name (the
-// deployment form, so manifests can pin names and only DNS answers
-// change) or an IP. Entries are passed through unchanged; name
-// resolution happens in the system resolver at connection time.
+// ParseNodeList parses the contract node list value. Every entry
+// must carry its node's unique ID: an entry without one is
+// malformed configuration and is rejected by name, because there
+// is no sound way to tell whether such an entry names this node
+// or another — falling back to comparing addresses would be
+// exactly the unsound rule the ID exists to replace. Entry
+// addresses are passed through unchanged: the host part may be a
+// domain name (the deployment form, so manifests can pin names
+// and only DNS answers change) or an IP, and name resolution
+// happens in the system resolver at connection time.
 func ParseNodeList(b []byte) ([]NodeEntry, error) {
 	var nodes []NodeEntry
 	if err := json.Unmarshal(b, &nodes); err != nil {
 		return nil, fmt.Errorf("parse contract node list: %w", err)
+	}
+	for i, n := range nodes {
+		if n.ID == "" {
+			return nil, fmt.Errorf("parse contract node list: entry %d (raft %q) has no node id: malformed configuration", i, n.Raft)
+		}
 	}
 	return nodes, nil
 }

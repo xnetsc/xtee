@@ -1,9 +1,17 @@
 package ratlsboot
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/registry"
+	"github.com/rqlite/rqlite/v10/internal/wstransport"
 )
 
 func ann(id string, bootstrapped bool) Announcement {
@@ -199,5 +207,54 @@ func TestAnnounceTable(t *testing.T) {
 	tab.clear()
 	if got := tab.snapshot(); len(got) != 0 {
 		t.Fatalf("snapshot after clear = %v, want empty", got)
+	}
+}
+
+// The announce dial path never dials the list entry that names
+// this node, and the recognition is by node ID, not by address.
+// This node's own entry below carries a live listener's address
+// — a string nothing like this node's advertised address — and
+// a peer entry carries the very same address. The connection
+// count at the listener is the verdict: exactly one connection
+// may arrive, the peer entry's. An address-based self check
+// would dial both (the own entry's address does not equal the
+// advertised address) or neither (the peer shares the address);
+// only the ID tells them apart.
+func TestAnnounceOnceNeverDialsSelfEntry(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var dials atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dials.Add(1)
+			go func() {
+				_, _ = io.Copy(io.Discard, c)
+				_ = c.Close()
+			}()
+		}
+	}()
+
+	srv, err := wstransport.NewServer("127.0.0.1:0", "", nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	target := ln.Addr().String()
+	a := NewAnnouncer(&Boot{}, srv.Layer("/formation"), "db1", "127.0.0.1:1")
+	entries := []registry.NodeEntry{
+		{ID: "db1", Raft: target}, // this node, by ID, at a foreign-looking live address
+		{ID: "db2", Raft: target}, // a peer, at the same address
+	}
+	a.AnnounceOnce(context.Background(), entries, 2*time.Second)
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("connections to the shared address = %d, want exactly 1 (the peer entry only; the self entry must not be dialed)", got)
 	}
 }

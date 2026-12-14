@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rqlite/rqlite/v10/internal/registry"
 	"github.com/rqlite/rqlite/v10/internal/wstransport"
 )
 
@@ -403,21 +404,28 @@ func (a *Announcer) handleConn(ctx context.Context, conn net.Conn) {
 }
 
 // AnnounceOnce makes one round of announcements: it dials
-// every given address, sends this node's announcement, and
-// records the announcement each peer answers with. A peer is
-// spoken to only when the connection's verified measurement
-// equals this node's own, and a reply is counted only when it
-// names the address that was dialed. Failures are silent: a
-// peer that is not up yet simply takes no part in this round.
-func (a *Announcer) AnnounceOnce(ctx context.Context, addrs []string, timeout time.Duration) {
-	for _, addr := range addrs {
+// every given list entry, sends this node's announcement, and
+// records the announcement each peer answers with. The entry
+// naming this node is never dialed: it is recognised by its
+// node ID, the only field that identifies which node an entry
+// names. Its address is not compared — the same node answers
+// under a name and under an IP, so an address match could not
+// say the entry is this node, and an address mismatch could
+// not say it is not. Entries with no address name no reachable
+// node and take no part. A peer is spoken to only when the
+// connection's verified measurement equals this node's own,
+// and a reply is counted only when it names the address that
+// was dialed. Failures are silent: a peer that is not up yet
+// simply takes no part in this round.
+func (a *Announcer) AnnounceOnce(ctx context.Context, entries []registry.NodeEntry, timeout time.Duration) {
+	for _, e := range entries {
 		if ctx.Err() != nil {
 			return
 		}
-		if addr == a.addr {
+		if e.ID == a.id || e.Raft == "" {
 			continue
 		}
-		a.announceTo(ctx, addr, timeout)
+		a.announceTo(ctx, e.Raft, timeout)
 	}
 }
 
@@ -454,11 +462,11 @@ func (a *Announcer) announceTo(ctx context.Context, addr string, timeout time.Du
 // window's first-hand announcements only; a formed singleton
 // re-announces itself periodically and answers every dial, so
 // it is heard inside any window that overlaps its lifetime.
-func (a *Announcer) AnnounceWindow(ctx context.Context, addrs []string, window, roundInterval time.Duration) []Announcement {
+func (a *Announcer) AnnounceWindow(ctx context.Context, entries []registry.NodeEntry, window, roundInterval time.Duration) []Announcement {
 	a.table.clear()
 	deadline := time.Now().Add(window)
 	for {
-		a.AnnounceOnce(ctx, addrs, announceDialTimeout)
+		a.AnnounceOnce(ctx, entries, announceDialTimeout)
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return a.table.snapshot()
 		}
@@ -478,8 +486,8 @@ func (a *Announcer) AnnounceWindow(ctx context.Context, addrs []string, window, 
 // keep announcing itself as bootstrapped, so a node that
 // starts later (or was unreachable during this node's own
 // formation) learns of the existing cluster.
-func (a *Announcer) AnnounceNow(ctx context.Context, addrs []string) {
-	a.AnnounceOnce(ctx, addrs, announceDialTimeout)
+func (a *Announcer) AnnounceNow(ctx context.Context, entries []registry.NodeEntry) {
+	a.AnnounceOnce(ctx, entries, announceDialTimeout)
 }
 
 // Seen returns the announcements currently recorded.
