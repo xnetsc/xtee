@@ -12,40 +12,141 @@ function makePasskey() {
   return { priv, x, y };
 }
 
+// The test relying party and origin the simulated browser
+// reports.
+const RP_ID = "example.com";
+const ORIGIN = "https://example.com";
 
-// P256.verify (OpenZeppelin) only accepts low-S signatures; normalize.
-function signDigest(passkey, digestHex) {
-  const sig = p256.sign(ethers.getBytes(digestHex), passkey.priv, { prehash: false });
-  const n = p256.CURVE.n;
-  const sVal = sig.s > n / 2n ? n - sig.s : sig.s;
-  const out = new Uint8Array(64);
-  out.set(ethers.getBytes(ethers.zeroPadValue(ethers.toBeHex(sig.r), 32)), 0);
-  out.set(ethers.getBytes(ethers.zeroPadValue(ethers.toBeHex(sVal), 32)), 32);
-  return out;
+// A simulated WebAuthn authenticator holding one passkey,
+// together with the browser-side client that produces
+// clientDataJSON. The facility is simulated locally (a fresh
+// P-256 key pair, no real authenticator), but the simulation
+// speaks only standard WebAuthn at its boundary: respond()
+// takes a request in the shape of
+// PublicKeyCredentialRequestOptions and returns an assertion
+// response in the standard AuthenticatorAssertionResponse
+// shape, with the signature DER-encoded as real authenticators
+// return it. Inside the boundary the key signs the standard
+// WebAuthn message, authenticatorData concatenated with the
+// SHA-256 hash of clientDataJSON; nothing outside the boundary
+// ever handles a raw signature or a custom digest.
+//
+// behavior models a different authenticator or ceremony for
+// the negative tests: ceremonyType is the type written into
+// clientDataJSON ("webauthn.get" for an authentication
+// ceremony), userPresent controls the user-presence flag in
+// authenticatorData.
+function makeAuthenticator(passkey, behavior = {}) {
+  let signCount = 0;
+  return {
+    respond(request) {
+      const clientDataJSON = new TextEncoder().encode(
+        JSON.stringify({
+          type: behavior.ceremonyType ?? "webauthn.get",
+          challenge: Buffer.from(request.challenge).toString("base64url"),
+          origin: request.origin,
+          crossOrigin: false,
+        })
+      );
+      signCount += 1;
+      const counter = new Uint8Array(4);
+      new DataView(counter.buffer).setUint32(0, signCount, false);
+      // User verified, with or without user presence.
+      const flags = behavior.userPresent === false ? 0x04 : 0x05;
+      const authenticatorData = ethers.concat([
+        ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes(request.rpId))),
+        new Uint8Array([flags]),
+        counter,
+      ]);
+      const messageHash = ethers.sha256(
+        ethers.concat([
+          ethers.getBytes(authenticatorData),
+          ethers.getBytes(ethers.sha256(clientDataJSON)),
+        ])
+      );
+      const sig = p256.sign(ethers.getBytes(messageHash), passkey.priv, { prehash: false });
+      return {
+        authenticatorData: ethers.getBytes(authenticatorData),
+        clientDataJSON,
+        signature: sig.toDERRawBytes(),
+      };
+    },
+  };
 }
 
-async function passkeyCall(contract, signer, passkey, data) {
-  const nonce = await contract.passkeyNonce();
+// A fresh random nonce for one passkey call, generated
+// off-chain by the caller. The contract keeps no nonce state
+// the caller must read: it only records which nonces have
+// been used.
+function randomNonce() {
+  return BigInt(ethers.hexlify(ethers.randomBytes(32)));
+}
+
+// Build the standard WebAuthn request authorising `data` on
+// `contract` under `nonce`. The challenge is the contract's
+// binding digest over the chain id, the contract address, the
+// nonce and the full call data (or challengeData, for the test
+// that binds the challenge to a different call than the one
+// submitted). Building the request and obtaining the assertion
+// involves no contract interaction at all; the chain is only
+// touched when the verification call is submitted.
+async function buildRequest(contract, data, nonce, challengeData) {
   const { chainId } = await ethers.provider.getNetwork();
   const digest = ethers.keccak256(
     ethers.AbiCoder.defaultAbiCoder().encode(
       ["uint256", "address", "uint256", "bytes"],
-      [chainId, await contract.getAddress(), nonce, data]
+      [chainId, await contract.getAddress(), nonce, challengeData ?? data]
     )
   );
-  const sigBytes = signDigest(passkey, digest);
-  return contract.connect(signer).executeWithPasskey(data, nonce, sigBytes);
+  return {
+    challenge: ethers.getBytes(digest),
+    rpId: RP_ID,
+    origin: ORIGIN,
+    userVerification: "preferred",
+    timeout: 60000,
+  };
+}
+
+// Extract the executeWithPasskey parameters from a standard
+// assertion response. authenticatorData and clientDataJSON go
+// on chain exactly as returned; the signature arrives
+// DER-encoded (the standard response shape) and is split into
+// the r and s values the contract's verifier takes, with s
+// normalized to low-S as OpenZeppelin's P256 verifier
+// requires; the indexes locate the type and challenge fields
+// inside clientDataJSON for the on-chain verifier.
+function responseToAuth(response) {
+  const clientDataJSON = new TextDecoder().decode(response.clientDataJSON);
+  const sig = p256.Signature.fromDER(response.signature);
+  const n = p256.CURVE.n;
+  const sVal = sig.s > n / 2n ? n - sig.s : sig.s;
+  return {
+    r: ethers.zeroPadValue(ethers.toBeHex(sig.r), 32),
+    s: ethers.zeroPadValue(ethers.toBeHex(sVal), 32),
+    challengeIndex: clientDataJSON.indexOf('"challenge":"'),
+    typeIndex: clientDataJSON.indexOf('"type":"'),
+    authenticatorData: response.authenticatorData,
+    clientDataJSON,
+  };
+}
+
+async function passkeyCall(contract, signer, authenticator, data) {
+  const nonce = randomNonce();
+  const request = await buildRequest(contract, data, nonce);
+  const auth = responseToAuth(authenticator.respond(request));
+  return contract.connect(signer).executeWithPasskey(data, nonce, auth);
 }
 
 describe("MeasurementRegistry", function () {
   let owner, other, relayer;
-  let contract, passkey;
+  let contract, passkey, authenticator;
 
   beforeEach(async function () {
     [owner, other, relayer] = await ethers.getSigners();
     const Factory = await ethers.getContractFactory("MeasurementRegistry");
     contract = await Factory.deploy(0);
     passkey = makePasskey();
+    authenticator = makeAuthenticator(passkey);
     await contract.setPasskey(passkey.x, passkey.y);
   });
 
@@ -105,7 +206,7 @@ describe("MeasurementRegistry", function () {
     expect(await contract.nodeMeasurements()).to.deep.equal([M(3), M(2)]);
     // Removal also works through the passkey.
     const data = contract.interface.encodeFunctionData("removeNodeMeasurements", [[M(2)]]);
-    await passkeyCall(contract, relayer, passkey, data);
+    await passkeyCall(contract, relayer, authenticator, data);
     expect(await contract.nodeMeasurements()).to.deep.equal([M(3)]);
   });
 
@@ -117,49 +218,110 @@ describe("MeasurementRegistry", function () {
 
   it("passkey manages lists through executeWithPasskey", async function () {
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3), M(4)]]);
-    await passkeyCall(contract, relayer, passkey, data);
+    await passkeyCall(contract, relayer, authenticator, data);
     expect(await contract.nodeMeasurements()).to.deep.equal([M(3), M(4)]);
 
     const data3 = contract.interface.encodeFunctionData("setUpgradeTarget", [M(6)]);
-    await passkeyCall(contract, relayer, passkey, data3);
+    await passkeyCall(contract, relayer, authenticator, data3);
     expect(await contract.upgradeTarget()).to.equal(M(6));
   });
 
-  it("passkey signatures cannot be replayed", async function () {
+  it("a passkey assertion cannot be replayed", async function () {
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    const nonce = await contract.passkeyNonce();
-    const { chainId } = await ethers.provider.getNetwork();
-    const digest = ethers.keccak256(
-      ethers.AbiCoder.defaultAbiCoder().encode(
-        ["uint256", "address", "uint256", "bytes"],
-        [chainId, await contract.getAddress(), nonce, data]
-      )
+    const nonce = randomNonce();
+    const request = await buildRequest(contract, data, nonce);
+    const auth = responseToAuth(authenticator.respond(request));
+    await contract.connect(relayer).executeWithPasskey(data, nonce, auth);
+    // The nonce is marked used, so the same assertion cannot
+    // authorise the call a second time.
+    await expect(contract.connect(relayer).executeWithPasskey(data, nonce, auth)).to.be.revertedWith(
+      "nonce already used"
     );
-    const sig = signDigest(passkey, digest);
-    await contract.connect(relayer).executeWithPasskey(data, nonce, sig);
-    await expect(contract.connect(relayer).executeWithPasskey(data, nonce, sig)).to.be.revertedWith("bad nonce");
+  });
+
+  it("a fresh assertion over an already used nonce is rejected", async function () {
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    const nonce = randomNonce();
+    const first = responseToAuth(authenticator.respond(await buildRequest(contract, data, nonce)));
+    await contract.connect(relayer).executeWithPasskey(data, nonce, first);
+    // A brand new assertion (advanced signature counter, new
+    // signature) over the same nonce is otherwise valid; it is
+    // the reuse of the nonce that rejects it.
+    const second = responseToAuth(authenticator.respond(await buildRequest(contract, data, nonce)));
+    await expect(contract.connect(relayer).executeWithPasskey(data, nonce, second)).to.be.revertedWith(
+      "nonce already used"
+    );
+    expect(await contract.nodeMeasurements()).to.deep.equal([M(3)]);
+  });
+
+  it("the submitting account is irrelevant to the passkey path", async function () {
+    // Authority on this path comes from the passkey alone:
+    // executeWithPasskey verifies the assertion and nothing
+    // about the submitting account, so the same authorisation
+    // succeeds whoever relays it, a stranger or the owner.
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    await passkeyCall(contract, other, authenticator, data);
+    expect(await contract.isNodeMeasurement(M(3))).to.equal(true);
+    const data2 = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(4)]]);
+    await passkeyCall(contract, owner, authenticator, data2);
+    expect(await contract.isNodeMeasurement(M(4))).to.equal(true);
   });
 
   it("a wrong passkey signature is rejected", async function () {
-    const wrong = makePasskey();
+    const wrong = makeAuthenticator(makePasskey());
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    await expect(passkeyCall(contract, relayer, wrong, data)).to.be.revertedWith("bad passkey signature");
+    const nonce = randomNonce();
+    const request = await buildRequest(contract, data, nonce);
+    const auth = responseToAuth(wrong.respond(request));
+    await expect(contract.connect(relayer).executeWithPasskey(data, nonce, auth)).to.be.revertedWith(
+      "bad passkey signature"
+    );
+  });
+
+  it("an assertion does not authorise a call other than the one its challenge binds", async function () {
+    const bound = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    const submitted = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(4)]]);
+    const nonce = randomNonce();
+    const request = await buildRequest(contract, submitted, nonce, bound);
+    const auth = responseToAuth(authenticator.respond(request));
+    await expect(
+      contract.connect(relayer).executeWithPasskey(submitted, nonce, auth)
+    ).to.be.revertedWith("bad passkey signature");
+    expect(await contract.isNodeMeasurement(M(4))).to.equal(false);
+  });
+
+  it("assertions of the wrong type or without user presence are rejected", async function () {
+    const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
+    const nonce = randomNonce();
+    const request = await buildRequest(contract, data, nonce);
+    const create = makeAuthenticator(passkey, { ceremonyType: "webauthn.create" });
+    await expect(
+      contract
+        .connect(relayer)
+        .executeWithPasskey(data, nonce, responseToAuth(create.respond(request)))
+    ).to.be.revertedWith("bad passkey signature");
+    const absent = makeAuthenticator(passkey, { userPresent: false });
+    await expect(
+      contract
+        .connect(relayer)
+        .executeWithPasskey(data, nonce, responseToAuth(absent.respond(request)))
+    ).to.be.revertedWith("bad passkey signature");
   });
 
   it("passkey cannot replace itself or the owner", async function () {
     const other2 = makePasskey();
     const data = contract.interface.encodeFunctionData("setPasskey", [other2.x, other2.y]);
-    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("only owner");
+    await expect(passkeyCall(contract, relayer, authenticator, data)).to.be.revertedWith("only owner");
     const data2 = contract.interface.encodeFunctionData("transferOwnership", [other.address]);
-    await expect(passkeyCall(contract, relayer, passkey, data2)).to.be.revertedWith("only owner");
+    await expect(passkeyCall(contract, relayer, authenticator, data2)).to.be.revertedWith("only owner");
   });
 
   it("owner replaces the passkey; the old one stops working", async function () {
     const fresh = makePasskey();
     await contract.setPasskey(fresh.x, fresh.y);
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("bad passkey signature");
-    await passkeyCall(contract, relayer, fresh, data);
+    await expect(passkeyCall(contract, relayer, authenticator, data)).to.be.revertedWith("bad passkey signature");
+    await passkeyCall(contract, relayer, makeAuthenticator(fresh), data);
     expect(await contract.isNodeMeasurement(M(3))).to.equal(true);
   });
 
@@ -179,7 +341,7 @@ describe("MeasurementRegistry", function () {
     await contract.setSuccessor(successorAddr);
     expect(await contract.successor()).to.equal(successorAddr);
     const data = contract.interface.encodeFunctionData("setSuccessor", [successorAddr]);
-    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("only owner");
+    await expect(passkeyCall(contract, relayer, authenticator, data)).to.be.revertedWith("only owner");
   });
 
   it("setSuccessor rejects the zero address and an address without code", async function () {
@@ -197,7 +359,7 @@ describe("MeasurementRegistry", function () {
     const key2 = ethers.keccak256(ethers.toUtf8Bytes("ratls.config.chainId"));
     const val2 = ethers.toBeHex(42161, 32);
     const data = contract.interface.encodeFunctionData("setConfig", [[key2], [val2]]);
-    await passkeyCall(contract, relayer, passkey, data);
+    await passkeyCall(contract, relayer, authenticator, data);
     expect(await contract.getConfig(key2)).to.equal(val2);
   });
 
@@ -226,20 +388,28 @@ describe("MeasurementRegistry", function () {
     await step(contract.setSuccessor(await successor.getAddress()));
   });
 
-  it("setPasskey validates the point and resets the nonce", async function () {
-    // Use the passkey once so its nonce has advanced.
+  it("setPasskey validates the point and restarts the used-nonce record", async function () {
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    await passkeyCall(contract, relayer, passkey, data);
-    expect(await contract.passkeyNonce()).to.equal(1n);
-    // Replacing the key restarts the nonce sequence.
+    // Consume one nonce under the current key.
+    const nonce = randomNonce();
+    const useNonce = async (auth) => {
+      const request = await buildRequest(contract, data, nonce);
+      return contract
+        .connect(relayer)
+        .executeWithPasskey(data, nonce, responseToAuth(auth.respond(request)));
+    };
+    await useNonce(authenticator);
+    // Replacing the key restarts the record: the same nonce
+    // value is usable again under the new key.
     const fresh = makePasskey();
     await contract.setPasskey(fresh.x, fresh.y);
-    expect(await contract.passkeyNonce()).to.equal(0n);
-    // Clearing resets it too.
-    await passkeyCall(contract, relayer, fresh, data);
-    expect(await contract.passkeyNonce()).to.equal(1n);
+    const freshAuth = makeAuthenticator(fresh);
+    await useNonce(freshAuth);
+    // Clearing and re-registering restarts it too.
     await contract.clearPasskey();
-    expect(await contract.passkeyNonce()).to.equal(0n);
+    await contract.setPasskey(fresh.x, fresh.y);
+    await useNonce(freshAuth);
+    await contract.clearPasskey();
     // Invalid points are rejected: (0,0) and (1,1) are not on
     // the curve, and a coordinate at the field prime is out of
     // the field.
@@ -252,23 +422,21 @@ describe("MeasurementRegistry", function () {
 
   it("transferOwnership clears the passkey", async function () {
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    await passkeyCall(contract, relayer, passkey, data);
-    expect(await contract.passkeyNonce()).to.equal(1n);
+    await passkeyCall(contract, relayer, authenticator, data);
     await contract.transferOwnership(other.address);
     expect(await contract.passkeySet()).to.equal(false);
-    expect(await contract.passkeyNonce()).to.equal(0n);
-    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("no passkey");
+    await expect(passkeyCall(contract, relayer, authenticator, data)).to.be.revertedWith("no passkey");
   });
 
   it("clearPasskey disables passkey execution until a new passkey is set", async function () {
     await contract.clearPasskey();
     expect(await contract.passkeySet()).to.equal(false);
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    await expect(passkeyCall(contract, relayer, passkey, data)).to.be.revertedWith("no passkey");
+    await expect(passkeyCall(contract, relayer, authenticator, data)).to.be.revertedWith("no passkey");
     const fresh = makePasskey();
     await contract.setPasskey(fresh.x, fresh.y);
     expect(await contract.passkeySet()).to.equal(true);
-    await passkeyCall(contract, relayer, fresh, data);
+    await passkeyCall(contract, relayer, makeAuthenticator(fresh), data);
     expect(await contract.isNodeMeasurement(M(3))).to.equal(true);
   });
 
@@ -296,26 +464,29 @@ describe("MeasurementRegistry", function () {
     expect(await contract.configVersion()).to.equal(v0);
   });
 
-  it("executeWithPasskey rejects a malformed signature length", async function () {
+  it("executeWithPasskey rejects a malformed assertion", async function () {
     const data = contract.interface.encodeFunctionData("addNodeMeasurements", [[M(3)]]);
-    const nonce = await contract.passkeyNonce();
-    const { chainId } = await ethers.provider.getNetwork();
-    const digest = ethers.keccak256(
-      ethers.AbiCoder.defaultAbiCoder().encode(
-        ["uint256", "address", "uint256", "bytes"],
-        [chainId, await contract.getAddress(), nonce, data]
-      )
-    );
-    const sig = signDigest(passkey, digest);
+    const nonce = randomNonce();
+    const request = await buildRequest(contract, data, nonce);
+    const auth = responseToAuth(authenticator.respond(request));
+    // A zero signature does not verify.
     await expect(
-      contract.connect(relayer).executeWithPasskey(data, nonce, sig.slice(0, 32))
-    ).to.be.revertedWith("bad signature length");
-    const longSig = ethers.concat([sig, "0x00"]);
+      contract
+        .connect(relayer)
+        .executeWithPasskey(data, nonce, { ...auth, r: ethers.ZeroHash, s: ethers.ZeroHash })
+    ).to.be.revertedWith("bad passkey signature");
+    // Authenticator data too short to hold the rpIdHash, the
+    // flags byte and the signature counter does not verify
+    // either.
     await expect(
-      contract.connect(relayer).executeWithPasskey(data, nonce, longSig)
-    ).to.be.revertedWith("bad signature length");
-    // The nonce is untouched by the rejected calls.
-    expect(await contract.passkeyNonce()).to.equal(nonce);
+      contract
+        .connect(relayer)
+        .executeWithPasskey(data, nonce, { ...auth, authenticatorData: "0x1234" })
+    ).to.be.revertedWith("bad passkey signature");
+    // The rejected calls did not consume the nonce: the
+    // genuine assertion over the same nonce still succeeds.
+    await contract.connect(relayer).executeWithPasskey(data, nonce, auth);
+    expect(await contract.isNodeMeasurement(M(3))).to.equal(true);
   });
 
   it("zero measurements are rejected everywhere", async function () {

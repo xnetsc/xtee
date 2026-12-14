@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {P256} from "@openzeppelin/contracts/utils/cryptography/P256.sol";
+import {WebAuthn} from "@openzeppelin/contracts/utils/cryptography/WebAuthn.sol";
 
 /// @title MeasurementRegistry
 /// @notice Trust anchor for the rqlite RA-TLS deployment. Stores the
@@ -20,14 +21,26 @@ import {P256} from "@openzeppelin/contracts/utils/cryptography/P256.sol";
 /// - the owner key is a cold key. It can perform every operation,
 ///   including replacing the passkey.
 /// - the passkey is a P-256 key. Daily list management is done by
-///   presenting a passkey signature to executeWithPasskey. The
+///   presenting a WebAuthn assertion for that key to
+///   executeWithPasskey. The
 ///   passkey cannot replace itself and cannot change the owner.
 contract MeasurementRegistry {
     address public owner;
     uint256 public passkeyX;
     uint256 public passkeyY;
     bool public passkeySet;
-    uint256 public passkeyNonce;
+
+    // Used passkey nonces, recorded per key generation. A
+    // nonce is a random value the caller generates off-chain
+    // and submits with the call; it is bound into the
+    // assertion's challenge digest like the other call
+    // parameters, checked against this record and marked used
+    // on every successful executeWithPasskey, so a nonce can
+    // never authorise two calls. setPasskey, clearPasskey and
+    // transferOwnership advance the generation, so a freshly
+    // registered key starts from a clean record.
+    uint256 private _passkeyGeneration;
+    mapping(uint256 => mapping(uint256 => bool)) private _usedPasskeyNonces;
 
     bytes32 public upgradeTarget;
 
@@ -105,7 +118,7 @@ contract MeasurementRegistry {
         passkeyX = 0;
         passkeyY = 0;
         passkeySet = false;
-        passkeyNonce = 0;
+        _passkeyGeneration += 1;
         emit OwnerChanged(newOwner);
         emit PasskeyChanged();
     }
@@ -128,15 +141,14 @@ contract MeasurementRegistry {
     /// @notice Replace the passkey. Owner only; the passkey itself
     /// cannot do this, not even through executeWithPasskey. The
     /// coordinates must form a valid P-256 point, and replacing
-    /// the key restarts its nonce sequence: signatures made for
-    /// the previous key's sequence are meaningless to the new
-    /// key, and a stale high nonce would only wedge it.
+    /// the key restarts its used-nonce record: nonces consumed
+    /// under the previous key do not carry over to the new one.
     function setPasskey(uint256 x, uint256 y) external onlyOwner {
         _requireValidP256Point(x, y);
         passkeyX = x;
         passkeyY = y;
         passkeySet = true;
-        passkeyNonce = 0;
+        _passkeyGeneration += 1;
         configVersion += 1;
         emit PasskeyChanged();
     }
@@ -145,31 +157,54 @@ contract MeasurementRegistry {
         passkeyX = 0;
         passkeyY = 0;
         passkeySet = false;
-        passkeyNonce = 0;
+        _passkeyGeneration += 1;
         configVersion += 1;
         emit PasskeyChanged();
     }
 
     /// @notice Execute one management call authorised by the passkey.
-    /// The signature is a P-256 signature over
+    /// The passkey authorises the call with a WebAuthn assertion
+    /// (a webauthn.get authentication assertion). The nonce is a
+    /// random value the caller generates off-chain and submits
+    /// with the call; everything before this function is
+    /// off-chain (the caller generates the nonce, builds the
+    /// standard WebAuthn input around it and obtains the
+    /// assertion without touching the chain). The contract
+    /// computes the binding digest
     /// keccak256(abi.encode(chainid, this contract, nonce, data)),
-    /// where data is the full calldata of the management function.
-    /// The nonce is single-use and strictly increasing.
-    function executeWithPasskey(bytes calldata data, uint256 nonce, bytes calldata signature)
-        external
-        returns (bytes memory)
-    {
+    /// where data is the full calldata of the management
+    /// function, and requires the assertion to carry that digest
+    /// as its challenge: the nonce, like every other call
+    /// parameter, stays inside the signature's protection, and
+    /// the challenge check covers it. OpenZeppelin's WebAuthn
+    /// verification extracts the challenge from the assertion's
+    /// clientDataJSON and compares it, checks the assertion
+    /// type and the user-presence flag, and verifies the P-256
+    /// signature over the standard WebAuthn message
+    /// (authenticatorData concatenated with the SHA-256 hash of
+    /// clientDataJSON) against the registered passkey. On
+    /// success the nonce is marked used, so neither the same
+    /// assertion nor a fresh one over the same nonce can
+    /// authorise a second call.
+    function executeWithPasskey(
+        bytes calldata data,
+        uint256 nonce,
+        WebAuthn.WebAuthnAuth calldata auth
+    ) external returns (bytes memory) {
         require(passkeySet, "no passkey");
-        require(nonce == passkeyNonce, "bad nonce");
-        require(signature.length == 64, "bad signature length");
+        require(!_usedPasskeyNonces[_passkeyGeneration][nonce], "nonce already used");
         bytes32 digest = keccak256(abi.encode(block.chainid, address(this), nonce, data));
-        bytes32 r = bytes32(signature[:32]);
-        bytes32 s = bytes32(signature[32:]);
         require(
-            P256.verify(digest, r, s, bytes32(passkeyX), bytes32(passkeyY)),
+            WebAuthn.verify(
+                abi.encodePacked(digest),
+                auth,
+                bytes32(passkeyX),
+                bytes32(passkeyY),
+                false
+            ),
             "bad passkey signature"
         );
-        passkeyNonce = nonce + 1;
+        _usedPasskeyNonces[_passkeyGeneration][nonce] = true;
         _passkeyCall = true;
         (bool ok, bytes memory ret) = address(this).call(data);
         _passkeyCall = false;
