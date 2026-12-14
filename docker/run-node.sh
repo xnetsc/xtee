@@ -42,7 +42,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dtrusted_files="$TRUSTED_FILES" \
     -Darch_libdir=/lib/x86_64-linux-gnu \
     /app/node.manifest.template /app/node.direct.manifest
-  exec gramine-direct /app/node.direct.manifest
+  exec gramine-direct /app/node.direct
 fi
 if [ ! -e /dev/sgx_enclave ]; then
   echo "ratls-node: /dev/sgx_enclave is not present; SGX mode requires SGX hardware (for testing without it, use start-node-direct.sh)" >&2
