@@ -124,7 +124,7 @@ index db8e07a5..3911ef5e 100644
      switch (level) {
          case SOL_SOCKET:
 diff --git a/pal/src/host/linux-sgx/pal_host.h b/pal/src/host/linux-sgx/pal_host.h
-index 388c969a..540a6a96 100644
+index 388c969a..3633f36a 100644
 --- a/pal/src/host/linux-sgx/pal_host.h
 +++ b/pal/src/host/linux-sgx/pal_host.h
 @@ -29,6 +29,21 @@ struct pal_handle_thread {
@@ -149,15 +149,27 @@ index 388c969a..540a6a96 100644
  typedef struct {
      /*
       * Here we define the internal structure of PAL_HANDLE.
-@@ -57,6 +72,7 @@ typedef struct {
+@@ -57,8 +72,19 @@ typedef struct {
              bool is_server;
              PAL_SESSION_KEY session_key;
              bool handshake_done;
 +            bool handshake_failed;
              void* ssl_ctx;
              void* handshake_helper_thread_hdl;
++            /*
++             * Number of live references to this handle from the handshake machinery:
++             * one held by the handle's owner and, while a handshake helper thread
++             * exists, one held by the helper. Accessed only atomically. The handle's
++             * memory, `ssl_ctx` and host fd are released by whoever drops the last
++             * reference (see `pipe_drop_handshake_ref()` in pal_pipes.c), which is
++             * what keeps a teardown that runs into the handshake backstop from
++             * freeing the handle under a helper still inside its handshake attempt.
++             */
++            uint32_t handshake_refs;
              /*
-@@ -84,6 +100,30 @@ typedef struct {
+              * This lock guards accesses to ssl_ctx (a wrapper around mbedTLS SSL/TLS context; the
+              * only crypto adapter currently used in Gramine). By design, an mbedTLS SSL/TLS context
+@@ -84,6 +110,30 @@ typedef struct {
               * simultaneously operating on the pipe is a rare scenario.
               */
              spinlock_t lock;
@@ -188,7 +200,7 @@ index 388c969a..540a6a96 100644
          } pipe;
  
          struct {
-@@ -178,3 +218,22 @@ typedef struct {
+@@ -178,3 +228,22 @@ typedef struct {
  #define PAL_HANDLE_FD_ERROR     4
  /* Set if a hang-up was seen on this handle. */
  #define PAL_HANDLE_FD_HANG_UP   8
@@ -430,7 +442,7 @@ index 4c4146dc..e1b93662 100644
          free(fds);
      }
 diff --git a/pal/src/host/linux-sgx/pal_pipes.c b/pal/src/host/linux-sgx/pal_pipes.c
-index 7847d376..29456b33 100644
+index 7847d376..4bdd3bd6 100644
 --- a/pal/src/host/linux-sgx/pal_pipes.c
 +++ b/pal/src/host/linux-sgx/pal_pipes.c
 @@ -5,14 +5,17 @@
@@ -451,7 +463,51 @@ index 7847d376..29456b33 100644
  #include "linux_utils.h"
  #include "pal.h"
  #include "pal_error.h"
-@@ -42,7 +45,7 @@ static noreturn int thread_handshake_func(void* param) {
+@@ -38,11 +41,51 @@ static int pipe_session_key(const char* name, size_t name_size, PAL_SESSION_KEY*
+                            (uint8_t*)session_key, sizeof(*session_key));
+ }
+ 
++/*!
++ * \brief Release a pipe handle's resources (SSL context, host fd, memory).
++ *
++ * Called exactly once per handle, by `pipe_drop_handshake_ref()` when the last
++ * handshake reference goes away.
++ */
++static void pipe_finalize_handle(PAL_HANDLE handle) {
++    if (handle->pipe.ssl_ctx) {
++        _PalStreamSecureFree((LIB_SSL_CONTEXT*)handle->pipe.ssl_ctx);
++    }
++
++    int ret = ocall_close(handle->pipe.fd);
++    if (ret < 0) {
++        log_error("closing pipe host fd %d failed: %s", handle->pipe.fd, unix_strerror(ret));
++        /* We cannot do anything about it anyway... */
++    }
++
++    free(handle);
++}
++
++/*!
++ * \brief Drop one handshake reference to a pipe handle.
++ *
++ * A pipe handle with a handshake helper thread is referenced twice: by its
++ * owner and by the helper. The helper drops its reference after storing the
++ * handshake outcome (its last access to the handle); the owner drops its
++ * reference when it tears the handle down. Whoever drops the last reference
++ * finalizes the handle. A teardown that cannot wait for the helper (the
++ * handshake backstop expired in `pipe_handshake_wait()`) therefore never frees
++ * the handle under a helper still inside its attempt: it drops the owner's
++ * reference and leaves the handle to the helper, which finalizes it when its
++ * attempt returns. If the helper never returns, the handle (its memory and
++ * host fd) is leaked rather than freed under the helper; that is the bounded
++ * cost of the backstop, paid only on the backstop path itself.
++ */
++static void pipe_drop_handshake_ref(PAL_HANDLE handle) {
++    if (__atomic_sub_fetch(&handle->pipe.handshake_refs, 1, __ATOMIC_ACQ_REL) == 0)
++        pipe_finalize_handle(handle);
++}
++
+ static noreturn int thread_handshake_func(void* param) {
      PAL_HANDLE handle = (PAL_HANDLE)param;
  
      assert(handle);
@@ -460,7 +516,7 @@ index 7847d376..29456b33 100644
      assert(!handle->pipe.ssl_ctx);
      assert(!handle->pipe.handshake_done);
  
-@@ -59,28 +62,40 @@ static noreturn int thread_handshake_func(void* param) {
+@@ -59,28 +102,43 @@ static noreturn int thread_handshake_func(void* param) {
      }
      spinlock_unlock(&g_handshake_helper_thread_list_lock);
  
@@ -471,8 +527,9 @@ index 7847d376..29456b33 100644
      if (ret < 0) {
 +        /* The handshake failed or the other end closed the pipe. Do not exit the process and
 +         * do not leave the waiters on this handle spinning forever: mark the handshake as
-+         * failed below (after the garbage-collection registration, as the last access to the
-+         * handle) so that every wait site returns an error instead. */
++         * failed below (after the garbage-collection registration, as this thread's last
++         * accesses to the handle, together with the reference drop) so that every wait site
++         * returns an error instead. */
          log_error("Failed to initialize secure pipe: %s", pal_strerror(ret));
 -        _PalProcessExit(1);
 +        failed = true;
@@ -493,9 +550,11 @@ index 7847d376..29456b33 100644
          log_error("Failed to allocate helper handshake thread list item");
 -        _PalProcessExit(1);
 +        /* Cannot register this thread for garbage collection; still mark the handshake as
-+         * failed so that waiters on this handle return an error instead of spinning. This is
-+         * the last access to the handle from this thread. */
++         * failed so that waiters on this handle return an error instead of spinning, and
++         * drop this thread's handshake reference (the last access to the handle from this
++         * thread) so the handle is finalized by whoever drops the last reference. */
 +        __atomic_store_n(&handle->pipe.handshake_failed, true, __ATOMIC_RELEASE);
++        pipe_drop_handshake_ref(handle);
 +        _PalThreadExit(/*clear_child_tid=*/NULL);
 +        /* UNREACHABLE */
      }
@@ -506,18 +565,23 @@ index 7847d376..29456b33 100644
      while (!__atomic_load_n(&handle->pipe.handshake_helper_thread_hdl, __ATOMIC_ACQUIRE))
          CPU_RELAX();
  
-@@ -94,11 +109,200 @@ static noreturn int thread_handshake_func(void* param) {
+@@ -94,11 +152,215 @@ static noreturn int thread_handshake_func(void* param) {
      LISTP_ADD_TAIL(thread, &g_handshake_helper_thread_list, list);
      spinlock_unlock(&g_handshake_helper_thread_list_lock);
  
 -    __atomic_store_n(&handle->pipe.handshake_done, true, __ATOMIC_RELEASE);
-+    /* Storing the outcome is the last access to the handle from this thread: once
-+     * `handshake_failed` is visible, other threads may proceed to destroy the handle. */
++    /* Storing the outcome is this thread's last access to the handle's handshake
++     * state: once the outcome is visible, other threads may proceed to tear the
++     * handle down. Drop the helper's handshake reference after the store; if the
++     * owner already dropped its own reference (a teardown that hit the backstop),
++     * this drop is the last one and finalizes the handle here. The handle is not
++     * touched after the drop. */
 +    if (failed) {
 +        __atomic_store_n(&handle->pipe.handshake_failed, true, __ATOMIC_RELEASE);
 +    } else {
 +        __atomic_store_n(&handle->pipe.handshake_done, true, __ATOMIC_RELEASE);
 +    }
++    pipe_drop_handshake_ref(handle);
      _PalThreadExit(/*clear_child_tid=*/&thread->clear_on_thread_exit);
      /* UNREACHABLE */
  }
@@ -530,16 +594,25 @@ index 7847d376..29456b33 100644
 + * \returns 0 on success, negative PAL error code otherwise.
 + *
 + * The helper thread (`thread_handshake_func`) runs this end's half of the secure-session
-+ * handshake and stores the outcome in the handle's handshake flags as its last access to
-+ * the handle. This function registers the helper's thread handle in the handle, which is
++ * handshake, stores the outcome in the handle's handshake flags, and drops its
++ * handshake reference as its last access to the handle. This function registers the
++ * helper's thread handle in the handle, which is
 + * what the helper waits for before its garbage-collection bookkeeping.
 + */
 +static int pipe_start_handshake(PAL_HANDLE handle) {
 +    PAL_HANDLE thread_hdl;
 +
++    /* The helper holds one handshake reference from here until it has stored its
++     * outcome (see `pipe_drop_handshake_ref()`); take it before the thread exists,
++     * so the handle cannot be finalized before the helper starts. */
++    __atomic_store_n(&handle->pipe.handshake_refs, 2, __ATOMIC_RELEASE);
++
 +    int ret = _PalThreadCreate(&thread_hdl, thread_handshake_func, /*param=*/handle);
-+    if (ret < 0)
++    if (ret < 0) {
++        /* No helper thread exists; the owner's reference is the only one again. */
++        __atomic_store_n(&handle->pipe.handshake_refs, 1, __ATOMIC_RELEASE);
 +        return PAL_ERROR_DENIED;
++    }
 +
 +    /* inform helper thread about its PAL thread handle `thread_hdl`; see
 +     * `thread_handshake_func()` */
@@ -615,6 +688,7 @@ index 7847d376..29456b33 100644
 +                    clnt->pipe.is_server      = false;
 +                    clnt->pipe.handshake_done = false;
 +                    clnt->pipe.handshake_failed = false;
++                    clnt->pipe.handshake_refs = 1;
 +                    COPY_ARRAY(clnt->pipe.session_key, srv->pipe.session_key);
 +
 +                    struct pipe_accepted_entry* entry = NULL;
@@ -708,7 +782,15 @@ index 7847d376..29456b33 100644
  /*!
   * \brief Create a listening abstract UNIX socket as preparation for connecting two ends of a pipe.
   *
-@@ -154,6 +358,47 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
+@@ -146,6 +408,7 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
+     hdl->pipe.ssl_ctx        = NULL;
+     hdl->pipe.is_server      = false;
+     hdl->pipe.handshake_done = true; /* pipesrv doesn't do any handshake so consider it done */
++    hdl->pipe.handshake_refs = 1;    /* no helper thread; the owner holds the only reference */
+ 
+     ret = pipe_session_key(name, strlen(name) + 1, &hdl->pipe.session_key);
+     if (ret < 0) {
+@@ -154,6 +417,47 @@ static int pipe_listen(PAL_HANDLE* out_handle, const char* name, pal_stream_opti
          return PAL_ERROR_DENIED;
      }
  
@@ -756,7 +838,7 @@ index 7847d376..29456b33 100644
      *out_handle = hdl;
      return 0;
  }
-@@ -180,56 +425,65 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* out_client,
+@@ -180,56 +484,65 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* out_client,
  
      assert(WITHIN_MASK(options, PAL_OPTION_NONBLOCK));
      bool nonblocking = options & PAL_OPTION_NONBLOCK;
@@ -868,18 +950,20 @@ index 7847d376..29456b33 100644
  }
  
  /*!
-@@ -288,21 +542,61 @@ static int pipe_connect(PAL_HANDLE* out_handle, const char* name, pal_stream_opt
+@@ -288,21 +601,63 @@ static int pipe_connect(PAL_HANDLE* out_handle, const char* name, pal_stream_opt
      hdl->pipe.ssl_ctx        = NULL;
      hdl->pipe.is_server      = true;
      hdl->pipe.handshake_done = false;
-+    hdl->pipe.handshake_failed = false;
- 
+-
 -    /* create a helper thread to initialize the SSL context (by performing SSL handshake);
 -     * we need a separate thread because the underlying handshake implementation is blocking
 -     * and assumes that client and server are two parallel entities (e.g., two threads) */
 -    PAL_HANDLE thread_hdl;
 -
 -    ret = _PalThreadCreate(&thread_hdl, thread_handshake_func, /*param=*/hdl);
++    hdl->pipe.handshake_failed = false;
++    hdl->pipe.handshake_refs = 1;
++
 +    /* Start the helper thread that initializes the SSL context (by performing the
 +     * SSL handshake); a separate thread is needed because the underlying handshake
 +     * implementation is blocking and assumes that client and server are two parallel
@@ -915,15 +999,16 @@ index 7847d376..29456b33 100644
 +         * blocking connect could never resolve before the accept call that only
 +         * happens after it returns.
 +         *
-+         * The teardown mirrors `pipe_destroy()`; as documented there, a helper
-+         * thread still inside its handshake attempt when the backstop fires may
-+         * touch the handle after this cleanup (the named residual of the backstop
-+         * design). */
++         * The teardown mirrors `pipe_destroy()`: drop this thread's handshake
++         * reference and report the failure. If the wait returned because the
++         * handshake failed, the helper is done with the handle and the drop
++         * finalizes it; if the backstop fired, the helper may still be inside
++         * its attempt, and the drop leaves the handle to the helper, which
++         * finalizes it when its attempt returns (see `pipe_drop_handshake_ref()`).
++         * The handle, its SSL context and its host fd are never released under
++         * an in-flight handshake. */
 +        if (!pipe_handshake_wait(hdl)) {
-+            if (hdl->pipe.ssl_ctx)
-+                _PalStreamSecureFree(hdl->pipe.ssl_ctx);
-+            ocall_close(hdl->pipe.fd);
-+            free(hdl);
++            pipe_drop_handshake_ref(hdl);
 +            return PAL_ERROR_CONNFAILED;
 +        }
 +    }
@@ -939,7 +1024,7 @@ index 7847d376..29456b33 100644
  
      *out_handle = hdl;
      return 0;
-@@ -349,6 +643,40 @@ static int pipe_open(PAL_HANDLE* handle, const char* type, const char* uri, enum
+@@ -349,6 +704,40 @@ static int pipe_open(PAL_HANDLE* handle, const char* type, const char* uri, enum
      return PAL_ERROR_INVAL;
  }
  
@@ -980,12 +1065,21 @@ index 7847d376..29456b33 100644
  /*!
   * \brief Read from pipe.
   *
-@@ -424,8 +752,44 @@ static void pipe_destroy(PAL_HANDLE handle) {
+@@ -424,20 +813,45 @@ static void pipe_destroy(PAL_HANDLE handle) {
      assert(handle->hdr.type == PAL_TYPE_PIPESRV || handle->hdr.type == PAL_TYPE_PIPECLI
              || handle->hdr.type == PAL_TYPE_PIPE);
  
 -    while (!__atomic_load_n(&handle->pipe.handshake_done, __ATOMIC_ACQUIRE))
 -        CPU_RELAX();
+-
+-    if (handle->pipe.ssl_ctx) {
+-        _PalStreamSecureFree((LIB_SSL_CONTEXT*)handle->pipe.ssl_ctx);
+-    }
+-
+-    int ret = ocall_close(handle->pipe.fd);
+-    if (ret < 0) {
+-        log_error("closing pipe host fd %d failed: %s", handle->pipe.fd, unix_strerror(ret));
+-        /* We cannot do anything about it anyway... */
 +    if (handle->hdr.type == PAL_TYPE_PIPESRV && handle->pipe.srv_driver_thread_hdl) {
 +        /* Stop the accept driver thread before anything else: set the stop flag and
 +         * wait (yielding) until the PAL's clear-child-tid machinery reports its
@@ -1012,18 +1106,39 @@ index 7847d376..29456b33 100644
 +        }
 +        handle->pipe.srv_accepted_head = NULL;
 +        handle->pipe.srv_accepted_tail = NULL;
-+    }
-+
-+    /* Wait until the handshake resolves one way or the other before freeing the handle: the
-+     * helper thread stores its outcome (`handshake_done` or `handshake_failed`) as its LAST
-+     * access to the handle (see `thread_handshake_func`), so once this wait returns because
-+     * the handshake resolved, the helper provably never touches the handle again and freeing
-+     * it here is safe. If the wait instead returns on the timeout backstop, the helper may
-+     * still be inside its handshake attempt and may touch the handle after this cleanup; that
-+     * residual requires a peer that stays unresponsive for the whole bound while the handle
-+     * is being destroyed, and is accepted and documented in GRAMINE-PATCH.md. Proceed with
-+     * the cleanup in both cases. */
-+    (void)pipe_handshake_wait(handle);
+     }
  
-     if (handle->pipe.ssl_ctx) {
-         _PalStreamSecureFree((LIB_SSL_CONTEXT*)handle->pipe.ssl_ctx);
+-    free(handle);
++    /* Wait (bounded by the backstop) until the handshake resolves, then drop this
++     * thread's handshake reference. The helper stores its outcome
++     * (`handshake_done` or `handshake_failed`) before dropping its own reference
++     * (see `thread_handshake_func`), so the handle is finalized by whichever of
++     * the two drops comes last, provably after the helper's last access to it.
++     * If the wait returned on the backstop, the helper may still be inside its
++     * attempt; the drop then leaves the handle to the helper, which finalizes it
++     * when its attempt returns, instead of the handle being freed here under the
++     * in-flight handshake. */
++    (void)pipe_handshake_wait(handle);
++    pipe_drop_handshake_ref(handle);
+ }
+ 
+ /*!
+@@ -464,10 +878,14 @@ static int pipe_delete(PAL_HANDLE handle, enum pal_delete_mode delete_mode) {
+             return PAL_ERROR_INVAL;
+     }
+ 
+-    /* This pipe might use a secure session, make sure all initial work is done. */
+-    while (!__atomic_load_n(&handle->pipe.handshake_done, __ATOMIC_ACQUIRE)) {
+-        CPU_RELAX();
+-    }
++    /* This pipe might use a secure session, make sure all initial work is done.
++     * The wait is the shared bounded one (`pipe_handshake_wait()`): a handshake
++     * that failed, or that hit the backstop, means there is no established
++     * connection to shut down. (This site previously open-coded an unbounded
++     * spin on `handshake_done` alone, which a failed handshake never satisfies
++     * now that a failure no longer exits the process.) */
++    if (!pipe_handshake_wait(handle))
++        return PAL_ERROR_NOTCONNECTION;
+ 
+     ocall_shutdown(handle->pipe.fd, shutdown);
+     return 0;
