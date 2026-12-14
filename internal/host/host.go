@@ -134,6 +134,7 @@ type Config struct {
 	TCBPolicy       string
 	CollateralURL   string
 	NTPServers      []string
+	NodesJSON       string
 	GoogleClientIDs []string
 	AppleClientIDs  []string
 	GoogleJWKSURL   string
@@ -172,6 +173,7 @@ func ConfigFromEnv() (*Config, error) {
 		TCBPolicy:       os.Getenv("RATLS_TCB_POLICY"),
 		CollateralURL:   os.Getenv("RATLS_COLLATERAL_URL"),
 		NTPServers:      splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
+		NodesJSON:       os.Getenv("RATLS_NODES"),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -272,6 +274,7 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 		TCBPolicyJSON:     cfg.TCBPolicy,
 		CollateralBaseURL: cfg.CollateralURL,
 		NTPServers:        cfg.NTPServers,
+		NodesJSON:         cfg.NodesJSON,
 		ConfigCachePath:   cfg.ConfigCachePath,
 	})
 	if err != nil {

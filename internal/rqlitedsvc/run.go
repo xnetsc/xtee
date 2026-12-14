@@ -161,6 +161,7 @@ func Run(ctx context.Context, argv []string) {
 			TCBPolicyJSON:     cfg.RATLSTCBPolicy,
 			CollateralBaseURL: cfg.RATLSCollateralURL,
 			NTPServers:        ratlsboot.SplitList(cfg.RATLSNTPServers),
+			NodesJSON:         cfg.RATLSNodes,
 			// The configuration cache is a JSON file in this
 			// node's own encrypted data directory.
 			ConfigCachePath: filepath.Join(cfg.DataPath, "ratls-config.json"),

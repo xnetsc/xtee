@@ -258,3 +258,14 @@ func TestAnnounceOnceNeverDialsSelfEntry(t *testing.T) {
 		t.Fatalf("connections to the shared address = %d, want exactly 1 (the peer entry only; the self entry must not be dialed)", got)
 	}
 }
+
+// Without a contract follower there is no contract list to
+// adopt: the locally configured list is the node list in force.
+func TestBootNodesWithoutContractFollowerReturnsLocalList(t *testing.T) {
+	local := []registry.NodeEntry{{ID: "db1", Raft: "local-db1:4002"}}
+	b := &Boot{localNodes: local}
+	got := b.Nodes()
+	if len(got) != 1 || got[0] != local[0] {
+		t.Fatalf("Boot.Nodes without a follower = %+v, want the local list %+v", got, local)
+	}
+}

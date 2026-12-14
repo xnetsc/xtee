@@ -85,6 +85,17 @@ type Params struct {
 	// discipline: the clock anchors to the system time at startup
 	// and runs on monotonic progression.
 	NTPServers []string
+	// NodesJSON is the locally configured node list (UTF-8
+	// JSON, the contract node list's shape): the value the
+	// deployment's local configuration carries, written from
+	// the environment at build and finalize time. The node
+	// list's precedence is its own (see registry.KeyNodes):
+	// this value governs only until a contract list is adopted
+	// and persisted into the configuration cache; from then on
+	// the persisted copy governs and this value is never read
+	// again, and only a run from an initial state (no persisted
+	// configuration) returns to it.
+	NodesJSON string
 	// ConfigCachePath is the path of this service's configuration
 	// cache file, inside its own encrypted directory. In contract
 	// mode the follower's file-backed sink is installed on it
@@ -93,11 +104,16 @@ type Params struct {
 	ConfigCachePath string
 }
 
-// Startup contract resolution: the first connection is tried
-// this many times before Setup fails and the process exits.
+// Startup gate cadences. The contract gate retries the first
+// resolution every startupResolveRetryDelay until it succeeds:
+// there is no attempt budget and no exit, the process waits at
+// the gate. The clock gate retries a failed synchronisation
+// every clockGateRetryInterval, the same fixed one-minute
+// cadence the clock's own background loop retries with. Neither
+// interval is configuration.
 const (
-	startupResolveAttempts   = 3
 	startupResolveRetryDelay = 2 * time.Second
+	clockGateRetryInterval   = time.Minute
 )
 
 // Boot is the assembled RA-TLS state for one process.
@@ -135,6 +151,13 @@ type Boot struct {
 	filePath string
 	params   Params
 	upgrade  *UpgradeDriver
+
+	// localNodes is the locally configured node list, the node
+	// list's bootstrap value. In contract mode the follower
+	// applies the list's precedence (see registry.KeyNodes);
+	// without a contract follower the local list is the only
+	// list there is.
+	localNodes []registry.NodeEntry
 
 	// The last collateral URL and TCB policy the follower
 	// actually resolved. The verifier's source getters consult
@@ -297,13 +320,17 @@ func (b *Boot) StartUpgrade(ctx context.Context, st upgradeStore) {
 	}
 }
 
-// Nodes returns the node list from the contract configuration, or
-// nil when there is none (or no contract registry is in use). A
-// follower error is logged before the nil: the caller proceeds
-// with no join targets, and the reason must not be silent.
+// Nodes returns the node list in force, under the node list's
+// precedence (see registry.KeyNodes): in contract mode the
+// follower resolves it — the adopted contract list once one has
+// been read and persisted, the locally configured list until
+// then. Without a contract follower the locally configured
+// list is the only list there is. A follower error is logged
+// before the nil: the caller proceeds with no join targets,
+// and the reason must not be silent.
 func (b *Boot) Nodes() []registry.NodeEntry {
 	if b.follower == nil {
-		return nil
+		return b.localNodes
 	}
 	nodes, err := b.follower.Nodes(context.Background())
 	if err != nil {
@@ -342,6 +369,9 @@ func envFallback(p *Params) error {
 	}
 	if len(p.NTPServers) == 0 {
 		p.NTPServers = SplitList(os.Getenv("RATLS_NTP_SERVERS"))
+	}
+	if p.NodesJSON == "" {
+		p.NodesJSON = os.Getenv("RATLS_NODES")
 	}
 	return nil
 }
@@ -411,7 +441,20 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 	}
 
-	b := &Boot{Peers: ratls.NewPeerTable(), filePath: p.RegistryFile, params: p}
+	// The locally configured node list is parsed once, here:
+	// a malformed value is a defect named at startup, never a
+	// silent empty list. It is the node list's bootstrap value
+	// (see Params.NodesJSON).
+	var localNodes []registry.NodeEntry
+	if p.NodesJSON != "" {
+		nodes, err := registry.ParseNodeList([]byte(p.NodesJSON))
+		if err != nil {
+			return nil, fmt.Errorf("locally configured node list: %w", err)
+		}
+		localNodes = nodes
+	}
+
+	b := &Boot{Peers: ratls.NewPeerTable(), filePath: p.RegistryFile, params: p, localNodes: localNodes}
 
 	var reg registry.Registry
 	switch {
@@ -446,6 +489,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		return [32]byte{}
 	}, b.Peers)
 	if b.follower != nil {
+		b.follower.SetLocalNodes(localNodes)
 		if p.ConfigCachePath != "" {
 			b.follower.SetConfigSink(registry.NewFileConfigSink(p.ConfigCachePath))
 		}
@@ -453,34 +497,35 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		// externally are preconditioned on the contract being
 		// reachable. The FIRST contract resolution must succeed
 		// before anything else in this process connects or
-		// serves. It is tried up to startupResolveAttempts
-		// times, each failure logged; after the last failure
-		// Setup returns the error and the process exits. The
-		// cache never substitutes for this connection: it only
-		// supplied the first-dial pointer and, once the contract
-		// is read, the version comparison. Mid-run outages are
-		// not covered by this gate: the background refresher
-		// keeps the adopted state and keeps polling.
-		var lastErr error
-		for attempt := 1; attempt <= startupResolveAttempts; attempt++ {
-			lastErr = b.follower.Resolve(ctx)
-			if lastErr == nil && b.follower.LiveResolved() {
+		// serves, and Setup blocks here until it does: the gate
+		// retries every startupResolveRetryDelay without an
+		// attempt budget and without giving up, each failed
+		// attempt logged, and nothing later in the startup
+		// sequence runs meanwhile. The cache never substitutes
+		// for this connection: it only supplied the first-dial
+		// pointer and, once the contract is read, the version
+		// comparison. Mid-run outages are not covered by this
+		// gate: the background refresher keeps the adopted
+		// state and keeps polling.
+		var failed int
+		for {
+			err := b.follower.Resolve(ctx)
+			if err == nil && b.follower.LiveResolved() {
 				break
 			}
-			if lastErr == nil {
-				lastErr = fmt.Errorf("contract resolution adopted no live configuration")
+			if err == nil {
+				err = fmt.Errorf("contract resolution adopted no live configuration")
 			}
-			log.Printf("RA-TLS: startup contract resolution attempt %d of %d failed: %v", attempt, startupResolveAttempts, lastErr)
-			if attempt < startupResolveAttempts {
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(startupResolveRetryDelay):
-				}
+			failed++
+			log.Printf("gate contract: resolution attempt %d failed: %v; retrying", failed, err)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(startupResolveRetryDelay):
 			}
 		}
-		if !b.follower.LiveResolved() {
-			return nil, fmt.Errorf("startup contract resolution failed after %d attempts: %w", startupResolveAttempts, lastErr)
+		if failed > 0 {
+			log.Printf("gate contract: resolution succeeded after %d failed attempts; proceeding", failed)
 		}
 	}
 	if err := b.Holder.Refresh(ctx); err != nil {
@@ -497,11 +542,16 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	// replaces the bootstrap list as soon as the follower has read
 	// it, and the bootstrap list applies until then (the bootstrap
 	// isolation rule). When servers are configured, the initial
-	// synchronisation runs here and its failure fails Setup: a
-	// process whose configured time source is entirely unreachable
-	// must not start. Background failures after startup are fatal
-	// through the clock's onFatal callback, which logs the cause
-	// and the key values to stderr and exits.
+	// synchronisation runs here behind the clock gate: Setup
+	// blocks in runClockGate until a synchronisation round
+	// succeeds, retrying every minute, because a process whose
+	// configured time source is entirely unreachable must not
+	// start — and must not exit either: it waits at the gate,
+	// re-reading the contract on every round, until the time
+	// source answers. The clock's onFatal callback is reserved
+	// for the divergence watchdog (a system clock more than
+	// clock.MaxDivergence away from the coordinated one), which
+	// still logs the cause and exits.
 	ntpServers := p.NTPServers
 	if b.follower != nil {
 		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -513,9 +563,15 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	clk := clock.New(ntpServers, func(err error) {
 		log.Fatalf("coordinated clock fatal, process exiting: %v", err)
 	})
+	if b.follower != nil {
+		// The clock's background retry rounds re-read the
+		// contract through the same adoption path as this
+		// gate's rounds (see adoptedNTPServers).
+		clk.ServerLister = b.adoptedNTPServers
+	}
 	if len(ntpServers) > 0 {
-		if err := clk.Sync(); err != nil {
-			return nil, fmt.Errorf("NTP coordinated clock initialisation failed: %w", err)
+		if err := b.runClockGate(ctx, clk); err != nil {
+			return nil, err
 		}
 	}
 	clk.Start(ctx)
@@ -704,16 +760,90 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	}
 }
 
+// adoptedNTPServers re-reads the contract through the follower's
+// adoption path (a full Resolve, with its version comparison and
+// cache write-back) and returns the NTP server list of the
+// configuration that read adopted. ok is false when the re-read
+// failed or the adopted configuration carries no NTP entry: the
+// caller then keeps the list already in force (the bootstrap list
+// before the first adoption, the last adopted list afterwards)
+// and the round still proceeds with it. It is the single re-read
+// entry point for the clock gate's rounds and for the clock's
+// background retry rounds (wired as the clock's ServerLister), so
+// a configuration update naming reachable servers reaches a
+// stalled clock on its next round.
+func (b *Boot) adoptedNTPServers(ctx context.Context) ([]string, bool) {
+	if b.follower == nil {
+		return nil, false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if err := b.follower.Resolve(rctx); err != nil {
+		log.Printf("gate clock: contract re-read failed: %v; keeping the last adopted NTP server list", err)
+		return nil, false
+	}
+	list, ok, err := b.follower.NTPServers(rctx)
+	if err != nil {
+		log.Printf("gate clock: contract re-read failed: %v; keeping the last adopted NTP server list", err)
+		return nil, false
+	}
+	if !ok {
+		return nil, false
+	}
+	return list, true
+}
+
+// runClockGate is the startup clock gate: it blocks until the
+// clock's first synchronisation succeeds, retrying every
+// clockGateRetryInterval without an attempt budget and without
+// giving up, so nothing later in Setup runs while the configured
+// time source is entirely unreachable. Every round first
+// re-reads the contract through the adoption path: when the
+// adopted NTP server list has changed, the round re-initialises
+// the clock onto the new list (and says so in the log); when the
+// re-read fails, the round proceeds with the list already in
+// force. Each failed round is logged, and the round that ends
+// the gate is logged as the recovery. The only way out without a
+// synchronisation is ctx ending (the process is shutting down).
+func (b *Boot) runClockGate(ctx context.Context, clk *clock.Clock) error {
+	var failed int
+	for {
+		var err error
+		if list, ok := b.adoptedNTPServers(ctx); ok && !slices.Equal(list, clk.Servers()) {
+			log.Printf("gate clock: NTP server list updated from the contract: now %s", strings.Join(list, ", "))
+			err = clk.Reinitialize(list)
+		} else {
+			err = clk.Sync()
+		}
+		if err == nil {
+			if failed > 0 {
+				log.Printf("gate clock: synchronisation succeeded after %d failed attempts; proceeding", failed)
+			}
+			return nil
+		}
+		failed++
+		log.Printf("gate clock: synchronisation attempt %d failed: %v; retrying in %s", failed, err, clockGateRetryInterval)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(clockGateRetryInterval):
+		}
+	}
+}
+
 // reinitClockIfChanged re-initialises the coordinated clock when
 // the accepted configuration's NTP server set differs from the set
 // the clock is currently running with. Re-initialisation follows
 // the initialisation logic, not a silent list swap: the clock
 // returns to uninitialized for the duration of the re-sync (the
 // framework host's clock gate closes and refuses app requests,
-// exactly as before the first initialisation), re-anchors on
-// success, and a set that fails on every server is fatal with the
-// same wording as the startup failure. A contract carrying no NTP
-// entry leaves the bootstrap set in force.
+// exactly as before the first initialisation) and re-anchors on
+// success. A set that fails on every server is not fatal: the
+// clock stays uninitialized, its background loop keeps retrying
+// until a round succeeds (re-reading the contract on every
+// round), and the failed set stays recorded as the applied one,
+// the set the clock now holds and retries from. A contract
+// carrying no NTP entry leaves the bootstrap set in force.
 func (b *Boot) reinitClockIfChanged(ctx context.Context) {
 	if b.follower == nil || b.Clock == nil {
 		return
@@ -727,8 +857,18 @@ func (b *Boot) reinitClockIfChanged(ctx context.Context) {
 	if slices.Equal(list, b.ntpApplied) {
 		return
 	}
+	if slices.Equal(list, b.Clock.Servers()) {
+		// The clock already runs with the accepted set: its
+		// retry loop adopted it while recovering from a stall.
+		// Nothing to re-initialise; the applied record catches
+		// up with the clock.
+		b.ntpApplied = append([]string(nil), list...)
+		return
+	}
 	if err := b.Clock.Reinitialize(list); err != nil {
-		log.Fatalf("NTP coordinated clock initialisation failed: %v", err)
+		log.Printf("gate clock: re-initialisation failed: %v; clock gate closed, retrying until a synchronisation succeeds", err)
+		b.ntpApplied = append([]string(nil), list...)
+		return
 	}
 	b.ntpApplied = append([]string(nil), list...)
 	log.Printf("coordinated clock re-initialised with the accepted configuration's NTP server set (%s)", strings.Join(list, ", "))

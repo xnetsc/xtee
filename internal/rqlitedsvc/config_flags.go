@@ -72,6 +72,8 @@ type Config struct {
 	RATLSCollateralURL string
 	// Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read
 	RATLSNTPServers string
+	// Locally configured node list JSON (the contract node list's shape); it governs only until a contract node list is adopted and persisted, and is never read again after that
+	RATLSNodes string
 	// Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock
 	RATLSDBSocket string
 	// Raft communication bind address
@@ -217,6 +219,7 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.StringVar(&config.RATLSTCBPolicy, "ratls-tcb-policy", "", "Bootstrap TCB policy JSON for DCAP collateral verification; the contract value replaces it once read")
 	fs.StringVar(&config.RATLSCollateralURL, "ratls-collateral-url", "", "Base URL of the PCS endpoint DCAP collateral is fetched from and always evaluated against (the contract value replaces it once read; empty means the default Intel PCS endpoint)")
 	fs.StringVar(&config.RATLSNTPServers, "ratls-ntp-servers", "", "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read")
+	fs.StringVar(&config.RATLSNodes, "ratls-nodes", "", "Locally configured node list JSON; governs only until a contract node list is adopted and persisted, and is never read again after that")
 	fs.StringVar(&config.RATLSDBSocket, "ratls-db-socket", "", "Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock")
 	fs.StringVar(&config.RaftAddr, "raft-addr", "localhost:4002", "Raft communication bind address")
 	fs.StringVar(&config.RaftAdv, "raft-adv-addr", "", "Advertised Raft communication address. If not set, same as Raft bind address")

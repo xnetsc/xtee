@@ -46,6 +46,21 @@ var (
 	// it follows the same resolution rules: the manifest at
 	// bootstrap, the contract once read, the local cache file
 	// as the persisted record.
+	//
+	// The node list has one precedence rule of its own (it
+	// applies to this entry only, not to the other entries):
+	// the locally configured list — the value written into the
+	// local configuration from the environment at build and
+	// finalize time — governs only while no contract list has
+	// been adopted: before the contract has been read, and
+	// while the contract's entry is absent or an empty list.
+	// The first non-empty contract list read is adopted and
+	// persisted into the configuration cache, and from then on
+	// the persisted copy governs, refreshed from the contract
+	// on the follow cadence; the local value is never read
+	// again. Only a run from an initial state (no persisted
+	// configuration) returns to the local list. See
+	// FollowingRegistry.Nodes.
 	KeyNodes = crypto.Keccak256Hash([]byte("ratls.config.nodes"))
 	// KeyTCBPolicy holds the TCB policy for DCAP collateral
 	// verification (UTF-8 JSON, the ratls.TCBPolicy shape). It is
@@ -84,21 +99,100 @@ type NodeEntry struct {
 	Raft string `json:"raft"`
 }
 
-// Nodes returns the node list from the active contract's
-// configuration, or nil when the contract carries none.
+// SetLocalNodes installs the locally configured node list: the
+// value the deployment's local configuration carries (written
+// from the environment at build and finalize time). It is the
+// node list's bootstrap value only — see Nodes for the
+// precedence it takes part in. It is set once, before the first
+// resolution, and never changes afterwards.
+func (f *FollowingRegistry) SetLocalNodes(nodes []NodeEntry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.localNodes = slices.Clone(nodes)
+}
+
+// Nodes returns the node list in force, under the node list's
+// own precedence (see KeyNodes): a non-empty contract list,
+// once read, is adopted — merged into the resolved
+// configuration and persisted through the configuration sink,
+// in the same cache record as every other adopted state — and
+// governs from then on, refreshed by later contract reads.
+// While no contract list has been adopted (the contract not yet
+// read, or its entry absent, or its entry an empty list), the
+// adopted record's persisted list governs when one exists, and
+// the locally configured list governs otherwise. A malformed
+// contract entry fails loudly: it is a defect to fix, not an
+// empty list to fall back from.
 func (f *FollowingRegistry) Nodes(ctx context.Context) ([]NodeEntry, error) {
 	reg, err := f.ensure(ctx)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		b, err := reg.GetConfig(ctx, KeyNodes)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > 0 {
+			nodes, err := ParseNodeList(b)
+			if err != nil {
+				return nil, err
+			}
+			if len(nodes) > 0 {
+				f.adoptContractNodes(ctx, nodes)
+				return nodes, nil
+			}
+		}
 	}
-	b, err := reg.GetConfig(ctx, KeyNodes)
-	if err != nil {
-		return nil, err
+	if adopted := f.adoptedNodes(ctx); len(adopted) > 0 {
+		return adopted, nil
 	}
-	if len(b) == 0 {
-		return nil, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.localNodes), nil
+}
+
+// adoptContractNodes merges a contract node list just read into
+// the resolved configuration and persists the merged record
+// through the sink, so the list lives in the same cache record
+// as the rest of the adopted state and survives restarts. A
+// failed save is retried by the next resolution, like every
+// other save in this follower (see adoptLevel).
+func (f *FollowingRegistry) adoptContractNodes(ctx context.Context, nodes []NodeEntry) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.resolved == nil || slices.Equal(f.resolved.Nodes, nodes) {
+		return
 	}
-	return ParseNodeList(b)
+	cp := *f.resolved
+	cp.Nodes = slices.Clone(nodes)
+	f.resolved = &cp
+	if h := f.sink.Load(); h != nil {
+		if err := h.sink.Save(ctx, cp); err == nil {
+			f.savedOK = true
+		} else {
+			f.savedOK = false // retried on the next resolution
+		}
+	} else {
+		f.savedOK = true // no sink: nothing to persist
+	}
+}
+
+// adoptedNodes returns the node list of the adopted
+// configuration: the in-memory resolved record's list when one
+// has been adopted, otherwise the persisted record's — the copy
+// in this service's encrypted partition, which governs from a
+// restart until a contract read refreshes it.
+func (f *FollowingRegistry) adoptedNodes(ctx context.Context) []NodeEntry {
+	f.mu.Lock()
+	if f.resolved != nil && len(f.resolved.Nodes) > 0 {
+		nodes := slices.Clone(f.resolved.Nodes)
+		f.mu.Unlock()
+		return nodes
+	}
+	f.mu.Unlock()
+	saved, err := f.loadSavedLocked(ctx)
+	if err == nil && saved != nil && len(saved.Nodes) > 0 {
+		return slices.Clone(saved.Nodes)
+	}
+	return nil
 }
 
 // ParseNodeList parses the contract node list value. Every entry
@@ -257,6 +351,13 @@ type ResolvedConfig struct {
 	NodeMeasurements []string `json:"nodeMeasurements,omitempty"`
 	UpgradeTarget    string   `json:"upgradeTarget,omitempty"`
 	HasUpgradeTarget bool     `json:"hasUpgradeTarget,omitempty"`
+	// Nodes is the contract node list adopted with this
+	// configuration, persisted in the same record so the list
+	// in force survives restarts in the service's encrypted
+	// partition. Empty means no contract list has been adopted
+	// into this record; the locally configured list then
+	// governs (see Nodes).
+	Nodes []NodeEntry `json:"nodes,omitempty"`
 }
 
 // sameCoreAs reports whether two resolved configurations agree on
@@ -272,7 +373,8 @@ func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 	return c.sameCoreAs(o) &&
 		slices.Equal(c.NodeMeasurements, o.NodeMeasurements) &&
 		c.UpgradeTarget == o.UpgradeTarget &&
-		c.HasUpgradeTarget == o.HasUpgradeTarget
+		c.HasUpgradeTarget == o.HasUpgradeTarget &&
+		slices.Equal(c.Nodes, o.Nodes)
 }
 
 func hexMeasurements(ms [][32]byte) []string {
@@ -422,6 +524,10 @@ type FollowingRegistry struct {
 	active     *EthRegistry
 	resolved   *ResolvedConfig
 	resolvedAt time.Time
+	// localNodes is the locally configured node list, the node
+	// list's bootstrap value. It governs only until a contract
+	// list is adopted and persisted; see Nodes.
+	localNodes []NodeEntry
 	// maxVersion is the highest configuration version ever adopted
 	// (or loaded from the sink). A resolution below it is a
 	// rollback and is never adopted.
@@ -768,6 +874,16 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 // checked the level's version against f.maxVersion.
 func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, saved *ResolvedConfig) {
 	resolved := ResolvedConfig{RPC: lvl.rpc, ChainID: lvl.chainID, Contract: lvl.contract, Version: lvl.version}
+	// The node list adopted with the configuration is carried
+	// over: the walk does not read the nodes entry (it is read
+	// and merged by Nodes), and re-adopting a level must not
+	// drop the list the record already holds.
+	if f.resolved != nil {
+		resolved.Nodes = f.resolved.Nodes
+	}
+	if len(resolved.Nodes) == 0 && saved != nil {
+		resolved.Nodes = saved.Nodes
+	}
 	listsChanged := !lvl.lists.equal(f.cached)
 	f.cached = lvl.lists
 	f.cached.applyTo(&resolved)
