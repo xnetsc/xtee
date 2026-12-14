@@ -124,7 +124,13 @@ type AuthResponse struct {
 //     whose DCAP collateral, fetched from the PCS endpoint at
 //     collateralURL (the default Intel PCS endpoint when empty)
 //     and evaluated in full, passes
-//     (ratls.Verifier.VerifyLeaf);
+//     (ratls.Verifier.VerifyLeaf). The platform TCB policy the
+//     collateral is evaluated against is the embedding app's own
+//     deployment configuration, supplied as policy (the same
+//     policy value the deployment's nodes take from the registry
+//     contract's ratls.config.tcbPolicy entry or its bootstrap
+//     value); a nil policy applies the verifier's strict default,
+//     which accepts only fully up to date platforms;
 //  2. the certificate's measurement is in the expected set;
 //  3. the authenticated user id is the expected one;
 //  4. the response signature verifies under the certificate's
@@ -140,7 +146,7 @@ type AuthResponse struct {
 // TEE knows the session password, so traffic that decrypts under
 // it is thereby proven to come from the TEE (and the reverse for
 // requests).
-func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, ownKemKey []byte) error {
+func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, ownKemKey []byte, policy *ratls.TCBPolicy) error {
 	certDER, err := base64.StdEncoding.DecodeString(r.HostCertificate)
 	if err != nil {
 		return fmt.Errorf("host certificate is not base64: %w", err)
@@ -154,6 +160,9 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expecte
 		return fmt.Errorf("parse host certificate: %w", err)
 	}
 	v := &ratls.Verifier{Collateral: ratls.NewHTTPCollateralProvider(collateralURL)}
+	if policy != nil {
+		v.Policy = func() (ratls.TCBPolicy, bool) { return *policy, true }
+	}
 	if len(extraRootPEM) > 0 {
 		block, _ := pem.Decode(extraRootPEM)
 		if block == nil {

@@ -32,6 +32,8 @@ import (
 
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
+	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
 var client = &http.Client{
@@ -44,14 +46,16 @@ var client = &http.Client{
 
 // authConfig carries what authenticate needs beyond the base URL:
 // the token endpoint of the test minter, the extra quote
-// verification root, the expected host measurements, and the
-// expected authenticated user id.
+// verification root, the expected host measurements, the expected
+// authenticated user id, and the deployment's TCB policy (nil:
+// the verifier's strict default).
 var authConfig struct {
 	mint          string
 	rootPEM       []byte
 	collateralURL string
 	expected      []string
 	user          string
+	policy        *ratls.TCBPolicy
 }
 
 type session struct {
@@ -91,7 +95,7 @@ func authenticate(base, _ string) (*session, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return nil, err
 	}
-	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, dk.EncapsulationKey().Bytes()); err != nil {
+	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, dk.EncapsulationKey().Bytes(), authConfig.policy); err != nil {
 		return nil, fmt.Errorf("auth response verification: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
@@ -220,6 +224,17 @@ func main() {
 	authConfig.collateralURL = *collat
 	authConfig.expected = strings.Split(*expect, ",")
 	authConfig.user = *user
+	// The TCB policy is deployment configuration, taken from the
+	// same bootstrap value the nodes use (RATLS_TCB_POLICY, the
+	// ratls.config.tcbPolicy JSON shape).
+	if s := os.Getenv("RATLS_TCB_POLICY"); s != "" {
+		p, err := registry.ParseTCBPolicy([]byte(s))
+		if err != nil {
+			fmt.Println("parse RATLS_TCB_POLICY:", err)
+			os.Exit(2)
+		}
+		authConfig.policy = &p
+	}
 	if *root != "" {
 		pem, err := os.ReadFile(*root)
 		if err != nil {

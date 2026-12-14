@@ -36,6 +36,8 @@ import (
 
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
+	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
 func main() {
@@ -68,6 +70,18 @@ func run() error {
 		if err != nil {
 			return err
 		}
+	}
+	// The TCB policy is deployment configuration, taken from the
+	// same bootstrap value the nodes use (RATLS_TCB_POLICY, the
+	// ratls.config.tcbPolicy JSON shape). Unset means no policy is
+	// supplied and the verifier's strict default applies.
+	var policy *ratls.TCBPolicy
+	if s := os.Getenv("RATLS_TCB_POLICY"); s != "" {
+		p, err := registry.ParseTCBPolicy([]byte(s))
+		if err != nil {
+			return err
+		}
+		policy = &p
 	}
 	expected := strings.Split(*expect, ",")
 
@@ -104,7 +118,7 @@ func run() error {
 	// Attestation is verified at session establishment, before
 	// anything in the response is used. Subsequent traffic is
 	// authenticated by the session password alone.
-	if err := auth.Verify(rootPEM, *collat, expected, *user, ekBytes); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user, ekBytes, policy); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
