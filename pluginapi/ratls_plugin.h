@@ -21,8 +21,14 @@
  *     and does not split head from body; the business logic
  *     parses it itself. Returning non-zero kills that client:
  *     the host stops delivering its events and ends it.
- *   - close: the client disconnected. No more events arrive for
- *     that client.
+ *   - close: the dedicated termination callback. The host calls
+ *     it when the client actively disconnects or the connection
+ *     fails, to tell the library the client is dead. The id is
+ *     void from that moment: neither side uses it again, and no
+ *     more events arrive for it. It is a separate function
+ *     pointer, never folded into data: an empty data call only
+ *     marks the request body complete (the id stays usable) and
+ *     must not be read as termination.
  *
  * Both stream directions use the one stream prototype,
  * RatlsStreamFunc: the host's data event and the framework's
@@ -56,11 +62,14 @@ extern "C" {
 #endif
 
 /* The one stream prototype, shared by both directions of the
- * client hop: delivers bytes for a client id, in order. A call
- * with len 0 (data may be NULL) ends that direction's stream.
- * Returns 0 on success; a non-zero return from the data event
- * kills the client, and a non-zero return from client_send means
- * the client is unknown or already ended. */
+ * client hop: delivers bytes for a client id, in order. What a
+ * call with len 0 (data may be NULL) means depends on the
+ * direction: from the host (the data event) it only marks the
+ * request body complete and the id stays usable; from the
+ * library (client_send) it retires the id, see client_send
+ * below. Returns 0 on success; a non-zero return from the data
+ * event kills the client, and a non-zero return from client_send
+ * means the client is unknown or already ended. */
 typedef int (*RatlsStreamFunc)(uint64_t client_id, const void *data,
                                size_t len);
 
@@ -123,8 +132,9 @@ typedef struct RatlsPluginEvents {
 
   /* Raw HTTP request bytes for a client, in order: head and body
    * concatenated, exactly as the host received them. A call with
-   * len 0 ends the request stream. Return 0 to continue, non-zero
-   * to kill this client. */
+   * len 0 only marks the request body complete: the client id
+   * stays usable and the library answers through client_send as
+   * usual. Return 0 to continue, non-zero to kill this client. */
   RatlsStreamFunc data;
 
   /* The client disconnected. No more events arrive for this
