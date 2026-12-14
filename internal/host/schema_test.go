@@ -13,6 +13,7 @@ func TestSchemaNotReady(t *testing.T) {
 		{"database returned 503 Service Unavailable: leader not found", true},
 		{"database error: not leader", true},
 		{"create session table: database returned 503 Service Unavailable: leader not found", true},
+		{"database returned 503 Service Unavailable: cluster formation has not settled: writes are refused until this node has formed or joined its cluster", true},
 		{"database error: table already exists", false},
 		{"database returned 400 Bad Request: near \"x\": syntax error", false},
 		{"dial unix /data/db/db.sock: connect: no such file or directory", false},

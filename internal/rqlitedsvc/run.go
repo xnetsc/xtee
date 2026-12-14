@@ -79,6 +79,13 @@ func init() {
 // not raw TCP.
 var wsClusterDialer *wstransport.Dialer
 
+// formationAnn is the cluster-formation announcer when -ratls
+// is set, speaking over the node WSS server's "/formation"
+// endpoint. formationGate is the formation write gate composed
+// into the store's write gate for the same mode.
+var formationAnn *ratlsboot.Announcer
+var formationGate *ratlsboot.FormationGate
+
 // ratlsBoot holds the process-wide RA-TLS state when -ratls is set.
 // It is created once, before any listener is started.
 var ratlsBoot *ratlsboot.Boot
@@ -187,6 +194,8 @@ func Run(ctx context.Context, argv []string) {
 		wsSrv.SetDialPeerCallback(ratlsBoot.WSDialPeerCallback())
 		raftTn = wsSrv.Layer("/raft")
 		clusterLn = wsSrv.Layer("/cluster")
+		formationAnn = ratlsboot.NewAnnouncer(ratlsBoot, wsSrv.Layer("/formation"), cfg.NodeID, cfg.RaftAdv)
+		go formationAnn.Serve(mainCtx)
 		wsClusterDialer = wstransport.NewDialer(ratlsBoot.NodeClientConfig(), "/cluster")
 		go func() {
 			if err := wsSrv.Serve(); err != nil {
@@ -251,11 +260,22 @@ func Run(ctx context.Context, argv []string) {
 		log.Fatalf("failed to create store: %s", err.Error())
 	}
 	if cfg.RATLSEnable {
-		// The upgrade flow's write gate: once this node has
-		// applied the transition marker it refuses writes
-		// permanently. The gate is installed before the store
-		// opens; the driver itself starts after Open.
-		str.WriteGate = ratlsBoot.WriteGate
+		// Two write gates compose on this store, both installed
+		// before the store opens. The formation gate starts
+		// closed and opens exactly when this node's cluster
+		// formation settles, so a node still forming (following,
+		// announcing, or yielding) serves no writes. The upgrade
+		// flow's write gate refuses writes permanently once this
+		// node has applied the transition marker; the driver
+		// itself starts after Open. A write is refused if either
+		// gate refuses it.
+		formationGate = ratlsboot.NewFormationGate()
+		str.WriteGate = func() error {
+			if err := formationGate.Check(); err != nil {
+				return err
+			}
+			return ratlsBoot.WriteGate()
+		}
 	}
 
 	// Install the auto-restore data, if necessary.
@@ -377,50 +397,59 @@ func Run(ctx context.Context, argv []string) {
 		}
 	}
 
+	// The yield net's callback is registered before formation
+	// begins. It can only ever act on a node that bootstrapped
+	// through the formation flow in this process and is still
+	// alone in its configuration; the handler itself checks.
+	if formationAnn != nil {
+		formationAnn.OnPeerBootstrapped(func(peer ratlsboot.Announcement) {
+			formationYield(mainCtx, cfg, clstrClient, str, credStr, peer)
+		})
+	}
+
 	// Create the cluster!
 	nodes, err := str.Nodes()
 	if err != nil {
 		log.Fatalf("failed to get nodes %s", err.Error())
 	}
 	// In RA-TLS mode with no explicit join addresses, the
-	// contract node list decides how this node forms its
-	// cluster, adjudicated by ratlsboot.AdjudicateFormation:
-	// every node computes the same verdict from the same adopted
-	// list, so a deployment of fresh nodes started together
-	// still forms exactly one cluster (see the verdict's doc
-	// comment for the modes).
-	probeAddrs := []string(nil)
+	// contract node list drives how this node forms its
+	// cluster. A node with existing state rejoins through the
+	// whole list: state wins, as before. A fresh node facing a
+	// list that names only itself forms alone. A fresh node
+	// facing a multi-node list runs the formation flow
+	// (runFormationFlow): it follows first, then determines
+	// the one bootstrapper by logic from the nodes that are
+	// actually alive, never from a list position.
+	formed := false
 	if cfg.RATLSEnable && cfg.JoinAddrs == "" {
 		if list := ratlsBoot.Nodes(); len(list) > 0 {
-			f := ratlsboot.AdjudicateFormation(list, cfg.RaftAdv, len(nodes) > 0)
-			switch f.Mode {
-			case ratlsboot.FormationJoinAll:
-				cfg.JoinAddrs = strings.Join(f.JoinAddrs, ",")
-				log.Printf("RA-TLS: using contract node list for join: %s", cfg.JoinAddrs)
-			case ratlsboot.FormationJoinDesignated:
-				cfg.JoinAddrs = f.Designated
-				cfg.JoinAttempts = formationJoinAttempts
-				cfg.JoinInterval = formationJoinInterval
-				log.Printf("RA-TLS: fresh node; the contract node list designates %s as bootstrapper, joining it: %s", f.Designated, cfg.JoinAddrs)
-			case ratlsboot.FormationProbeThenBootstrap:
-				probeAddrs = f.JoinAddrs
-				log.Printf("RA-TLS: fresh node; this node is the designated bootstrapper of the contract node list, probing for an existing cluster at %s before bootstrapping", strings.Join(probeAddrs, ","))
+			others := contractListOthers(list, cfg.RaftAdv)
+			switch {
+			case len(nodes) > 0:
+				if len(others) > 0 {
+					cfg.JoinAddrs = strings.Join(others, ",")
+					log.Printf("RA-TLS: using contract node list for join: %s", cfg.JoinAddrs)
+				}
+			case len(others) == 0:
+				// The list names only this node; it forms
+				// alone, through createCluster below.
+			default:
+				formed = runFormationFlow(mainCtx, cfg, clstrClient, str, httpServ, credStr, others)
 			}
 		}
 	}
-	joinedExisting := false
-	if len(probeAddrs) > 0 {
-		joinedExisting = probeJoinCluster(mainCtx, cfg, clstrClient, str, credStr, probeAddrs)
-		if joinedExisting {
-			log.Printf("RA-TLS: the probe joined an existing cluster; this node does not bootstrap")
-		} else {
-			log.Printf("RA-TLS: no existing cluster answered the probe; bootstrapping as the designated bootstrapper")
-		}
-	}
-	if !joinedExisting {
+	if !formed {
 		if err := createCluster(mainCtx, cfg, len(nodes) > 0, clstrClient, str, httpServ, credStr); err != nil {
 			log.Fatalf("clustering failure: %s", err.Error())
 		}
+	}
+	// Formation has settled on every path that reaches this
+	// point (a failure above is fatal), so the formation write
+	// gate opens. The yield path closes and reopens it around
+	// its own work.
+	if formationGate != nil {
+		formationGate.Settle()
 	}
 
 	// Tell the user the node is ready for HTTP, giving some advice on how to connect.
@@ -857,53 +886,127 @@ func createClusterClient(cfg *Config, clstr *cluster.Service) (*cluster.Client, 
 	return clstrClient, nil
 }
 
-// Formation retry budgets for the adjudicated formation modes
-// (ratlsboot.AdjudicateFormation). The probe runs against a
-// wall-clock deadline, formationProbeDeadline, measured from
-// the start of the probe: a cluster that already exists
-// answers a join inside that window, and when the deadline
-// expires with no answer the designated node bootstraps at
-// once. The deadline, not an attempt count, ends the probe;
-// the per-attempt dial timeout (the cluster connect timeout,
-// capped at the time remaining) and the retry interval only
-// size a single attempt inside the window. The join budget
-// has to outlast the designated bootstrapper's own startup
-// (in the enclave that alone takes a minute or more) plus its
-// probe, so a fresh node started at the same moment as its
-// bootstrapper still lands its join.
+// Formation timing budgets. The follow phase runs against a
+// wall-clock deadline, formationFollowDeadline, measured from
+// its start: a cluster that already exists answers a join
+// inside that window, and the deadline, not an attempt count,
+// ends the phase; the per-attempt dial timeout (the cluster
+// connect timeout, capped at the time remaining) and the
+// retry interval only size a single attempt inside the
+// window. The announce window is short: every node that is
+// going to take part is already up and announcing, so a few
+// rounds of exchanges settle who is alive. The join budget
+// for an announce-phase winner has to outlast that winner's
+// own remaining formation (its announce window may close
+// after this node's, and in the enclave its startup is slow),
+// so a fresh node started at the same moment as the winner
+// still lands its join.
 const (
-	formationProbeDeadline = 60 * time.Second
-	formationProbeInterval = 4 * time.Second
-	formationJoinAttempts  = 45
-	formationJoinInterval  = 4 * time.Second
+	formationFollowDeadline        = 60 * time.Second
+	formationFollowInterval        = 4 * time.Second
+	formationAnnounceWindow        = 10 * time.Second
+	formationAnnounceRoundInterval = 2 * time.Second
+	formationReannounceInterval    = 5 * time.Second
+	formationJoinAttempts          = 45
+	formationJoinInterval          = 4 * time.Second
 )
 
-// probeJoinCluster makes a bounded attempt to join an existing
-// cluster through any of the given peer addresses, for a fresh
-// designated bootstrapper (see ratlsboot.Formation). The bound
-// is the formationProbeDeadline wall clock, measured from the
-// start of the probe: each attempt's dial timeout is capped
-// at the time remaining, no attempt starts after the
+// contractListOthers returns the advertised Raft addresses of
+// a contract node list other than this node's own. Entries
+// with an empty Raft address name no reachable node and take
+// no part.
+func contractListOthers(list []registry.NodeEntry, self string) []string {
+	var others []string
+	for _, n := range list {
+		if n.Raft != "" && n.Raft != self {
+			others = append(others, n.Raft)
+		}
+	}
+	return others
+}
+
+// runFormationFlow runs the follow-and-announce formation flow
+// for a fresh node facing a multi-node contract list, and
+// reports whether formation settled through it. One cycle is:
+// follow (join attempts against every other entry inside the
+// follow deadline), then the announce window and its verdict
+// (ratlsboot.DecideFormation). A cycle that cannot settle --
+// the announced winner never appears within its join budget
+// -- is followed by another cycle; the formation write gate
+// stays closed throughout, so an unsettled node serves no
+// writes however many cycles it takes.
+func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+	httpServ *httpd.Service, credStr *auth.CredentialsStore, others []string) bool {
+	for {
+		// Follow: any cluster that already exists, including
+		// one a fellow fresh node is in the middle of
+		// forming, answers a join inside the deadline.
+		if followJoinCluster(ctx, cfg, client, str, credStr, others) {
+			log.Printf("RA-TLS formation: joined an existing cluster during the follow phase")
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		// Announce: exchange announcements with whoever is
+		// alive and take the verdict every participant
+		// computes identically.
+		log.Printf("RA-TLS formation: no join succeeded within %s; entering the announce phase", formationFollowDeadline)
+		seen := formationAnn.AnnounceWindow(ctx, others, formationAnnounceWindow, formationAnnounceRoundInterval)
+		if ctx.Err() != nil {
+			return false
+		}
+		d := ratlsboot.DecideFormation(formationAnn.Own(), seen)
+		switch d.Action {
+		case ratlsboot.ActionJoinExisting:
+			log.Printf("RA-TLS formation: node %s at %s announced an existing cluster; joining it", d.Winner.ID, d.Winner.Addr)
+			if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
+				return true
+			}
+		case ratlsboot.ActionJoinWinner:
+			log.Printf("RA-TLS formation: node %s at %s is the smallest announcer; joining it", d.Winner.ID, d.Winner.Addr)
+			if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
+				return true
+			}
+		case ratlsboot.ActionBootstrap:
+			log.Printf("RA-TLS formation: this node is the smallest announcer; bootstrapping a new cluster")
+			formationAnn.SetBootstrapped()
+			formationAnn.AnnounceNow(ctx, others)
+			if err := createCluster(ctx, cfg, false, client, str, httpServ, credStr); err != nil {
+				log.Fatalf("clustering failure: %s", err.Error())
+			}
+			go singletonAnnounceLoop(ctx, str, others)
+			return true
+		}
+		log.Printf("RA-TLS formation: the announce phase did not settle formation; cycling back to the follow phase")
+	}
+}
+
+// followJoinCluster is the follow phase: it tries to join an
+// existing cluster through any of the given peer addresses
+// inside the formationFollowDeadline wall clock, measured
+// from the start of the phase. Each attempt's dial timeout is
+// capped at the time remaining, no attempt starts after the
 // deadline, and the retry sleep is truncated at the deadline,
-// so the probe ends at the deadline whether or not any
+// so the phase ends at the deadline whether or not any
 // attempt is still outstanding. It reports whether the node
 // joined; a peer with no leader yet (a fellow fresh node
 // still forming) refuses the join, so a fully fresh
 // deployment never produces a false success here.
-func probeJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
 	credStr *auth.CredentialsStore, addrs []string) bool {
-	deadline := time.Now().Add(formationProbeDeadline)
+	deadline := time.Now().Add(formationFollowDeadline)
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return false
 		}
-		// Bound this attempt by the time left in the probe
+		// Bound this attempt by the time left in the follow
 		// window: the cluster client's connect timeout is the
 		// per-attempt dial timeout, so no attempt can run past
 		// the deadline by more than the joiner's own response
-		// window. With several probe addresses the budget is
-		// split across them, since one attempt walks them all.
+		// window. With several addresses the budget is split
+		// across them, since one attempt walks them all.
 		attemptTimeout := cfg.ClusterConnectTimeout
 		perAddr := remaining / time.Duration(max(len(addrs), 1))
 		if attemptTimeout <= 0 || attemptTimeout > perAddr {
@@ -913,7 +1016,7 @@ func probeJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, 
 		if wsClusterDialer != nil {
 			attemptClient = cluster.NewClient(wsClusterDialer, attemptTimeout)
 		}
-		joiner := cluster.NewJoiner(attemptClient, 1, formationProbeInterval)
+		joiner := cluster.NewJoiner(attemptClient, 1, formationFollowInterval)
 		joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
 		j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
 		if err == nil {
@@ -924,7 +1027,7 @@ func probeJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, 
 			return false
 		}
 		// Sleep between attempts, never past the deadline.
-		sleep := formationProbeInterval
+		sleep := formationFollowInterval
 		if left := time.Until(deadline); left < sleep {
 			sleep = left
 		}
@@ -937,6 +1040,168 @@ func probeJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, 
 		case <-time.After(sleep):
 		}
 	}
+}
+
+// joinClusterTarget joins this node to the cluster at one
+// address, with the formation join budget. It is the announce
+// verdict's join: the target is a node that has announced
+// itself as the winner or as an existing cluster, and the
+// budget outlasts its own remaining formation.
+func joinClusterTarget(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+	credStr *auth.CredentialsStore, addr string) bool {
+	joiner := cluster.NewJoiner(client, formationJoinAttempts, formationJoinInterval)
+	joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
+	j, err := joiner.Do(ctx, []string{addr}, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
+	if err != nil {
+		log.Printf("RA-TLS formation: join of %s failed: %s", addr, err.Error())
+		return false
+	}
+	log.Println("successfully joined cluster at", j)
+	return true
+}
+
+// singletonAnnounceLoop keeps a formed singleton announcing
+// itself as bootstrapped, so a node that starts later (or was
+// unreachable during this node's own formation) learns of the
+// existing cluster inside its own announce window. It stops
+// mattering once this node's configuration holds another
+// server; the announcer's own predicate checks that on every
+// tick.
+func singletonAnnounceLoop(ctx context.Context, str *store.Store, others []string) {
+	t := time.NewTicker(formationReannounceInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if formationAnn == nil || !formationAnn.Bootstrapped() {
+			continue
+		}
+		if nodes, err := str.Nodes(); err != nil || len(nodes) != 1 {
+			continue
+		}
+		formationAnn.AnnounceNow(ctx, others)
+	}
+}
+
+var formationYieldMu sync.Mutex
+
+// formationYield is the yield net's handler, invoked when a
+// bootstrapped announcement from a same-measurement peer is
+// learned. It acts only on a node that bootstrapped through
+// the formation flow in this process and is still the only
+// server of its configuration; on any other node the meeting
+// is not a formation question and is ignored. The decision
+// itself is ratlsboot.DecideYield.
+func formationYield(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+	credStr *auth.CredentialsStore, peer ratlsboot.Announcement) {
+	formationYieldMu.Lock()
+	defer formationYieldMu.Unlock()
+	if ctx.Err() != nil || formationAnn == nil || formationGate == nil || !formationAnn.Bootstrapped() {
+		return
+	}
+	nodes, err := str.Nodes()
+	if err != nil || len(nodes) != 1 || nodes[0].ID != str.ID() {
+		return
+	}
+	committed, err := storeHasCommittedData(str)
+	if err != nil {
+		log.Printf("RA-TLS formation: yield check against node %s failed: %s", peer.ID, err.Error())
+		return
+	}
+	switch ratlsboot.DecideYield(cfg.NodeID, true, committed, peer) {
+	case ratlsboot.YieldIgnore:
+		return
+	case ratlsboot.YieldHaltCommitted:
+		log.Fatalf("RA-TLS formation: this node (ID %s) bootstrapped its own cluster and has committed data, and node %s at %s also bootstrapped its own cluster; this node must not yield with committed data and the two clusters must not be merged; stopping for manual intervention",
+			cfg.NodeID, peer.ID, peer.Addr)
+	case ratlsboot.YieldAbandonAndJoin:
+		log.Printf("RA-TLS formation: node %s at %s bootstrapped a cluster and outranks this node, and this node has committed nothing; abandoning this node's cluster state and joining it",
+			peer.ID, peer.Addr)
+		formationGate.Unsettle()
+		if err := str.Close(true); err != nil {
+			log.Fatalf("RA-TLS formation: yield: failed to close the store: %s", err.Error())
+		}
+		if err := wipeClusterState(cfg.DataPath); err != nil {
+			log.Fatalf("RA-TLS formation: yield: failed to destroy this node's cluster state: %s", err.Error())
+		}
+		if err := str.Open(); err != nil {
+			log.Fatalf("RA-TLS formation: yield: failed to reopen the store: %s", err.Error())
+		}
+		formationAnn.ClearBootstrapped()
+		if !joinClusterTarget(ctx, cfg, client, str, credStr, peer.Addr) {
+			log.Fatalf("RA-TLS formation: yield: failed to join node %s at %s", peer.ID, peer.Addr)
+		}
+		formationGate.Settle()
+		log.Printf("RA-TLS formation: yielded and joined node %s at %s", peer.ID, peer.Addr)
+	}
+}
+
+// storeHasCommittedData reports whether the store's Raft log
+// holds anything beyond the bootstrap configuration entry:
+// the last log index past the configuration entry at index 1,
+// or any entry ever applied to the database. It fails closed:
+// a store whose state cannot be read has not been shown to be
+// empty.
+func storeHasCommittedData(str *store.Store) (bool, error) {
+	stats, err := str.Stats()
+	if err != nil {
+		return false, err
+	}
+	raftStats, ok := stats["raft"].(map[string]any)
+	if !ok {
+		return false, fmt.Errorf("store stats carry no raft section")
+	}
+	lastLogValue, ok := raftStats["last_log_index"]
+	if !ok {
+		return false, fmt.Errorf("store stats carry no raft last_log_index")
+	}
+	lastLog, ok := lastLogValue.(int64)
+	if !ok {
+		return false, fmt.Errorf("raft last_log_index has unexpected type %T", lastLogValue)
+	}
+	appliedValue, ok := stats["db_applied_index"]
+	if !ok {
+		return false, fmt.Errorf("store stats carry no db_applied_index")
+	}
+	applied, ok := appliedValue.(uint64)
+	if !ok {
+		return false, fmt.Errorf("db_applied_index has unexpected type %T", appliedValue)
+	}
+	return lastLog > 1 || applied > 0, nil
+}
+
+// clusterStateEntries names every file and directory in a
+// node data directory that carries cluster (Raft) state, per
+// the store package's on-disk layout. The configuration cache
+// file and the extensions directory are not cluster state and
+// are kept: destroying cluster state must not destroy the
+// node's configuration or identity.
+var clusterStateEntries = []string{
+	"raft.db",        // the Raft log
+	"db.sqlite",      // the FSM database
+	"db.sqlite-wal",  // its write-ahead log
+	"db.sqlite-shm",  // its shared-memory file
+	"wsnapshots",     // Raft snapshots
+	"wal-staging",    // snapshot WAL staging
+	"clean_snapshot", // the clean-snapshot marker copy
+	"applied_index",  // the applied-index record
+	"raft",           // the peers recovery directory
+}
+
+// wipeClusterState destroys a node's cluster state in its
+// data directory (see clusterStateEntries), leaving the node
+// exactly as a fresh node that has never formed or joined a
+// cluster.
+func wipeClusterState(dir string) error {
+	for _, name := range clusterStateEntries {
+		if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 func createCluster(ctx context.Context, cfg *Config, hasPeers bool, client *cluster.Client, str *store.Store,

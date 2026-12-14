@@ -1,114 +1,203 @@
 package ratlsboot
 
 import (
-	"reflect"
+	"errors"
+	"fmt"
 	"testing"
-
-	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
-func entries(addrs ...string) []registry.NodeEntry {
-	out := make([]registry.NodeEntry, 0, len(addrs))
-	for _, a := range addrs {
-		out = append(out, registry.NodeEntry{Raft: a})
-	}
-	return out
+func ann(id string, bootstrapped bool) Announcement {
+	return Announcement{ID: id, Addr: id + ":4002", Bootstrapped: bootstrapped}
 }
 
-func TestAdjudicateFormation(t *testing.T) {
-	const (
-		n1 = "ratls-node1:4002"
-		n2 = "ratls-node2:4002"
-		n3 = "ratls-node3:4002"
-	)
+func TestDecideFormation(t *testing.T) {
+	self := ann("db2", false)
 	tests := []struct {
-		name     string
-		nodes    []registry.NodeEntry
-		self     string
-		hasState bool
-		want     Formation
+		name       string
+		self       Announcement
+		seen       []Announcement
+		wantAction FormationAction
+		wantWinner string
 	}{
 		{
-			name: "no list at all",
-			want: Formation{Mode: FormationSolo},
+			name:       "no announcements: self bootstraps",
+			self:       self,
+			seen:       nil,
+			wantAction: ActionBootstrap,
+			wantWinner: "db2",
 		},
 		{
-			name:  "list names only self",
-			nodes: entries(n1),
-			self:  n1,
-			want:  Formation{Mode: FormationSolo, Designated: n1},
+			name:       "smaller announcer wins",
+			self:       self,
+			seen:       []Announcement{ann("db1", false)},
+			wantAction: ActionJoinWinner,
+			wantWinner: "db1",
 		},
 		{
-			name:     "list names only self, with state",
-			nodes:    entries(n1),
-			self:     n1,
-			hasState: true,
-			want:     Formation{Mode: FormationSolo, Designated: n1},
+			name:       "larger announcer loses",
+			self:       self,
+			seen:       []Announcement{ann("db3", false)},
+			wantAction: ActionBootstrap,
+			wantWinner: "db2",
 		},
 		{
-			name:  "fresh designated of two bootstraps after probing",
-			nodes: entries(n1, n2),
-			self:  n1,
-			want:  Formation{Mode: FormationProbeThenBootstrap, Designated: n1, JoinAddrs: []string{n2}},
+			name:       "smallest of several announcers wins",
+			self:       ann("db3", false),
+			seen:       []Announcement{ann("db2", false), ann("db1", false)},
+			wantAction: ActionJoinWinner,
+			wantWinner: "db1",
 		},
 		{
-			name:  "fresh second of two joins the designated",
-			nodes: entries(n1, n2),
-			self:  n2,
-			want:  Formation{Mode: FormationJoinDesignated, Designated: n1, JoinAddrs: []string{n1}},
+			name:       "bootstrapped peer means an existing cluster, whatever its ID",
+			self:       self,
+			seen:       []Announcement{ann("db9", true)},
+			wantAction: ActionJoinExisting,
+			wantWinner: "db9",
 		},
 		{
-			name:     "state wins for the designated: join all, never bootstrap",
-			nodes:    entries(n1, n2),
-			self:     n1,
-			hasState: true,
-			want:     Formation{Mode: FormationJoinAll, Designated: n1, JoinAddrs: []string{n2}},
+			name:       "existing cluster outranks a smaller candidacy",
+			self:       ann("db3", false),
+			seen:       []Announcement{ann("db1", false), ann("db9", true)},
+			wantAction: ActionJoinExisting,
+			wantWinner: "db9",
 		},
 		{
-			name:     "state wins for a non-designated node: join all",
-			nodes:    entries(n1, n2),
-			self:     n2,
-			hasState: true,
-			want:     Formation{Mode: FormationJoinAll, Designated: n1, JoinAddrs: []string{n1}},
+			name:       "smallest of several existing clusters is joined",
+			self:       self,
+			seen:       []Announcement{ann("db9", true), ann("db5", true)},
+			wantAction: ActionJoinExisting,
+			wantWinner: "db5",
 		},
 		{
-			name:  "fresh node not in the list joins the designated",
-			nodes: entries(n1, n2),
-			self:  n3,
-			want:  Formation{Mode: FormationJoinDesignated, Designated: n1, JoinAddrs: []string{n1}},
-		},
-		{
-			name:  "fresh designated of three probes both others",
-			nodes: entries(n1, n2, n3),
-			self:  n1,
-			want:  Formation{Mode: FormationProbeThenBootstrap, Designated: n1, JoinAddrs: []string{n2, n3}},
-		},
-		{
-			name:  "fresh third of three joins only the designated, not every other",
-			nodes: entries(n1, n2, n3),
-			self:  n3,
-			want:  Formation{Mode: FormationJoinDesignated, Designated: n1, JoinAddrs: []string{n1}},
-		},
-		{
-			name:  "entries without a raft address take no part: only usable entry is self",
-			nodes: entries("", n2),
-			self:  n2,
-			want:  Formation{Mode: FormationSolo, Designated: n2},
-		},
-		{
-			name:  "entries without a raft address take no part: designation falls to the next usable entry",
-			nodes: entries("", n1, n2),
-			self:  n2,
-			want:  Formation{Mode: FormationJoinDesignated, Designated: n1, JoinAddrs: []string{n1}},
+			name:       "own echo in the seen set changes nothing",
+			self:       self,
+			seen:       []Announcement{ann("db2", false), ann("db3", false)},
+			wantAction: ActionBootstrap,
+			wantWinner: "db2",
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := AdjudicateFormation(tc.nodes, tc.self, tc.hasState)
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("AdjudicateFormation(%v, %q, %v) = %+v, want %+v",
-					tc.nodes, tc.self, tc.hasState, got, tc.want)
+			got := DecideFormation(tc.self, tc.seen)
+			if got.Action != tc.wantAction || got.Winner.ID != tc.wantWinner {
+				t.Fatalf("DecideFormation(%s, %v) = (%d, %s), want (%d, %s)",
+					tc.self.ID, tc.seen, got.Action, got.Winner.ID, tc.wantAction, tc.wantWinner)
 			}
 		})
+	}
+}
+
+func TestDecideYield(t *testing.T) {
+	tests := []struct {
+		name      string
+		selfID    string
+		singleton bool
+		committed bool
+		peer      Announcement
+		want      YieldDecision
+	}{
+		{
+			name:      "smaller clean bootstrapper: yield",
+			selfID:    "db2",
+			singleton: true,
+			committed: false,
+			peer:      ann("db1", true),
+			want:      YieldAbandonAndJoin,
+		},
+		{
+			name:      "smaller bootstrapper but this node has committed data: halt",
+			selfID:    "db2",
+			singleton: true,
+			committed: true,
+			peer:      ann("db1", true),
+			want:      YieldHaltCommitted,
+		},
+		{
+			name:      "larger bootstrapper: ignore, it must yield to this node",
+			selfID:    "db1",
+			singleton: true,
+			committed: false,
+			peer:      ann("db2", true),
+			want:      YieldIgnore,
+		},
+		{
+			name:      "peer has not bootstrapped: ignore",
+			selfID:    "db2",
+			singleton: true,
+			committed: false,
+			peer:      ann("db1", false),
+			want:      YieldIgnore,
+		},
+		{
+			name:      "this node is not a lone bootstrapper: ignore",
+			selfID:    "db2",
+			singleton: false,
+			committed: false,
+			peer:      ann("db1", true),
+			want:      YieldIgnore,
+		},
+		{
+			name:      "peer is this node itself: ignore",
+			selfID:    "db2",
+			singleton: true,
+			committed: false,
+			peer:      ann("db2", true),
+			want:      YieldIgnore,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := DecideYield(tc.selfID, tc.singleton, tc.committed, tc.peer)
+			if got != tc.want {
+				t.Fatalf("DecideYield(%s, singleton=%v, committed=%v, %v) = %d, want %d",
+					tc.selfID, tc.singleton, tc.committed, tc.peer, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormationGate(t *testing.T) {
+	g := NewFormationGate()
+	if err := g.Check(); !errors.Is(err, ErrFormationPending) {
+		t.Fatalf("closed gate Check() = %v, want ErrFormationPending", err)
+	}
+	if !IsFormationPending(fmt.Errorf("database returned 503: %w", ErrFormationPending)) {
+		t.Fatal("IsFormationPending does not recognise the flattened gate refusal")
+	}
+	if IsFormationPending(errors.New("leader not found")) {
+		t.Fatal("IsFormationPending recognises an unrelated error")
+	}
+	if IsFormationPending(nil) {
+		t.Fatal("IsFormationPending recognises nil")
+	}
+	g.Settle()
+	if err := g.Check(); err != nil {
+		t.Fatalf("settled gate Check() = %v, want nil", err)
+	}
+	g.Unsettle()
+	if err := g.Check(); !errors.Is(err, ErrFormationPending) {
+		t.Fatalf("unsettled gate Check() = %v, want ErrFormationPending", err)
+	}
+}
+
+func TestAnnounceTable(t *testing.T) {
+	tab := newAnnounceTable()
+	tab.record(ann("db2", false))
+	tab.record(ann("db1", false))
+	tab.record(ann("db2", true))
+	got := tab.snapshot()
+	if len(got) != 2 || got[0].ID != "db1" || got[1].ID != "db2" || !got[1].Bootstrapped {
+		t.Fatalf("snapshot = %v, want db1 then db2 (bootstrapped)", got)
+	}
+	// A later non-bootstrapped record must not downgrade a
+	// bootstrapped one.
+	tab.record(ann("db2", false))
+	got = tab.snapshot()
+	if !got[1].Bootstrapped {
+		t.Fatalf("bootstrapped record was downgraded: %v", got)
+	}
+	tab.clear()
+	if got := tab.snapshot(); len(got) != 0 {
+		t.Fatalf("snapshot after clear = %v, want empty", got)
 	}
 }

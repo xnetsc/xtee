@@ -225,10 +225,10 @@ func Run(ctx context.Context, cfg *Config) error {
 	dbClient := appgw.NewUnixDBClient(cfg.DBSocket)
 	sessions := &appgw.SessionStore{DB: dbClient, TTL: cfg.SessionTTL, Now: boot.Clock.Now}
 	// The database cluster may still be forming when the host
-	// starts: a fresh node can spend minutes joining its cluster
-	// (or, as designated bootstrapper, probing before it
-	// bootstraps), and for all of that time the store answers
-	// schema creation with a leader-absence error. That state is
+	// starts: a fresh node can spend minutes following and
+	// announcing before its cluster exists, and for all of that
+	// time the store answers schema creation with a
+	// leader-absence error or the formation gate's refusal. That state is
 	// not a failure, so it is retried until the store is usable,
 	// however long formation takes; when formation truly fails
 	// the database half exits fatally and ends the process, so
@@ -339,8 +339,13 @@ func Run(ctx context.Context, cfg *Config) error {
 // whose write cannot be forwarded yet), as opposed to a genuine
 // failure. The store surfaces leader absence in exactly these
 // two forms: the HTTP layer's "leader not found" response and
-// the execute path's "not leader" result error.
+// the execute path's "not leader" result error. The formation
+// write gate's refusal is the third not-ready form: while the
+// database half's cluster formation has not settled it refuses
+// every write, and that refusal, too, ends on its own once
+// formation settles.
 func schemaNotReady(err error) bool {
 	return strings.Contains(err.Error(), "leader not found") ||
-		strings.Contains(err.Error(), "not leader")
+		strings.Contains(err.Error(), "not leader") ||
+		ratlsboot.IsFormationPending(err)
 }
