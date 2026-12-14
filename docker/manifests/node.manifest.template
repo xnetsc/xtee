@@ -142,6 +142,15 @@ sgx.trusted_files = [
 # a property of the container runtime, not of the node.
 sgx.allowed_files = [
   "file:/etc/resolv.conf",
+{% if env.get('DIRECT') == '1' %}
+  # In direct mode the LibOS applies these lists too: without
+  # the entries below the node can neither read its software
+  # node file nor write under the plain data mount (in SGX
+  # mode the data mount is the encrypted one and the node
+  # file is unused).
+  "file:/app/node.json",
+  "file:/data/",
+{% endif %}
 ]
 
 # The CA root bundle mounted above is deliberately not in
