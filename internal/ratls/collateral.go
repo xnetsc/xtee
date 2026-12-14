@@ -369,19 +369,26 @@ func (p *HTTPCollateralProvider) effectiveBaseURL() string {
 	return u
 }
 
-// fetchBody retrieves a collateral response body on its own.
+// fetchBody retrieves a collateral response body from a path
+// relative to the effective base URL.
 func (p *HTTPCollateralProvider) fetchBody(ctx context.Context, path string) ([]byte, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.effectiveBaseURL()+path, nil)
+	return p.fetchBodyURL(ctx, p.effectiveBaseURL()+path)
+}
+
+// fetchBodyURL retrieves a collateral response body from a fully
+// qualified URL.
+func (p *HTTPCollateralProvider) fetchBodyURL(ctx context.Context, rawurl string) ([]byte, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawurl, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 	resp, err := p.Client.Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("fetch collateral %s: %w", path, err)
+		return nil, nil, fmt.Errorf("fetch collateral %s: %w", rawurl, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, nil, fmt.Errorf("fetch collateral %s: status %s", path, resp.Status)
+		return nil, nil, fmt.Errorf("fetch collateral %s: status %s", rawurl, resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
@@ -445,9 +452,26 @@ func (p *HTTPCollateralProvider) QEIdentity(ctx context.Context) ([]byte, []byte
 	return d.json, d.chain, nil
 }
 
+// intelRootCACRLURL is the CRL distribution point Intel's SGX CA
+// certificates name for the root CA's revocation list. Intel's
+// public PCS does not serve the root CA CRL (the /rootcacrl path
+// exists only on a PCCS), so when the endpoint in force is the
+// Intel PCS default, the list is fetched from the distribution
+// point instead. The verifier checks the list's signature against
+// the chain's root certificate, so the fetch source is not part
+// of the trust decision.
+const intelRootCACRLURL = "https://certificates.trustedservices.intel.com/IntelSGXRootCA.der"
+
 // RootCACRL implements CollateralProvider.
 func (p *HTTPCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) {
-	return p.fetchCRL(ctx, "/sgx/certification/v4/rootcacrl", func() *cachedCRL {
+	if p.effectiveBaseURL() == DefaultCollateralBaseURL {
+		return p.fetchCRL(ctx, intelRootCACRLURL, func() *cachedCRL {
+			return p.rootCRL
+		}, func(c *cachedCRL) {
+			p.rootCRL = c
+		})
+	}
+	return p.fetchCRL(ctx, p.effectiveBaseURL()+"/sgx/certification/v4/rootcacrl", func() *cachedCRL {
 		return p.rootCRL
 	}, func(c *cachedCRL) {
 		p.rootCRL = c
@@ -457,18 +481,19 @@ func (p *HTTPCollateralProvider) RootCACRL(ctx context.Context) ([]byte, error) 
 // PCKCRL implements CollateralProvider. The ca argument is the
 // PCK CA selector Intel PCS uses: "processor" or "platform".
 func (p *HTTPCollateralProvider) PCKCRL(ctx context.Context, ca string) ([]byte, error) {
-	return p.fetchCRL(ctx, "/sgx/certification/v4/pckcrl?ca="+url.QueryEscape(ca), func() *cachedCRL {
+	return p.fetchCRL(ctx, p.effectiveBaseURL()+"/sgx/certification/v4/pckcrl?ca="+url.QueryEscape(ca), func() *cachedCRL {
 		return p.pckCRLs[ca]
 	}, func(c *cachedCRL) {
 		p.pckCRLs[ca] = c
 	})
 }
 
-// fetchCRL serves one revocation list: the cached list while it
-// is within the lifetime it declares, a fresh fetch otherwise. A
-// failed fetch is an error: the caller fails the verification
-// rather than enforcing a stale list or skipping the check.
-func (p *HTTPCollateralProvider) fetchCRL(ctx context.Context, path string, get func() *cachedCRL, put func(*cachedCRL)) ([]byte, error) {
+// fetchCRL serves one revocation list from a fully qualified
+// URL: the cached list while it is within the lifetime it
+// declares, a fresh fetch otherwise. A failed fetch is an error:
+// the caller fails the verification rather than enforcing a
+// stale list or skipping the check.
+func (p *HTTPCollateralProvider) fetchCRL(ctx context.Context, url string, get func() *cachedCRL, put func(*cachedCRL)) ([]byte, error) {
 	p.effectiveBaseURL() // consult the source on every verification; drops caches on a URL change
 	p.mu.Lock()
 	c := get()
@@ -476,7 +501,7 @@ func (p *HTTPCollateralProvider) fetchCRL(ctx context.Context, path string, get 
 	if p.freshCRL(c) {
 		return c.raw, nil
 	}
-	body, _, err := p.fetchBody(ctx, path)
+	body, _, err := p.fetchBodyURL(ctx, url)
 	if err != nil {
 		return nil, err
 	}
