@@ -28,10 +28,6 @@
 //	                             so they take priority, and unlisted
 //	                             dependencies resolve at the
 //	                             enclave's own library paths.
-//	RATLS_HOST_SOCKET            Unix socket address for the business
-//	                             logic (default "@ratls-business";
-//	                             a leading @ is an abstract socket, so
-//	                             the host needs no writable path)
 //	RATLS_HOST_DB_SOCKET         Unix socket of this node's own
 //	                             database HTTP API (a filesystem
 //	                             path, or an abstract address with
@@ -91,7 +87,6 @@ type Config struct {
 	Plugin          string
 	PluginsAllowed  []string
 	PluginDeps      []string
-	SocketAddr      string
 	DBSocket        string
 	ConfigCachePath string
 	SoftNodeFile    string
@@ -130,7 +125,6 @@ func ConfigFromEnv() (*Config, error) {
 		Plugin:          os.Getenv("RATLS_HOST_PLUGIN"),
 		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
 		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
-		SocketAddr:      os.Getenv("RATLS_HOST_SOCKET"),
 		DBSocket:        os.Getenv("RATLS_HOST_DB_SOCKET"),
 		ConfigCachePath: os.Getenv("RATLS_HOST_CONFIG_CACHE"),
 		SoftNodeFile:    os.Getenv("RATLS_SOFT_NODE_FILE"),
@@ -160,9 +154,6 @@ func ConfigFromEnv() (*Config, error) {
 			return nil, fmt.Errorf("RATLS_HOST_PORT: %w", err)
 		}
 		c.Port = p
-	}
-	if c.SocketAddr == "" {
-		c.SocketAddr = "@ratls-business"
 	}
 	if v := os.Getenv("RATLS_SESSION_TTL_SECONDS"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -293,22 +284,14 @@ func Run(ctx context.Context, cfg *Config) error {
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}
 	frameworkServices.now = boot.Clock.Now
 
-	if err := loadAndStartPlugin(cfg.Plugin, cfg.SocketAddr, cfg.PluginDeps); err != nil {
+	pluginTransport, err := loadAndStartPlugin(cfg.Plugin, cfg.PluginDeps)
+	if err != nil {
 		return fmt.Errorf("load business library: %w", err)
 	}
-	// A successful RatlsPluginStart return is the business
-	// library's readiness signal: the plugin contract
-	// (pluginapi/ratls_plugin.h) requires the library to be
-	// listening and accepting on SocketAddr by the time it
-	// returns. The host deliberately does not probe the socket
-	// with a connection of its own: a connection opened before
-	// the peer is accepting is a failure mode of this socket
-	// path under Gramine, where the connection's first use,
-	// including its close, can wait indefinitely in the
-	// platform layer. The node's main waits for the database
-	// socket's serving signal instead of probing it, for the
-	// same reason.
-	log.Printf("business library %s started, listening on %s", cfg.Plugin, cfg.SocketAddr)
+	// There is no socket on this hop: the library returned its
+	// event callbacks from RatlsPluginStart, and the gateway
+	// drives them in process through the plugin transport.
+	log.Printf("business library %s started", cfg.Plugin)
 
 	verifier := appgw.NewOAuthVerifier(cfg.GoogleClientIDs, cfg.AppleClientIDs)
 	verifier.Now = boot.Clock.Now
@@ -322,7 +305,7 @@ func Run(ctx context.Context, cfg *Config) error {
 	// the database store, so serving a request does not query the
 	// database every time. The database remains the system of
 	// record; the cache only spares the read on the hot path.
-	gw := appgw.NewServer(verifier, appgw.NewCachedSessions(sessions), cfg.SocketAddr)
+	gw := appgw.NewServer(verifier, appgw.NewCachedSessions(sessions), pluginTransport)
 	// The gateway refuses every app request until the coordinated
 	// clock has adopted an anchor: all time on its serving path is
 	// coordinated time (the session store and the OAuth verifier

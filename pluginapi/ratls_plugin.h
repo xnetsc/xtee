@@ -1,25 +1,71 @@
-/* ratls_plugin.h: the stable interface between the trusted framework
- * host and a business-logic shared library.
+/* ratls_plugin.h: the interface between the trusted framework host
+ * and a business-logic shared library, version 2.
  *
  * The framework stays stable; the business logic in the shared
  * library can change at any time. The framework loads the library,
  * calls RatlsPluginStart once, and provides trusted services
  * (database storage through SQL, outbound network) through
- * RatlsFrameworkAPI. The business logic listens on the given Unix
- * socket address as an HTTP server and receives the framework's
- * decrypted app requests there in plaintext.
+ * RatlsFrameworkAPI. In return the library hands the framework a
+ * set of event callbacks (RatlsPluginEvents).
+ *
+ * There is no socket between the framework and the business logic.
+ * App requests reach the business logic as a connection-style
+ * event stream, in process:
+ *
+ *   - open: a client arrived. The event carries only the
+ *     host-assigned client id.
+ *   - data: content for a client id, called as many times as
+ *     content arrives. The content is the raw HTTP request byte
+ *     stream: request head and body concatenated, in the order
+ *     the host received them. The host does not parse the stream
+ *     and does not split head from body; the business logic
+ *     parses it itself. Returning non-zero kills that client:
+ *     the host stops delivering its events and ends it.
+ *   - close: the client disconnected. No more events arrive for
+ *     that client.
+ *
+ * Both stream directions use the one stream prototype,
+ * RatlsStreamFunc: the host's data event and the framework's
+ * client_send entry are the same function shape. The len 0 call
+ * is NOT symmetric, however. In the host-to-library direction it
+ * only means the client's request body is fully delivered: the
+ * client id stays usable, the library processes the request as
+ * usual and answers through client_send; the empty data call
+ * carries no closing meaning at all. Only in the
+ * library-to-host direction does a len 0 call retire the id:
+ * when the business logic calls client_send with len 0, the
+ * response is fully sent and the host actively ends that client
+ * connection rather than leaving it hanging. There is no
+ * separate end-notification entry.
+ *
+ * Event order is guaranteed per client id. Events for different
+ * clients may be delivered concurrently, so the event callbacks
+ * must be safe under concurrent calls, and the framework's client
+ * entries are likewise safe to call concurrently for different
+ * clients (calls for one client are the caller's own ordering
+ * responsibility).
  */
 #ifndef RATLS_PLUGIN_H
 #define RATLS_PLUGIN_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+/* The one stream prototype, shared by both directions of the
+ * client hop: delivers bytes for a client id, in order. A call
+ * with len 0 (data may be NULL) ends that direction's stream.
+ * Returns 0 on success; a non-zero return from the data event
+ * kills the client, and a non-zero return from client_send means
+ * the client is unknown or already ended. */
+typedef int (*RatlsStreamFunc)(uint64_t client_id, const void *data,
+                               size_t len);
+
 typedef struct RatlsFrameworkAPI {
-  /* API version. Currently 1. New fields are only ever appended. */
+  /* API version. Currently 2. New fields are only ever appended. */
   uint32_t version;
 
   /* Execute a write SQL statement. params_json is a JSON array of
@@ -54,22 +100,46 @@ typedef struct RatlsFrameworkAPI {
    * must take it from here, never from the system clock, whose
    * later changes cannot disturb the coordinated clock. */
   int64_t (*now_unix_nano)(void);
+
+  /* Push response bytes for a client: the raw HTTP response byte
+   * stream, sent to that client in call order. May be called any
+   * number of times. A call with len 0 is the end of the client:
+   * the host ends the client connection on receiving it, and the
+   * client id is retired from that moment: the host delivers no
+   * further events for it (not even close), and the business
+   * logic must not send for it again; further sends fail. */
+  RatlsStreamFunc client_send;
 } RatlsFrameworkAPI;
 
-/* The one entry point the framework calls after loading the library.
- * socket_addr is the Unix socket address the business logic must
- * listen on as an HTTP server; a leading @ denotes an abstract
- * socket. api is valid for the lifetime of the process. Return 0 on
- * success, non-zero if startup failed.
- *
- * A successful return is the readiness signal: it must mean the
- * business logic is already listening on socket_addr and accepting
- * connections. The framework does not probe the socket to check;
- * it starts forwarding requests as soon as Start has returned, so
- * a library that returns success before it is accepting breaks
- * that contract. */
-typedef int (*RatlsPluginStartFunc)(const char *socket_addr,
-                                    const RatlsFrameworkAPI *api);
+/* The event callbacks the business logic returns from
+ * RatlsPluginStart. All three must be set. */
+typedef struct RatlsPluginEvents {
+  /* Events version. Currently 2. */
+  uint32_t version;
+
+  /* A client arrived. Return 0 to accept the client, non-zero
+   * to refuse it (the host then ends it without further events). */
+  int (*open)(uint64_t client_id);
+
+  /* Raw HTTP request bytes for a client, in order: head and body
+   * concatenated, exactly as the host received them. A call with
+   * len 0 ends the request stream. Return 0 to continue, non-zero
+   * to kill this client. */
+  RatlsStreamFunc data;
+
+  /* The client disconnected. No more events arrive for this
+   * client. The return value is ignored. */
+  int (*close)(uint64_t client_id);
+} RatlsPluginEvents;
+
+/* The one entry point the framework calls after loading the
+ * library. api is valid for the lifetime of the process. On
+ * success the entry point stores a pointer to the library's
+ * RatlsPluginEvents in *events_out (the pointed-to struct must
+ * stay valid for the lifetime of the process) and returns 0.
+ * A non-zero return aborts the host's startup. */
+typedef int (*RatlsPluginStartFunc)(const RatlsFrameworkAPI *api,
+                                    const RatlsPluginEvents **events_out);
 
 #define RATLS_PLUGIN_START_NAME "RatlsPluginStart"
 

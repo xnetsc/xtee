@@ -2,7 +2,6 @@ package appgw
 
 import (
 	"bytes"
-	"context"
 	"crypto/mlkem"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -11,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"time"
 )
@@ -50,8 +48,9 @@ func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID
 
 // Server is the framework host's app-facing HTTP server. It
 // terminates OAuth authentication and the session encrypted channel,
-// and forwards every other request, decrypted, in plaintext over a
-// Unix socket to the business logic, returning the business logic's
+// and forwards every other request, decrypted, to the business
+// logic through the host's plugin transport (an in-process,
+// event-driven hop with no socket), returning the business logic's
 // response re-encrypted into the session channel.
 type Server struct {
 	Verifier *OAuthVerifier
@@ -68,30 +67,22 @@ type Server struct {
 	// wires it to the coordinated clock; when nil, requests are
 	// served (the gateway is also used in tests without one).
 	ClockReady func() bool
-	// SocketAddr is the Unix socket address of the business logic,
-	// in the form accepted by net.Dial("unix", ...). An address
-	// starting with @ is an abstract socket.
-	SocketAddr string
+	// Transport carries forwarded requests to the business logic.
+	// The framework host supplies the plugin event transport; a nil
+	// Transport makes forwarding fail closed.
+	Transport http.RoundTripper
 
 	httpClient *http.Client
 }
 
-// NewServer creates a Server forwarding to the given socket address.
-func NewServer(v *OAuthVerifier, sessions SessionRepository, socketAddr string) *Server {
-	return &Server{
-		Verifier:   v,
-		Sessions:   sessions,
-		SocketAddr: socketAddr,
-		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					var d net.Dialer
-					return d.DialContext(ctx, "unix", socketAddr)
-				},
-			},
-		},
+// NewServer creates a Server forwarding through the given
+// transport (the host's in-process plugin transport).
+func NewServer(v *OAuthVerifier, sessions SessionRepository, transport http.RoundTripper) *Server {
+	s := &Server{Verifier: v, Sessions: sessions, Transport: transport}
+	if transport != nil {
+		s.httpClient = &http.Client{Timeout: 60 * time.Second, Transport: transport}
 	}
+	return s
 }
 
 // Handler returns the HTTP handler for the app-facing listener.
@@ -247,8 +238,9 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleForward decrypts the request envelope with the session key,
-// forwards the plaintext request over the Unix socket, and encrypts
-// the response back into the session channel.
+// forwards the plaintext request to the business logic through the
+// plugin transport, and encrypts the response back into the
+// session channel.
 func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.Header.Get("X-Session-Id")
 	if sessionID == "" {
@@ -318,6 +310,10 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	fwd.Header.Set("X-User-Id", sess.UserID)
 	fwd.Header.Set("X-User-Provider", sess.Provider)
 	fwd.Header.Set("X-Session-Id", sess.ID)
+	if s.httpClient == nil {
+		http.Error(w, "business logic unreachable: no plugin transport configured", http.StatusBadGateway)
+		return
+	}
 	resp, err := s.httpClient.Do(fwd)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("business logic unreachable: %v", err), http.StatusBadGateway)

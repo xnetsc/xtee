@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -159,14 +158,29 @@ func (s *stubDB) Query(_ context.Context, sql string, params ...any) ([]string, 
 	return nil, nil, nil
 }
 
-func TestForwardRoundTrip(t *testing.T) {
-	// Business logic on a Unix socket.
-	sock := "@appgw-test-" + t.Name()
-	ln, err := net.Listen("unix", sock)
+// handlerTransport is the test stand-in for the host's plugin
+// transport: it carries a forwarded request straight to the
+// business handler, in process, the way the event-driven plugin
+// hop does.
+type handlerTransport struct{ h http.Handler }
+
+func (t handlerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(req.Body)
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	defer ln.Close()
+	r := httptest.NewRequest(req.Method, req.URL.String(), strings.NewReader(string(body)))
+	r.Header = req.Header.Clone()
+	rec := httptest.NewRecorder()
+	t.h.ServeHTTP(rec, r)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func businessTransport(h http.Handler) http.RoundTripper { return handlerTransport{h} }
+
+func TestForwardRoundTrip(t *testing.T) {
 	biz := http.NewServeMux()
 	biz.HandleFunc("/notes", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-User-Id") != "user-1" {
@@ -177,8 +191,6 @@ func TestForwardRoundTrip(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"stored":true}`))
 	})
-	go func() { _ = http.Serve(ln, biz) }()
-
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	key := []byte("0123456789abcdef0123456789abcdef")
@@ -187,7 +199,7 @@ func TestForwardRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := NewServer(nil, store, sock)
+	srv := NewServer(nil, store, businessTransport(biz))
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

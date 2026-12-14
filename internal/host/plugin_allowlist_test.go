@@ -21,8 +21,13 @@ func TestPluginAllowlist(t *testing.T) {
 	src := filepath.Join(dir, "plugin.c")
 	if err := os.WriteFile(src, []byte(`
 #include "ratls_plugin.h"
-int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
-	(void)socket_addr; (void)api;
+static int ev_noop_open(uint64_t id) { (void)id; return 0; }
+static int ev_noop_data(uint64_t id, const void *d, size_t n) { (void)id; (void)d; (void)n; return 0; }
+static int ev_noop_close(uint64_t id) { (void)id; return 0; }
+static RatlsPluginEvents ev = {2, ev_noop_open, ev_noop_data, ev_noop_close};
+int RatlsPluginStart(const RatlsFrameworkAPI *api, const RatlsPluginEvents **events_out) {
+	(void)api;
+	*events_out = &ev;
 	return 0;
 }
 `), 0o644); err != nil {
@@ -64,7 +69,7 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 	if cfg.Plugin != pluginPath {
 		t.Fatalf("config plugin = %q, want %q", cfg.Plugin, pluginPath)
 	}
-	if err := loadAndStartPlugin(pluginPath, "@ratls-allowlist-test", nil); err != nil {
+	if _, err := loadAndStartPlugin(pluginPath, nil); err != nil {
 		t.Fatalf("plugin on the allowlist did not load: %v", err)
 	}
 

@@ -50,38 +50,37 @@ cat > "$W/registry.json" <<EOF
 {"nodeMeasurements": ["$M", "$M2"]}
 EOF
 
-start_node() { # $1 = node file, $2 = raft addr, $3 = data dir, $4 = app port, $5 = business socket, $6 = tag
-  "$W/rqlited" -node-id "$6" -raft-addr "$2" \
+start_node() { # $1 = node file, $2 = raft addr, $3 = data dir, $4 = app port, $5 = tag
+  "$W/rqlited" -node-id "$5" -raft-addr "$2" \
     -ratls -ratls-soft-node-file "$1" \
     -ratls-registry-file "$W/registry.json" \
-    "$3" > "$W/$6-db.log" 2>&1 &
+    "$3" > "$W/$5-db.log" 2>&1 &
   for i in $(seq 1 50); do
-    grep -q "service listening on" "$W/$6-db.log" && break || sleep 0.4
+    grep -q "service listening on" "$W/$5-db.log" && break || sleep 0.4
   done
-  grep -q "RA-TLS enabled" "$W/$6-db.log"
+  grep -q "RA-TLS enabled" "$W/$5-db.log"
   RATLS_HOST_PORT="$4" \
   RATLS_HOST_PLUGIN="$W/business.so" \
   RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
-  RATLS_HOST_SOCKET="$5" \
   RATLS_HOST_DB_SOCKET="$3/db.sock" \
   RATLS_SOFT_NODE_FILE="$1" \
   RATLS_REGISTRY_FILE="$W/registry.json" \
   RATLS_GOOGLE_CLIENT_IDS=test-client-id \
   RATLS_GOOGLE_JWKS_URL="http://127.0.0.1:18080/jwks.json" \
-  "$W/ratls-host" > "$W/$6-host.log" 2>&1 &
+  "$W/ratls-host" > "$W/$5-host.log" 2>&1 &
   for i in $(seq 1 75); do
-    grep -q "serving app clients" "$W/$6-host.log" && break || sleep 0.4
+    grep -q "serving app clients" "$W/$5-host.log" && break || sleep 0.4
   done
-  grep -q "business library" "$W/$6-host.log"
+  grep -q "business library" "$W/$5-host.log"
 }
 
 "$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
 
-start_node "$W/auth/node-node.json" localhost:4002 "$W/dbdata" 3000 "@ratls-business" db1
+start_node "$W/auth/node-node.json" localhost:4002 "$W/dbdata" 3000 db1
 echo "node (expected measurement): serving"
 
-start_node "$W/auth/node-node2.json" localhost:4102 "$W/dbdata2" 3001 "@ratls-business-2" db2
+start_node "$W/auth/node-node2.json" localhost:4102 "$W/dbdata2" 3001 db2
 echo "node (other measurement): serving"
 
 appclient() { # $1 = base URL, $2 = expected measurements

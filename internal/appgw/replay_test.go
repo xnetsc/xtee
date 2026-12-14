@@ -3,7 +3,6 @@ package appgw
 import (
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -223,12 +222,6 @@ func TestCachedRecordSequenceFastPathSkipsDatabase(t *testing.T) {
 // in arbitrary order are all forwarded, and the response envelope
 // carries the request's sequence.
 func TestForwardRejectsReplayedSequence(t *testing.T) {
-	sock := "@appgw-test-" + t.Name()
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
 	var calls atomic.Int64
 	biz := http.NewServeMux()
 	biz.HandleFunc("/notes", func(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +230,6 @@ func TestForwardRejectsReplayedSequence(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"stored":true}`))
 	})
-	go func() { _ = http.Serve(ln, biz) }()
 
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
@@ -252,7 +244,7 @@ func TestForwardRejectsReplayedSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := NewServer(nil, store, sock)
+	srv := NewServer(nil, store, businessTransport(biz))
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

@@ -132,13 +132,12 @@ setup_again() {
 }
 
 HOST_RPC="$RPC"
-# start_host <log> <port> <db-data-dir> <business-socket-name>
+# start_host <log> <port> <db-data-dir>
 start_host_nowait() {
   RATLS_HOST_PORT="$2" \
   RATLS_HOST_PLUGIN="$W/business.so" \
   RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
   RATLS_HOST_DB_SOCKET="$3/db.sock" \
-  RATLS_HOST_SOCKET="@ratls-business-$4" \
   RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
   RATLS_REGISTRY_RPC="$HOST_RPC" \
   RATLS_CONTRACT_ADDR="$C1" \
@@ -150,7 +149,7 @@ start_host_nowait() {
 }
 
 start_host() {
-  start_host_nowait "$1" "$2" "$3" "$4"
+  start_host_nowait "$1" "$2" "$3"
   for i in $(seq 1 100); do
     grep -q "serving app clients" "$1" && break || sleep 0.4
   done
@@ -238,7 +237,7 @@ sleep 1
 
 # Node1's gateway starts while the contract node list names ONE
 # node.
-start_host "$W/host.log" 3000 "$W/dbdata" 1
+start_host "$W/host.log" 3000 "$W/dbdata"
 HOST1_PID=$HOST_PID
 grep -q "business library" "$W/host.log" && echo "node1 gateway: up, contract mode, one-node list"
 run_app 3000 "hello-from-contract-e2e"
@@ -260,7 +259,7 @@ for i in $(seq 1 75); do
   grep -q "successfully joined cluster" "$W/rqlited2.log" && break || sleep 0.4
 done
 grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "node2 database: joined cluster through the contract node list"
-start_host "$W/host2.log" 3100 "$W/dbdata2" 2
+start_host "$W/host2.log" 3100 "$W/dbdata2"
 HOST2_PID=$HOST_PID
 
 start_db db3n localhost:4202 "$W/dbdata3n" "$W/rqlited3n.log"
@@ -269,7 +268,7 @@ for i in $(seq 1 75); do
   grep -q "successfully joined cluster" "$W/rqlited3n.log" && break || sleep 0.4
 done
 grep -q "successfully joined cluster" "$W/rqlited3n.log" && echo "node3 database: joined cluster through the contract node list"
-start_host "$W/host3.log" 3200 "$W/dbdata3n" 3
+start_host "$W/host3.log" 3200 "$W/dbdata3n"
 
 # Kill node1 whole (database and gateway: one node). The
 # remaining two nodes hold quorum, and the app flow still
@@ -285,7 +284,7 @@ done
 run_app 3100 "hello-through-node2-final"
 echo "app flow: OK through node2's gateway with node1 down"
 start_db1 "$W/rqlited1b.log"
-start_host "$W/host1b.log" 3000 "$W/dbdata" 1
+start_host "$W/host1b.log" 3000 "$W/dbdata"
 HOST1_PID=$HOST_PID
 echo "node1: restarted"
 
@@ -327,7 +326,7 @@ kill "$HOST1_PID" 2>/dev/null || true
 wait "$HOST1_PID" 2>/dev/null || true
 stop_chain
 
-start_host_nowait "$W/host-gate.log" 3000 "$W/dbdata" 1
+start_host_nowait "$W/host-gate.log" 3000 "$W/dbdata"
 assert_startup_exit "$W/host-gate.log" "gateway process, chain down" "$HOST_PID"
 
 mkdir -p "$W/dbdata9"
@@ -412,7 +411,7 @@ kill "$DB7_PID" $PROXY_PID 2>/dev/null || true
 # ---------------------------------------------------------------------------
 # 4. Migration to a successor contract.
 # ---------------------------------------------------------------------------
-start_host "$W/host1c.log" 3000 "$W/dbdata" 1
+start_host "$W/host1c.log" 3000 "$W/dbdata"
 HOST1_PID=$HOST_PID
 C2=$(RPC_URL="$RPC" CHAIN_ID="$CHAIN_ID" NODES_JSON="$NODES_FULL" TCB_POLICY_JSON="$TCB_POLICY_JSON" \
   NODEM="$M" ACTION=migrate OLD="$C1" admin | grep '^ADDR=' | cut -d= -f2)

@@ -90,7 +90,6 @@ start_host() {
   RATLS_HOST_PLUGIN="$W/business.so" \
   RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
   RATLS_HOST_DB_SOCKET="$W/dbdata/db.sock" \
-  RATLS_HOST_SOCKET="@ratls-business-onefollower" \
   RATLS_HOST_CONFIG_CACHE="$W/dbdata/ratls-config.json" \
   RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
   RATLS_REGISTRY_RPC="$1" \

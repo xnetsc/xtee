@@ -58,7 +58,6 @@ RATLS_HOST_PORT=3000 \
 RATLS_HOST_PLUGIN="$W/business.so" \
 RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
 RATLS_HOST_DB_SOCKET="$W/dbdata/db.sock" \
-RATLS_HOST_SOCKET="@ratls-business" \
 RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
 RATLS_REGISTRY_FILE="$W/registry.json" \
 RATLS_GOOGLE_CLIENT_IDS=test-client-id \

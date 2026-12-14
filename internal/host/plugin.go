@@ -13,20 +13,32 @@ extern int hostDBQuery(char *sql, char *params_json, char **result_json_out, cha
 extern int hostHTTPRequest(char *method, char *url, char *headers_json, char *body, char **result_json_out, char **err_out);
 extern void hostFreeString(char *s);
 extern int64_t hostNowUnixNano(void);
+extern int hostClientSend(uint64_t client_id, void *data, size_t len);
 
 static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	static RatlsFrameworkAPI api;
-	api.version = 1;
+	api.version = 2;
 	api.db_execute = (int (*)(const char *, const char *, char **))hostDBExecute;
 	api.db_query = (int (*)(const char *, const char *, char **, char **))hostDBQuery;
 	api.http_request = (int (*)(const char *, const char *, const char *, const char *, char **, char **))hostHTTPRequest;
 	api.free_string = hostFreeString;
 	api.now_unix_nano = hostNowUnixNano;
+	api.client_send = (RatlsStreamFunc)hostClientSend;
 	return &api;
 }
 
-static int ratlsCallStart(void *fn, const char *socket_addr, const RatlsFrameworkAPI *api) {
-	return ((RatlsPluginStartFunc)fn)(socket_addr, api);
+static int ratlsCallStart(void *fn, const RatlsFrameworkAPI *api, const RatlsPluginEvents **events_out) {
+	return ((RatlsPluginStartFunc)fn)(api, events_out);
+}
+
+static int ratlsEventOpen(const RatlsPluginEvents *ev, uint64_t client_id) {
+	return ev->open(client_id);
+}
+static int ratlsEventData(const RatlsPluginEvents *ev, uint64_t client_id, const void *data, size_t len) {
+	return ev->data(client_id, data, len);
+}
+static int ratlsEventClose(const RatlsPluginEvents *ev, uint64_t client_id) {
+	return ev->close(client_id);
 }
 
 static const char *ratlsDLError(void) { return dlerror(); }
@@ -34,6 +46,7 @@ static const char *ratlsDLError(void) { return dlerror(); }
 import "C"
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -41,6 +54,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -181,9 +196,177 @@ func hostNowUnixNano() C.int64_t {
 	return C.int64_t(frameworkServices.now().UnixNano())
 }
 
-// loadAndStartPlugin loads the business library at path and calls its
-// RatlsPluginStart entry point with the socket address and the
-// framework API.
+// pluginClient is one in-flight forwarded request on the plugin
+// event hop. The plugin pushes the raw response byte stream with
+// client_send, which the transport reads as the response; the
+// plugin's client_end notification closes the stream, which is
+// what ends the client connection on this side.
+type pluginClient struct {
+	pw   *io.PipeWriter
+	once sync.Once
+	// ended is set when the business library ends the client with
+	// an empty client_send: from that moment the id is retired,
+	// the host delivers no further events for it (not even the
+	// close event), and further sends for it fail.
+	ended atomic.Bool
+}
+
+var pluginClients = struct {
+	sync.Mutex
+	m map[uint64]*pluginClient
+}{m: make(map[uint64]*pluginClient)}
+
+//export hostClientSend
+func hostClientSend(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C.int {
+	if length == 0 {
+		// An empty send is the end of the client: the host ends
+		// the client connection on receiving it. Closing the pipe
+		// gives the response reader its end of stream, and the
+		// transport retires the client id with it.
+		pluginClients.Lock()
+		c := pluginClients.m[uint64(clientID)]
+		delete(pluginClients.m, uint64(clientID))
+		pluginClients.Unlock()
+		if c == nil {
+			return 1
+		}
+		c.ended.Store(true)
+		_ = c.pw.Close()
+		return 0
+	}
+	pluginClients.Lock()
+	c := pluginClients.m[uint64(clientID)]
+	pluginClients.Unlock()
+	if c == nil {
+		return 1
+	}
+	buf := C.GoBytes(data, C.int(length))
+	if _, err := c.pw.Write(buf); err != nil {
+		return 1
+	}
+	return 0
+}
+
+// pluginTransport is the gateway's transport to the business
+// logic: an http.RoundTripper over the plugin's event callbacks.
+// One forwarded request maps to one client id: open on arrival,
+// the raw HTTP request byte stream (head and body concatenated,
+// exactly as http.Request.Write serialises it) delivered through
+// data events, close when the client goes away. The response is
+// the raw byte stream the plugin pushes back, parsed by
+// http.ReadResponse.
+type pluginTransport struct {
+	events *C.RatlsPluginEvents
+	nextID atomic.Uint64
+}
+
+type eventWriter struct {
+	t  *pluginTransport
+	id uint64
+	c  *pluginClient
+}
+
+func (w *eventWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if w.c.ended.Load() {
+		return 0, fmt.Errorf("client %d already ended by the business library", w.id)
+	}
+	rc := C.ratlsEventData(w.t.events, C.uint64_t(w.id), unsafe.Pointer(&p[0]), C.size_t(len(p)))
+	if rc != 0 {
+		return 0, fmt.Errorf("business library killed client %d (data event returned %d)", w.id, int(rc))
+	}
+	return len(p), nil
+}
+
+// disconnect ends a client from the host side: the plugin gets
+// its close event and the response stream is closed with err.
+// A client the plugin already ended with an empty send gets no
+// close event: its id is retired and no event may follow.
+func (t *pluginTransport) disconnect(id uint64, c *pluginClient, err error) {
+	c.once.Do(func() {
+		pluginClients.Lock()
+		delete(pluginClients.m, id)
+		pluginClients.Unlock()
+		if !c.ended.Load() {
+			_ = C.ratlsEventClose(t.events, C.uint64_t(id))
+		}
+		if err != nil {
+			_ = c.pw.CloseWithError(err)
+		} else {
+			_ = c.pw.Close()
+		}
+	})
+}
+
+type clientBody struct {
+	io.ReadCloser
+	onClose func()
+	once    sync.Once
+}
+
+func (b *clientBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.onClose)
+	return err
+}
+
+func (t *pluginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	id := t.nextID.Add(1)
+	pr, pw := io.Pipe()
+	c := &pluginClient{pw: pw}
+	pluginClients.Lock()
+	pluginClients.m[id] = c
+	pluginClients.Unlock()
+
+	ctx := req.Context()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			t.disconnect(id, c, ctx.Err())
+		case <-done:
+		}
+	}()
+
+	go func() {
+		if rc := C.ratlsEventOpen(t.events, C.uint64_t(id)); rc != 0 {
+			_ = pw.CloseWithError(fmt.Errorf("business library refused client %d (open returned %d)", id, int(rc)))
+			return
+		}
+		// http.Request.Write serialises the request head and then
+		// streams the body: exactly the concatenated raw stream
+		// the data events carry.
+		if err := req.Write(&eventWriter{t: t, id: id, c: c}); err != nil {
+			t.disconnect(id, c, err)
+			return
+		}
+		// An empty data call ends this direction's stream: the
+		// request is fully delivered. A client the plugin has
+		// already ended gets no further events at all.
+		if c.ended.Load() {
+			return
+		}
+		if rc := C.ratlsEventData(t.events, C.uint64_t(id), nil, 0); rc != 0 {
+			t.disconnect(id, c, fmt.Errorf("business library killed client %d at end of request stream (data event returned %d)", id, int(rc)))
+		}
+	}()
+
+	resp, err := http.ReadResponse(bufio.NewReader(pr), req)
+	if err != nil {
+		t.disconnect(id, c, err)
+		return nil, fmt.Errorf("business library response: %w", err)
+	}
+	resp.Body = &clientBody{ReadCloser: resp.Body, onClose: func() { t.disconnect(id, c, nil) }}
+	return resp, nil
+}
+
+// loadAndStartPlugin loads the business library at path and calls
+// its RatlsPluginStart entry point with the framework API. The
+// library returns its event callbacks, which the returned
+// transport drives.
 //
 // Dependency resolution: the dependency libraries named in deps are
 // packaged next to the business library. They are loaded by full
@@ -196,7 +379,7 @@ func hostNowUnixNano() C.int64_t {
 // changes, which the dependency test in this package demonstrates
 // the need to avoid.) Preloaded dependencies are matched by their
 // SONAME, which dependency libraries carry in practice.
-func loadAndStartPlugin(path, socketAddr string, deps []string) error {
+func loadAndStartPlugin(path string, deps []string) (*pluginTransport, error) {
 	dir := filepath.Dir(path)
 	for _, dep := range deps {
 		depPath := filepath.Join(dir, dep)
@@ -208,7 +391,7 @@ func loadAndStartPlugin(path, socketAddr string, deps []string) error {
 		}
 		C.free(unsafe.Pointer(cDep))
 		if h == nil {
-			return fmt.Errorf("loading dependency %s of business library %s: %s", depPath, path, err)
+			return nil, fmt.Errorf("loading dependency %s of business library %s: %s", depPath, path, err)
 		}
 	}
 
@@ -216,18 +399,20 @@ func loadAndStartPlugin(path, socketAddr string, deps []string) error {
 	defer C.free(unsafe.Pointer(cPath))
 	handle := C.dlopen(cPath, C.RTLD_NOW|C.RTLD_GLOBAL)
 	if handle == nil {
-		return fmt.Errorf("dlopen %s: %s", path, C.GoString(C.ratlsDLError()))
+		return nil, fmt.Errorf("dlopen %s: %s", path, C.GoString(C.ratlsDLError()))
 	}
 	cName := C.CString(C.RATLS_PLUGIN_START_NAME)
 	defer C.free(unsafe.Pointer(cName))
 	fn := C.dlsym(handle, cName)
 	if fn == nil {
-		return fmt.Errorf("library %s does not export %s", path, C.RATLS_PLUGIN_START_NAME)
+		return nil, fmt.Errorf("library %s does not export %s", path, C.RATLS_PLUGIN_START_NAME)
 	}
-	cSock := C.CString(socketAddr)
-	defer C.free(unsafe.Pointer(cSock))
-	if rc := C.ratlsCallStart(fn, cSock, C.ratlsMakeAPI()); rc != 0 {
-		return fmt.Errorf("%s in %s returned %d", C.RATLS_PLUGIN_START_NAME, path, int(rc))
+	var events *C.RatlsPluginEvents
+	if rc := C.ratlsCallStart(fn, C.ratlsMakeAPI(), &events); rc != 0 {
+		return nil, fmt.Errorf("%s in %s returned %d", C.RATLS_PLUGIN_START_NAME, path, int(rc))
 	}
-	return nil
+	if events == nil || events.open == nil || events.data == nil || events.close == nil {
+		return nil, fmt.Errorf("%s in %s returned no usable event callbacks", C.RATLS_PLUGIN_START_NAME, path)
+	}
+	return &pluginTransport{events: events}, nil
 }

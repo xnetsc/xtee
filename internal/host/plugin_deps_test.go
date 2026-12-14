@@ -37,9 +37,15 @@ func TestLoadPluginWithDependency(t *testing.T) {
 	pluginSrc := write("plugin.c", `
 #include "ratls_plugin.h"
 extern int a_value(void);
-int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
-	(void)socket_addr; (void)api;
-	return a_value();
+static int ev_noop_open(uint64_t id) { (void)id; return 0; }
+static int ev_noop_data(uint64_t id, const void *d, size_t n) { (void)id; (void)d; (void)n; return 0; }
+static int ev_noop_close(uint64_t id) { (void)id; return 0; }
+static RatlsPluginEvents ev = {2, ev_noop_open, ev_noop_data, ev_noop_close};
+int RatlsPluginStart(const RatlsFrameworkAPI *api, const RatlsPluginEvents **events_out) {
+	(void)api;
+	if (a_value() != 0) return 1;
+	*events_out = &ev;
+	return 0;
 }
 `)
 	pluginPath := filepath.Join(dir, "business.so")
@@ -52,7 +58,7 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 
 	// Dependency listed and present next to the business library:
 	// the load succeeds.
-	if err := loadAndStartPlugin(pluginPath, "@ratls-test", []string{"liba.so"}); err != nil {
+	if _, err := loadAndStartPlugin(pluginPath, []string{"liba.so"}); err != nil {
 		t.Fatalf("load with listed dependency present failed: %v", err)
 	}
 
@@ -74,9 +80,15 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 	plugin2Src := write2("plugin2.c", `
 #include "ratls_plugin.h"
 extern int b_value(void);
-int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
-	(void)socket_addr; (void)api;
-	return b_value();
+static int ev_noop_open(uint64_t id) { (void)id; return 0; }
+static int ev_noop_data(uint64_t id, const void *d, size_t n) { (void)id; (void)d; (void)n; return 0; }
+static int ev_noop_close(uint64_t id) { (void)id; return 0; }
+static RatlsPluginEvents ev = {2, ev_noop_open, ev_noop_data, ev_noop_close};
+int RatlsPluginStart(const RatlsFrameworkAPI *api, const RatlsPluginEvents **events_out) {
+	(void)api;
+	if (b_value() != 0) return 1;
+	*events_out = &ev;
+	return 0;
 }
 `)
 	plugin2Path := filepath.Join(dir2, "business2.so")
@@ -85,7 +97,7 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 	if err := os.Rename(filepath.Join(dir2, "libb.so"), filepath.Join(dir2, "libb.so.hidden")); err != nil {
 		t.Fatal(err)
 	}
-	if err := loadAndStartPlugin(plugin2Path, "@ratls-test", []string{"libb.so"}); err == nil {
+	if _, err := loadAndStartPlugin(plugin2Path, []string{"libb.so"}); err == nil {
 		t.Fatal("load with the listed dependency missing succeeded, want failure")
 	}
 }

@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -292,21 +291,14 @@ func TestOAuthVerifyKeyAddedLater(t *testing.T) {
 func TestAuthEndpointProviders(t *testing.T) {
 	f := newOAuthFixture(t)
 
-	sock := "@appgw-test-" + t.Name()
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
 	biz := http.NewServeMux()
 	biz.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, "user=%s provider=%s", r.Header.Get("X-User-Id"), r.Header.Get("X-User-Provider"))
 	})
-	go func() { _ = http.Serve(ln, biz) }()
 
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
-	srv := NewServer(f.verifier, store, sock)
+	srv := NewServer(f.verifier, store, businessTransport(biz))
 	srv.Signer = newFakeAuthSigner(t)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -491,7 +483,7 @@ func TestAuthNonceBinding(t *testing.T) {
 	f := newOAuthFixture(t)
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
-	srv := NewServer(f.verifier, store, "@appgw-test-nonce-binding")
+	srv := NewServer(f.verifier, store, nil)
 	signer := newFakeAuthSigner(t)
 	srv.Signer = signer
 	ts := httptest.NewServer(srv.Handler())

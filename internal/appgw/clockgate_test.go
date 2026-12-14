@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,18 +24,10 @@ import (
 func TestClockGateRefusesUntilInitialised(t *testing.T) {
 	f := newOAuthFixture(t)
 
-	// Business logic on a Unix socket.
-	sock := "@appgw-test-" + t.Name()
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
 	biz := http.NewServeMux()
 	biz.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("user=" + r.Header.Get("X-User-Id")))
 	})
-	go func() { _ = http.Serve(ln, biz) }()
 
 	db := &stubDB{sessions: map[string][]any{}}
 	// current is the clock the gateway's time is wired to; the
@@ -50,7 +41,7 @@ func TestClockGateRefusesUntilInitialised(t *testing.T) {
 	nowFn := func() time.Time { return current.Now() }
 	store := &SessionStore{DB: db, TTL: time.Hour, Now: nowFn}
 	f.verifier.Now = nowFn
-	srv := NewServer(f.verifier, store, sock)
+	srv := NewServer(f.verifier, store, businessTransport(biz))
 	srv.Signer = newFakeAuthSigner(t)
 	srv.ClockReady = func() bool { return current.Initialized() }
 	ts := httptest.NewServer(srv.Handler())

@@ -67,26 +67,25 @@ grep -q "successfully joined cluster" "$W/rqlited2.log" && echo "node2 database:
 "$W/e2e-jwks" 127.0.0.1:18080 test-client-id user-123 > "$W/jwks.out" 2>"$W/jwks.log" &
 sleep 1
 
-start_host() { # $1 = port, $2 = db data dir, $3 = business socket, $4 = log
+start_host() { # $1 = port, $2 = db data dir, $3 = log
   RATLS_HOST_PORT="$1" \
   RATLS_HOST_PLUGIN="$W/business.so" \
   RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
   RATLS_HOST_DB_SOCKET="$2/db.sock" \
-  RATLS_HOST_SOCKET="$3" \
   RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
   RATLS_REGISTRY_FILE="$W/registry.json" \
   RATLS_GOOGLE_CLIENT_IDS=test-client-id \
   RATLS_GOOGLE_JWKS_URL="http://127.0.0.1:18080/jwks.json" \
-  "$W/ratls-host" > "$4" 2>&1 &
+  "$W/ratls-host" > "$3" 2>&1 &
   for i in $(seq 1 75); do
-    grep -q "serving app clients" "$4" && break || sleep 0.4
+    grep -q "serving app clients" "$3" && break || sleep 0.4
   done
-  grep -q "business library" "$4"
+  grep -q "business library" "$3"
 }
 
-start_host 3000 "$W/dbdata" "@ratls-business-1" "$W/host.log"
+start_host 3000 "$W/dbdata" "$W/host.log"
 echo "node1 gateway: business library started"
-start_host 3100 "$W/dbdata2" "@ratls-business-2" "$W/host2.log"
+start_host 3100 "$W/dbdata2" "$W/host2.log"
 echo "node2 gateway: business library started"
 
 "$W/e2e-logscan-client" -base http://127.0.0.1:3000 \

@@ -7,15 +7,22 @@
 //
 //   - The framework loads the library with dlopen and calls the
 //     exported entry point once:
-//     int RatlsPluginStart(const char *socket_addr,
-//     const RatlsFrameworkAPI *api). Returning non-zero aborts the
-//     host's startup, so start the library's own serving goroutine
-//     and return promptly; do not block in the entry point.
-//   - socket_addr is the Unix socket address the library must
-//     listen on as an HTTP server; a leading @ denotes an abstract
-//     socket. The framework forwards decrypted app requests there
-//     in plaintext HTTP, with the authenticated user id in the
-//     X-User-Id header and the session id in X-Session-Id.
+//     int RatlsPluginStart(const RatlsFrameworkAPI *api,
+//     const RatlsPluginEvents **events_out). The library stores
+//     the framework API and returns its event callbacks.
+//     Returning non-zero aborts the host's startup.
+//   - There is no socket between the framework and the library.
+//     App requests arrive as events: open(client_id) when a
+//     client arrives, data(client_id, bytes) carrying the raw
+//     HTTP request byte stream (head and body concatenated, in
+//     arrival order; a zero-length call ends the request stream),
+//     and close(client_id) when the client disconnects. The
+//     library parses the request stream itself (here with
+//     http.ReadRequest over a per-client pipe).
+//   - The library answers through the framework API's client_send
+//     entry, the same stream shape in the other direction: raw
+//     HTTP response bytes per client id, as many calls as it
+//     takes, and a zero-length send ends the client.
 //   - api stays valid for the lifetime of the process. Through it
 //     the framework provides trusted services: database storage
 //     through SQL (db_execute, db_query) and outbound HTTP
@@ -43,6 +50,10 @@ package main
 #include <stdlib.h>
 #include "ratls_plugin.h"
 
+extern int goPluginOpen(uint64_t client_id);
+extern int goPluginData(uint64_t client_id, void *data, size_t len);
+extern int goPluginClose(uint64_t client_id);
+
 static int callDBExecute(const RatlsFrameworkAPI *api, const char *sql, const char *params, char **err) {
 	return api->db_execute(sql, params, err);
 }
@@ -52,13 +63,27 @@ static int callDBQuery(const RatlsFrameworkAPI *api, const char *sql, const char
 static void callFree(const RatlsFrameworkAPI *api, char *s) {
 	api->free_string(s);
 }
+static int callClientSend(const RatlsFrameworkAPI *api, uint64_t client_id, const void *data, size_t len) {
+	return api->client_send(client_id, data, len);
+}
+
+static const RatlsPluginEvents *ratlsMakeEvents(void) {
+	static RatlsPluginEvents ev;
+	ev.version = 2;
+	ev.open = goPluginOpen;
+	ev.data = (RatlsStreamFunc)goPluginData;
+	ev.close = goPluginClose;
+	return &ev;
+}
 */
 import "C"
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -153,15 +178,173 @@ func dbQuery(sql string, params []any) (*queryResult, error) {
 	return &res, nil
 }
 
+// client is one in-flight app request. The host's data events
+// write the raw request stream into the pipe; the client's own
+// goroutine parses it with http.ReadRequest and answers through
+// client_send.
+type client struct {
+	pw *io.PipeWriter
+}
+
+var clients = struct {
+	sync.Mutex
+	m map[uint64]*client
+}{m: make(map[uint64]*client)}
+
+//export goPluginOpen
+func goPluginOpen(clientID C.uint64_t) C.int {
+	pr, pw := io.Pipe()
+	c := &client{pw: pw}
+	clients.Lock()
+	clients.m[uint64(clientID)] = c
+	clients.Unlock()
+	go serveClient(uint64(clientID), pr)
+	return 0
+}
+
+//export goPluginData
+func goPluginData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C.int {
+	clients.Lock()
+	c := clients.m[uint64(clientID)]
+	clients.Unlock()
+	if c == nil {
+		return 1
+	}
+	if length == 0 {
+		// Zero length ends the request stream.
+		_ = c.pw.Close()
+		return 0
+	}
+	if _, err := c.pw.Write(C.GoBytes(data, C.int(length))); err != nil {
+		return 1
+	}
+	return 0
+}
+
+//export goPluginClose
+func goPluginClose(clientID C.uint64_t) C.int {
+	clients.Lock()
+	c := clients.m[uint64(clientID)]
+	delete(clients.m, uint64(clientID))
+	clients.Unlock()
+	if c != nil {
+		_ = c.pw.CloseWithError(io.ErrClosedPipe)
+	}
+	return 0
+}
+
+// sendWriter pushes response bytes for one client through the
+// framework's client_send entry.
+type sendWriter struct{ id uint64 }
+
+func (w sendWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if rc := C.callClientSend(api, C.uint64_t(w.id), unsafe.Pointer(&p[0]), C.size_t(len(p))); rc != 0 {
+		return 0, fmt.Errorf("client_send for client %d returned %d", w.id, int(rc))
+	}
+	return len(p), nil
+}
+
+// endClient ends a client with the zero-length send.
+func endClient(id uint64) {
+	_ = C.callClientSend(api, C.uint64_t(id), nil, 0)
+	clients.Lock()
+	delete(clients.m, id)
+	clients.Unlock()
+}
+
+// serveClient parses one client's raw request stream and writes
+// the raw response stream back.
+func serveClient(id uint64, pr *io.PipeReader) {
+	defer endClient(id)
+	req, err := http.ReadRequest(bufio.NewReader(pr))
+	if err != nil {
+		return
+	}
+	status, body := route(req)
+	var buf bytes.Buffer
+	resp := &http.Response{
+		StatusCode:    status,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		ContentLength: int64(len(body)),
+	}
+	if err := resp.Write(&buf); err == nil {
+		_, _ = sendWriter{id}.Write(buf.Bytes())
+	}
+}
+
+// route handles one parsed request and returns the status and
+// JSON body of the response.
+func route(req *http.Request) (int, []byte) {
+	switch req.URL.Path {
+	case "/healthz":
+		return http.StatusOK, []byte(`{"ok":true}`)
+	case "/notes":
+		return handleNotes(req)
+	default:
+		b, _ := json.Marshal(map[string]any{"error": "not found"})
+		return http.StatusNotFound, b
+	}
+}
+
+func handleNotes(req *http.Request) (int, []byte) {
+	userID := req.Header.Get("X-User-Id")
+	if userID == "" {
+		b, _ := json.Marshal(map[string]any{"error": "no user"})
+		return http.StatusUnauthorized, b
+	}
+	switch req.Method {
+	case http.MethodPost:
+		var in struct {
+			Body string `json:"body"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&in); err != nil || in.Body == "" {
+			b, _ := json.Marshal(map[string]any{"error": "bad note"})
+			return http.StatusBadRequest, b
+		}
+		if err := dbExecute(
+			`INSERT INTO app_notes (user_id, body, created_at) VALUES (?, ?, ?)`,
+			[]any{userID, in.Body, time.Now().Unix()}); err != nil {
+			b, _ := json.Marshal(map[string]any{"error": err.Error()})
+			return http.StatusInternalServerError, b
+		}
+		return http.StatusCreated, []byte(`{"stored":true}`)
+	case http.MethodGet:
+		res, err := dbQuery(
+			`SELECT id, body, created_at FROM app_notes WHERE user_id = ? ORDER BY id`,
+			[]any{userID})
+		if err != nil {
+			b, _ := json.Marshal(map[string]any{"error": err.Error()})
+			return http.StatusInternalServerError, b
+		}
+		notes := make([]map[string]any, 0, len(res.Rows))
+		for _, row := range res.Rows {
+			notes = append(notes, map[string]any{
+				"id": row[0], "body": row[1], "created_at": row[2],
+			})
+		}
+		b, _ := json.Marshal(map[string]any{"notes": notes})
+		return http.StatusOK, b
+	default:
+		b, _ := json.Marshal(map[string]any{"error": "method"})
+		return http.StatusMethodNotAllowed, b
+	}
+}
+
 // RatlsPluginStart is the entry point named by
 // RATLS_PLUGIN_START_NAME in pluginapi/ratls_plugin.h. It runs
 // once, at load time: it prepares storage through the framework
-// API, starts the HTTP server on the given socket in a goroutine,
-// and returns 0. Any failure returns non-zero, which aborts the
-// host's startup.
+// API, returns the library's event callbacks, and returns 0. Any
+// failure returns non-zero, which aborts the host's startup.
 //
 //export RatlsPluginStart
-func RatlsPluginStart(socketAddr *C.char, frameworkAPI *C.RatlsFrameworkAPI) C.int {
+func RatlsPluginStart(frameworkAPI *C.RatlsFrameworkAPI, eventsOut **C.RatlsPluginEvents) C.int {
 	apiMu.Lock()
 	api = frameworkAPI
 	apiMu.Unlock()
@@ -204,72 +387,8 @@ func RatlsPluginStart(socketAddr *C.char, frameworkAPI *C.RatlsFrameworkAPI) C.i
 		fmt.Println("business-plugin: the database has a leader, notes table created")
 	}
 
-	// The address is passed to net.Listen unchanged: a leading @
-	// in the name selects an abstract socket, anything else is a
-	// filesystem path.
-	addr := C.GoString(socketAddr)
-	ln, err := net.Listen("unix", addr)
-	if err != nil {
-		fmt.Println("business-plugin: listen:", err)
-		return 1
-	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
-	mux.HandleFunc("/notes", handleNotes)
-	go func() {
-		_ = http.Serve(ln, mux)
-	}()
+	*eventsOut = C.ratlsMakeEvents()
 	return 0
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func handleNotes(w http.ResponseWriter, r *http.Request) {
-	userID := r.Header.Get("X-User-Id")
-	if userID == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "no user"})
-		return
-	}
-	switch r.Method {
-	case http.MethodPost:
-		var in struct {
-			Body string `json:"body"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Body == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad note"})
-			return
-		}
-		if err := dbExecute(
-			`INSERT INTO app_notes (user_id, body, created_at) VALUES (?, ?, ?)`,
-			[]any{userID, in.Body, time.Now().Unix()}); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"stored": true})
-	case http.MethodGet:
-		res, err := dbQuery(
-			`SELECT id, body, created_at FROM app_notes WHERE user_id = ? ORDER BY id`,
-			[]any{userID})
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		notes := make([]map[string]any, 0, len(res.Rows))
-		for _, row := range res.Rows {
-			notes = append(notes, map[string]any{
-				"id": row[0], "body": row[1], "created_at": row[2],
-			})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"notes": notes})
-	default:
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method"})
-	}
 }
 
 func main() {}

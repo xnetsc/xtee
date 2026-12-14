@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,17 +25,11 @@ import (
 // transactional replay judgement, and session revocation
 // propagation through the cache.
 
-// startBusiness starts a business-logic HTTP server on an
-// abstract Unix socket and returns the socket address and the
-// number of times the handler ran.
-func startBusiness(t *testing.T, name string) (string, *atomic.Int64) {
+// startBusiness returns a transport carrying straight to a
+// business-logic HTTP handler, in process, and the number of
+// times the handler ran.
+func startBusiness(t *testing.T, name string) (http.RoundTripper, *atomic.Int64) {
 	t.Helper()
-	sock := "@appgw-fixbatch-" + name
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
 	calls := &atomic.Int64{}
 	biz := http.NewServeMux()
 	biz.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -44,8 +37,7 @@ func startBusiness(t *testing.T, name string) (string, *atomic.Int64) {
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"stored":true}`))
 	})
-	go func() { _ = http.Serve(ln, biz) }()
-	return sock, calls
+	return businessTransport(biz), calls
 }
 
 func postEnvelope(t *testing.T, url, sessionID string, body []byte) (int, []byte) {
@@ -68,7 +60,7 @@ func postEnvelope(t *testing.T, url, sessionID string, body []byte) (int, []byte
 // reaches the business logic; the same envelope at its own path
 // is served.
 func TestForwardCrossPathResubmissionRejected(t *testing.T) {
-	sock, calls := startBusiness(t, "crosspath")
+	transport, calls := startBusiness(t, "crosspath")
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	key := []byte("0123456789abcdef0123456789abcdef")
@@ -76,7 +68,7 @@ func TestForwardCrossPathResubmissionRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(nil, store, sock)
+	srv := NewServer(nil, store, transport)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -120,7 +112,7 @@ func TestForwardCrossPathResubmissionRejected(t *testing.T) {
 // forwarded. The session id alone proves nothing about the
 // caller.
 func TestForwardEnvelopelessEmptyGetRejected(t *testing.T) {
-	sock, calls := startBusiness(t, "noenvelope")
+	transport, calls := startBusiness(t, "noenvelope")
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	key := []byte("0123456789abcdef0123456789abcdef")
@@ -128,7 +120,7 @@ func TestForwardEnvelopelessEmptyGetRejected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := NewServer(nil, store, sock)
+	srv := NewServer(nil, store, transport)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -197,7 +189,7 @@ func TestAuthSignerFailureLeavesNoSession(t *testing.T) {
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	good := newFakeAuthSigner(t)
-	srv := NewServer(f.verifier, store, "@appgw-fixbatch-signfail")
+	srv := NewServer(f.verifier, store, nil)
 	srv.Signer = &failingAuthSigner{der: good.der}
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -212,7 +204,7 @@ func TestAuthSignerFailureLeavesNoSession(t *testing.T) {
 	// Nil signer: fails before any session exists.
 	db2 := &stubDB{sessions: map[string][]any{}}
 	store2 := &SessionStore{DB: db2, TTL: time.Hour}
-	srv2 := NewServer(f.verifier, store2, "@appgw-fixbatch-nosigner")
+	srv2 := NewServer(f.verifier, store2, nil)
 	ts2 := httptest.NewServer(srv2.Handler())
 	defer ts2.Close()
 	status, raw = postAuth(t, ts2.URL, token, ekBytes)
@@ -235,7 +227,7 @@ func TestAuthResponseReplayedAgainstDifferentKeyRejected(t *testing.T) {
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	signer := newFakeAuthSigner(t)
-	srv := NewServer(f.verifier, store, "@appgw-fixbatch-replay")
+	srv := NewServer(f.verifier, store, nil)
 	srv.Signer = signer
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
