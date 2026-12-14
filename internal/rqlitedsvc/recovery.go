@@ -1,12 +1,14 @@
 package rqlitedsvc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -39,20 +41,37 @@ import (
 // absent from it), and only after the normal path has had its
 // chance: a bounded join probe against the stored members
 // first. A live cluster takes the probe join, and no recovery
-// file is written. Otherwise the node rewrites its own
-// membership, pre-open, through the store's own recovery
-// mechanism: it collects the other members' current IDs over
-// the formation announcement channel, builds the replacement
-// configuration from its stored configuration and those
-// announcements, and writes it as raft/peers.json in the data
-// directory, which the store reads and force-adopts at Open
-// (see RecoverNode in the store package). Every node of the
-// same cold restart builds the same file from the same inputs
-// — its stored configuration, which the cluster committed
-// identically everywhere, plus the announcements, which repeat
-// for the whole window — so the files agree byte for byte and
+// action is taken. Otherwise the node rewrites its own
+// membership, pre-open, in place: it collects the other
+// members' current IDs over the formation announcement
+// channel, builds the replacement configuration from its
+// stored configuration and those announcements, and installs
+// it in the two places Raft reads a configuration from at
+// startup — the snapshot metadata and the configuration
+// entries of the Raft log (see rewriteStoredConfiguration).
+// The store then opens exactly as it does on any restart:
+// Raft restores the snapshot state, replays the log onto it,
+// and takes its committed configuration from those entries,
+// which now name the members under their current IDs. Every
+// node of the same cold restart performs the same rewrite
+// from the same inputs — its stored configuration, which the
+// cluster committed identically everywhere, plus the
+// announcements, which repeat for the whole window — so every
+// node's stored configuration converges to the same value and
 // the re-formed cluster is the old cluster under its members'
 // current IDs, data intact.
+//
+// The rewrite deliberately does not use the store's
+// peers.json recovery (RecoverNode in the store package).
+// That path rebuilds the database state into a new snapshot,
+// and the snapshot sink finalizes a snapshot by renaming its
+// directory; Gramine's LibOS rename supports regular files
+// only and answers a directory rename with ENOSYS, so on the
+// encrypted volume every RecoverNode recovery dies at store
+// Open. Rewriting the configuration entries needs only file
+// writes, which the encrypted filesystem supports, and leaves
+// the data path — snapshot restore plus log replay, the path
+// every ordinary restart takes — untouched.
 
 const (
 	// recoveryAnnounceWindow bounds the announcement
@@ -68,8 +87,12 @@ const (
 	recoveryJoinProbeInterval = time.Second
 )
 
-// peersJSONPath returns the path of the recovery peers file
-// the store consumes at Open: <data>/raft/peers.json.
+// peersJSONPath returns the path of the store's peers file:
+// <data>/raft/peers.json. This package no longer writes that
+// file (see the file comment); the path is still needed to
+// remove files left behind by an earlier recovery mechanism,
+// because a peers file present at Open steers the store into
+// its RecoverNode path.
 func peersJSONPath(dataPath string) string {
 	return filepath.Join(dataPath, "raft", "peers.json")
 }
@@ -162,37 +185,106 @@ func buildRecoveredConfiguration(stored raft.Configuration, selfID, selfAddr str
 	return out
 }
 
-// peersFileEntry is one entry of the peers file, in the shape
-// raft.ReadConfigJSON reads at store Open.
-type peersFileEntry struct {
-	ID       string `json:"id"`
-	Address  string `json:"address"`
-	NonVoter bool   `json:"non_voter"`
+// rewriteStoredConfiguration installs conf as the node's
+// stored cluster configuration, in place, in the places Raft
+// reads a configuration from at startup:
+//
+//   - the metadata of every snapshot in the snapshot store
+//     (Raft's startup restore takes the newest snapshot's
+//     configuration as its committed and latest configuration);
+//   - every configuration entry of the Raft log (startup then
+//     advances the configuration through those entries in
+//     index order, so the last one processed decides, and
+//     every one of them now carries conf).
+//
+// Only file contents change: entry indexes, terms and types,
+// the snapshot data, and the database itself are untouched, so
+// the store's Open afterwards is an ordinary restart whose
+// configuration happens to name the current IDs. It returns
+// how many snapshot metadata files and how many log entries
+// were rewritten. A log holding a deprecated configuration
+// entry type (LogAddPeerDeprecated / LogRemovePeerDeprecated,
+// which this codebase never writes) is refused rather than
+// half-rewritten.
+func rewriteStoredConfiguration(dataPath string, conf raft.Configuration) (int, int, error) {
+	snapDir := filepath.Join(dataPath, "wsnapshots")
+	snaps, err := snapshot.NewStore(snapDir)
+	if err != nil {
+		return 0, 0, fmt.Errorf("open snapshot store: %w", err)
+	}
+	metas, err := snaps.List()
+	if err != nil {
+		return 0, 0, fmt.Errorf("list snapshots: %w", err)
+	}
+	snapsRewritten := 0
+	for _, meta := range metas {
+		if reflect.DeepEqual(meta.Configuration, conf) {
+			continue
+		}
+		updated := *meta
+		updated.Configuration = conf
+		if err := writeSnapshotMeta(snapDir, &updated); err != nil {
+			return snapsRewritten, 0, err
+		}
+		snapsRewritten++
+	}
+
+	dbPath := filepath.Join(dataPath, "raft.db")
+	logs, err := rlog.New(dbPath, false)
+	if err != nil {
+		return snapsRewritten, 0, fmt.Errorf("open raft log %s: %w", dbPath, err)
+	}
+	defer logs.Close()
+	fi, li, err := logs.Indexes()
+	if err != nil {
+		return snapsRewritten, 0, fmt.Errorf("read raft log indexes: %w", err)
+	}
+	encoded := raft.EncodeConfiguration(conf)
+	entriesRewritten := 0
+	if li > 0 {
+		for i := fi; i <= li; i++ {
+			var entry raft.Log
+			if err := logs.GetLog(i, &entry); err != nil {
+				return snapsRewritten, entriesRewritten, fmt.Errorf("read raft log entry %d: %w", i, err)
+			}
+			switch entry.Type {
+			case raft.LogConfiguration:
+				if bytes.Equal(entry.Data, encoded) {
+					continue
+				}
+				entry.Data = encoded
+				if err := logs.StoreLog(&entry); err != nil {
+					return snapsRewritten, entriesRewritten, fmt.Errorf("rewrite raft log entry %d: %w", i, err)
+				}
+				entriesRewritten++
+			case raft.LogAddPeerDeprecated, raft.LogRemovePeerDeprecated:
+				return snapsRewritten, entriesRewritten, fmt.Errorf("raft log entry %d has deprecated configuration type %v, which this recovery does not rewrite", i, entry.Type)
+			}
+		}
+	}
+	return snapsRewritten, entriesRewritten, nil
 }
 
-// writePeersJSON writes the configuration as the recovery
-// peers file in the data directory. The encoding is a pure
-// function of the configuration, so every node of a cold
-// restart writes byte-identical content.
-func writePeersJSON(dataPath string, conf raft.Configuration) error {
-	entries := make([]peersFileEntry, 0, len(conf.Servers))
-	for _, srv := range conf.Servers {
-		entries = append(entries, peersFileEntry{
-			ID:       string(srv.ID),
-			Address:  string(srv.Address),
-			NonVoter: srv.Suffrage == raft.Nonvoter,
-		})
-	}
-	b, err := json.Marshal(entries)
+// writeSnapshotMeta writes one snapshot's metadata file in
+// the snapshot store's own format (a JSON encoding of the
+// Raft snapshot metadata, synced before close), replacing the
+// file's previous contents.
+func writeSnapshotMeta(snapDir string, meta *raft.SnapshotMeta) error {
+	path := filepath.Join(snapDir, meta.ID, "meta.json")
+	fh, err := os.Create(path)
 	if err != nil {
-		return fmt.Errorf("encode recovery peers file: %w", err)
+		return fmt.Errorf("create snapshot meta file %s: %w", path, err)
 	}
-	path := peersJSONPath(dataPath)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return fmt.Errorf("create recovery peers directory: %w", err)
+	if err := json.NewEncoder(fh).Encode(meta); err != nil {
+		fh.Close()
+		return fmt.Errorf("encode snapshot meta file %s: %w", path, err)
 	}
-	if err := os.WriteFile(path, b, 0o644); err != nil {
-		return fmt.Errorf("write recovery peers file %s: %w", path, err)
+	if err := fh.Sync(); err != nil {
+		fh.Close()
+		return fmt.Errorf("sync snapshot meta file %s: %w", path, err)
+	}
+	if err := fh.Close(); err != nil {
+		return fmt.Errorf("close snapshot meta file %s: %w", path, err)
 	}
 	return nil
 }
@@ -284,6 +376,11 @@ func prepareColdRestartRecovery(ctx context.Context, cfg *Config, client *cluste
 	}
 
 	log.Printf("RA-TLS recovery: armed: node ID %s is not in the stored cluster configuration %s; this node is named there under a previous ID (own address %s, own measurement %x)", cfg.NodeID, describeConfiguration(stored), cfg.RaftAdv, ownMeas)
+	// This mechanism writes no peers file, and none may
+	// survive into this start: a peers file present at Open
+	// would steer the store into its RecoverNode path, which
+	// this recovery replaces.
+	removeStalePeersFile(cfg.DataPath, "the recovery mechanism rewrites the stored configuration in place and uses no peers file")
 
 	addrs := make([]string, 0, len(stored.Servers))
 	for _, srv := range stored.Servers {
@@ -307,19 +404,19 @@ func prepareColdRestartRecovery(ctx context.Context, cfg *Config, client *cluste
 
 	// The normal path first: if a live cluster takes this
 	// node's join, its leader displaces the old entry at this
-	// address, and no recovery file may be written.
+	// address, and the stored configuration stays untouched.
 	if joinee, joined := probeLiveClusterJoin(ctx, cfg, client, credStr, addrs); joined {
-		log.Printf("RA-TLS recovery: the join probe joined the live cluster at %s; no recovery file written (own node ID %s, own measurement %x)", joinee, cfg.NodeID, ownMeas)
-		removeStalePeersFile(cfg.DataPath, "a live cluster took this node's join")
+		log.Printf("RA-TLS recovery: the join probe joined the live cluster at %s; the stored configuration was not rewritten (own node ID %s, own measurement %x)", joinee, cfg.NodeID, ownMeas)
 		return
 	}
 
 	conf := buildRecoveredConfiguration(stored, cfg.NodeID, cfg.RaftAdv, seen)
-	if err := writePeersJSON(cfg.DataPath, conf); err != nil {
-		log.Printf("RA-TLS recovery: %v; proceeding without a recovery file (own node ID %s, own measurement %x)", err, cfg.NodeID, ownMeas)
+	snapsRewritten, entriesRewritten, err := rewriteStoredConfiguration(cfg.DataPath, conf)
+	if err != nil {
+		log.Printf("RA-TLS recovery: rewriting the stored cluster configuration failed: %v; proceeding without recovery (own node ID %s, own measurement %x)", err, cfg.NodeID, ownMeas)
 		return
 	}
-	log.Printf("RA-TLS recovery: wrote %s with configuration %s; the store adopts it at open (own node ID %s, own measurement %x)", peersJSONPath(cfg.DataPath), describeConfiguration(conf), cfg.NodeID, ownMeas)
+	log.Printf("RA-TLS recovery: rewrote the stored cluster configuration to %s in place (snapshot metadata rewritten: %d, configuration log entries rewritten: %d); the store adopts it at open (own node ID %s, own measurement %x)", describeConfiguration(conf), snapsRewritten, entriesRewritten, cfg.NodeID, ownMeas)
 }
 
 // collectRecoveryAnnouncements runs announcement rounds over

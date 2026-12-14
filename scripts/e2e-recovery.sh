@@ -17,8 +17,9 @@
 #   B. both nodes stop, both saved ID files are deleted (the
 #      data itself is untouched), and both restart: the nodes
 #      come back under new IDs, the recovery path arms on both,
-#      each writes a peers.json, the two resulting peers.info
-#      files are byte-identical, and the data is present and
+#      each rewrites its stored cluster configuration in place,
+#      the two rewritten configurations are identical, no peers
+#      file appears on either side, and the data is present and
 #      writable;
 #   C. one node restarts while the other keeps running: it
 #      returns by the normal path and its data directory gains
@@ -26,8 +27,8 @@
 #   D. a single node (its own contract, a one-address list):
 #      write, stop, restart with the ID file intact (normal
 #      path, no peers.info), then stop, delete the ID file, and
-#      restart (recovery path: peers.info present, data present
-#      and writable).
+#      restart (recovery path: stored configuration rewritten in
+#      place, data present and writable).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/workspace/envs/go/bin:$PATH"
@@ -250,15 +251,22 @@ NEWID2=$(tr -d '[:space:]' < "$D2/ratls-node-id")
 grep -q "no saved node ID found" "$W/node1-b.log" || { echo "leg B: node1 not-found log line missing" >&2; exit 1; }
 grep -q "RA-TLS recovery: armed" "$W/node1-b.log" || { echo "leg B: node1 recovery did not arm" >&2; tail -40 "$W/node1-b.log" >&2; exit 1; }
 grep -q "RA-TLS recovery: armed" "$W/node2-b.log" || { echo "leg B: node2 recovery did not arm" >&2; tail -40 "$W/node2-b.log" >&2; exit 1; }
-grep -q "RA-TLS recovery: wrote" "$W/node1-b.log" || { echo "leg B: node1 wrote no peers.json" >&2; exit 1; }
-grep -q "RA-TLS recovery: wrote" "$W/node2-b.log" || { echo "leg B: node2 wrote no peers.json" >&2; exit 1; }
-[ -e "$D1/raft/peers.info" ] && [ -e "$D2/raft/peers.info" ] || { echo "leg B: peers.info missing after recovery" >&2; exit 1; }
-cmp "$D1/raft/peers.info" "$D2/raft/peers.info" || { echo "leg B: the two peers.info files differ" >&2; exit 1; }
-echo "leg B: peers.info byte-identical across both nodes: $(cat "$D1/raft/peers.info")"
+grep -q "RA-TLS recovery: rewrote the stored cluster configuration" "$W/node1-b.log" || { echo "leg B: node1 did not rewrite its stored configuration" >&2; exit 1; }
+grep -q "RA-TLS recovery: rewrote the stored cluster configuration" "$W/node2-b.log" || { echo "leg B: node2 did not rewrite its stored configuration" >&2; exit 1; }
+CFGB1=$(grep "RA-TLS recovery: rewrote the stored cluster configuration" "$W/node1-b.log" | sed -E 's/.*configuration to (\[.*\]) in place.*/\1/')
+CFGB2=$(grep "RA-TLS recovery: rewrote the stored cluster configuration" "$W/node2-b.log" | sed -E 's/.*configuration to (\[.*\]) in place.*/\1/')
+[ -n "$CFGB1" ] && [ "$CFGB1" = "$CFGB2" ] || { echo "leg B: rewritten configurations differ: '$CFGB1' vs '$CFGB2'" >&2; exit 1; }
+case "$CFGB1" in
+  *"$NEWID1@localhost:4002"*"$NEWID2@localhost:4102"*) ;;
+  *) echo "leg B: rewritten configuration does not name the new IDs: $CFGB1" >&2; exit 1 ;;
+esac
+no_peers_files "$D1" "leg B node1"
+no_peers_files "$D2" "leg B node2"
+echo "leg B: stored configuration rewritten identically on both nodes: $CFGB1"
 wait_row "$D1" "alpha" 30
 exec_until "$D1" "INSERT INTO t (v) VALUES ('gamma')" "gamma" 30
 wait_row "$D2" "gamma" 30
-echo "leg B PASS: deleted-ID cold restart recovered by peers.json, data present and writable"
+echo "leg B PASS: deleted-ID cold restart recovered by in-place configuration rewrite, data present and writable"
 ID1=$NEWID1 ID2=$NEWID2
 
 # ---------------------------------------------------------------------------
@@ -310,10 +318,11 @@ done
 is_leader "$D3" || { echo "leg D: node3 recovery restart did not recover leadership" >&2; tail -40 "$W/node3-b.log" >&2; exit 1; }
 grep -q "RA-TLS recovery: armed" "$W/node3-b.log" || { echo "leg D: node3 recovery did not arm" >&2; exit 1; }
 grep -q "join probe skipped" "$W/node3-b.log" || { echo "leg D: node3 join probe was not skipped for a single-node configuration" >&2; exit 1; }
-[ -e "$D3/raft/peers.info" ] || { echo "leg D: peers.info missing after single-node recovery" >&2; exit 1; }
+grep -q "RA-TLS recovery: rewrote the stored cluster configuration" "$W/node3-b.log" || { echo "leg D: node3 did not rewrite its stored configuration" >&2; exit 1; }
+no_peers_files "$D3" "leg D recovery restart"
 wait_row "$D3" "solo" 15
 exec_until "$D3" "INSERT INTO t (v) VALUES ('solo2')" "solo2" 30
-echo "leg D part 2 PASS: single-node deleted-ID restart recovered by peers.json, data present and writable"
+echo "leg D part 2 PASS: single-node deleted-ID restart recovered by in-place configuration rewrite, data present and writable"
 
 stop_pid "$P1"; stop_pid "$P2"; stop_pid "$P3"
 echo "E2E RECOVERY PASS"

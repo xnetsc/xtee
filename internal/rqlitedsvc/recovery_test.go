@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	proto "github.com/rqlite/rqlite/v10/command/proto"
 	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
 	"github.com/rqlite/rqlite/v10/store"
+	rlog "github.com/rqlite/rqlite/v10/store/log"
 )
 
 // The replacement configuration's three branches, plus the
@@ -50,46 +52,160 @@ func TestBuildRecoveredConfiguration(t *testing.T) {
 // Two nodes applying the construction to the same stored
 // configuration, each from its own chair (its own address
 // taking its own current ID, the peer's entry taking the ID
-// the peer announced to it), write byte-identical peers files:
-// that identity is what lets a cold-restarted deployment
-// re-form as one cluster rather than two.
-func TestRecoveredPeersFilesAreByteIdentical(t *testing.T) {
+// the peer announced to it), arrive at the same replacement
+// configuration: that convergence is what lets a
+// cold-restarted deployment re-form as one cluster rather
+// than two, since each node rewrites its own stored
+// configuration to this value.
+func TestRecoveredConfigurationsConverge(t *testing.T) {
 	stored := raft.Configuration{Servers: []raft.Server{
 		{ID: "old-a", Address: "addr-a", Suffrage: raft.Voter},
 		{ID: "old-b", Address: "addr-b", Suffrage: raft.Voter},
 	}}
-	dirA := t.TempDir()
-	dirB := t.TempDir()
 	confA := buildRecoveredConfiguration(stored, "new-a", "addr-a",
 		[]ratlsboot.Announcement{{ID: "new-b", Addr: "addr-b"}})
 	confB := buildRecoveredConfiguration(stored, "new-b", "addr-b",
 		[]ratlsboot.Announcement{{ID: "new-a", Addr: "addr-a"}})
-	if err := writePeersJSON(dirA, confA); err != nil {
-		t.Fatal(err)
+	if !reflect.DeepEqual(confA.Servers, confB.Servers) {
+		t.Fatalf("replacement configurations differ:\nA: %v\nB: %v", confA.Servers, confB.Servers)
 	}
-	if err := writePeersJSON(dirB, confB); err != nil {
-		t.Fatal(err)
+	if len(confA.Servers) != 2 || confA.Servers[0].ID != "new-a" || confA.Servers[1].ID != "new-b" {
+		t.Fatalf("replacement configuration = %v", confA.Servers)
 	}
-	bA, err := os.ReadFile(peersJSONPath(dirA))
+}
+
+// The in-place rewrite of the log's configuration entries,
+// against a hand-built Raft log holding a configuration entry
+// and a command entry (which must come through untouched).
+// After the rewrite the stored-configuration reader sees the
+// new configuration, and a second rewrite is a no-op. The
+// snapshot-metadata branch is covered against a real store in
+// TestRewriteStoredConfigurationSnapshot.
+func TestRewriteStoredConfiguration(t *testing.T) {
+	oldConf := raft.Configuration{Servers: []raft.Server{
+		{ID: "old-a", Address: "addr-a", Suffrage: raft.Voter},
+	}}
+	newConf := raft.Configuration{Servers: []raft.Server{
+		{ID: "new-a", Address: "addr-a", Suffrage: raft.Voter},
+		{ID: "new-b", Address: "addr-b", Suffrage: raft.Voter},
+	}}
+
+	dir := t.TempDir()
+	logs, err := rlog.New(filepath.Join(dir, "raft.db"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	bB, err := os.ReadFile(peersJSONPath(dirB))
+	cmdData := []byte("command payload")
+	for _, e := range []*raft.Log{
+		{Index: 1, Term: 1, Type: raft.LogConfiguration, Data: raft.EncodeConfiguration(oldConf)},
+		{Index: 2, Term: 1, Type: raft.LogCommand, Data: cmdData},
+	} {
+		if err := logs.StoreLog(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := logs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	snapsN, entriesN, err := rewriteStoredConfiguration(dir, newConf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(bA) != string(bB) {
-		t.Fatalf("peers files differ:\nA: %s\nB: %s", bA, bB)
+	if snapsN != 0 || entriesN != 1 {
+		t.Fatalf("rewritten = %d snapshot(s), %d entries, want 0 and 1", snapsN, entriesN)
 	}
-	// And the file parses back to the intended configuration
-	// through the same reader the store uses at Open.
-	conf, err := raft.ReadConfigJSON(peersJSONPath(dirA))
+	conf, ok, err := readStoredConfiguration(dir)
+	if err != nil || !ok {
+		t.Fatalf("stored configuration after rewrite: ok = %v, err = %v", ok, err)
+	}
+	if !reflect.DeepEqual(conf.Servers, newConf.Servers) {
+		t.Fatalf("stored configuration after rewrite = %v, want %v", conf.Servers, newConf.Servers)
+	}
+
+	// The command entry is not a configuration source and
+	// must be byte-identical after the rewrite.
+	logs2, err := rlog.New(filepath.Join(dir, "raft.db"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(conf.Servers) != 2 || conf.Servers[0].ID != "new-a" || conf.Servers[1].ID != "new-b" {
-		t.Fatalf("read-back configuration = %v", conf.Servers)
+	var cmdEntry raft.Log
+	if err := logs2.GetLog(2, &cmdEntry); err != nil {
+		t.Fatal(err)
 	}
+	if err := logs2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if cmdEntry.Type != raft.LogCommand || !bytes.Equal(cmdEntry.Data, cmdData) {
+		t.Fatalf("command entry altered by the rewrite: %v %q", cmdEntry.Type, cmdEntry.Data)
+	}
+
+	// Idempotent: everything already carries the new
+	// configuration, so nothing is rewritten again.
+	snapsN, entriesN, err = rewriteStoredConfiguration(dir, newConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapsN != 0 || entriesN != 0 {
+		t.Fatalf("second rewrite rewrote %d snapshot(s), %d entries, want 0 and 0", snapsN, entriesN)
+	}
+}
+
+// The snapshot-metadata branch of the rewrite, against a real
+// store: a single node writes data and takes a snapshot, so
+// its stored configuration is carried by the snapshot. The
+// rewrite renames the member in the snapshot metadata, and
+// the store then reopens under the new ID, elects itself, and
+// still holds the data.
+func TestRewriteStoredConfigurationSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	addr := reserveAddr(t)
+	str, ly := openTestStore(t, "node-a", dir, addr)
+	if err := str.Bootstrap(store.NewServer("node-a", addr, true)); err != nil {
+		t.Fatalf("failed to bootstrap: %s", err.Error())
+	}
+	if _, err := str.WaitForLeader(15 * time.Second); err != nil {
+		t.Fatalf("failed waiting for leader: %s", err.Error())
+	}
+	executeOnStore(t, str,
+		"CREATE TABLE foo (id INTEGER NOT NULL PRIMARY KEY, name TEXT)",
+		`INSERT INTO foo(id, name) VALUES(1, "fiona")`)
+	if err := str.Snapshot(0); err != nil {
+		t.Fatalf("failed to snapshot: %s", err.Error())
+	}
+	closeTestStore(t, str, ly)
+
+	// The stored configuration now comes out of the snapshot.
+	stored, ok, err := readStoredConfiguration(dir)
+	if err != nil || !ok {
+		t.Fatalf("stored configuration: ok = %v, err = %v", ok, err)
+	}
+	if len(stored.Servers) != 1 || stored.Servers[0].ID != "node-a" {
+		t.Fatalf("stored configuration = %v", stored.Servers)
+	}
+
+	newConf := buildRecoveredConfiguration(stored, "new-a", addr, nil)
+	snapsN, _, err := rewriteStoredConfiguration(dir, newConf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapsN != 1 {
+		t.Fatalf("snapshot metadata rewritten = %d, want 1", snapsN)
+	}
+	got, ok, err := readStoredConfiguration(dir)
+	if err != nil || !ok {
+		t.Fatalf("stored configuration after rewrite: ok = %v, err = %v", ok, err)
+	}
+	if !reflect.DeepEqual(got.Servers, newConf.Servers) {
+		t.Fatalf("stored configuration after rewrite = %v, want %v", got.Servers, newConf.Servers)
+	}
+
+	str, ly = openTestStore(t, "new-a", dir, addr)
+	defer closeTestStore(t, str, ly)
+	if _, err := str.WaitForLeader(15 * time.Second); err != nil {
+		t.Fatalf("failed waiting for leader after rewrite: %s", err.Error())
+	}
+	pollFooCount(t, str, 1, 15*time.Second)
 }
 
 // The stored configuration is read back from a real node's
@@ -131,14 +247,14 @@ func TestReadStoredConfiguration(t *testing.T) {
 
 // The cold-restart recovery, end to end at the store layer: a
 // real two-node cluster is formed and written to, both nodes
-// close, each side's replacement configuration is built and
-// written as its peers file (the two files byte-identical),
-// and both stores reopen under new node IDs. The cluster must
-// re-form with the new IDs, the pre-existing data must be
-// there, and a new write must commit on both nodes. Without
-// the peers files this exact restart is the bricked case: the
-// stored configuration names only the old IDs, so neither node
-// may start an election.
+// close, each side's replacement configuration is built (the
+// two sides' constructions identical) and rewritten into its
+// stored configuration in place, and both stores reopen under
+// new node IDs. The cluster must re-form with the new IDs, the
+// pre-existing data must be there, and a new write must commit
+// on both nodes. Without the rewrite this exact restart is the
+// bricked case: the stored configuration names only the old
+// IDs, so neither node may start an election.
 func TestRecoveryReopenWithNewIDs(t *testing.T) {
 	dirA := t.TempDir()
 	dirB := t.TempDir()
@@ -184,16 +300,25 @@ func TestRecoveryReopenWithNewIDs(t *testing.T) {
 		[]ratlsboot.Announcement{{ID: "new-b", Addr: addrB}})
 	confB := buildRecoveredConfiguration(storedB, "new-b", addrB,
 		[]ratlsboot.Announcement{{ID: "new-a", Addr: addrA}})
-	if err := writePeersJSON(dirA, confA); err != nil {
+	if !reflect.DeepEqual(confA.Servers, confB.Servers) {
+		t.Fatalf("replacement configurations differ:\nA: %v\nB: %v", confA.Servers, confB.Servers)
+	}
+	if _, _, err := rewriteStoredConfiguration(dirA, confA); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePeersJSON(dirB, confB); err != nil {
+	if _, _, err := rewriteStoredConfiguration(dirB, confB); err != nil {
 		t.Fatal(err)
 	}
-	bA, _ := os.ReadFile(peersJSONPath(dirA))
-	bB, _ := os.ReadFile(peersJSONPath(dirB))
-	if string(bA) != string(bB) {
-		t.Fatalf("peers files differ:\nA: %s\nB: %s", bA, bB)
+	// Each side's stored configuration now reads back as the
+	// replacement configuration.
+	for dir, want := range map[string]raft.Configuration{dirA: confA, dirB: confB} {
+		got, ok, err := readStoredConfiguration(dir)
+		if err != nil || !ok {
+			t.Fatalf("stored configuration in %s after rewrite: ok = %v, err = %v", dir, ok, err)
+		}
+		if !reflect.DeepEqual(got.Servers, want.Servers) {
+			t.Fatalf("stored configuration in %s after rewrite = %v, want %v", dir, got.Servers, want.Servers)
+		}
 	}
 
 	strA, lyA = openTestStore(t, "new-a", dirA, addrA)
@@ -226,14 +351,14 @@ func TestRecoveryReopenWithNewIDs(t *testing.T) {
 	pollFooCount(t, strA, 2, 15*time.Second)
 	pollFooCount(t, strB, 2, 15*time.Second)
 
-	// The store consumed the peers files: they were renamed
-	// to peers.info at Open.
+	// The recovery used no peers file: none was written by
+	// the rewrite, and Open consumed none.
 	for _, dir := range []string{dirA, dirB} {
 		if _, err := os.Stat(peersJSONPath(dir)); !os.IsNotExist(err) {
-			t.Fatalf("peers.json still present in %s after Open", dir)
+			t.Fatalf("peers.json present in %s after recovery reopen", dir)
 		}
-		if _, err := os.Stat(filepath.Join(dir, "raft", "peers.info")); err != nil {
-			t.Fatalf("peers.info missing in %s after Open: %v", dir, err)
+		if _, err := os.Stat(filepath.Join(dir, "raft", "peers.info")); !os.IsNotExist(err) {
+			t.Fatalf("peers.info present in %s after recovery reopen", dir)
 		}
 	}
 }
