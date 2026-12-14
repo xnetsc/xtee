@@ -84,6 +84,7 @@ COPY --from=go-build /out/ratls-host /app/ratls-host
 COPY --from=go-build /out/business.so /app/business.so
 COPY --from=go-build /out/deps /tmp/plugin-deps
 COPY docker/manifests/node.manifest.template /app/node.manifest.template
+COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
 COPY docker/run-node.sh /app/run.sh
 # When PLUGIN_SHA256 is configured, the library packaged here must
 # hash to it; this pins the library between the writing of the
@@ -101,7 +102,6 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
         exit 1; \
       fi; \
     fi \
- && : > /tmp/plugin_trusted.txt \
  && if [ -n "$PLUGIN_DEPS" ]; then \
       for b in $(echo "$PLUGIN_DEPS" | tr ',' ' '); do \
         if [ ! -e "/tmp/plugin-deps/$b" ]; then \
@@ -109,15 +109,19 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
           exit 1; \
         fi; \
         cp "/tmp/plugin-deps/$b" "/app/$b"; \
-        echo "\"file:/app/$b\"," >> /tmp/plugin_trusted.txt; \
       done; \
     fi \
+ && python3 /tmp/gen-trusted-files.py \
+      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
+      --app-dir /app \
+      > /tmp/trusted_files.txt \
+ && cp /tmp/trusted_files.txt /app/trusted-files.txt \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
-      -Dplugin_deps=$PLUGIN_DEPS -Dplugin_trusted="$(cat /tmp/plugin_trusted.txt)" \
+      -Dplugin_deps=$PLUGIN_DEPS -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/node.manifest.template /app/node.manifest
 RUN --mount=type=secret,id=enclave_key \
@@ -199,6 +203,7 @@ COPY --from=go-build /out/business.so /app/business.so
 COPY --from=go-build /out/deps /work/node-deps
 COPY docker/manifests/ /work/manifests/
 COPY docker/measure.py /work/measure.py
+COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
 COPY --from=contracts-build /out/MeasurementRegistry.json /work/out/MeasurementRegistry.json
 RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && cp /run/secrets/enclave_key /work/enclave-key.pem \
@@ -210,7 +215,6 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
         exit 1; \
       fi; \
     fi \
- && : > /tmp/plugin_trusted.txt \
  && if [ -n "$PLUGIN_DEPS" ]; then \
       for b in $(echo "$PLUGIN_DEPS" | tr ',' ' '); do \
         if [ ! -e "/work/node-deps/$b" ]; then \
@@ -218,15 +222,19 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
           exit 1; \
         fi; \
         cp "/work/node-deps/$b" "/work/node/$b"; \
-        echo "\"file:/app/$b\"," >> /tmp/plugin_trusted.txt; \
+        cp "/work/node-deps/$b" "/app/$b"; \
       done; \
     fi \
+ && python3 /tmp/gen-trusted-files.py \
+      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
+      --app-dir /app \
+      > /tmp/trusted_files.txt \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
-      -Dplugin_deps=$PLUGIN_DEPS -Dplugin_trusted="$(cat /tmp/plugin_trusted.txt)" \
+      -Dplugin_deps=$PLUGIN_DEPS -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/node.manifest.template node.manifest \
  && gramine-sgx-sign --manifest node.manifest --key /work/enclave-key.pem --output node.manifest.sgx \

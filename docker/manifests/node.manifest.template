@@ -29,8 +29,10 @@
 # Rendered with gramine-manifest; defines: registry_rpc,
 # contract_addr, chain_id, google_ids, apple_ids, plugin,
 # plugin_deps, tcb_policy, collateral_url, ntp_servers,
-# plugin_trusted (trusted-file entries for the business
-# library's dependency libraries packaged next to it). When
+# trusted_files (the exact trusted-file entries for this
+# image, generated at build time by
+# docker/gen-trusted-files.py: the shipped programs, their
+# full DT_NEEDED closure, and nothing else). When
 # rendered with DIRECT=1 in the environment, the software quote
 # source file is named for both programs (used only when no
 # SGX hardware is present) and, with DATA_KEY_MODE=plain, /data
@@ -107,15 +109,7 @@ fs.mounts = [
 ]
 
 sgx.trusted_files = [
-  "file:{{ gramine.runtimedir() }}/",
-  "file:{{ arch_libdir }}/",
-  "file:/lib64/",
-  "file:/usr/lib/",
-  "file:/app/ratls-node",
-  "file:/app/rqlited",
-  "file:/app/ratls-host",
-  "file:{{ plugin }}",
-{{ plugin_trusted }}
+{{ trusted_files }}
 ]
 
 # The container runtime's resolver configuration must be

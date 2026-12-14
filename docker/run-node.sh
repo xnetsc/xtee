@@ -19,13 +19,10 @@ export RATLS_NODE_ID RATLS_RAFT_ADV
 if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
   echo "ratls-node: DIRECT test mode (no SGX protection)"
   PLUGIN_FILE="${PLUGIN:-/app/business.so}"
-  # Dependency libraries packaged next to the business library are
-  # trusted files too; system libraries resolve at enclave paths.
-  PLUGIN_TRUSTED=$(for f in /app/*.so; do
-    [ -e "$f" ] || continue
-    [ "$f" = "$PLUGIN_FILE" ] && continue
-    printf '"file:%s",\n' "$f"
-  done)
+  # The trusted files are the exact set generated at build time
+  # (docker/gen-trusted-files.py) and packaged into the image;
+  # the direct manifest trusts the same set as the SGX one.
+  TRUSTED_FILES=$(cat /app/trusted-files.txt)
   PLUGIN_DEPS=$(for f in /app/*.so; do
     [ -e "$f" ] || continue
     [ "$f" = "$PLUGIN_FILE" ] && continue
@@ -40,7 +37,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
     -Dntp_servers="${NTP_SERVERS:-}" \
     -Dplugin="$PLUGIN_FILE" \
-    -Dplugin_deps="$PLUGIN_DEPS" -Dplugin_trusted="$PLUGIN_TRUSTED" \
+    -Dplugin_deps="$PLUGIN_DEPS" -Dtrusted_files="$TRUSTED_FILES" \
     -Darch_libdir=/lib/x86_64-linux-gnu \
     /app/node.manifest.template /app/node.direct.manifest
   exec gramine-direct /app/node.direct.manifest
