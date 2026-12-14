@@ -42,11 +42,43 @@ The framework host is the node's gateway to the application clients. It authenti
 | `contracts` | the registry contract and its Hardhat tests |
 | `docker` | image packaging: Dockerfile, build and finalize scripts, manifest, start scripts |
 | `scripts` | end to end tests and performance tests |
-| `tools` | test and benchmark helpers |
+| `tools` | test and benchmark helpers, and the operator tools of a deployment: `contract-calls` renders the unsigned contract payloads during the build, `contract-deploy` deploys the contract and broadcasts its setup calls with the operator's key |
+
+## Prerequisites
+
+Only machine-level prerequisites exist; everything else is arranged by the scripts themselves, and the steps below never ask for a tool to be installed or an artifact to be fetched by hand.
+
+- Build machine: a Linux machine with Docker (where no Docker daemon runs, buildah is used instead), git, and network access to the image registries, the module proxies, the Gramine release and the chain RPC endpoint. Base system utilities (sh, curl, tar, sha256sum, openssl) are the only other assumption. The build needs no Go or Node.js toolchain: both run inside the image build, and the patched Gramine tree is downloaded and checksum-verified by the build itself.
+- For the deployment steps: the target chain's RPC endpoint, and the contract owner's key, provided to the deployment tool as a key file or an environment variable at that moment. The key never enters any build.
+- Run machine: an SGX machine with Docker. It receives exactly one file, the delivery bundle; it needs no repository checkout and builds nothing.
+
+## Configuration
+
+All deployment configuration lives in `.env` in the repository root; the committed file is the template, carrying unsafe example values for local use. Set the values for a deployment before building. Almost every value is baked into the signed manifest at finalize time and covered by the measurement. Exactly two values are not in any configuration file: a node's id and its advertised address, which the manifest declares as passthrough because they must differ per node; they are parameters of the start script, listed under "Run a node" below.
+
+| Key | Required | Default in the template | What it controls |
+|---|---|---|---|
+| `CONTRACT_ADDR` | set by the deployment tool | placeholder `0x0000000000000000000000000000000000000001` | registry contract address baked into the manifest. The deployment tool writes the deployed address back into `.env`; nobody edits it by hand. |
+| `REGISTRY_RPC` | yes, for a real deployment | `http://127.0.0.1:8545` | chain RPC endpoint baked into the manifest; also written back by the deployment tool. |
+| `CHAIN_ID` | yes, for a real deployment | `31337` | chain id baked into the manifest; also written back by the deployment tool. |
+| `NODES` | yes, for a real deployment | one entry, the template node | the deployment's node list: a JSON array with one entry per node, each entry carrying the node's unique `id` and its advertised `raft` address (bare `host:port`), for example `[{"id":"node1","raft":"node1.example:4002"},{"id":"node2","raft":"node2.example:4002"}]`. The finalize run's setup calls write this list into the contract as `ratls.config.nodes`; every node reads the one list from the contract and follows it, and a node recognises itself in the list by its id alone. This key is the list's only source. |
+| `INITIAL_CONFIG_VERSION` | no | `0` | the configuration version a first contract deployment starts from, rendered into the deployment payload: `0` for a first deployment, or the predecessor contract's current version for a successor deployment, so the version sequence continues across the migration chain. |
+| `GOOGLE_IDS`, `APPLE_IDS` | no | empty (accepts none) | accepted OAuth audiences, comma separated. |
+| `GOOGLE_JWKS_URL`, `APPLE_JWKS_URL` | no | empty (the provider's published default) | the OAuth providers' JWKS endpoints, when a deployment must fetch the providers' signing keys from a specific address. |
+| `TCB_POLICY` | no | empty | bootstrap TCB policy for DCAP collateral verification, as JSON (`{"allowedStatuses":[...],"qeAllowedStatuses":[...]}`): which TCB statuses are acceptable for a platform and for its quoting enclave. Once the registry contract holds a policy entry it replaces this value, under the same rules as every other configuration item. Empty means no bootstrap policy: until the contract provides one, only `UpToDate` is accepted for both. |
+| `COLLATERAL_URL` | no | empty (the default Intel PCS endpoint) | base URL of the PCS endpoint DCAP collateral (TCB info, QE identity, revocation lists) is fetched from, for example `https://api.trustedservices.intel.com`. Collateral is always fetched from this endpoint and always evaluated; the contract value replaces this bootstrap value once read. |
+| `NTP_SERVERS` | no | the public time servers in the template | NTP servers for the coordinated clock, comma separated. Once the registry contract holds an NTP entry it replaces this list, under the same rules as every other configuration item. |
+| `PLUGIN_SHA256` | no | empty (not pinned) | SHA-256 of the business library; when set, the build fails if the packaged library hashes differently, so the library cannot change between the writing of this configuration and the build. Once packaged, the library is protected by the enclave measurement. |
+| `PLUGIN_DEPS` | no | empty | dependency libraries of the business library that the enclave does not already provide, comma separated file names. The build copies exactly these next to the business library and the host loads them first, by full path; unlisted dependencies resolve at the enclave's own library paths. Example: the library depends on `a.so` and `b.so`, the enclave already provides `b.so`, so only `a.so` is listed. |
+| `RATLS_HOST_PLUGIN_MECHANISM` | no | `capi` | the form the business library is built and loaded in: `capi` or `goplugin`. One declaration drives both the build and the host's loader; see "Writing a business library". |
+| `RATLS_HOST_PLUGIN_SOURCE` | when the mechanism is `goplugin` | empty | the plugin project's source directory, relative to the repository root. A qualifying plugin project is an independent Go project with its own module, depending on the `pluginapi` contract module through a replace directive to the same source the host uses, and nothing else of the host's tree; the build compiles it with the same Go toolchain as the host. `examples/business-plugin-go` is such a project. |
+| `GRAMINE_RELEASE_REPO` | no | `xnetsc/xtee` | the GitHub repository whose releases the build downloads the patched Gramine tree from. |
+
+Node addresses never carry a scheme. The programs force `wss` for node synchronisation; the database API is on the node's internal Unix socket and has no network address. RPC and OAuth endpoints are external services and keep their schemes.
 
 ## Build
 
-Prerequisites: a Linux build machine with Docker (or buildah), Go, and Node.js with npm for the contract compile. Deployment configuration lives in `.env` in the repository root; the committed file carries unsafe example values for local use, so adjust it before building for a real deployment.
+On the build machine, from a fresh clone, with `.env` set as above:
 
 ```sh
 bash docker/build.sh
@@ -56,53 +88,71 @@ One command produces every build artifact in `docker/dist/`:
 
 | File | Contents |
 |---|---|
-| `ratls-node.tar` | combined node image |
+| `ratls-node.tar` | combined node image, in docker save format; not finalized yet |
+| `ratls-node.tar.sha256` | checksum of the image file |
 | `MeasurementRegistry.json` | deployable registry contract (ABI and bytecode) |
-| `contract-deploy.json` | contract deployment payload: the bytecode with the ABI-encoded constructor argument appended, annotated with its function and decoded parameters for review before signing |
+| `contract-deploy.json` | the contract deployment payload: deployment bytecode with the constructor argument appended, annotated with the contract name, the constructor signature and the decoded argument |
+| `contract-deploy` | the deployment tool binary used by the deployment steps below |
 | `start-node.sh` | SGX mode start script |
 | `start-node-direct.sh` | direct test mode start script |
 | `.env` | the configuration this build used |
 
 This build does not sign the manifest and produces no measurement. The contract parameters in `.env` are still placeholders at this point, so the enclave is not finished yet.
 
+The build downloads the patched Gramine tree published as a release asset of this repository for the patch state in `gramine-patches/` and verifies its SHA-256 before use (see `gramine-patches/README.md` for the naming rules). The asset is published by the repository's `gramine-release` workflow when the patch state changes; if the asset for the current patch state is not published yet, the build stops at that step, naming the missing asset, and rerunning the same command after publication completes the build.
+
 ## Deploy and finalize
 
-No build step uses a private key. Contract deployment and contract setup are unsigned payloads in JSON artifacts; the operator signs and broadcasts them with their own wallet.
+Still on the build machine.
 
-1. Deploy the contract: sign and broadcast the `deploymentData` payload from `docker/dist/contract-deploy.json` as a contract-creation transaction. The file also carries the plain bytecode and the constructor argument (the initial configuration version, `INITIAL_CONFIG_VERSION` in `.env`) as separate fields, and annotates the payload with the function it invokes and its decoded parameters, so what gets signed can be reviewed first. Note the deployed contract address.
-2. Finalize the artifacts with the deployed contract's parameters:
-
-```sh
-bash docker/finalize.sh --contract-addr 0x... --rpc https://... --chain-id 1
-```
-
-Finalize writes the parameters into `.env` and rebuilds with signing enabled. Only this run generates the enclave signing key (kept in `docker/dist/`, replace it with your own key and finalize again for production), signs the manifest, and produces `docker/dist/measurements.json` with the node's one final measurement. Only now is the enclave actually built.
-
-3. Set the contract up: sign and broadcast the calls in `docker/dist/contract-calls.json` in order, with the contract owner's key. The calls register the final measurement in the contract's node list and write the deployment configuration: the RPC endpoint, the chain id, the node list, and the TCB policy, NTP server list and collateral URL when configured. Each call is annotated with its function, a description of what it does, and its decoded parameters. The file exists exactly when the finalize run was given a real contract address; a finalize run without one produces no calls file, and measurements and the signed manifest are produced either way.
-4. Start the node from `docker/dist/`:
+1. Deploy the contract, with the deployment tool from the build. It verifies that the RPC endpoint's actual chain id equals `--chain-id` and refuses, naming both, when they differ; deploys the contract from the deployment payload; confirms the receipt and the code at the new address; and writes `CONTRACT_ADDR`, `REGISTRY_RPC` and `CHAIN_ID` back into `.env`, so the next step needs no manual editing:
 
 ```sh
-./start-node.sh    # the combined node, SGX mode
+docker/dist/contract-deploy deploy --rpc https://... --chain-id 1 \
+    --payload docker/dist/contract-deploy.json --key-file /path/to/owner-key
 ```
 
-The SGX start script requires SGX hardware and refuses to start without it. The `start-node-direct.sh` script runs the same image under gramine-direct and exists only for development testing; direct mode provides no SGX protection, and its behaviour and performance say nothing about the SGX deployment.
+`--rpc`, `--chain-id` (decimal) and `--payload` are required. The key is given in exactly one of two forms: `--key-file PATH`, a file holding the hex private key, or `--key-env VAR`, the name of an environment variable holding it. The key is never printed, and it never reaches the build: the build's artifacts are unsigned payloads, and signing happens only here, in this tool, on this machine. `--env-file` names the file the chain values are written back to and defaults to `.env` in the repository root.
 
-## Configuration reference (`.env`)
+2. Finalize the artifacts:
 
-| Key | Meaning |
-|---|---|
-| `CONTRACT_ADDR` | registry contract address (placeholder until deployed) |
-| `INITIAL_CONFIG_VERSION` | configuration version a fresh contract deployment starts from, written into `contract-deploy.json` as the constructor argument. A first deployment uses 0; a successor deployment uses the predecessor's current `configVersion`, so the version sequence continues across the migration chain. |
-| `REGISTRY_RPC` | chain RPC endpoint |
-| `CHAIN_ID` | chain id |
-| `RAFT_ADV` | advertised node-to-node address of the node, bare `host:port` |
-| `GOOGLE_IDS`, `APPLE_IDS` | accepted OAuth audiences, comma separated |
-| `TCB_POLICY` | bootstrap TCB policy for DCAP collateral verification, as JSON (`{"allowedStatuses":[...],"qeAllowedStatuses":[...]}`): which TCB statuses are acceptable for a platform and for its quoting enclave. Once the registry contract holds a policy entry it replaces this value, under the same rules as every other configuration item. Empty means no bootstrap policy: until the contract provides one, only `UpToDate` is accepted for both. |
-| `COLLATERAL_URL` | base URL of the PCS endpoint DCAP collateral (TCB info, QE identity, revocation lists) is fetched from, for example `https://api.trustedservices.intel.com`. Collateral is always fetched from this endpoint and always evaluated; the contract value replaces this bootstrap value once read. Empty leaves the endpoint on the default Intel PCS endpoint. |
-| `PLUGIN_SHA256` | optional SHA-256 of the business library; when set, the build fails if the packaged library hashes differently, so the library cannot change between the writing of the configuration and the build. Empty means not pinned. Once packaged, the library is protected by the enclave measurement. |
-| `PLUGIN_DEPS` | dependency libraries of the business library that the enclave does not already provide, comma separated file names. The build copies exactly these next to the business library and the host loads them first, by full path; unlisted dependencies resolve at the enclave's own library paths. Example: the library depends on `a.so` and `b.so`, the enclave already provides `b.so`, so only `a.so` is listed. |
+```sh
+bash docker/finalize.sh
+```
 
-Node addresses never carry a scheme. The programs force `wss` for node synchronisation; the database API is on the node's internal Unix socket and has no network address. RPC and OAuth endpoints are external services and keep their schemes.
+Finalize rebuilds with signing enabled. Only this run generates the enclave signing key (kept in `docker/dist/enclave-key.pem`; replace it with your own key and finalize again for production), signs the manifest, and produces `docker/dist/measurements.json` with the node's one final measurement. Only now is the enclave actually built. The optional flags `--contract-addr`, `--rpc`, `--chain-id`, `--google-ids`, `--apple-ids`, `--plugin-sha256` and `--nodes` override the corresponding `.env` values for the run. The run also writes `docker/dist/contract-calls.json`, the ordered setup calls, and assembles the delivery bundle `docker/dist/ratls-node-bundle.tar.gz` (with `ratls-node-bundle.tar.gz.sha256` beside it): exactly the finalized `ratls-node.tar`, its checksum, `start-node.sh`, and `measurements.json`.
+
+3. Broadcast the setup calls, in order, with the same tool and key. The tool checks that the calls document names this chain and that every call targets the deployed contract, broadcasts one call at a time, and verifies each receipt before sending the next. The first call registers the finalized measurement in the contract's node list; the second writes the deployment configuration, including the `NODES` list:
+
+```sh
+docker/dist/contract-deploy apply --rpc https://... --chain-id 1 \
+    --calls docker/dist/contract-calls.json --key-file /path/to/owner-key
+```
+
+## Run a node
+
+On each run machine, the whole flow is: receive the bundle, import the image, start the node. The run machine needs no repository checkout, and nothing in this section builds anything.
+
+```sh
+sha256sum -c ratls-node-bundle.tar.gz.sha256
+tar -xzf ratls-node-bundle.tar.gz
+cd ratls-node-bundle
+./start-node.sh --node-id node1 --raft-adv node1.example:4002 --data-dir ./node1-data
+```
+
+Every value that differs per node is a parameter of the start script; a missing required parameter is reported by name, with what it is for, before anything is started, and there are no silent defaults for required parameters:
+
+| Parameter | Required | What it is |
+|---|---|---|
+| `--node-id` | yes | this node's unique id: the `id` of its entry in the `NODES` list |
+| `--raft-adv` | yes | this node's advertised node-to-node address, bare `host:port`: the `raft` of its entry in the `NODES` list. Its port is published on this host to the node's raft port |
+| `--data-dir` | yes | host directory holding this node's data, mounted at `/data` and created when missing; a relative path is taken relative to the bundle directory |
+| `--port` | no, default `3000` | host port published to the node's gateway port |
+| `--name` | no, default `ratls-node` | container name |
+
+The script verifies the image file against `ratls-node.tar.sha256`, loads it with `docker load` (the loaded image's tag is `ratls-node:latest`, exactly what the tar carries), and creates the `ratls-net` docker network when missing. Nothing is built, rendered or signed on the run machine: the signed manifest is inside the image. One bundle serves every node of the deployment, with the same measurement: repeat the same start on each node, with that node's own `--node-id`, `--raft-adv` and `--data-dir` (and its own `--port` and `--name` when several nodes share one host).
+
+The SGX start script requires SGX hardware and refuses to start without it. The `start-node-direct.sh` script in `docker/dist` takes the same parameters and runs the same image under gramine-direct; it exists only for development testing, provides no SGX protection, and its behaviour and performance say nothing about the SGX deployment.
 
 ## Writing a business library
 
