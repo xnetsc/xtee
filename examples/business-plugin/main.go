@@ -60,6 +60,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -97,6 +98,20 @@ func dbExecute(sql string, params []any) error {
 		return fmt.Errorf("db_execute: %s", msg)
 	}
 	return nil
+}
+
+// leaderAbsence reports whether a framework database error
+// is the store not being usable yet because the cluster has
+// no leader (it is still forming, or this node is a follower
+// whose write cannot be forwarded yet), as opposed to a
+// genuine failure. The store surfaces leader absence in
+// exactly these two forms: the HTTP layer's "leader not
+// found" response and the execute path's "not leader"
+// result error. The host's schemaNotReady classifies the
+// host's own schema creation by the same two forms.
+func leaderAbsence(err error) bool {
+	return strings.Contains(err.Error(), "leader not found") ||
+		strings.Contains(err.Error(), "not leader")
 }
 
 // queryResult is the JSON shape db_query returns on success:
@@ -151,14 +166,42 @@ func RatlsPluginStart(socketAddr *C.char, frameworkAPI *C.RatlsFrameworkAPI) C.i
 	api = frameworkAPI
 	apiMu.Unlock()
 
-	if err := dbExecute(`CREATE TABLE IF NOT EXISTS app_notes (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_id TEXT NOT NULL,
-		body TEXT NOT NULL,
-		created_at INTEGER NOT NULL
-	)`, nil); err != nil {
-		fmt.Println("business-plugin: create table:", err)
-		return 1
+	// The cluster may still be forming when the library is
+	// loaded, and a leader that was present can be lost again
+	// mid-startup (a two-voter cluster loses quorum whenever
+	// one node is briefly unreachable): for all of that time
+	// the store answers writes with a leader-absence error.
+	// That state is not a failure, so the schema creation is
+	// retried until the store is usable, however long the
+	// window lasts; when formation truly fails the database
+	// half of the node exits fatally and ends the process,
+	// so this wait cannot outlive it. The host classifies
+	// its own session-schema creation exactly the same way.
+	// Any other error is a genuine failure and aborts the
+	// start at once.
+	waitingForLeader := false
+	for {
+		err := dbExecute(`CREATE TABLE IF NOT EXISTS app_notes (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id TEXT NOT NULL,
+			body TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)`, nil)
+		if err == nil {
+			break
+		}
+		if !leaderAbsence(err) {
+			fmt.Println("business-plugin: create table:", err)
+			return 1
+		}
+		if !waitingForLeader {
+			waitingForLeader = true
+			fmt.Println("business-plugin: the database has no leader yet (cluster still forming), waiting to create the notes table")
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if waitingForLeader {
+		fmt.Println("business-plugin: the database has a leader, notes table created")
 	}
 
 	// The address is passed to net.Listen unchanged: a leading @
