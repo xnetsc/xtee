@@ -37,7 +37,8 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
     -Dntp_servers="${NTP_SERVERS:-}" \
     -Dplugin="$PLUGIN_FILE" \
-    -Dplugin_deps="$PLUGIN_DEPS" -Dtrusted_files="$TRUSTED_FILES" \
+    -Dplugin_deps="$PLUGIN_DEPS" -Dplugin_mechanism="${RATLS_HOST_PLUGIN_MECHANISM:-capi}" \
+    -Dtrusted_files="$TRUSTED_FILES" \
     -Darch_libdir=/lib/x86_64-linux-gnu \
     /app/node.manifest.template /app/node.direct.manifest
   exec gramine-direct /app/node.direct.manifest

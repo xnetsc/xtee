@@ -12,7 +12,7 @@ The database service is rqlite (Raft replicated SQLite) extended with RA-TLS. No
 
 The framework host is the node's gateway to the application clients. It authenticates app clients with Google or Apple OAuth and performs an ML-KEM-768 key agreement during authentication. The client's key-negotiation public key participates in the OAuth flow itself: its SHA-256 hash rides in the ID token's nonce claim, under the provider's signature, and the host verifies the token and that binding before any session is created, so a key that did not go through the OAuth flow has no relation to the credential and a substituted key is rejected. The /auth response is signed with the node's RA-TLS identity and carries the identity certificate; the client verifies the quote chain, the measurement against the contract's node list, and the response signature before using the session, so the return values of session establishment are attestation-bound. The resulting session key, its expiry, and the user id are stored in the database, so any node can serve any session. Later traffic is authenticated by the session password alone, with no further attestation: only the TEE knows the session password, so a response that decrypts under it is thereby proven to come from the TEE. Every application request is decrypted with the session key and forwarded in plaintext over a Unix socket to the business library, and the response travels back through the same channel. The host is also the database client for the business library: it reaches its own node's database over the internal Unix socket and exposes a generic SQL interface to the library, so the library gets data storage without holding database credentials of its own.
 
-**Business library** (a `.so` you provide). Loaded by the host at startup through the stable C interface in `pluginapi/ratls_plugin.h`. It listens on the Unix socket the host gives it and serves the application HTTP logic. `examples/business-plugin` is a complete reference implementation, written so that authors of real business libraries can copy its shape.
+**Business library** (a `.so` you provide). Loaded by the host at startup in one of two forms, selected by configuration (`RATLS_HOST_PLUGIN_MECHANISM`): a library implementing the stable C interface in `pluginapi/ratls_plugin.h`, or a Go plugin built with `-buildmode=plugin` against the Go contract in the `pluginapi` package, sharing the host's Go runtime. Both forms present the same event model and the same framework services to the business logic. `examples/business-plugin-go` is a complete reference implementation, an independent Go project carrying one business logic in both build forms, written so that authors of real business libraries can copy its shape.
 
 **Registry contract** (`contracts/`). A Solidity contract that is the highest trust anchor of the system. It holds the one node measurement list (the same list nodes check each other against and app clients check the node they open a session with against), the upgrade target, and the shared configuration (RPC endpoint, chain id, node list, and further keys) with a version number that only increases. The contract owner delegates day to day management to a passkey (simulated here with a local P-256 key); the owner private key stays in cold storage and is only used to replace the passkey or in an emergency.
 
@@ -37,8 +37,8 @@ The framework host is the node's gateway to the application clients. It authenti
 | `internal/wstransport` | WSS node to node transport |
 | `internal/appgw` | app gateway: OAuth verification, session store, database client over the node's internal Unix socket |
 | `internal/host` | framework host: plugin loading, framework API for the library |
-| `pluginapi` | the stable C interface between host and business library |
-| `examples/business-plugin` | reference business library |
+| `pluginapi` | the plugin contracts between host and business library: the C interface header and the Go contract module |
+| `examples/business-plugin-go` | reference business library: an independent Go project, one logic in both build forms |
 | `contracts` | the registry contract and its Hardhat tests |
 | `docker` | image packaging: Dockerfile, build and finalize scripts, manifest, start scripts |
 | `scripts` | end to end tests and performance tests |
@@ -113,7 +113,7 @@ The contract between the framework and your library is `pluginapi/ratls_plugin.h
 - Use the framework API for everything else: `db_execute` and `db_query` run SQL against the node's database (parameters are JSON arrays bound to `?` placeholders; query results come back as JSON), and `http_request` performs outbound HTTP calls. Strings the framework returns are released with `free_string`.
 - The entry point must not block before the socket is listening; the host waits for the socket to appear.
 
-`examples/business-plugin` implements all of this (a small notes service). The host loads exactly one business library. Which library, and which dependencies, are configuration protected by the manifest, as described above.
+The Go form's contract is the `pluginapi` Go package: the plugin exports a start function of the contract's type, receives the same framework services, and answers with the same client event model; `examples/business-plugin-go` implements one notes service once and builds it in both forms. The host loads exactly one business library. Which library, which dependencies, and which loading mechanism, are configuration protected by the manifest, as described above.
 
 ## Tests
 

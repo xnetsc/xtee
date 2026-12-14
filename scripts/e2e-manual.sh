@@ -7,7 +7,7 @@ rm -rf "$W"; mkdir -p "$W"
 go build -o "$W/rqlited" ./cmd/rqlited
 go build -o "$W/ratls-host" ./cmd/ratls-host
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
-go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
+(cd examples/business-plugin-go && go build -buildmode=c-shared -o "$W/business.so" ./cmd/capi)
 M=0x1111111111111111111111111111111111111111111111111111111111111111
 "$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node >/dev/null
 

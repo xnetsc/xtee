@@ -23,9 +23,35 @@ COPY go.mod go.sum ./
 # modules are vendored into the build context by docker/build.sh
 ENV GOPROXY=off GOFLAGS=-mod=vendor
 COPY . .
+# The business library is produced in the form the one plugin
+# mechanism declaration names (RATLS_HOST_PLUGIN_MECHANISM,
+# passed by docker/build.sh from the deployment configuration;
+# the same value is rendered into the manifest for the host's
+# loader). The capi form is the example project's C API build.
+# The goplugin form compiles the independent plugin project
+# directory RATLS_HOST_PLUGIN_SOURCE names, with this stage's
+# Go toolchain, the same one that builds the host above:
+# plugin.Open admits a plugin only from a host built with the
+# same toolchain against the same contract source. The plugin
+# project is its own module, so its build resolves its own
+# module graph (-mod=mod), not the host's vendored tree.
+ARG RATLS_HOST_PLUGIN_MECHANISM=capi
+ARG RATLS_HOST_PLUGIN_SOURCE=
 RUN go build -o /out/ratls-node ./cmd/ratls-node \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
- && go build -buildmode=c-shared -o /out/business.so ./examples/business-plugin
+ && if [ "$RATLS_HOST_PLUGIN_MECHANISM" = "goplugin" ]; then \
+      if [ -z "$RATLS_HOST_PLUGIN_SOURCE" ]; then \
+        echo "RATLS_HOST_PLUGIN_MECHANISM=goplugin requires RATLS_HOST_PLUGIN_SOURCE to name the plugin source directory" >&2; exit 1; \
+      fi; \
+      if [ ! -d "/src/$RATLS_HOST_PLUGIN_SOURCE" ]; then \
+        echo "plugin source directory $RATLS_HOST_PLUGIN_SOURCE (named by RATLS_HOST_PLUGIN_SOURCE) does not exist in the build context" >&2; exit 1; \
+      fi; \
+      (cd "/src/$RATLS_HOST_PLUGIN_SOURCE" && GOFLAGS=-mod=mod go build -buildmode=plugin -o /out/business.so .); \
+    elif [ "$RATLS_HOST_PLUGIN_MECHANISM" = "capi" ]; then \
+      (cd /src/examples/business-plugin-go && GOFLAGS=-mod=mod go build -buildmode=c-shared -o /out/business.so ./cmd/capi); \
+    else \
+      echo "unknown RATLS_HOST_PLUGIN_MECHANISM \"$RATLS_HOST_PLUGIN_MECHANISM\" (accepted values: capi, goplugin)" >&2; exit 1; \
+    fi
 # Collect the business library's resolved dependency libraries.
 # The image stage copies the ones named by PLUGIN_DEPS next to the
 # business library, where the loader finds them first.
@@ -82,6 +108,7 @@ ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
+ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG DEBUG=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
@@ -135,7 +162,8 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
-      -Dplugin_deps=$PLUGIN_DEPS -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
+      -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
+      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/node.manifest.template /app/node.manifest
 RUN --mount=type=secret,id=enclave_key \
@@ -154,9 +182,15 @@ ENTRYPOINT ["/app/run.sh"]
 # checker repeats the framework host's load sequence for the
 # packaged business library set and audits the set's full
 # dependency closure against the rendered manifest's trusted
-# files. The same stage audits the node entrypoint binary: the
-# DT_NEEDED closure of ratls-node against the one manifest's
-# trusted files. Both invocations also require the node's CA
+# files. For the goplugin mechanism the load simulation does not
+# apply: a Go plugin can only be loaded by a Go host built with
+# the same toolchain against the same contract source, which no
+# C checker can stand in for (its load is exercised by the host
+# binary itself, and by the test suites), so the packaged plugin
+# gets the trusted closure audit alone (--audit-only), the same
+# audit the entrypoint binary below gets. The same stage also
+# audits the node entrypoint binary: the DT_NEEDED closure of
+# ratls-node against the one manifest's trusted files. Both invocations also require the node's CA
 # root bundle to be present in the image and in the manifest's
 # trusted files (--require-trusted): the bundle is the one
 # trusted file outside every ELF closure, and this is the gate
@@ -178,10 +212,16 @@ RUN mkdir -p /out && gcc -O2 -Wall -Wextra -o /out/plugin-loadcheck /src/main.c 
 FROM node AS node-loadcheck
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_DEPS=
+ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadcheck
-RUN set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
-    /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest \
-      --require-trusted /etc/ssl/certs/ca-certificates.crt "$PLUGIN" "$@"
+RUN if [ "$RATLS_HOST_PLUGIN_MECHANISM" = "goplugin" ]; then \
+      /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
+        --require-trusted /etc/ssl/certs/ca-certificates.crt "$PLUGIN"; \
+    else \
+      set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
+      /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest \
+        --require-trusted /etc/ssl/certs/ca-certificates.crt "$PLUGIN" "$@"; \
+    fi
 RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
       --require-trusted /etc/ssl/certs/ca-certificates.crt /app/ratls-node
 
@@ -204,6 +244,7 @@ ARG NTP_SERVERS=
 ARG PLUGIN=/app/business.so
 ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
+ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG DEBUG=
 ENV DEBUG=$DEBUG
 WORKDIR /work
@@ -250,7 +291,8 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
       -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dntp_servers=$NTP_SERVERS \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
-      -Dplugin_deps=$PLUGIN_DEPS -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
+      -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
+      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/node.manifest.template node.manifest \
  && gramine-sgx-sign --manifest node.manifest --key /work/enclave-key.pem --output node.manifest.sgx \

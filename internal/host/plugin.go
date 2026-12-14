@@ -219,13 +219,28 @@ var pluginClients = struct {
 //export hostClientSend
 func hostClientSend(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C.int {
 	if length == 0 {
+		return C.int(clientSendBytes(uint64(clientID), nil))
+	}
+	return C.int(clientSendBytes(uint64(clientID), C.GoBytes(data, C.int(length))))
+}
+
+// clientSendBytes is the framework's client_send entry in Go
+// form: it pushes response bytes for a client, or ends the
+// client when data is empty. It backs both the C callback the
+// C API mechanism's library receives and the ClientSend method
+// of the Framework object the Go plugin mechanism's library
+// receives, so both mechanisms' sends land in the same client
+// registry. It returns 0 on success and 1 when the client is
+// unknown or already ended.
+func clientSendBytes(clientID uint64, data []byte) int {
+	if len(data) == 0 {
 		// An empty send is the end of the client: the host ends
 		// the client connection on receiving it. Closing the pipe
 		// gives the response reader its end of stream, and the
 		// transport retires the client id with it.
 		pluginClients.Lock()
-		c := pluginClients.m[uint64(clientID)]
-		delete(pluginClients.m, uint64(clientID))
+		c := pluginClients.m[clientID]
+		delete(pluginClients.m, clientID)
 		pluginClients.Unlock()
 		if c == nil {
 			return 1
@@ -235,16 +250,50 @@ func hostClientSend(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C
 		return 0
 	}
 	pluginClients.Lock()
-	c := pluginClients.m[uint64(clientID)]
+	c := pluginClients.m[clientID]
 	pluginClients.Unlock()
 	if c == nil {
 		return 1
 	}
-	buf := C.GoBytes(data, C.int(length))
-	if _, err := c.pw.Write(buf); err != nil {
+	if _, err := c.pw.Write(data); err != nil {
 		return 1
 	}
 	return 0
+}
+
+// pluginEvents is the host-side view of the business library's
+// event callbacks, in the return-code shape of the C interface
+// in pluginapi/ratls_plugin.h: 0 on success, non-zero to refuse
+// (open) or kill (data) the client; close's return is ignored.
+// Each loading mechanism adapts its library's callbacks to this
+// interface, and the transport below drives only this form, so
+// nothing downstream of the loaders knows which mechanism
+// loaded the library.
+type pluginEvents interface {
+	open(clientID uint64) int
+	data(clientID uint64, data []byte) int
+	close(clientID uint64) int
+}
+
+// capiEvents adapts a C API library's RatlsPluginEvents table.
+type capiEvents struct {
+	ev *C.RatlsPluginEvents
+}
+
+func (e capiEvents) open(clientID uint64) int {
+	return int(C.ratlsEventOpen(e.ev, C.uint64_t(clientID)))
+}
+
+func (e capiEvents) data(clientID uint64, data []byte) int {
+	var p unsafe.Pointer
+	if len(data) > 0 {
+		p = unsafe.Pointer(&data[0])
+	}
+	return int(C.ratlsEventData(e.ev, C.uint64_t(clientID), p, C.size_t(len(data))))
+}
+
+func (e capiEvents) close(clientID uint64) int {
+	return int(C.ratlsEventClose(e.ev, C.uint64_t(clientID)))
 }
 
 // pluginTransport is the gateway's transport to the business
@@ -256,7 +305,7 @@ func hostClientSend(clientID C.uint64_t, data unsafe.Pointer, length C.size_t) C
 // the raw byte stream the plugin pushes back, parsed by
 // http.ReadResponse.
 type pluginTransport struct {
-	events *C.RatlsPluginEvents
+	events pluginEvents
 	nextID atomic.Uint64
 }
 
@@ -273,9 +322,9 @@ func (w *eventWriter) Write(p []byte) (int, error) {
 	if w.c.ended.Load() {
 		return 0, fmt.Errorf("client %d already ended by the business library", w.id)
 	}
-	rc := C.ratlsEventData(w.t.events, C.uint64_t(w.id), unsafe.Pointer(&p[0]), C.size_t(len(p)))
+	rc := w.t.events.data(w.id, p)
 	if rc != 0 {
-		return 0, fmt.Errorf("business library killed client %d (data event returned %d)", w.id, int(rc))
+		return 0, fmt.Errorf("business library killed client %d (data event returned %d)", w.id, rc)
 	}
 	return len(p), nil
 }
@@ -290,7 +339,7 @@ func (t *pluginTransport) disconnect(id uint64, c *pluginClient, err error) {
 		delete(pluginClients.m, id)
 		pluginClients.Unlock()
 		if !c.ended.Load() {
-			_ = C.ratlsEventClose(t.events, C.uint64_t(id))
+			_ = t.events.close(id)
 		}
 		if err != nil {
 			_ = c.pw.CloseWithError(err)
@@ -332,8 +381,8 @@ func (t *pluginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}()
 
 	go func() {
-		if rc := C.ratlsEventOpen(t.events, C.uint64_t(id)); rc != 0 {
-			_ = pw.CloseWithError(fmt.Errorf("business library refused client %d (open returned %d)", id, int(rc)))
+		if rc := t.events.open(id); rc != 0 {
+			_ = pw.CloseWithError(fmt.Errorf("business library refused client %d (open returned %d)", id, rc))
 			return
 		}
 		// http.Request.Write serialises the request head and then
@@ -349,8 +398,8 @@ func (t *pluginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if c.ended.Load() {
 			return
 		}
-		if rc := C.ratlsEventData(t.events, C.uint64_t(id), nil, 0); rc != 0 {
-			t.disconnect(id, c, fmt.Errorf("business library killed client %d at end of request stream (data event returned %d)", id, int(rc)))
+		if rc := t.events.data(id, nil); rc != 0 {
+			t.disconnect(id, c, fmt.Errorf("business library killed client %d at end of request stream (data event returned %d)", id, rc))
 		}
 	}()
 
@@ -414,5 +463,21 @@ func loadAndStartPlugin(path string, deps []string) (*pluginTransport, error) {
 	if events == nil || events.onClientOpen == nil || events.onClientData == nil || events.onClientClose == nil {
 		return nil, fmt.Errorf("%s in %s returned no usable event callbacks", C.RATLS_PLUGIN_START_NAME, path)
 	}
-	return &pluginTransport{events: events}, nil
+	return &pluginTransport{events: capiEvents{ev: events}}, nil
+}
+
+// loadPlugin loads the business library at path by the loading
+// mechanism the configuration names, and starts it. The two
+// mechanisms produce the same transport; which one loaded the
+// library is invisible to everything downstream.
+func loadPlugin(path, mechanism string, deps []string) (*pluginTransport, error) {
+	switch mechanism {
+	case PluginMechanismCAPI:
+		return loadAndStartPlugin(path, deps)
+	case PluginMechanismGoPlugin:
+		return loadAndStartGoPlugin(path)
+	default:
+		return nil, fmt.Errorf("unknown plugin mechanism %q (accepted values: %s, %s)",
+			mechanism, PluginMechanismCAPI, PluginMechanismGoPlugin)
+	}
 }

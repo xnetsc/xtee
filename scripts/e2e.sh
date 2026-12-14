@@ -30,7 +30,34 @@ go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -o "$W/e2e-dbclient" ./tools/e2e-dbclient
-go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
+
+# The business library is built in the form the plugin
+# mechanism configuration names (RATLS_HOST_PLUGIN_MECHANISM,
+# default capi): the same declaration the gateways below are
+# started with, so how the library is produced and how the
+# host loads it cannot disagree. The Go plugin form is
+# compiled from the independent plugin project directory
+# RATLS_HOST_PLUGIN_SOURCE names, with this script's Go
+# toolchain, the one that also builds the host: a Go plugin is
+# admitted only by a host built with the same toolchain
+# against the same contract source.
+PLUGIN_MECHANISM="${RATLS_HOST_PLUGIN_MECHANISM:-capi}"
+case "$PLUGIN_MECHANISM" in
+  capi)
+    (cd examples/business-plugin-go && go build -buildmode=c-shared -o "$W/business.so" ./cmd/capi)
+    ;;
+  goplugin)
+    if [ -z "${RATLS_HOST_PLUGIN_SOURCE:-}" ]; then
+      echo "RATLS_HOST_PLUGIN_MECHANISM=goplugin requires RATLS_HOST_PLUGIN_SOURCE to name the plugin source directory" >&2
+      exit 1
+    fi
+    (cd "$RATLS_HOST_PLUGIN_SOURCE" && go build -buildmode=plugin -o "$W/business.so" .)
+    ;;
+  *)
+    echo "unknown RATLS_HOST_PLUGIN_MECHANISM \"$PLUGIN_MECHANISM\" (accepted values: capi, goplugin)" >&2
+    exit 1
+    ;;
+esac
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
 
@@ -73,6 +100,7 @@ sleep 1
 start_host() { # $1 = port, $2 = db data dir, $3 = log
   RATLS_HOST_PORT="$1" \
   RATLS_HOST_PLUGIN="$W/business.so" \
+  RATLS_HOST_PLUGIN_MECHANISM="$PLUGIN_MECHANISM" \
   RATLS_HOST_PLUGINS_ALLOWED="$W/business.so" \
   RATLS_HOST_DB_SOCKET="$2/db.sock" \
   RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \

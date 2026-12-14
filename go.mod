@@ -20,6 +20,7 @@ require (
 	github.com/rqlite/go-sqlite3 v1.59.0
 	github.com/rqlite/raft-boltdb/v2 v2.0.0-20230523104317-c08e70f4de48
 	github.com/rqlite/rqlite-disco-clients v0.0.0-20250205044118-8ada2b350099
+	github.com/rqlite/rqlite/v10/pluginapi v0.0.0
 	github.com/rqlite/sql v0.0.0-20261016220845-5c0832fea6e1
 	go.etcd.io/bbolt v1.5.1
 	go.opentelemetry.io/contrib/instrumentation/runtime v0.73.0
@@ -67,7 +68,6 @@ require (
 	github.com/ethereum/c-kzg-4844/v2 v2.1.5 // indirect
 	github.com/ethereum/go-verkle v0.2.2 // indirect
 	github.com/fatih/color v1.19.0 // indirect
-	github.com/fsnotify/fsnotify v1.6.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-ole/go-ole v1.3.0 // indirect
@@ -118,3 +118,5 @@ require (
 )
 
 replace github.com/armon/go-metrics => github.com/hashicorp/go-metrics v0.5.1
+
+replace github.com/rqlite/rqlite/v10/pluginapi => ./pluginapi

@@ -2,18 +2,8 @@
 # Build all deployment artifacts into docker/dist/:
 #   ratls-node.tar            combined node image (docker save format)
 #   MeasurementRegistry.json  deployable contract artifact (ABI + bytecode)
-#   contract-deploy.json      the contract deployment payload (bytecode
-#                             with the ABI-encoded constructor argument
-#                             appended), annotated for review; the
-#                             operator signs and broadcasts it with
-#                             their own wallet
 #   start-*.sh                paired start scripts, copied into docker/dist
 #   .env                      the configuration this build used
-#
-# No build step uses a private key. Contract deployment and
-# contract setup are unsigned payloads in these JSON artifacts;
-# signing and broadcasting them is the operator's step, with the
-# operator's own wallet.
 #
 # This build does not sign the manifest and produces no
 # measurement: the contract parameters in .env are placeholders
@@ -27,14 +17,6 @@
 #   enclave-key.pem           enclave signing key generated on first
 #                             finalize (production: replace with your
 #                             own key and finalize again)
-#   contract-calls.json       the ordered contract setup calls
-#                             (register the measurement, then write
-#                             the deployment configuration), annotated
-#                             for review, for the operator to sign
-#                             and broadcast in order; produced only
-#                             when the finalize was given a real
-#                             contract address, never for the
-#                             placeholder address
 #
 # Builds run through buildah with chroot isolation and the vfs
 # storage driver, so they work in environments where a Docker
@@ -78,6 +60,39 @@ fi
 CONTRACT_ADDR=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
 REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
 CHAIN_ID=${CHAIN_ID:-31337}
+
+# The plugin loading mechanism is declared once, by
+# RATLS_HOST_PLUGIN_MECHANISM (default capi), and the one
+# declaration drives both sides: this build produces the
+# packaged business library in the named form, and the same
+# value is rendered into the manifest, where the host reads
+# it to choose its loader. The goplugin form additionally
+# requires RATLS_HOST_PLUGIN_SOURCE to name the plugin
+# project's source directory (relative to the repository
+# root): the build compiles that project with the image
+# builder's Go toolchain, the same one that builds the host,
+# which is the toolchain plugin.Open's build-identity check
+# requires. A directory's contents never select the
+# mechanism: the source directory is consulted only after
+# the declaration has named the goplugin mechanism.
+RATLS_HOST_PLUGIN_MECHANISM=${RATLS_HOST_PLUGIN_MECHANISM:-capi}
+case "$RATLS_HOST_PLUGIN_MECHANISM" in
+  capi) ;;
+  goplugin)
+    if [ -z "${RATLS_HOST_PLUGIN_SOURCE:-}" ]; then
+      echo "error: RATLS_HOST_PLUGIN_MECHANISM=goplugin requires RATLS_HOST_PLUGIN_SOURCE to name the plugin source directory" >&2
+      exit 1
+    fi
+    if [ ! -d "$RATLS_HOST_PLUGIN_SOURCE" ]; then
+      echo "error: plugin source directory $RATLS_HOST_PLUGIN_SOURCE (named by RATLS_HOST_PLUGIN_SOURCE) does not exist" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "error: unknown RATLS_HOST_PLUGIN_MECHANISM \"$RATLS_HOST_PLUGIN_MECHANISM\" (accepted values: capi, goplugin)" >&2
+    exit 1
+    ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Patched Gramine: download the compiled tree published for
@@ -134,7 +149,8 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg NTP_SERVERS="${NTP_SERVERS:-}"
       --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
       --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}"
-      --build-arg INITIAL_CONFIG_VERSION="${INITIAL_CONFIG_VERSION:-0}")
+      --build-arg RATLS_HOST_PLUGIN_MECHANISM="$RATLS_HOST_PLUGIN_MECHANISM"
+      --build-arg RATLS_HOST_PLUGIN_SOURCE="${RATLS_HOST_PLUGIN_SOURCE:-}")
 
 # Vendor the Go modules and stage the host CA bundle so the image
 # build needs no module downloads and can verify TLS through the
@@ -152,16 +168,6 @@ trap 'rm -rf vendor docker/.ca docker/.gramine' EXIT
 (cd contracts && { [ -d node_modules ] || npm install --no-audit --no-fund; } && npx hardhat compile)
 cp contracts/artifacts/contracts/MeasurementRegistry.sol/MeasurementRegistry.json \
    "$DIST/MeasurementRegistry.json"
-
-# Render the contract deployment payload from the compiled
-# artifact, inside the build like every other generated artifact.
-$B bud --isolation chroot --network host -f docker/Dockerfile \
-  --target deploy-out "${ARGS[@]}" -t ratls-deploy:tmp .
-cid=$($B from ratls-deploy:tmp)
-mnt=$($B mount "$cid")
-cp "$mnt/contract-deploy.json" "$DIST/contract-deploy.json"
-$B umount "$cid" || true
-$B rm "$cid" || true
 
 $B bud --isolation chroot --network host -f docker/Dockerfile \
   "${SECRET_FLAGS[@]}" \
@@ -191,13 +197,6 @@ if [ "${FINALIZE:-0}" = "1" ]; then
   cp "$mnt/measurements.json" "$DIST/measurements.json"
   cp "$mnt/"*.manifest.sgx "$mnt/"*.sig "$DIST/"
   cp "$mnt/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
-  # The setup calls exist only when this finalize was given a
-  # real contract address; remove any stale file so the dist
-  # never carries calls for a contract this run did not finalize.
-  rm -f "$DIST/contract-calls.json"
-  if [ -f "$mnt/contract-calls.json" ]; then
-    cp "$mnt/contract-calls.json" "$DIST/contract-calls.json"
-  fi
   $B umount "$cid" || true
   $B rm "$cid" || true
 fi

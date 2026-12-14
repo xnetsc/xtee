@@ -14,6 +14,28 @@
 //
 //	RATLS_HOST_PORT              app-facing port (default 3000)
 //	RATLS_HOST_PLUGIN            path of the business library to load
+//	RATLS_HOST_PLUGIN_MECHANISM  which loading mechanism loads
+//	                             the business library: "capi"
+//	                             (the C API mechanism of
+//	                             pluginapi/ratls_plugin.h: a
+//	                             -buildmode=c-shared library
+//	                             loaded with dlopen; the default)
+//	                             or "goplugin" (the Go plugin
+//	                             mechanism: an independent Go
+//	                             project built with
+//	                             -buildmode=plugin against the
+//	                             pluginapi Go contract, loaded
+//	                             with plugin.Open and sharing
+//	                             this process's Go runtime). The
+//	                             mechanism is decided by this
+//	                             variable alone, never inferred
+//	                             from the library file; any other
+//	                             value is refused at startup. The
+//	                             same declaration names the
+//	                             mechanism at build time: the
+//	                             deployment build reads the same
+//	                             variable to decide how the
+//	                             packaged library is produced.
 //	RATLS_HOST_PLUGINS_ALLOWED   comma-separated allowlist of library
 //	                             paths; when set, RATLS_HOST_PLUGIN
 //	                             must be on it. Which libraries may be
@@ -81,10 +103,25 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
 )
 
+// The plugin loading mechanisms RATLS_HOST_PLUGIN_MECHANISM
+// accepts.
+const (
+	// PluginMechanismCAPI is the C API mechanism: a
+	// -buildmode=c-shared library loaded with dlopen, speaking
+	// the C ABI of pluginapi/ratls_plugin.h.
+	PluginMechanismCAPI = "capi"
+	// PluginMechanismGoPlugin is the Go plugin mechanism: an
+	// independent Go project built with -buildmode=plugin
+	// against the pluginapi Go contract, loaded with
+	// plugin.Open and sharing this process's Go runtime.
+	PluginMechanismGoPlugin = "goplugin"
+)
+
 // Config is the host configuration.
 type Config struct {
 	Port            int
 	Plugin          string
+	PluginMechanism string
 	PluginsAllowed  []string
 	PluginDeps      []string
 	DBSocket        string
@@ -123,6 +160,7 @@ func ConfigFromEnv() (*Config, error) {
 	c := &Config{
 		Port:            3000,
 		Plugin:          os.Getenv("RATLS_HOST_PLUGIN"),
+		PluginMechanism: os.Getenv("RATLS_HOST_PLUGIN_MECHANISM"),
 		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
 		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
 		DBSocket:        os.Getenv("RATLS_HOST_DB_SOCKET"),
@@ -161,6 +199,15 @@ func ConfigFromEnv() (*Config, error) {
 			return nil, fmt.Errorf("RATLS_SESSION_TTL_SECONDS: %w", err)
 		}
 		c.SessionTTL = time.Duration(n) * time.Second
+	}
+	if c.PluginMechanism == "" {
+		c.PluginMechanism = PluginMechanismCAPI
+	}
+	switch c.PluginMechanism {
+	case PluginMechanismCAPI, PluginMechanismGoPlugin:
+	default:
+		return nil, fmt.Errorf("RATLS_HOST_PLUGIN_MECHANISM: unknown plugin mechanism %q (accepted values: %s, %s)",
+			c.PluginMechanism, PluginMechanismCAPI, PluginMechanismGoPlugin)
 	}
 	if c.Plugin == "" {
 		return nil, fmt.Errorf("RATLS_HOST_PLUGIN is not set")
@@ -284,14 +331,14 @@ func Run(ctx context.Context, cfg *Config) error {
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}
 	frameworkServices.now = boot.Clock.Now
 
-	pluginTransport, err := loadAndStartPlugin(cfg.Plugin, cfg.PluginDeps)
+	pluginTransport, err := loadPlugin(cfg.Plugin, cfg.PluginMechanism, cfg.PluginDeps)
 	if err != nil {
 		return fmt.Errorf("load business library: %w", err)
 	}
 	// There is no socket on this hop: the library returned its
-	// event callbacks from RatlsPluginStart, and the gateway
+	// event callbacks from its start entry point, and the gateway
 	// drives them in process through the plugin transport.
-	log.Printf("business library %s started", cfg.Plugin)
+	log.Printf("business library %s started (plugin mechanism %s)", cfg.Plugin, cfg.PluginMechanism)
 
 	verifier := appgw.NewOAuthVerifier(cfg.GoogleClientIDs, cfg.AppleClientIDs)
 	verifier.Now = boot.Clock.Now

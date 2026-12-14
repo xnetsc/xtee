@@ -33,7 +33,7 @@ go build -o "$W/ratls-host" ./cmd/ratls-host
 go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
-go build -buildmode=c-shared -o "$W/business.so" ./examples/business-plugin
+(cd examples/business-plugin-go && go build -buildmode=c-shared -o "$W/business.so" ./cmd/capi)
 
 # One authority issues both node files, so every node's quote
 # chain verifies against the same root; only measurements
