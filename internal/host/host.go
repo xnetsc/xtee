@@ -75,7 +75,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -297,9 +296,18 @@ func Run(ctx context.Context, cfg *Config) error {
 	if err := loadAndStartPlugin(cfg.Plugin, cfg.SocketAddr, cfg.PluginDeps); err != nil {
 		return fmt.Errorf("load business library: %w", err)
 	}
-	if err := waitForSocket(ctx, cfg.SocketAddr, 15*time.Second); err != nil {
-		return fmt.Errorf("business library socket: %w", err)
-	}
+	// A successful RatlsPluginStart return is the business
+	// library's readiness signal: the plugin contract
+	// (pluginapi/ratls_plugin.h) requires the library to be
+	// listening and accepting on SocketAddr by the time it
+	// returns. The host deliberately does not probe the socket
+	// with a connection of its own: a connection opened before
+	// the peer is accepting is a failure mode of this socket
+	// path under Gramine, where the connection's first use,
+	// including its close, can wait indefinitely in the
+	// platform layer. The node's main waits for the database
+	// socket's serving signal instead of probing it, for the
+	// same reason.
 	log.Printf("business library %s started, listening on %s", cfg.Plugin, cfg.SocketAddr)
 
 	verifier := appgw.NewOAuthVerifier(cfg.GoogleClientIDs, cfg.AppleClientIDs)
@@ -352,21 +360,4 @@ func Run(ctx context.Context, cfg *Config) error {
 func schemaNotReady(err error) bool {
 	return strings.Contains(err.Error(), "leader not found") ||
 		strings.Contains(err.Error(), "not leader")
-}
-
-func waitForSocket(ctx context.Context, addr string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("unix", addr, time.Second)
-		if err == nil {
-			_ = conn.Close()
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-	return fmt.Errorf("socket %s did not become ready within %s", addr, timeout)
 }

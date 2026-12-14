@@ -60,7 +60,14 @@ typedef struct RatlsFrameworkAPI {
  * socket_addr is the Unix socket address the business logic must
  * listen on as an HTTP server; a leading @ denotes an abstract
  * socket. api is valid for the lifetime of the process. Return 0 on
- * success, non-zero if startup failed. */
+ * success, non-zero if startup failed.
+ *
+ * A successful return is the readiness signal: it must mean the
+ * business logic is already listening on socket_addr and accepting
+ * connections. The framework does not probe the socket to check;
+ * it starts forwarding requests as soon as Start has returned, so
+ * a library that returns success before it is accepting breaks
+ * that contract. */
 typedef int (*RatlsPluginStartFunc)(const char *socket_addr,
                                     const RatlsFrameworkAPI *api);
 

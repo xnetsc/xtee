@@ -56,22 +56,13 @@ static char result_buf[65536];
 static const RatlsFrameworkAPI *fw;
 
 static void *serve(void *arg) {
-	const char *path = (const char *)arg;
-	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (fd < 0) return NULL;
-	struct sockaddr_un un;
-	memset(&un, 0, sizeof un);
-	un.sun_family = AF_UNIX;
-	snprintf(un.sun_path, sizeof un.sun_path, "%s", path);
-	unlink(path);
-	if (bind(fd, (struct sockaddr *)&un, sizeof un) < 0) return NULL;
-	if (listen(fd, 4) < 0) return NULL;
+	int fd = (int)(intptr_t)arg;
 	for (;;) {
 		int c = accept(fd, NULL, NULL);
 		if (c < 0) continue;
 		char req[4096];
 		if (read(c, req, sizeof req - 1) <= 0) {
-			/* Probe connections that close at once land here. */
+			/* Connections that close at once land here. */
 			close(c);
 			continue;
 		}
@@ -100,9 +91,21 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 	}
 	snprintf(result_buf, sizeof result_buf, "%s", result);
 	fw->free_string(result);
-	char *path = strdup(socket_addr);
+	/* The plugin contract requires a successful return to mean
+	 * the socket is already listening and accepting, so bind and
+	 * listen here, before returning; only the accept loop runs
+	 * on the thread. */
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return 3;
+	struct sockaddr_un un;
+	memset(&un, 0, sizeof un);
+	un.sun_family = AF_UNIX;
+	snprintf(un.sun_path, sizeof un.sun_path, "%s", socket_addr);
+	unlink(socket_addr);
+	if (bind(fd, (struct sockaddr *)&un, sizeof un) < 0) return 3;
+	if (listen(fd, 4) < 0) return 3;
 	pthread_t th;
-	if (pthread_create(&th, NULL, serve, path) != 0) return 3;
+	if (pthread_create(&th, NULL, serve, (void *)(intptr_t)fd) != 0) return 3;
 	pthread_detach(th);
 	return 0;
 }
@@ -128,11 +131,10 @@ int RatlsPluginStart(const char *socket_addr, const RatlsFrameworkAPI *api) {
 	if err := loadAndStartPlugin(pluginPath, socketPath, nil); err != nil {
 		t.Fatalf("load plugin: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := waitForSocket(ctx, socketPath, 10*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	// No readiness wait: a successful RatlsPluginStart return
+	// means the plugin is already listening (see the contract in
+	// pluginapi/ratls_plugin.h), so the client below can connect
+	// at once.
 
 	client := &http.Client{
 		Timeout: 10 * time.Second,
