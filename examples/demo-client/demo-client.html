@@ -58,17 +58,16 @@
 already filled in; just click through the steps.</p>
 <details class="fold"><summary>What this page is, in detail</summary>
 <p>
-  A reference client for the framework's app channel, companion to the example
-  business library in <code>examples/business-plugin</code>. It performs, in the
-  open, the same steps the Go client library (<code>internal/appclient</code>)
-  performs: bind a fresh key to a sign-in token, open a private connection with the node, check the node's hardware proof before trusting that connection, then exchange notes with the business program through sealed messages. Every intermediate value is shown.
+  A working example of a client program for the framework, companion to the example
+  business library in <code>examples/business-plugin</code>. It performs the same steps the Go client library (<code>internal/appclient</code>)
+  performs: bind a fresh key to a sign-in token, open a private connection with the node, check the node's hardware proof before trusting that connection, then exchange data with the business program through sealed messages. Every intermediate value is shown.
 </p>
 <p>
-  This page talks to the node over plain HTTP, by design. In this design the transport is not what keeps traffic private: the hardware proof shows exactly which code the connection was opened with, and every message is sealed (AES-256-GCM under a key only this page and the checked node know). A TLS layer on this hop would add nothing the sealing does not already provide, so none is required, and none should be bolted on.
+  This page talks to the node over plain HTTP, by design. The connection itself is not what keeps traffic private: the hardware proof shows exactly which code the connection was opened with, and every message is sealed (AES-256-GCM under a key only this page and the checked node know). An encrypted connection layer (TLS) would add nothing the sealing does not already provide, so none is required, and none should be added.
 </p>
 <p>
   The proof documents used in step 5 come from this deployment's own proof-document service: it fetches them from Intel on the server side and returns them with the permission headers a browser needs, because Intel's endpoint itself sends none (measured) and a browser would refuse to fetch it directly. The documents are Intel's, served
-  unchanged; only the transport differs. The paste-in fields in step 1
+  unchanged; only the way they travel differs. The paste-in fields in step 1
   remain as a fallback, and the verification steps say which source each
   document came from.
 </p>
@@ -148,12 +147,12 @@ already filled in; just click through the steps.</p>
 <div class="step-body">
 <p>Sign in on the demo's own sign-in page. You come back here with a token that is tied to your key.</p>
 <details class="fold"><summary>Details</summary>
-<p>The page runs the provider's redirect flow itself: sign-in sends the browser
-to the provider's authorization endpoint with the binding code from step 2 and a marker value of the page's choosing; the provider returns the browser to this
+<p>The page runs the OAuth redirect flow itself: sign-in sends the browser
+to the sign-in service's authorization endpoint with the binding code from step 2 and a state value the page makes up; the sign-in service returns the browser to this
 page with the ID token in the URL fragment, and the page picks it up, checks
 the state and the key binding, and shows every value. The node checks the token's signature against the sign-in service's published keys when you finish signing in.</p>
 <p>The redirect flow needs the page served over http(s): a <code>file://</code>
-page has no URL of its own for the provider to return to. For the redirect,
+page has no URL of its own for the sign-in service to return to. For the redirect,
 the page keeps its key pair and settings in this tab's temporary storage (gone when the tab closes) so the flow can resume on return; the
 private key never leaves this browser.</p></details>
 <label for="provider">Sign-in service</label>
@@ -228,8 +227,8 @@ shown below the button is a value the contract just returned.</p></details>
 <p>Writes carry the envelope in the request body, as every client does.
 Reads carry the same sealed bytes in the <code>X-Envelope</code> request
 header instead, with an empty body: the Fetch standard forbids a body on
-GET requests, and the header is the one carrier a browser can attach to
-any method. The node accepts either carrier; the sealed message, its
+GET requests, and a header is the one place a browser can attach them to
+any request. The node accepts the envelope either way; the sealed message, its
 sequence number and its binding to method and target are identical in
 both.</p></details>
 <label for="note">Data text</label>
@@ -244,7 +243,7 @@ both.</p></details>
 <hr>
 <details class="fold"><summary>About the code inside this page</summary>
 <p>
-  Inlined libraries, all inside this single file: the hardware proof checker library (with its bundled support libraries), and the key-agreement, signing and fingerprint methods from a public post-quantum library, bundled for the browser. Message sealing uses the browser's built-in cryptography. Nothing is loaded from the network. One disclosed change to the proof checker library as inlined: its dependency loader is neutralised (the dependencies sit above it in this file). An earlier build of this page also patched one expression in the library's machine-status check; that fix has since landed in the library itself, and the library is now inlined as published.</p>
+  All the helper libraries this page needs are inside this single file: the hardware proof checker library (with the libraries bundled with it), and the key-agreement, signing and fingerprint methods from a public post-quantum library, bundled for the browser. Message sealing uses the browser's built-in cryptography. Nothing is loaded from the network. One disclosed change to the proof checker library as included here: its automatic loading of the libraries it depends on is switched off, because those libraries sit above it in this file. An earlier build of this page also changed one expression in the library's machine-status check; that fix has since landed in the library itself, and the library is now included exactly as published.</p>
 </details>
 
 </main>
@@ -35536,20 +35535,20 @@ function collateralCache(opts) {
     var base = (opts.baseUrl || '').replace(/\/+$/, '');
     if (kind === 'tcb') {
       var r1 = await fetchFn(base + '/tcb?fmspc=' + fmspc);
-      if (!r1.ok) throw new Error('TCB info fetch failed: HTTP ' + r1.status);
+      if (!r1.ok) throw new Error('Machine security state info fetch failed: HTTP ' + r1.status);
       var chain1 = r1.headers.get('SGX-TCB-Info-Issuer-Chain') || r1.headers.get('TCB-Info-Issuer-Chain');
       return { text: await r1.text(), chain: chain1 ? decodeURIComponent(chain1) : null, url: base + '/tcb?fmspc=' + fmspc };
     }
     if (kind === 'qe') {
       var r2 = await fetchFn(base + '/qe/identity');
-      if (!r2.ok) throw new Error('QE identity fetch failed: HTTP ' + r2.status);
+      if (!r2.ok) throw new Error('Proof signer identity fetch failed: HTTP ' + r2.status);
       var chain2 = r2.headers.get('SGX-QE-Identity-Issuer-Chain') || r2.headers.get('SGX-Enclave-Identity-Issuer-Chain');
       return { text: await r2.text(), chain: chain2 ? decodeURIComponent(chain2) : null, url: base + '/qe/identity' };
     }
     if (kind === 'rootcrl' || kind === 'pckcrl-processor' || kind === 'pckcrl-platform') {
       var path = kind === 'rootcrl' ? '/rootcacrl' : '/pckcrl?ca=' + kind.slice(7);
       var r3 = await fetchFn(base + path);
-      if (!r3.ok) throw new Error('CRL fetch failed: HTTP ' + r3.status + ' for ' + path);
+      if (!r3.ok) throw new Error('Revocation list fetch failed: HTTP ' + r3.status + ' for ' + path);
       var buf = new Uint8Array(await r3.arrayBuffer());
       // The endpoint may serve DER or PEM; the verifier library
       // parses PEM, so DER is re-armoured (an encoding change
@@ -35557,7 +35556,7 @@ function collateralCache(opts) {
       var text = td.decode(buf.subarray(0, 5)) === '-----' ? td.decode(buf) : derToPem('X509 CRL', buf);
       return { text: text, chain: null, url: base + path };
     }
-    throw new Error('unknown collateral kind ' + kind);
+    throw new Error('unknown proof document kind ' + kind);
   }
 
   async function ensure(kind, fmspc) {
@@ -35710,21 +35709,21 @@ function installForgeCrlShim() {
 // carries no expectation to compare it against.
 
 var LIB_STEP_TITLES = {
-  quoteExtraction: 'Quote extraction',
-  quoteStructureParsing: 'Quote structure parsing',
-  collateralFetch: 'Collateral fetch (TCB info, QE identity, CRLs)',
-  tcbInfoSignature: 'TCB info signature and issuer chain',
-  qeIdentitySignature: 'QE identity signature and issuer chain',
-  certChainSignatures: 'PCK certificate chain signatures',
-  certChainRevocation: 'Certificate chain revocation (CRL)',
-  raTlsBinding: 'RA-TLS binding (report data vs certificate key)',
-  quoteSignature: 'Quote signature (attestation key)',
-  qeReportDataBinding: 'QE report data binding (attestation key into QE report)',
-  qeReportSignature: 'QE report signature (PCK key)',
-  qeIdentityMatch: 'QE identity match against collateral',
+  quoteExtraction: 'Proof extraction',
+  quoteStructureParsing: 'Proof structure check',
+  collateralFetch: 'Proof documents fetch (machine security state info, proof signer identity, revocation lists)',
+  tcbInfoSignature: 'Machine security state info signature and issuer chain',
+  qeIdentitySignature: 'Proof signer identity signature and issuer chain',
+  certChainSignatures: 'Machine key certificate chain signatures',
+  certChainRevocation: 'Certificate chain revocation check (revocation list)',
+  raTlsBinding: 'Proof bound to the certificate key (report data)',
+  quoteSignature: 'Proof signature (hardware proof key)',
+  qeReportDataBinding: 'Proof signer report data binding (hardware proof key into the proof signer report)',
+  qeReportSignature: 'Proof signer report signature (machine key)',
+  qeIdentityMatch: 'Proof signer identity match against the proof documents',
   enclaveAttributes: 'Enclave attributes (initialised, 64-bit, debug policy)',
-  tcbLevel: 'Platform TCB level derivation',
-  measurementPolicy: 'Measurement policy (library enclave identities)'
+  tcbLevel: 'Machine security state level',
+  measurementPolicy: 'Code fingerprint policy (checker library enclave identities)'
 };
 
 async function verifyAttestation(input) {
@@ -35758,12 +35757,12 @@ async function verifyAttestation(input) {
 
   var quoteRaw = cert.extensions[QUOTE_EXTENSION_OID];
   if (!quoteRaw) {
-    step('quote-present', 'Certificate carries a quote (extension ' + QUOTE_EXTENSION_OID + ')', false, 'extension not found');
+    step('quote-present', 'Certificate carries a proof (extension ' + QUOTE_EXTENSION_OID + ')', false, 'extension not found');
     return { steps: steps, ok: false, cert: cert, quote: null };
   }
   var quote = parseQuote(quoteRaw);
-  step('quote-present', 'Certificate carries a quote (extension ' + QUOTE_EXTENSION_OID + ')', true,
-    'quote of ' + quoteRaw.length + ' bytes, version ' + quote.version + ', attestation key type ' + quote.attKeyType);
+  step('quote-present', 'Certificate carries a proof (extension ' + QUOTE_EXTENSION_OID + ')', true,
+    'proof of ' + quoteRaw.length + ' bytes, version ' + quote.version + ', hardware proof key type ' + quote.attKeyType);
 
   // The quote library runs the chain, collateral and TCB checks.
   var roots = null;
@@ -35775,10 +35774,10 @@ async function verifyAttestation(input) {
   });
   var libResult = null, libError = null;
   if (installForgeCrlShim()) {
-    step('forge-crl-parser', 'CRL parser supplied to the verifier library', null,
-      'the forge build bundled with the verifier library has no CRL parser ' +
-      '(forge.pki.certificateRevocationListFromPem is absent), so this page supplies that one parser; ' +
-      'the library\'s root CA CRL signature, freshness and revocation checks then run as written');
+    step('forge-crl-parser', 'Revocation list reader supplied to the checker library', null,
+      'the forge build bundled with the checker library has no revocation list reader ' +
+      '(forge.pki.certificateRevocationListFromPem is absent), so this page supplies that one reader; ' +
+      'the library\'s checks of the root revocation list (its signature, freshness and revoked entries) then run as written');
   }
   // The verifier library anchors the PCK chain at the caller's
   // trusted roots, but anchors the collateral documents' issuer
@@ -35795,8 +35794,8 @@ async function verifyAttestation(input) {
     for (var rk in rootSet) { savedRoots[rk] = rootSet[rk]; delete rootSet[rk]; }
     rootSet['caller-supplied'] = roots[0];
     step('trust-anchor', 'Trust anchor for this run', null,
-      'the supplied root replaces the verifier library\'s built-in Intel root set for this call ' +
-      '(the library anchors collateral issuer chains only at that set); restored afterwards');
+      'the supplied root replaces the checker library\'s built-in Intel root set for this call ' +
+      '(the library checks proof-document issuer chains only against that set); restored afterwards');
   }
   try {
     libResult = await global.SGXQuoteVerifier.verifyQuote(quoteRaw, {
@@ -35825,7 +35824,7 @@ async function verifyAttestation(input) {
     var id = order[i];
     var d = details[id] || {};
     var detail = d.error || '';
-    if (id === 'tcbLevel' && d.status) detail = 'TCB status: ' + d.status + (detail ? '; ' + detail : '');
+    if (id === 'tcbLevel' && d.status) detail = 'machine security state: ' + d.status + (detail ? '; ' + detail : '');
     if (id === 'collateralFetch') {
       var srcs = [];
       for (var k in cache.sources) srcs.push(k + ': ' + cache.sources[k]);
@@ -35834,7 +35833,7 @@ async function verifyAttestation(input) {
     step('lib-' + id, LIB_STEP_TITLES[id], !!d.verified, detail);
   }
   if (libError) {
-    step('lib-run', 'Quote verifier library run', false, libError.message);
+    step('lib-run', 'Hardware proof checker library run', false, libError.message);
   }
   if (libResult && libResult.error) {
     // The library reports the first failing check as one error
@@ -35842,13 +35841,13 @@ async function verifyAttestation(input) {
     // failed so the page names what actually went wrong.
     for (var e = 0; e < steps.length; e++) {
       if (steps[e].ok === false && steps[e].id.indexOf('lib-') === 0) {
-        steps[e].detail = (steps[e].detail ? steps[e].detail + ' | ' : '') + 'verifier error: ' + libResult.error;
+        steps[e].detail = (steps[e].detail ? steps[e].detail + ' | ' : '') + 'checker error: ' + libResult.error;
         break;
       }
     }
   }
   if (libResult && libResult.verificationResult) {
-    step('lib-tcb-policy', 'TCB status accepted by the configured policy',
+    step('lib-tcb-policy', 'Machine security state accepted by the step 1 settings',
       !!libResult.verified || !!details.tcbLevel.verified,
       'status ' + (libResult.tcbStatus || 'unknown') + ', evaluation ' + libResult.verificationResult);
   }
@@ -35863,7 +35862,7 @@ async function verifyAttestation(input) {
   if (runError) {
     for (var f = 0; f < steps.length; f++) {
       if (steps[f].ok === false && steps[f].id.indexOf('lib-') === 0 && !steps[f].detail) {
-        steps[f].detail = 'no separate result was recorded for this check; the verifier run failed with: ' + runError;
+        steps[f].detail = 'no separate result was recorded for this check; the checker run failed with: ' + runError;
       }
     }
   }
@@ -35872,9 +35871,9 @@ async function verifyAttestation(input) {
   // quote input): SHA-512 of the certificate's public key encoding
   // must equal the quote's report data.
   var rd = NP.sha512(cert.spkiDER);
-  step('report-data-binding', 'Quote report data binds the certificate public key',
+  step('report-data-binding', 'Proof report data binds the certificate public key',
     bytesEqual(rd, quote.body.reportData),
-    'SHA-512(subjectPublicKeyInfo) = ' + hex(rd) + '\nquote report data        = ' + hex(quote.body.reportData));
+    'SHA-512(subjectPublicKeyInfo) = ' + hex(rd) + '\nproof report data        = ' + hex(quote.body.reportData));
 
   // The measurement is displayed, not judged: this demo shows
   // the MRENCLAVE the quote carries and leaves it at that. A
@@ -35882,9 +35881,9 @@ async function verifyAttestation(input) {
   // expectation and refuses the session when it does not match
   // (internal/appclient AuthResponse.Verify does exactly that);
   // the demo deliberately has no expectation input.
-  step('measurement', 'Measurement (MRENCLAVE) carried by the quote', null,
-    'MRENCLAVE ' + hex(quote.body.mrenclave) + '\nMRSIGNER  ' + hex(quote.body.mrsigner) +
-    '\ndisplayed for the record; this demo does not compare the measurement against an expectation');
+  step('measurement', 'Code fingerprint carried by the proof', null,
+    'code fingerprint ' + hex(quote.body.mrenclave) + '\nsigner fingerprint ' + hex(quote.body.mrsigner) +
+    '\ndisplayed for the record; this demo does not compare the code fingerprint against an expectation');
 
   var ok = true;
   for (var j = 0; j < steps.length; j++) {
@@ -36004,11 +36003,11 @@ var PROVIDERS = {
     clientId: '',
     flow: 'paste',
     note: 'Apple returns the ID token by form_post: an HTTP POST to the ' +
-      'redirect URI. A static page cannot receive a POST, so the redirect ' +
-      'flow cannot complete for Apple here — this is a property of Apple\'s ' +
-      'callback form, not of this page. Obtain an ID token through an Apple ' +
+      'redirect URI. A page like this one cannot receive a POST, so the ' +
+      'flow cannot complete for Apple here. That is because of the way Apple ' +
+      'sends the token back, not a limit of this page. Obtain an ID token through an Apple ' +
       'flow elsewhere, with the binding code from step 2 carried through it, ' +
-      'paste it below, and use the parse button.'
+      'paste it below, and press Check the token.'
   }
 };
 
@@ -36102,16 +36101,24 @@ function fail(msg) { return '<p class="err">' + esc(msg) + '</p>'; }
 function displayTerms(text) {
   if (!text) return text;
   var phrases = [
-    ['Measurement (MRENCLAVE) carried by the quote', 'Code fingerprint carried by the proof'],
-    ['Platform TCB level derivation', 'Machine security state level derivation'],
-    ['Collateral fetch (TCB info, QE identity, CRLs)', 'Proof documents fetch (machine security state info, QE identity, CRLs)'],
+    ['Platform TCB level derivation', 'Machine security state level'],
+    ['Collateral fetch (TCB info, QE identity, CRLs)', 'Proof documents fetch (machine security state info, proof signer identity, revocation lists)'],
     ['TCB info signature and issuer chain', 'Machine security state info signature and issuer chain'],
-    ['QE identity match against collateral', 'QE identity match against proof documents'],
+    ['QE identity match against collateral', 'Proof signer identity match against the proof documents'],
     ['Quote signature (attestation key)', 'Proof signature (hardware proof key)'],
-    ['QE report data binding (attestation key into QE report)', 'QE report data binding (hardware proof key into QE report)'],
-    ['Measurement policy (library enclave identities)', 'Code fingerprint policy (library enclave identities)']
+    ['QE report data binding (attestation key into QE report)', 'Proof signer report data binding (hardware proof key into the proof signer report)'],
+    ['Measurement policy (library enclave identities)', 'Code fingerprint policy (checker library enclave identities)']
   ];
   var words = [
+    ['QE identity', 'proof signer identity'],
+    ['QE Identity', 'Proof signer identity'],
+    ['QE report', 'proof signer report'],
+    ['QE Report', 'Proof signer report'],
+    ['PCK', 'machine key'],
+    ['CRLs', 'revocation lists'],
+    ['CRL', 'revocation list'],
+    ['Verifier', 'Checker'],
+    ['verifier', 'checker'],
     ['MRENCLAVE', 'code fingerprint'],
     ['MRSIGNER', 'signer fingerprint'],
     ['Measurement', 'Code fingerprint'],
@@ -36158,7 +36165,7 @@ function renderKem() {
     ['Public key length', state.ekBytes.length + ' bytes'],
     ['SHA-256 fingerprint of the public key (hex)', mono(C.hex(hash))],
     ['One-time binding code (from the public key fingerprint)', mono(C.keyBindingNonce(state.ekBytes))],
-    ['Decapsulation key', 'held in this page\'s memory only (' + state.kem.secretKey.length +
+    ['Private key', 'held in this page\'s memory only (' + state.kem.secretKey.length +
       ' bytes; across the OAuth redirect it is kept in this tab\'s temporary storage), never written to disk or sent anywhere']
   ]));
 }
@@ -36186,8 +36193,8 @@ function applyProvider() {
   $('provider-note').textContent = cfg.note;
   $('btn-login').disabled = !state.kem || cfg.flow !== 'redirect';
   $('btn-login').textContent = cfg.flow === 'redirect'
-    ? 'Sign in with the provider'
-    : 'Sign-in redirect unavailable for this provider (see the note above)';
+    ? 'Sign in with OAuth'
+    : 'This sign-in service cannot return the browser to this page (see the note above)';
   renderAuthzPreview();
 }
 
@@ -36200,7 +36207,7 @@ function renderAuthzPreview() {
     nonce: C.keyBindingNonce(state.ekBytes),
     state: state.oauthState
   });
-  el.innerHTML = '<h4>Authorization request the sign-in button sends the browser to</h4>' + mono(url);
+  el.innerHTML = '<h4>The address the sign-in button sends the browser to</h4>' + mono(url);
 }
 
 $('provider').addEventListener('change', applyProvider);
@@ -36229,7 +36236,7 @@ function persistFlow() {
 
 $('btn-login').addEventListener('click', function () {
   if (location.protocol === 'file:') {
-    show('token-out', fail('The redirect flow cannot run from a file:// page: the provider ' +
+    show('token-out', fail('The redirect flow cannot run from a file:// page: the sign-in service ' +
       'needs an http(s) URL to return to. Serve this file over http (the demo environment ' +
       'serves it at its page URL) and sign in there. Everything else on this page works from file://.'));
     return;
@@ -36252,7 +36259,7 @@ function parseToken() {
     state.token = $('token').value.trim();
     state.tokenClaims = decoded.claims;
     var rows = [
-      ['JOSE header', mono(JSON.stringify(decoded.header, null, 2))],
+      ['Token header', mono(JSON.stringify(decoded.header, null, 2))],
       ['Issued by (iss)', esc(decoded.claims.iss || '')],
       ['sub (subject / user id)', esc(decoded.claims.sub || '')],
       ['aud (audience)', esc(decoded.claims.aud || '')],
@@ -36276,8 +36283,8 @@ function parseToken() {
     if (state.nonceChecked) { markDone(3); setCurrent(4); }
     return state.nonceChecked;
   } catch (e) {
-    show('token-out', fail('Token parse failed: ' + e.message));
-    setStep(3, 'fail', 'token parse failed');
+    show('token-out', fail('Token check failed: ' + e.message));
+    setStep(3, 'fail', 'token check failed');
     state.nonceChecked = false;
     $('btn-auth').disabled = true;
     return false;
@@ -36300,7 +36307,7 @@ $('btn-token').addEventListener('click', parseToken);
     applyProvider();
     show('token-out', fail('This page was opened with an ID token in its URL fragment, but no ' +
       'sign-in flow is recorded in this tab (nothing is saved), so the token cannot be ' +
-      'tied to a key this page generated. Start from section 2 in this tab.'));
+      'tied to a key this page generated. Start from step 2 in this tab.'));
     return;
   }
   state.kem = { publicKey: C.unb64(rec.kemPub), secretKey: C.unb64(rec.kemSec) };
@@ -36325,13 +36332,13 @@ $('btn-token').addEventListener('click', parseToken);
   $('btn-login').disabled = cfg.flow !== 'redirect';
   renderAuthzPreview();
   if (frag.error) {
-    show('token-out', fail('The provider returned an error: ' + frag.error));
+    show('token-out', fail('The sign-in service returned an error: ' + frag.error));
     // The key in step 2 was made and restored, whatever the
     // provider answered: the tree says so, and step 3 is
     // where the flow continues.
     setStep(2, 'pass', 'done');
     markDone(2);
-    setStep(3, 'fail', 'the provider returned an error; sign in again from here');
+    setStep(3, 'fail', 'the sign-in service returned an error; sign in again from here');
     setCurrent(3);
     document.querySelector('h2#step3-head').scrollIntoView({ block: 'start' });
     return;
@@ -36383,7 +36390,7 @@ $('btn-auth').addEventListener('click', async function () {
       body: JSON.stringify(reqBody)
     });
   } catch (e) {
-    $('auth-out').innerHTML += fail('Fetch failed: ' + e.message +
+    $('auth-out').innerHTML += fail('Request failed: ' + e.message +
       ' — the node could not be reached from this browser; check the enclave address in step 1.');
     setStep(1, 'fail', 'node unreachable from this browser');
     setStep(4, 'fail', 'node unreachable');
@@ -36407,16 +36414,16 @@ $('btn-auth').addEventListener('click', async function () {
   var quoteRaw = state.cert.extensions[C.QUOTE_EXTENSION_OID];
   var html = kv([
     ['sessionId', mono(auth.sessionId)],
-    ['userId (as authenticated by the host)', esc(auth.userId)],
+    ['userId (as the node authenticated it)', esc(auth.userId)],
     ['expiresAt', auth.expiresAt + ' (' + new Date(auth.expiresAt * 1000).toISOString() + ')'],
     ['kemCiphertext, base64', mono(auth.kemCiphertext)],
     ['hostCertificate, base64 DER', auth.hostCertificate.length + ' base64 characters, ' + certDER.length + ' bytes DER'],
     ['signature, base64', mono(auth.signature)]
   ]);
   html += '<h4>Identity certificate</h4>' + kv([
-    ['Subject CN', esc(state.cert.subjectCN)],
-    ['Issuer CN (self-signed)', esc(state.cert.issuerCN)],
-    ['Serial', mono(state.cert.serialHex)],
+    ['Subject name (CN)', esc(state.cert.subjectCN)],
+    ['Issuer name (CN, self-signed)', esc(state.cert.issuerCN)],
+    ['Serial number', mono(state.cert.serialHex)],
     ['Public key algorithm', esc(state.cert.spkiAlgorithm) + ' (ML-DSA-65)'],
     ['Validity', state.cert.notBefore.toISOString() + ' to ' + state.cert.notAfter.toISOString()]
   ]);
@@ -36441,13 +36448,13 @@ $('btn-auth').addEventListener('click', async function () {
       ', MODE64=' + ((quote.body.attributesFlags & 4) ? 'set' : 'clear')],
     ['Code fingerprint', mono(C.hex(quote.body.mrenclave))],
     ['Signer fingerprint', mono(C.hex(quote.body.mrsigner))],
-    ['ISV product id / SVN', quote.body.isvProdId + ' / ' + quote.body.isvSvn],
+    ['Product id and security version (ISV product id / SVN)', quote.body.isvProdId + ' / ' + quote.body.isvSvn],
     ['REPORTDATA', mono(C.hex(quote.body.reportData))],
-    ['Certification data type', quote.certDataType + ' (5 = PCK certificate chain, PEM, ' + quote.certData.length + ' bytes)']
+    ['Certification data type', quote.certDataType + ' (5 = the machine key certificate chain (PCK), PEM, ' + quote.certData.length + ' bytes)']
   ]);
   var spkiHash = C.sha512(state.cert.spkiDER);
   var bound = C.bytesEqual(spkiHash, quote.body.reportData);
-  html += '<h4>Report-data binding</h4>' + kv([
+  html += '<h4>How the proof is bound to this certificate</h4>' + kv([
     ['SHA-512 of the certificate public key (subjectPublicKeyInfo DER)', mono(C.hex(spkiHash))],
     ['Binding', verdict(bound, bound ? 'equals the proof REPORTDATA: the proof was issued for this certificate key'
                                      : 'does not equal the proof REPORTDATA')]
@@ -36472,7 +36479,7 @@ function pastedCollateral() {
 
 $('btn-verify').addEventListener('click', async function () {
   $('btn-verify').disabled = true;
-  show('verify-out', '<p>Running verification…</p>');
+  show('verify-out', '<p>Running the checks…</p>');
   try {
     var certDER = C.unb64(state.auth.hostCertificate);
     var result = await C.verifyAttestation({
@@ -36506,7 +36513,7 @@ $('btn-verify').addEventListener('click', async function () {
     if (allOk) { markDone(5); setCurrent(6); }
     html += '<p>' + verdict(allOk, allOk
       ? 'every check passed: the session key below is negotiated with the checked node'
-      : 'at least one check failed: the connection is refused, as the Go client refuses it') + '</p>';
+      : 'at least one check failed: the connection is refused, exactly as the framework\'s Go client library refuses it') + '</p>';
     show('verify-out', html);
     state.verified = allOk;
     state.cert = result.cert;
@@ -36546,10 +36553,10 @@ async function ethCall(data) {
       params: [{ to: contractAddress(), data: '0x' + data }, 'latest']
     })
   });
-  if (!resp.ok) throw new Error('the RPC answered HTTP ' + resp.status);
+  if (!resp.ok) throw new Error('the chain answered HTTP ' + resp.status);
   var j = await resp.json();
-  if (j.error) throw new Error('the RPC returned an error: ' + JSON.stringify(j.error));
-  if (typeof j.result !== 'string') throw new Error('the RPC answer carries no result');
+  if (j.error) throw new Error('the chain returned an error: ' + JSON.stringify(j.error));
+  if (typeof j.result !== 'string') throw new Error('the chain answer carries no result');
   return j.result;
 }
 
@@ -36602,7 +36609,7 @@ $('btn-contract').addEventListener('click', async function () {
     var version = abiUint(abiWords(await ethCall(SELECTOR_CONFIG_VERSION))[0]);
     var target = '0x' + C.hex(abiWords(await ethCall(SELECTOR_UPGRADE_TARGET))[0]);
     var rows = [
-      ['Contract RPC (as read from)', mono(rpcEndpoint())],
+      ['Chain address the contract was read from', mono(rpcEndpoint())],
       ['Smart contract address', mono(contractAddress())],
       ['Official list, read live', measurements.length + ' code fingerprint(s):' +
         measurements.map(function (m) { return mono(m); }).join('')],
@@ -36648,11 +36655,11 @@ $('btn-session').addEventListener('click', function () {
     state.seq = 0;
     show('session-out', kv([
       ['Sealed key-exchange message', ct.length + ' bytes'],
-      ['Shared secret from decapsulation (hex)', mono(C.hex(shared))],
+      ['Shared secret from the sealed key-exchange message (hex)', mono(C.hex(shared))],
       ['Session key, worked out with the node', mono(C.hex(state.sessionKey))],
       ['sessionId', mono(state.auth.sessionId)],
       ['Expires at', state.auth.expiresAt + ' (' + new Date(state.auth.expiresAt * 1000).toISOString() + ')'],
-      ['From here on', 'the session key alone guards the traffic: a reply that opens under it provably comes from the checked node, and the node accepts a request only if it opens under the session key']
+      ['From here on', 'the session key alone guards the traffic: a reply that can be opened with it provably comes from the checked node, and the node accepts a request only if it can be opened with the session key']
     ]));
     $('btn-health').disabled = false;
     $('btn-write').disabled = false;
@@ -36661,7 +36668,7 @@ $('btn-session').addEventListener('click', function () {
     markDone(7); setCurrent(8);
   } catch (e) {
     show('session-out', fail('Opening the sealed reply failed: ' + e.message));
-    setStep(7, 'fail', 'decapsulation failed');
+    setStep(7, 'fail', 'opening the sealed message failed');
   }
 });
 
@@ -36690,16 +36697,16 @@ async function callBusiness(method, path, payloadText) {
     ['Sequence number', String(seq)],
     ['GCM additional data (request)', mono('seq(8B BE) = ' + C.hex(C.sequenceAD(seq)) + ', then 0x00, method, 0x00, target')],
     ['Additional data bytes', mono(C.hex(sealed.ad))],
-    ['IV (12 random bytes, carried base64 in the envelope)', mono(C.hex(sealed.nonce))],
+    ['Random bytes (IV, 12 bytes, carried base64 in the envelope)', mono(C.hex(sealed.nonce))],
     ['Ciphertext (hex)', mono(C.hex(sealed.ciphertext))],
-    ['GCM tag (16 bytes, hex)', mono(C.hex(sealed.tag))],
+    ['Seal check value (GCM tag, 16 bytes, hex)', mono(C.hex(sealed.tag))],
     ['Envelope (JSON)', mono(sealed.wire)]
   ];
   if (headerCarried) {
-    rows.push(['Envelope carriage', 'in the X-Envelope request header (the envelope JSON, base64 encoded); the request body is empty — the form a browser can send on a ' + method]);
+    rows.push(['How the envelope travels', 'in the X-Envelope request header (the envelope JSON, base64 encoded); the request body is empty — the form a browser can send on a ' + method]);
     rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nX-Envelope: ' + headerValue)]);
   } else {
-    rows.push(['Envelope carriage', 'in the request body, as sent by every client']);
+    rows.push(['How the envelope travels', 'in the request body, as sent by every client']);
     rows.push(['Headers', mono('X-Session-Id: ' + state.auth.sessionId + '\nContent-Type: application/json')]);
   }
   html += kv(rows);
@@ -36718,7 +36725,7 @@ async function callBusiness(method, path, payloadText) {
     }
     resp = await fetch(gateway() + path, init);
   } catch (e) {
-    block.innerHTML += fail('Fetch failed: ' + e.message);
+    block.innerHTML += fail('Request failed: ' + e.message);
     setStep(8, 'fail', 'a data request failed to reach the node');
     return;
   }
@@ -36728,8 +36735,8 @@ async function callBusiness(method, path, payloadText) {
   try {
     var opened = await C.openResponse(state.sessionKey, seq, text);
     html += kv([
-      ['Decrypted payload', mono('status (2B BE) = ' + opened.status + ', body = ' + new TextDecoder().decode(opened.body))],
-      ['Business status (from inside the authenticated payload)', String(opened.status)],
+      ['Opened payload', mono('status (2B BE) = ' + opened.status + ', body = ' + new TextDecoder().decode(opened.body))],
+      ['Business status (inside the opened reply)', String(opened.status)],
       ['Business body', mono(new TextDecoder().decode(opened.body))]
     ]);
     setStep(8, 'pass', 'working');
