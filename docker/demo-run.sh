@@ -285,13 +285,17 @@ echo "demo-run: OAuth server is up at http://127.0.0.1:$ISSUER_PORT"
 # the issuer this server stamps into its tokens are one
 # value: the public address. Prove they agree before going
 # on: a token whose iss is anything else means the pack was
-# made for a different --public-host than this run.
-TOKEN_JSON=$(curl -s -m 5 "http://127.0.0.1:$ISSUER_PORT/token?nonce=demo-run-check")
-TOKEN_ISS=$(printf '%s' "$TOKEN_JSON" | docker run --rm -i "$NODE_IMAGE" node -e '
+# made for a different --public-host than this run. The
+# /token endpoint answers the bare JWT as text/plain, the
+# shape its app clients consume (the reference app client
+# takes the response body itself as the token), so the iss
+# is read out of the token's own payload segment.
+TOKEN_JWT=$(curl -s -m 5 "http://127.0.0.1:$ISSUER_PORT/token?nonce=demo-run-check")
+TOKEN_ISS=$(printf '%s' "$TOKEN_JWT" | docker run --rm -i "$NODE_IMAGE" node -e '
   let d = "";
   process.stdin.on("data", c => d += c).on("end", () => {
     try {
-      const t = JSON.parse(d).id_token.split(".")[1];
+      const t = d.trim().split(".")[1];
       const claims = JSON.parse(Buffer.from(t, "base64url").toString());
       console.log(claims.iss || "");
     } catch (e) { console.log(""); }
