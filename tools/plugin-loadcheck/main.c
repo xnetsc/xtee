@@ -39,9 +39,17 @@
 // closure audit of check 2, each against its own service's
 // manifest.
 //
+// With --require-trusted PATH, the named file must additionally
+// be present in the image and appear in the manifest's trusted
+// files. The packaging uses it for the node's CA root bundle:
+// the one trusted file no ELF closure reaches (the node's TLS
+// verification opens it at runtime, through the system root
+// pool), so without this check its absence from the trusted set
+// would pass every other check in this tool.
+//
 // Usage:
-//   plugin-loadcheck [--manifest PATH] PLUGIN [DEP ...]
-//   plugin-loadcheck --manifest PATH --audit-only FILE ...
+//   plugin-loadcheck [--manifest PATH] [--require-trusted PATH] PLUGIN [DEP ...]
+//   plugin-loadcheck --manifest PATH [--require-trusted PATH] --audit-only FILE ...
 //
 // DEP entries are dependency library file names, resolved against
 // the directory containing PLUGIN, exactly as the host resolves
@@ -573,11 +581,15 @@ static int audit_graph(const char *manifest) {
 
 int main(int argc, char **argv) {
     const char *manifest = NULL;
+    const char *require_trusted = NULL;
     int audit_only = 0;
     int argi = 1;
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == '-') {
         if (strcmp(argv[argi], "--manifest") == 0 && argi + 1 < argc) {
             manifest = argv[argi + 1];
+            argi += 2;
+        } else if (strcmp(argv[argi], "--require-trusted") == 0 && argi + 1 < argc) {
+            require_trusted = argv[argi + 1];
             argi += 2;
         } else if (strcmp(argv[argi], "--audit-only") == 0) {
             audit_only = 1;
@@ -586,10 +598,11 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    if (argi >= argc || (audit_only && !manifest)) {
+    if (argi >= argc || (audit_only && !manifest) ||
+        (require_trusted && !manifest)) {
         fprintf(stderr,
-                "usage: plugin-loadcheck [--manifest PATH] PLUGIN [DEP ...]\n"
-                "       plugin-loadcheck --manifest PATH --audit-only FILE ...\n");
+                "usage: plugin-loadcheck [--manifest PATH] [--require-trusted PATH] PLUGIN [DEP ...]\n"
+                "       plugin-loadcheck --manifest PATH [--require-trusted PATH] --audit-only FILE ...\n");
         return 2;
     }
     const char *plugin = argv[argi];
@@ -603,6 +616,25 @@ int main(int argc, char **argv) {
     // unresolvable records are available to explain a load failure.
     if (manifest) {
         trusted_load(manifest);
+        if (require_trusted) {
+            if (!file_exists(require_trusted)) {
+                fprintf(stderr,
+                        "plugin-loadcheck: required trusted file %s does not exist in this image\n",
+                        require_trusted);
+                return 1;
+            }
+            char *canon = canon_path(require_trusted);
+            if (!is_trusted(canon)) {
+                fprintf(stderr,
+                        "plugin-loadcheck: %s is not in the trusted files of %s (required by --require-trusted)\n",
+                        require_trusted, manifest);
+                free(canon);
+                return 1;
+            }
+            printf("plugin-loadcheck: %s is in the trusted files of %s\n",
+                   require_trusted, manifest);
+            free(canon);
+        }
         pkg_scan(pkgdir);
         if (audit_only) {
             for (int i = argi; i < argc; i++)

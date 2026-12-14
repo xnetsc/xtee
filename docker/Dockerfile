@@ -94,6 +94,10 @@ COPY docker/run-node.sh /app/run.sh
 # enclave does not already provide) are copied next to the
 # business library and added to the manifest's trusted files;
 # dependencies not listed resolve at the enclave's own paths.
+# The CA root bundle at /etc/ssl/certs/ca-certificates.crt comes
+# from the base image's ca-certificates package; the trusted-file
+# generator takes it as a named required input, so a build
+# without it fails there, naming the file.
 RUN chmod +x /app/run.sh && mkdir -p /data \
  && if [ -n "$PLUGIN_SHA256" ]; then \
       actual=$(sha256sum $PLUGIN | awk '{print $1}'); \
@@ -114,6 +118,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
  && python3 /tmp/gen-trusted-files.py \
       --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
       --app-dir /app \
+      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
       > /tmp/trusted_files.txt \
  && cp /tmp/trusted_files.txt /app/trusted-files.txt \
  && gramine-manifest \
@@ -142,7 +147,12 @@ ENTRYPOINT ["/app/run.sh"]
 # dependency closure against the rendered manifest's trusted
 # files. The same stage audits the node entrypoint binary: the
 # DT_NEEDED closure of ratls-node against the one manifest's
-# trusted files. docker/build.sh builds this
+# trusted files. Both invocations also require the node's CA
+# root bundle to be present in the image and in the manifest's
+# trusted files (--require-trusted): the bundle is the one
+# trusted file outside every ELF closure, and this is the gate
+# that fails, naming it, when it is missing from either place.
+# docker/build.sh builds this
 # target on every run (plain and finalize alike) and the build
 # fails here, with the loader's or the audit's specific reason,
 # when the packaged set cannot be loaded or any of the programs
@@ -161,8 +171,10 @@ ARG PLUGIN=/app/business.so
 ARG PLUGIN_DEPS=
 COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadcheck
 RUN set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
-    /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest "$PLUGIN" "$@"
-RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only /app/ratls-node
+    /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest \
+      --require-trusted /etc/ssl/certs/ca-certificates.crt "$PLUGIN" "$@"
+RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
+      --require-trusted /etc/ssl/certs/ca-certificates.crt /app/ratls-node
 
 # ---------------------------------------------------------------------------
 # Artifacts: the signed SGX manifest and the node's one
@@ -222,6 +234,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && python3 /tmp/gen-trusted-files.py \
       --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
       --app-dir /app \
+      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
       > /tmp/trusted_files.txt \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \

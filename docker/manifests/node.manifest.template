@@ -7,6 +7,11 @@
 # Filesystem layout, per the deployment rules:
 #   - program files are integrity-protected by the manifest
 #     (sgx.trusted_files below),
+#   - the CA root bundle the node's TLS verification reads is
+#     mounted at its canonical path and is integrity-protected
+#     the same way: it is a trust anchor, so it is measured,
+#     never passed through (contrast the resolver configuration
+#     below, which is deployment property and unmeasured),
 #   - the only writable path is /data, an encrypted mount holding
 #     the database data (in /data/db, which also holds the node's
 #     one configuration cache file and the database Unix socket),
@@ -33,7 +38,9 @@
 # image, generated at build time by
 # docker/gen-trusted-files.py: the entrypoint and the
 # business library, their full DT_NEEDED closure as the
-# enclave's loader resolves it, and nothing else). When
+# enclave's loader resolves it, and the node's CA root
+# bundle, the one file the runtime opens beyond that
+# closure; nothing else). When
 # rendered with DIRECT=1 in the environment, the software quote
 # source file is named for both programs (used only when no
 # SGX hardware is present) and, with DATA_KEY_MODE=plain, /data
@@ -100,6 +107,7 @@ fs.mounts = [
   { path = "/lib64", uri = "file:/lib64" },
   { path = "/usr/lib", uri = "file:/usr/lib" },
   { path = "/app", uri = "file:/app" },
+  { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:/etc/ssl/certs/ca-certificates.crt" },
   { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
 {% if env.get('DATA_KEY_MODE') == 'plain' %}
   { path = "/data", uri = "file:/data" },
@@ -124,6 +132,15 @@ sgx.trusted_files = [
 sgx.allowed_files = [
   "file:/etc/resolv.conf",
 ]
+
+# The CA root bundle mounted above is deliberately not in
+# allowed_files: it is in the generated trusted_files, with
+# its hash, because it decides which certificate authorities
+# the node's TLS verification of the collateral and JWKS
+# endpoints trusts. A bundle the host could replace without
+# changing the measurement would let the host substitute the
+# node's verification results, so the bundle is part of the
+# measured set and any change to it changes the measurement.
 
 sgx.enclave_size = "1024G"
 sgx.max_threads = 32
