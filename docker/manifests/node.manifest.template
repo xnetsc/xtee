@@ -64,7 +64,7 @@
 # enclaves unless the deployment's TCB policy opts in).
 
 libos.entrypoint = "/app/ratls-node"
-loader.log_level = "warning"
+loader.log_level = "error"
 
 # Gramine's flock returns ENOSYS unless this is set, and bbolt
 # (the database's storage engine) cannot open its file without
