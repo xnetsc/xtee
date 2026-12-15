@@ -1,0 +1,44 @@
+# Manifest for the page-cache comparison tests (see README.md in this directory).
+#
+# Render with the patched Gramine's manifest tool, e.g.:
+#   gramine-manifest -Dentrypoint=pagecache_test \
+#       -Dexecdir=<dir with pagecache_test> pagecache.manifest.template pagecache.manifest
+# For SGX, sign afterwards with gramine-sgx-sign as usual.
+#
+# The two knobs that matter:
+#   sgx.edmm_enable + sgx.use_exinfo: the page cache only activates under EDMM
+#     (the SGX1 comparison leg renders the same manifest with both set to false;
+#     every case must then show today's emulated behavior).
+#   libos.page_cache_pages = 64: a deliberately tiny resident cap, so the
+#     refill_nonzero case (256 pages) forces eviction at toy scale instead of
+#     putting real memory pressure on the test box.
+
+libos.entrypoint = "{{ entrypoint }}"
+
+loader.env.LD_LIBRARY_PATH = "/lib"
+loader.insecure__use_cmdline_argv = true
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir(libc) }}" },
+  { path = "/{{ entrypoint }}", uri = "file:{{ execdir }}/{{ entrypoint }}" },
+  { type = "encrypted", path = "/tmp_enc", uri = "file:tmp_enc", key_name = "pagecache_test_key" },
+]
+
+# Test-only key provision so the same manifest runs in direct mode (where no
+# enclave keys exist) and on SGX. Never use insecure keys outside tests.
+fs.insecure__keys.pagecache_test_key = "00112233445566778899aabbccddeeff"
+
+# The test cases are sized for a small SGX box (EPC about 2G): small enclave,
+# few threads, and per-case file sizes of at most 1 MiB.
+libos.page_cache_pages = 64
+
+sgx.enclave_size = "256M"
+sgx.max_threads = 4
+sgx.debug = true
+sgx.edmm_enable = true
+sgx.use_exinfo = true
+
+sgx.trusted_files = [
+  "file:{{ gramine.runtimedir(libc) }}/",
+  "file:{{ execdir }}/{{ entrypoint }}",
+]

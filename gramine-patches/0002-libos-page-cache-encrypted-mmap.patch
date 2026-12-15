@@ -1,0 +1,1296 @@
+diff --git a/libos/include/libos_page_cache.h b/libos/include/libos_page_cache.h
+new file mode 100644
+index 00000000..7eecb5e8
+--- /dev/null
++++ b/libos/include/libos_page_cache.h
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: LGPL-3.0-or-later */
++/* Copyright (C) 2026 xnetsc */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "libos_fs.h"
++#include "libos_handle.h"
++#include "libos_vma.h"
++
++/*
++ * LibOS page cache for encrypted files: the piece that makes mmap on the encrypted
++ * filesystem behave like mmap on Linux.
++ *
++ * On Linux, a file mapping is the page cache: pages fault in on first access, stores
++ * through a mapping and through the read/write syscalls see each other immediately, and
++ * dirty pages are written back on msync or under memory pressure. Gramine's emulated
++ * mmap instead copies the whole file into a private memory range at mmap time, which
++ * diverges from that behavior (see the `Page-cache iteration` section of the patch
++ * package documentation for the measured gap list).
++ *
++ * This cache is the single authority on the content and state of a mapped encrypted
++ * file page. A page is in exactly one of these states:
++ *
++ * - ABSENT: never filled; a fault reads the backing (the protected file),
++ * - RESIDENT_CLEAN: present in enclave memory, content equals the backing,
++ * - RESIDENT_DIRTY: present in enclave memory, newer than the backing; must be written
++ *   back before eviction,
++ * - EVICTED: uncommitted, content lives only in the backing; a new fault on it must
++ *   refill from the backing, never hand out a zero page.
++ *
++ * Residence is demand-driven: the SGX PAL commits a zero page on a fault and then calls
++ * back into `page_cache_fill_page` (via the PAL lazy-page fill upcall) to replace the
++ * zeros with the real contents. Resident pages are capped (`libos.page_cache_pages`
++ * manifest key) and evicted least-recently-used first; eviction is an uncommit, using
++ * the PAL's EDMM page removal.
++ *
++ * The whole mechanism is gated on the PAL reporting lazy-page fill support (SGX
++ * with EDMM, see `PalLazyPageFillSupported`): with the gate off, no VMA is ever
++ * marked cache-managed and every caller falls back to the pristine emulated paths,
++ * so SGX1 and direct-mode behavior is bit-identical to the unpatched tree.
++ */
++
++/* Whether the page cache is active (the PAL supports lazy-page fill and a non-zero
++ * page cap is configured). */
++bool page_cache_enabled(void);
++
++/*
++ * Fill the just-committed page at `page_addr` (page-aligned) of the file mapping
++ * described by `vma_info` with the contents of the backing file. Called from the PAL
++ * lazy-page fill upcall. Returns 0 on success, or a negative error to fail the fault
++ * (in particular when the page lies beyond the current end of file, which the caller
++ * chain turns into SIGBUS, like Linux).
++ */
++int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_info,
++                         uintptr_t page_addr);
++
++/*
++ * Cache-backed replacements for `generic_emulated_mmap`/`generic_emulated_msync`,
++ * for use by the encrypted filesystem only. `page_cache_mmap` allocates the range
++ * lazily and reads nothing; `page_cache_msync` writes back the dirty resident pages
++ * in the range (never past the current end of file: like Linux, stores beyond EOF
++ * live only in the mapping and are discarded, they do not extend the file).
++ */
++int page_cache_mmap(struct libos_handle* hdl, void* addr, size_t size, int prot, int flags,
++                    uint64_t offset, size_t* out_valid_size);
++int page_cache_msync(struct libos_handle* hdl, void* addr, size_t size, int prot, int flags,
++                     uint64_t offset);
++
++/* Drop all cache entries for pages of `vma_info`'s file in [`begin`, `end`): the range
++ * is being unmapped, so the recorded residences are about to stop existing. Dirty
++ * shared pages must already have been written back by the caller's msync pass. */
++void page_cache_unmap_range(struct libos_vma_info* vma_info, uintptr_t begin, uintptr_t end);
++
++/*
++ * React to a size change of `inode` (write or truncate, via
++ * `refresh_mappings_on_file`): pages that start at or beyond `new_file_size` are
++ * discarded (resident ones uncommitted without write-back, like a Linux truncate),
++ * and the resident partial page at the boundary, if any, has its tail past
++ * `new_file_size` zeroed. Extension needs no action: fills consult the current size.
++ */
++void page_cache_refresh_inode(struct libos_inode* inode, size_t new_file_size);
++
++/*
++ * Coherence hooks for the encrypted filesystem's syscall path. After a successful
++ * read of `count` bytes at `pos` into `buf`, overlay the parts covered by resident
++ * pages (they may hold newer, not yet written-back mapping stores). After a
++ * successful write of `count` bytes at `pos` from `buf`, update the resident pages
++ * covering the range, so stores through either path are visible through the other.
++ * Both are no-ops when the inode has no cache entries.
++ */
++void page_cache_sync_after_read(struct libos_handle* hdl, void* buf, size_t count,
++                                file_off_t pos);
++void page_cache_update_after_write(struct libos_handle* hdl, const void* buf, size_t count,
++                                   file_off_t pos);
++
++/* Whether the faulting address `addr` in the cache-managed mapping `vma_info` lies on
++ * a page that starts at or beyond the current end of the backing file (used to answer
++ * SIGBUS, like Linux, instead of SIGSEGV for out-of-file faults). */
++bool page_cache_addr_beyond_eof(struct libos_handle* file, struct libos_vma_info* vma_info,
++                                uintptr_t addr);
+diff --git a/libos/include/libos_vma.h b/libos/include/libos_vma.h
+index 3bdc90f6..474d8299 100644
+--- a/libos/include/libos_vma.h
++++ b/libos/include/libos_vma.h
+@@ -41,6 +41,9 @@ struct libos_vma_info {
+ /* vma is backed by a file and has been protected as writable, so it has to be checkpointed during
+  * migration */
+ #define VMA_TAINTED 0x40000000
++/* vma is a lazily allocated, page-cache-managed file mapping (see `libos_page_cache.h`);
++ * set internally by the page cache, never by user input */
++#define VMA_PAGECACHE 0x80000000
+ 
+ int init_vma(void);
+ 
+@@ -103,6 +106,9 @@ int bkeep_mmap_any_aslr(size_t length, int prot, int flags, struct libos_handle*
+ /* Looks up VMA that starts at `begin_addr` and if found, updates `vma->valid_length`. */
+ int bkeep_vma_update_valid_length(void* begin_addr, size_t valid_length);
+ 
++/* Marks the VMA starting at `begin_addr` as page-cache-managed (`VMA_PAGECACHE`). */
++int bkeep_vma_mark_pagecache(void* begin_addr);
++
+ /* Looking up VMA that contains `addr`. If one is found, returns its description in `vma_info`.
+  * This function increases ref-count of `vma_info->file` by one (if it is not NULL). */
+ int lookup_vma(void* addr, struct libos_vma_info* vma_info);
+diff --git a/libos/src/bookkeep/libos_signal.c b/libos/src/bookkeep/libos_signal.c
+index 52569fd1..f57a26dc 100644
+--- a/libos/src/bookkeep/libos_signal.c
++++ b/libos/src/bookkeep/libos_signal.c
+@@ -15,6 +15,7 @@
+ #include "libos_handle.h"
+ #include "libos_internal.h"
+ #include "libos_lock.h"
++#include "libos_page_cache.h"
+ #include "libos_signal.h"
+ #include "libos_thread.h"
+ #include "libos_types.h"
+@@ -369,6 +370,13 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
+                 info.si_signo = SIGSEGV;
+                 info.si_code = SEGV_ACCERR;
+             }
++        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
++                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
++            /* Cache-managed mappings keep their full valid length, so the EOF check
++             * above cannot fire for them; the cache knows the file's current size.
++             * A fault on a page beyond it is SIGBUS, like on Linux. */
++            info.si_signo = SIGBUS;
++            info.si_code = BUS_ADRERR;
+         } else {
+             info.si_signo = SIGSEGV;
+             info.si_code = SEGV_ACCERR;
+diff --git a/libos/src/bookkeep/libos_vma.c b/libos/src/bookkeep/libos_vma.c
+index 77b37be6..4263f2a1 100644
+--- a/libos/src/bookkeep/libos_vma.c
++++ b/libos/src/bookkeep/libos_vma.c
+@@ -20,6 +20,7 @@
+ #include "libos_handle.h"
+ #include "libos_internal.h"
+ #include "libos_lock.h"
++#include "libos_page_cache.h"
+ #include "libos_tcb.h"
+ #include "libos_utils.h"
+ #include "libos_vma.h"
+@@ -37,7 +38,7 @@ static size_t g_peak_total_memory_size = 0;
+ static int filter_saved_flags(int flags) {
+     return flags & (MAP_SHARED | MAP_SHARED_VALIDATE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN
+                     | MAP_HUGETLB | MAP_HUGE_2MB | MAP_HUGE_1GB | MAP_STACK | MAP_NORESERVE
+-                    | VMA_UNMAPPED | VMA_INTERNAL | VMA_TAINTED);
++                    | VMA_UNMAPPED | VMA_INTERNAL | VMA_TAINTED | VMA_PAGECACHE);
+ }
+ 
+ /* TODO: split flags into internal (Gramine) and Linux; also to consider: completely remove Linux
+@@ -594,6 +595,7 @@ static int _bkeep_initial_vma(struct libos_vma* new_vma) {
+ static int pal_mem_bkeep_alloc(size_t size, uintptr_t* out_addr);
+ static int pal_mem_bkeep_free(uintptr_t addr, size_t size);
+ static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot_flags);
++static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr);
+ 
+ #define ASLR_BITS 12
+ /* This variable is written to only once, during initialization, so it does not need to
+@@ -603,6 +605,7 @@ static void* g_aslr_addr_top = NULL;
+ int init_vma(void) {
+     PalSetMemoryBookkeepingUpcalls(pal_mem_bkeep_alloc, pal_mem_bkeep_free,
+                                    pal_mem_bkeep_get_vma_info);
++    PalSetLazyPageFillUpcall(pal_mem_bkeep_fill_lazy_page);
+ 
+     size_t initial_ranges_count = 0;
+     for (size_t i = 0; i < g_pal_public_state->initial_mem_ranges_len; i++) {
+@@ -1207,6 +1210,23 @@ out:
+     return ret;
+ }
+ 
++int bkeep_vma_mark_pagecache(void* begin_addr) {
++    int ret;
++
++    spinlock_lock(&vma_tree_lock);
++    struct libos_vma* vma = _lookup_vma((uintptr_t)begin_addr);
++    if (!vma || vma->begin != (uintptr_t)begin_addr) {
++        ret = -ENOENT;
++        goto out;
++    }
++
++    vma->flags |= VMA_PAGECACHE;
++    ret = 0;
++out:
++    spinlock_unlock(&vma_tree_lock);
++    return ret;
++}
++
+ static int pal_mem_bkeep_alloc(size_t size, uintptr_t* out_addr) {
+     void* addr;
+     int ret = bkeep_mmap_any(size, PROT_READ | PROT_WRITE,
+@@ -1242,6 +1262,11 @@ static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot
+     }
+ 
+     *out_prot_flags = LINUX_PROT_TO_PAL(vma_info.prot, vma_info.flags);
++    if (vma_info.flags & VMA_PAGECACHE) {
++        /* Page-cache-managed mapping: after the PAL commits the faulting page, it must
++         * invoke the fill upcall so the page gets the backing file's contents. */
++        *out_prot_flags |= PAL_PROT_FILL_ON_FAULT;
++    }
+ 
+     ret = 0;
+ out:
+@@ -1252,6 +1277,28 @@ out:
+     return ret;
+ }
+ 
++static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr) {
++    struct libos_vma_info vma_info = {0};
++    int ret = lookup_vma((void*)addr, &vma_info);
++    if (ret < 0)
++        return ret;
++
++    if (!vma_info.file || !(vma_info.flags & VMA_PAGECACHE)) {
++        /* Not a cache-managed page; the PAL calls us only for VMAs reported with
++         * PAL_PROT_FILL_ON_FAULT, so this is not expected, but there is nothing to
++         * fill in that case. */
++        ret = 0;
++        goto out;
++    }
++
++    ret = page_cache_fill_page(vma_info.file, &vma_info, (uintptr_t)ALLOC_ALIGN_DOWN_PTR(addr));
++out:
++    if (vma_info.file) {
++        put_handle(vma_info.file);
++    }
++    return ret;
++}
++
+ static void dump_vma(struct libos_vma_info* vma_info, struct libos_vma* vma) {
+     vma_info->addr         = (void*)vma->begin;
+     vma_info->length       = vma->end - vma->begin;
+@@ -1548,7 +1595,7 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
+     struct libos_handle* hdl = arg;
+     assert(hdl && hdl->inode); /* guaranteed to have inode because invoked from `write` callback */
+ 
+-    if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | MAP_ANONYMOUS | MAP_PRIVATE))
++    if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | VMA_PAGECACHE | MAP_ANONYMOUS | MAP_PRIVATE))
+         return false;
+ 
+     assert(vma->file); /* check above filtered out non-file-backed mappings */
+@@ -1662,7 +1709,10 @@ static bool vma_update_valid_end(struct libos_vma* vma, void* _args) {
+     /* guaranteed to have inode because invoked from `write` or `truncate` callback */
+     assert(args->hdl && args->hdl->inode);
+ 
+-    if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | MAP_ANONYMOUS))
++    /* Page-cache-managed VMAs keep their full valid length: their end-of-file boundary
++     * is enforced per page by the cache at fill time, so it tracks file growth and
++     * shrinkage dynamically (see `page_cache_refresh_inode`). */
++    if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | VMA_PAGECACHE | MAP_ANONYMOUS))
+         return false;
+ 
+     assert(vma->file); /* check above filtered out non-file-backed mappings */
+@@ -1815,6 +1865,11 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
+     if (__atomic_load_n(&hdl->inode->num_mmapped, __ATOMIC_ACQUIRE) == 0)
+         return;
+ 
++    /* Page-cache-managed VMAs of this inode are not reloaded or re-protected by the
++     * generic logic below (their filters skip them): coherence is the cache's own
++     * property, and the only effect of a size change on them is EOF invalidation. */
++    page_cache_refresh_inode(hdl->inode, new_file_size);
++
+     int refresh_ret = prot_refresh_mmaped_from_file_handle(hdl, new_file_size);
+     if (refresh_ret < 0) {
+         log_error("refreshing page protections of mmapped regions of file failed: %s",
+diff --git a/libos/src/fs/chroot/encrypted.c b/libos/src/fs/chroot/encrypted.c
+index 24f976b1..43300732 100644
+--- a/libos/src/fs/chroot/encrypted.c
++++ b/libos/src/fs/chroot/encrypted.c
+@@ -39,6 +39,7 @@
+ 
+ #include "libos_fs.h"
+ #include "libos_fs_encrypted.h"
++#include "libos_page_cache.h"
+ #include "libos_vma.h"
+ #include "perm.h"
+ #include "stat.h"
+@@ -470,6 +471,9 @@ static ssize_t chroot_encrypted_read(struct libos_handle* hdl, void* buf, size_t
+     if (ret < 0)
+         return ret;
+     assert(actual_count <= count);
++    /* Resident mapping pages may hold newer content than the backing (stores through a
++     * mapping that were not written back yet): overlay them onto the read result. */
++    page_cache_sync_after_read(hdl, buf, actual_count, *pos);
+     *pos += actual_count;
+     return actual_count;
+ }
+@@ -501,6 +505,10 @@ static ssize_t chroot_encrypted_write(struct libos_handle* hdl, const void* buf,
+     if (hdl->inode->size < *pos)
+         hdl->inode->size = *pos;
+ 
++    /* Keep resident mapping pages in sync with what was just written, so a store
++     * through this path is visible through mappings immediately (and vice versa). */
++    page_cache_update_after_write(hdl, buf, actual_count, actual_pos);
++
+     size_t new_size = hdl->inode->size;
+     unlock(&hdl->inode->lock);
+ 
+@@ -543,6 +551,23 @@ static int chroot_encrypted_stat(struct libos_dentry* dent, struct stat* buf) {
+     return generic_inode_stat(dent, buf);
+ }
+ 
++/* With the page cache active (EDMM), mappings of encrypted files are demand-paged and
++ * coherent with the syscall path, like on Linux; otherwise the pristine emulated
++ * implementation is used, unchanged. */
++static int chroot_encrypted_mmap(struct libos_handle* hdl, void* addr, size_t size, int prot,
++                                 int flags, uint64_t offset, size_t* valid_size) {
++    if (page_cache_enabled())
++        return page_cache_mmap(hdl, addr, size, prot, flags, offset, valid_size);
++    return generic_emulated_mmap(hdl, addr, size, prot, flags, offset, valid_size);
++}
++
++static int chroot_encrypted_msync(struct libos_handle* hdl, void* addr, size_t size, int prot,
++                                  int flags, uint64_t offset) {
++    if (page_cache_enabled())
++        return page_cache_msync(hdl, addr, size, prot, flags, offset);
++    return generic_emulated_msync(hdl, addr, size, prot, flags, offset);
++}
++
+ struct libos_fs_ops chroot_encrypted_fs_ops = {
+     .mount      = &chroot_encrypted_mount,
+     .flush      = &chroot_encrypted_flush,
+@@ -555,8 +580,8 @@ struct libos_fs_ops chroot_encrypted_fs_ops = {
+     .close      = &chroot_encrypted_close,
+     .checkpoint = &chroot_encrypted_checkpoint,
+     .migrate    = &chroot_encrypted_migrate,
+-    .mmap       = &generic_emulated_mmap,
+-    .msync      = &generic_emulated_msync,
++    .mmap       = &chroot_encrypted_mmap,
++    .msync      = &chroot_encrypted_msync,
+     .fchmod     = &chroot_encrypted_fchmod,
+ };
+ 
+diff --git a/libos/src/fs/libos_page_cache.c b/libos/src/fs/libos_page_cache.c
+new file mode 100644
+index 00000000..a7472c1a
+--- /dev/null
++++ b/libos/src/fs/libos_page_cache.c
+@@ -0,0 +1,589 @@
++/* SPDX-License-Identifier: LGPL-3.0-or-later */
++/* Copyright (C) 2026 xnetsc */
++
++/*
++ * LibOS page cache for encrypted files. See `libos_page_cache.h` for the design; in
++ * short: the cache is the single authority on the content and state of a mapped
++ * encrypted file page, mappings fault pages in through it, the read/write syscalls
++ * consult it, and dirty pages flow back to the protected file on msync or eviction.
++ */
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "api.h"
++#include "assert.h"
++#include "libos_flags_conv.h"
++#include "libos_fs.h"
++#include "libos_fs_encrypted.h"
++#include "libos_handle.h"
++#include "libos_internal.h"
++#include "libos_page_cache.h"
++#include "libos_utils.h"
++#include "libos_vma.h"
++#include "pal.h"
++#include "pal_error.h"
++#include "spinlock.h"
++#include "toml_utils.h"
++
++enum page_cache_state {
++    PAGE_CACHE_RESIDENT_CLEAN,
++    PAGE_CACHE_RESIDENT_DIRTY,
++    PAGE_CACHE_EVICTED,
++};
++
++struct page_cache_entry {
++    struct libos_inode* inode;
++    struct libos_encrypted_file* enc;
++    uint64_t page_index;
++    /* Address of the page when resident; stale (but kept for debugging) when evicted. */
++    uintptr_t addr;
++    /* Protection (PROT_*) of the mapping this page is resident for, as of its last
++     * fill; LibOS's own stores into the page (syscall overlay, truncate tail zeroing)
++     * widen against it and restore it exactly. */
++    int prot;
++    enum page_cache_state state;
++    /* MAP_PRIVATE pages are never written back and never evicted (there is no backing
++     * store for their dirty content); they stay resident until unmapped. */
++    bool pinned;
++    struct page_cache_entry* hash_next;
++    struct page_cache_entry* lru_prev; /* towards most-recently-used */
++    struct page_cache_entry* lru_next; /* towards least-recently-used */
++};
++
++#define PAGE_CACHE_BUCKETS 256
++
++static spinlock_t g_page_cache_lock = INIT_SPINLOCK_UNLOCKED;
++static struct page_cache_entry* g_page_cache_buckets[PAGE_CACHE_BUCKETS];
++static struct page_cache_entry* g_page_cache_lru_head; /* most recently used */
++static struct page_cache_entry* g_page_cache_lru_tail; /* eviction end */
++static size_t g_page_cache_resident_count;
++
++static bool g_page_cache_config_done;
++static bool g_page_cache_is_enabled;
++static size_t g_page_cache_cap_pages;
++
++static void page_cache_read_config(void) {
++    if (g_page_cache_config_done)
++        return;
++
++    int64_t cap = -1;
++    if (g_manifest_root)
++        toml_int_in(g_manifest_root, "libos.page_cache_pages", /*defaultval=*/-1, &cap);
++    if (cap < 0) {
++        /* Product default: a fraction of the enclave memory span LibOS can observe. */
++        uint64_t span = (uint64_t)((uintptr_t)g_pal_public_state->memory_address_end -
++                                   (uintptr_t)g_pal_public_state->memory_address_start);
++        cap = (int64_t)(span / PAGE_SIZE / 8);
++        if (cap > 0 && cap < 64)
++            cap = 64;
++    }
++    g_page_cache_cap_pages = (size_t)cap;
++    /* The gate is the PAL's own answer, not a manifest key: only a PAL that
++     * intercepts lazy-page faults and runs the fill upcall (SGX with EDMM) may
++     * activate the cache. A manifest asking for EDMM on a host without it (e.g.
++     * a direct-mode run of an SGX manifest) must not turn the cache on: its
++     * pages would be completed by the host kernel with zeros and served as file
++     * contents. */
++    g_page_cache_is_enabled = PalLazyPageFillSupported() && g_page_cache_cap_pages > 0;
++    g_page_cache_config_done = true;
++}
++
++bool page_cache_enabled(void) {
++    page_cache_read_config();
++    return g_page_cache_is_enabled;
++}
++
++static size_t addr_bucket(uintptr_t addr) {
++    return (addr / PAGE_SIZE) & (PAGE_CACHE_BUCKETS - 1);
++}
++
++/* All `*_locked` helpers require `g_page_cache_lock`. */
++
++static struct page_cache_entry* find_entry_by_addr_locked(uintptr_t addr) {
++    struct page_cache_entry* entry = g_page_cache_buckets[addr_bucket(addr)];
++    while (entry) {
++        if (entry->addr == addr && entry->state != PAGE_CACHE_EVICTED)
++            return entry;
++        entry = entry->hash_next;
++    }
++    return NULL;
++}
++
++static struct page_cache_entry* find_entry_locked(struct libos_inode* inode, uint64_t page_index,
++                                                  uintptr_t addr) {
++    struct page_cache_entry* entry = g_page_cache_buckets[addr_bucket(addr)];
++    while (entry) {
++        if (entry->addr == addr && entry->inode == inode && entry->page_index == page_index)
++            return entry;
++        entry = entry->hash_next;
++    }
++    return NULL;
++}
++
++static void lru_remove_locked(struct page_cache_entry* entry) {
++    if (entry->lru_prev)
++        entry->lru_prev->lru_next = entry->lru_next;
++    else
++        g_page_cache_lru_head = entry->lru_next;
++    if (entry->lru_next)
++        entry->lru_next->lru_prev = entry->lru_prev;
++    else
++        g_page_cache_lru_tail = entry->lru_prev;
++    entry->lru_prev = entry->lru_next = NULL;
++}
++
++static void lru_push_front_locked(struct page_cache_entry* entry) {
++    entry->lru_prev = NULL;
++    entry->lru_next = g_page_cache_lru_head;
++    if (g_page_cache_lru_head)
++        g_page_cache_lru_head->lru_prev = entry;
++    else
++        g_page_cache_lru_tail = entry;
++    g_page_cache_lru_head = entry;
++}
++
++static void lru_touch_locked(struct page_cache_entry* entry) {
++    if (g_page_cache_lru_head == entry)
++        return;
++    lru_remove_locked(entry);
++    lru_push_front_locked(entry);
++}
++
++static void hash_insert_locked(struct page_cache_entry* entry) {
++    size_t bucket = addr_bucket(entry->addr);
++    entry->hash_next = g_page_cache_buckets[bucket];
++    g_page_cache_buckets[bucket] = entry;
++}
++
++static void hash_remove_locked(struct page_cache_entry* entry) {
++    struct page_cache_entry** cur = &g_page_cache_buckets[addr_bucket(entry->addr)];
++    while (*cur) {
++        if (*cur == entry) {
++            *cur = entry->hash_next;
++            entry->hash_next = NULL;
++            return;
++        }
++        cur = &(*cur)->hash_next;
++    }
++}
++
++/* Note: an EVICTED entry keeps its old address in `addr` and stays in the hash bucket of
++ * that address; lookups by address must (and do) check the state, and a refill re-homes
++ * the entry if the page comes back at a different address. */
++static void entry_rehome_locked(struct page_cache_entry* entry, uintptr_t new_addr) {
++    hash_remove_locked(entry);
++    entry->addr = new_addr;
++    hash_insert_locked(entry);
++}
++
++static void entry_free_locked(struct page_cache_entry* entry) {
++    if (entry->state != PAGE_CACHE_EVICTED)
++        g_page_cache_resident_count--;
++    hash_remove_locked(entry);
++    lru_remove_locked(entry);
++    free(entry);
++}
++
++/*
++ * Write back the in-file part of a dirty resident page. Bytes at or beyond the current
++ * end of file are never written: like Linux, stores beyond EOF live only in the mapping
++ * and are discarded on write-back; the file grows only through write/ftruncate.
++ */
++static int write_back_page_locked(struct page_cache_entry* entry) {
++    if (entry->state != PAGE_CACHE_RESIDENT_DIRTY)
++        return 0;
++
++    file_off_t file_size = entry->inode->size;
++    uint64_t page_start = entry->page_index * PAGE_SIZE;
++    if (page_start >= (uint64_t)file_size) {
++        entry->state = PAGE_CACHE_RESIDENT_CLEAN;
++        return 0;
++    }
++    size_t len = PAGE_SIZE;
++    if (page_start + len > (uint64_t)file_size)
++        len = (size_t)(file_size - page_start);
++
++    size_t count;
++    int ret = encrypted_file_write(entry->enc, (void*)entry->addr, len, (file_off_t)page_start,
++                                   &count);
++    if (ret < 0)
++        return ret;
++    entry->state = PAGE_CACHE_RESIDENT_CLEAN;
++    return 0;
++}
++
++static int evict_entry_locked(struct page_cache_entry* entry) {
++    assert(entry->state != PAGE_CACHE_EVICTED && !entry->pinned);
++
++    int ret = write_back_page_locked(entry);
++    if (ret < 0)
++        return ret;
++
++    /* The page must return to the lazily-allocated state, not be freed: freeing
++     * uncommits it without re-arming the PAL's lazy-commit tracker, so the next
++     * fault on it would not recommit it and the fill would run on a non-present
++     * page. `PalFreeThenLazyReallocCommittedPages` removes the page and re-arms
++     * the tracker, so the next access faults, recommits and refills. */
++    ret = PalFreeThenLazyReallocCommittedPages((void*)entry->addr, PAGE_SIZE);
++    if (ret < 0)
++        return pal_to_unix_errno(ret);
++
++    entry->state = PAGE_CACHE_EVICTED;
++    g_page_cache_resident_count--;
++    /* Move to the LRU tail: an evicted entry costs no memory, keep it findable. */
++    lru_remove_locked(entry);
++    entry->lru_next = NULL;
++    entry->lru_prev = g_page_cache_lru_tail;
++    if (g_page_cache_lru_tail)
++        g_page_cache_lru_tail->lru_next = entry;
++    else
++        g_page_cache_lru_head = entry;
++    g_page_cache_lru_tail = entry;
++    return 0;
++}
++
++/* Evict least-recently-used resident pages until the resident count is below the cap.
++ * `keep` (the entry being filled) is never evicted. Best effort: if nothing is
++ * evictable, the caller proceeds over the cap rather than failing. */
++static void make_room_locked(struct page_cache_entry* keep) {
++    while (g_page_cache_resident_count >= g_page_cache_cap_pages) {
++        struct page_cache_entry* victim = g_page_cache_lru_tail;
++        while (victim && (victim->state == PAGE_CACHE_EVICTED || victim->pinned ||
++                          victim == keep))
++            victim = victim->lru_prev;
++        if (!victim)
++            return;
++        if (evict_entry_locked(victim) < 0)
++            return;
++    }
++}
++
++int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_info,
++                         uintptr_t page_addr) {
++    struct libos_inode* inode = file->inode;
++    if (!inode || !inode->data)
++        return -EACCES;
++    struct libos_encrypted_file* enc = inode->data;
++
++    uint64_t file_offset = vma_info->file_offset + (page_addr - (uintptr_t)vma_info->addr);
++    assert(file_offset % PAGE_SIZE == 0);
++    uint64_t page_index = file_offset / PAGE_SIZE;
++
++    spinlock_lock(&g_page_cache_lock);
++
++    struct page_cache_entry* entry = find_entry_locked(inode, page_index, page_addr);
++    if (!entry) {
++        /* An evicted entry for this file page may still carry its previous address
++         * (the same page mapped by another VMA, or remapped elsewhere): adopt it
++         * instead of creating a duplicate. */
++        struct page_cache_entry* it = g_page_cache_lru_head;
++        while (it) {
++            if (it->inode == inode && it->page_index == page_index &&
++                it->state == PAGE_CACHE_EVICTED) {
++                entry = it;
++                break;
++            }
++            it = it->lru_next;
++        }
++    }
++    bool becomes_resident = true;
++    if (entry && entry->state != PAGE_CACHE_EVICTED) {
++        /* The page was already filled, but the host removed the enclave page behind our
++         * back and the PAL committed a fresh zero page. A clean page can simply be
++         * refilled from the backing; a dirty page's only copy is gone, so the fault must
++         * fail rather than hand out zeros. */
++        if (entry->state == PAGE_CACHE_RESIDENT_DIRTY) {
++            spinlock_unlock(&g_page_cache_lock);
++            return -EIO;
++        }
++        becomes_resident = false; /* already counted as resident */
++    }
++
++    file_off_t file_size = inode->size;
++    if (file_offset >= (uint64_t)file_size) {
++        /* Beyond the current end of file: fail the fault (SIGBUS via the caller chain). */
++        spinlock_unlock(&g_page_cache_lock);
++        return -EFAULT;
++    }
++
++    /* Another mapping of the same file page may already hold it resident: copy from
++     * there instead of re-reading the backing, so both mappings see the same content. */
++    struct page_cache_entry* sibling = NULL;
++    if (becomes_resident) {
++        struct page_cache_entry* it = g_page_cache_lru_head;
++        while (it) {
++            if (it != entry && it->inode == inode && it->page_index == page_index &&
++                it->state != PAGE_CACHE_EVICTED) {
++                sibling = it;
++                break;
++            }
++            it = it->lru_next;
++        }
++        make_room_locked(entry);
++    }
++
++    if (!entry) {
++        entry = malloc(sizeof(*entry));
++        if (!entry) {
++            spinlock_unlock(&g_page_cache_lock);
++            return -ENOMEM;
++        }
++        memset(entry, 0, sizeof(*entry));
++        entry->inode = inode;
++        entry->enc = enc;
++        entry->page_index = page_index;
++        entry->addr = page_addr;
++        entry->state = PAGE_CACHE_EVICTED; /* not resident yet; counted on success below */
++        hash_insert_locked(entry);
++        lru_push_front_locked(entry);
++    } else if (entry->state == PAGE_CACHE_EVICTED) {
++        if (entry->addr != page_addr)
++            entry_rehome_locked(entry, page_addr);
++        entry->enc = enc;
++    }
++
++    int ret;
++    if (sibling) {
++        memcpy((void*)page_addr, (void*)sibling->addr, PAGE_SIZE);
++        entry->state = sibling->state;
++        ret = 0;
++    } else {
++        size_t to_read = PAGE_SIZE;
++        if (file_offset + to_read > (uint64_t)file_size)
++            to_read = (size_t)(file_size - file_offset);
++        size_t count = 0;
++        ret = encrypted_file_read(enc, (void*)page_addr, to_read, (file_off_t)file_offset,
++                                  &count);
++        if (ret == 0 && count < to_read)
++            ret = -EIO;
++        if (ret == 0 && to_read < PAGE_SIZE)
++            memset((void*)(page_addr + to_read), 0, PAGE_SIZE - to_read);
++        if (ret == 0) {
++            /* A writable shared mapping may be stored through at any time without a
++             * fault, so its pages are conservatively dirty from the start: they are
++             * written back on msync and before eviction. */
++            bool may_store = (vma_info->flags & MAP_SHARED) && (vma_info->prot & PROT_WRITE);
++            entry->state = may_store ? PAGE_CACHE_RESIDENT_DIRTY : PAGE_CACHE_RESIDENT_CLEAN;
++        }
++    }
++    if (ret < 0) {
++        /* Fill failed; a not-yet-resident entry stays evicted so a later fault retries. */
++        spinlock_unlock(&g_page_cache_lock);
++        return ret;
++    }
++
++    entry->prot = vma_info->prot;
++    entry->pinned = !!(vma_info->flags & MAP_PRIVATE);
++    if (becomes_resident)
++        g_page_cache_resident_count++;
++    lru_touch_locked(entry);
++    spinlock_unlock(&g_page_cache_lock);
++    return 0;
++}
++
++int page_cache_mmap(struct libos_handle* hdl, void* addr, size_t size, int prot, int flags,
++                    uint64_t offset, size_t* out_valid_size) {
++    __UNUSED(offset);
++    if (!hdl->inode || !hdl->inode->data)
++        return -EACCES;
++
++    /* Allocate the whole range lazily and read nothing: pages are committed by the PAL
++     * on first access and filled by `page_cache_fill_page`. */
++    pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(prot, flags) | PAL_PROT_LAZYALLOC;
++    int ret = PalVirtualMemoryAlloc(addr, size, pal_prot);
++    if (ret < 0)
++        return pal_to_unix_errno(ret);
++
++    ret = bkeep_vma_mark_pagecache(addr);
++    if (ret < 0) {
++        PalVirtualMemoryFree(addr, size);
++        return ret;
++    }
++
++    /* The whole range is addressable; end-of-file is enforced per page at fill time
++     * (a fault on a page beyond the current EOF fails and becomes SIGBUS), which also
++     * tracks later file growth and shrinkage, unlike a fixed valid length. */
++    *out_valid_size = size;
++    return 0;
++}
++
++int page_cache_msync(struct libos_handle* hdl, void* addr, size_t size, int prot, int flags,
++                     uint64_t offset) {
++    __UNUSED(prot);
++    __UNUSED(flags);
++    __UNUSED(offset); /* entries carry their own file offsets; the argument is the VMA's
++                       * and is not adjusted for partial msync ranges */
++
++    int ret = 0;
++    spinlock_lock(&g_page_cache_lock);
++    for (uintptr_t page = (uintptr_t)addr; page < (uintptr_t)addr + size; page += PAGE_SIZE) {
++        struct page_cache_entry* entry = find_entry_by_addr_locked(page);
++        if (!entry || entry->inode != hdl->inode)
++            continue;
++        ret = write_back_page_locked(entry);
++        if (ret < 0)
++            break;
++        lru_touch_locked(entry);
++    }
++    spinlock_unlock(&g_page_cache_lock);
++    return ret;
++}
++
++void page_cache_unmap_range(struct libos_vma_info* vma_info, uintptr_t begin, uintptr_t end) {
++    if (!vma_info->file || !vma_info->file->inode)
++        return;
++    struct libos_inode* inode = vma_info->file->inode;
++
++    spinlock_lock(&g_page_cache_lock);
++    struct page_cache_entry* entry = g_page_cache_lru_head;
++    while (entry) {
++        struct page_cache_entry* next = entry->lru_next;
++        if (entry->inode == inode && entry->addr >= begin && entry->addr < end)
++            entry_free_locked(entry);
++        entry = next;
++    }
++    spinlock_unlock(&g_page_cache_lock);
++}
++
++/*
++ * LibOS itself sometimes has to store into a resident page (the syscall-write overlay
++ * in `sync_resident_pages`, the truncate tail zeroing in `page_cache_refresh_inode`).
++ * The page may belong to a read-only mapping, where such a store would fault just
++ * like a user store. Widen the page to writable for the store and restore the
++ * mapping's exact protection afterwards; the window covers only LibOS's own copy,
++ * never user execution, so a user store to the mapping still faults.
++ *
++ * Returns 1 if the page was widened (`*out_restore` must then be passed to
++ * `page_cache_restore_prot` after the store), 0 if the page already was writable,
++ * and a negative errno if widening failed (the caller then skips the store).
++ */
++static int page_cache_widen_for_store(struct page_cache_entry* entry,
++                                      pal_prot_flags_t* out_restore) {
++    if (entry->prot & PROT_WRITE)
++        return 0;
++    pal_prot_flags_t restore = LINUX_PROT_TO_PAL(entry->prot, /*map_flags=*/0);
++    int ret = PalVirtualMemoryProtect((void*)entry->addr, PAGE_SIZE,
++                                      restore | PAL_PROT_WRITE);
++    if (ret < 0)
++        return pal_to_unix_errno(ret);
++    *out_restore = restore;
++    return 1;
++}
++
++static void page_cache_restore_prot(struct page_cache_entry* entry,
++                                    pal_prot_flags_t restore) {
++    /* The store is already done; a failure here would leave the page writable in a
++     * read-only mapping. It cannot fail for a resident page in practice (this is the
++     * plain mprotect path), so there is nothing useful to do with the result. */
++    (void)PalVirtualMemoryProtect((void*)entry->addr, PAGE_SIZE, restore);
++}
++
++void page_cache_refresh_inode(struct libos_inode* inode, size_t new_file_size) {
++    spinlock_lock(&g_page_cache_lock);
++    struct page_cache_entry* entry = g_page_cache_lru_head;
++    while (entry) {
++        struct page_cache_entry* next = entry->lru_next;
++        if (entry->inode != inode) {
++            entry = next;
++            continue;
++        }
++        uint64_t page_start = entry->page_index * PAGE_SIZE;
++        if (page_start >= new_file_size) {
++            /* The page starts at or beyond the new end of file: discard it, like Linux
++             * discards pages past a truncate. Resident pages are returned to the
++             * lazily-allocated state without write-back (never plain-freed: the next
++             * fault on the page must recommit it, see `evict_entry_locked`); a later
++             * fault on the partial last page refills from the backing, a fault fully
++             * beyond EOF fails (SIGBUS). */
++            if (entry->state != PAGE_CACHE_EVICTED)
++                PalFreeThenLazyReallocCommittedPages((void*)entry->addr, PAGE_SIZE);
++            entry_free_locked(entry);
++        } else if (entry->state != PAGE_CACHE_EVICTED &&
++                   page_start + PAGE_SIZE > new_file_size) {
++            /* Resident partial page at the new EOF: Linux zeroes its tail. The dirty
++             * state is kept; `write_back_page_locked` already clamps write-back to the
++             * (new) file size, so the zeroed tail never reaches the backing. The
++             * zeroing is a LibOS store into a possibly read-only mapping: widen and
++             * restore around it. */
++            pal_prot_flags_t restore_prot;
++            int widened = page_cache_widen_for_store(entry, &restore_prot);
++            if (widened >= 0) {
++                memset((void*)(entry->addr + (new_file_size - page_start)), 0,
++                       page_start + PAGE_SIZE - new_file_size);
++                if (widened > 0)
++                    page_cache_restore_prot(entry, restore_prot);
++            }
++        }
++        entry = next;
++    }
++    spinlock_unlock(&g_page_cache_lock);
++}
++
++/* Copy between a user buffer and the resident pages covering [`pos`, `pos` + `count`)
++ * of `inode`. With `to_pages`, stores the buffer into the pages (syscall write);
++ * otherwise loads the pages into the buffer (syscall read). */
++static void sync_resident_pages(struct libos_inode* inode, void* buf, size_t count,
++                                file_off_t pos, bool to_pages) {
++    if (!count)
++        return;
++    uint64_t begin = (uint64_t)pos;
++    uint64_t end = begin + count;
++
++    spinlock_lock(&g_page_cache_lock);
++    struct page_cache_entry* entry = g_page_cache_lru_head;
++    while (entry) {
++        struct page_cache_entry* next = entry->lru_next;
++        if (entry->inode == inode && entry->state != PAGE_CACHE_EVICTED) {
++            uint64_t page_start = entry->page_index * PAGE_SIZE;
++            uint64_t page_end = page_start + PAGE_SIZE;
++            if (page_start < end && begin < page_end) {
++                uint64_t from = MAX(begin, page_start);
++                uint64_t to = MIN(end, page_end);
++                if (to_pages) {
++                    /* Storing the syscall buffer into the page is a LibOS store into a
++                     * possibly read-only mapping: widen and restore around it (see
++                     * `page_cache_widen_for_store`). */
++                    pal_prot_flags_t restore_prot;
++                    int widened = page_cache_widen_for_store(entry, &restore_prot);
++                    if (widened >= 0) {
++                        memcpy((void*)(entry->addr + (from - page_start)),
++                               (uint8_t*)buf + (from - begin), to - from);
++                        if (widened > 0)
++                            page_cache_restore_prot(entry, restore_prot);
++                    }
++                } else {
++                    memcpy((uint8_t*)buf + (from - begin),
++                           (void*)(entry->addr + (from - page_start)), to - from);
++                }
++                lru_touch_locked(entry);
++            }
++        }
++        entry = next;
++    }
++    spinlock_unlock(&g_page_cache_lock);
++}
++
++void page_cache_sync_after_read(struct libos_handle* hdl, void* buf, size_t count,
++                                file_off_t pos) {
++    if (!hdl->inode)
++        return;
++    sync_resident_pages(hdl->inode, buf, count, pos, /*to_pages=*/false);
++}
++
++void page_cache_update_after_write(struct libos_handle* hdl, const void* buf, size_t count,
++                                   file_off_t pos) {
++    if (!hdl->inode)
++        return;
++    sync_resident_pages(hdl->inode, (void*)buf, count, pos, /*to_pages=*/true);
++}
++
++bool page_cache_addr_beyond_eof(struct libos_handle* file, struct libos_vma_info* vma_info,
++                                uintptr_t addr) {
++    if (!file->inode)
++        return false;
++    uint64_t file_offset = vma_info->file_offset + (ALLOC_ALIGN_DOWN_PTR(addr) -
++                                                     (uintptr_t)vma_info->addr);
++    return file_offset >= (uint64_t)file->inode->size;
++}
+diff --git a/libos/src/meson.build b/libos/src/meson.build
+index 1bfd5a45..369eaca9 100644
+--- a/libos/src/meson.build
++++ b/libos/src/meson.build
+@@ -35,6 +35,7 @@ libos_sources = files(
+     'fs/libos_fs_synthetic.c',
+     'fs/libos_fs_util.c',
+     'fs/libos_namei.c',
++    'fs/libos_page_cache.c',
+     'fs/pipe/fs.c',
+     'fs/proc/fs.c',
+     'fs/proc/info.c',
+diff --git a/libos/src/sys/libos_mmap.c b/libos/src/sys/libos_mmap.c
+index ad366f70..9af6cd5c 100644
+--- a/libos/src/sys/libos_mmap.c
++++ b/libos/src/sys/libos_mmap.c
+@@ -13,6 +13,7 @@
+ #include "libos_fs.h"
+ #include "libos_handle.h"
+ #include "libos_internal.h"
++#include "libos_page_cache.h"
+ #include "libos_table.h"
+ #include "libos_vma.h"
+ #include "linux_abi/errors.h"
+@@ -91,7 +92,7 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long
+         return -EINVAL;
+ 
+     /* This check is Gramine specific. */
+-    if (flags & (VMA_UNMAPPED | VMA_TAINTED | VMA_INTERNAL)) {
++    if (flags & (VMA_UNMAPPED | VMA_TAINTED | VMA_INTERNAL | VMA_PAGECACHE)) {
+         return -EINVAL;
+     }
+ 
+@@ -142,8 +143,10 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long
+         }
+ 
+         /* ignore MAP_NORESERVE for file-backed mappings as we consider this rare and not worth
+-         * optimizing */
+-        flags &= ~MAP_NORESERVE;
++         * optimizing -- except for encrypted files when the page cache is active: there,
++         * lazy allocation is the mechanism the cache is built on */
++        if (!(hdl->type == TYPE_CHROOT_ENCRYPTED && page_cache_enabled()))
++            flags &= ~MAP_NORESERVE;
+     }
+ 
+ #ifdef MAP_32BIT
+@@ -198,6 +201,10 @@ long libos_syscall_mmap(unsigned long addr, unsigned long length, unsigned long
+                 /* `vma` contains at least one byte from `[addr; addr + length)` range, so: */
+                 assert(begin < end);
+ 
++                if (vma->flags & VMA_PAGECACHE) {
++                    page_cache_unmap_range(vma, begin, end);
++                }
++
+                 if (PalVirtualMemoryFree((void*)begin, end - begin) < 0) {
+                     BUG();
+                 }
+@@ -379,6 +386,12 @@ long libos_syscall_munmap(void* _addr, size_t length) {
+         /* `vma` contains at least one byte from `[addr; addr + length)` range, so: */
+         assert(begin < end);
+ 
++        if (vma->flags & VMA_PAGECACHE) {
++            /* The msync pass above already wrote back dirty shared pages; forget the
++             * cache entries for this range before the pages stop existing. */
++            page_cache_unmap_range(vma, begin, end);
++        }
++
+         void* tmp_vma = NULL;
+         ret = bkeep_munmap((void*)begin, end - begin, /*is_internal=*/false, &tmp_vma);
+         if (ret < 0) {
+diff --git a/pal/include/pal/pal.h b/pal/include/pal/pal.h
+index df82714e..f0391e73 100644
+--- a/pal/include/pal/pal.h
++++ b/pal/include/pal/pal.h
+@@ -199,6 +199,15 @@ typedef uint32_t pal_prot_flags_t; /* bitfield */
+ #define PAL_PROT_LAZYALLOC 0x10
+ #define PAL_PROT_MASK      0x1F
+ 
++/* Internal handshake bit between LibOS and the SGX PAL, not a protection: when the memory
++ * bookkeeping `get_vma_info` upcall returns this bit in the protection flags of a lazily
++ * allocated VMA, the PAL must invoke the lazy-page fill upcall (see
++ * `PalSetLazyPageFillUpcall`) on the page right after committing it, so that LibOS can fill
++ * it with file contents instead of leaving it zeroed. The PAL strips this bit before using
++ * the flags; it is deliberately outside `PAL_PROT_MASK` and must never be passed to
++ * `PalVirtualMemoryAlloc`/`PalVirtualMemoryProtect`. */
++#define PAL_PROT_FILL_ON_FAULT 0x20
++
+ struct pal_initial_mem_range {
+     uintptr_t start;
+     uintptr_t end;
+@@ -261,6 +270,32 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
+                                     int (*get_vma_info)(uintptr_t addr,
+                                                         pal_prot_flags_t* out_prot_flags));
+ 
++/*!
++ * \\brief Set the upcall invoked on lazily committed pages that need filling
++ *
++ * \\param fill_lazy_page  Function to call with the address of a just-committed page whose
++ *                        VMA was reported with `PAL_PROT_FILL_ON_FAULT`. It must fill the
++ *                        page with the contents the VMA is backed by and return 0, or
++ *                        return a negative PAL error to fail the fault (in which case the
++ *                        fault is propagated instead of being resolved with a zero page).
++ *
++ * Only the SGX PAL uses this upcall, and only on VMAs whose bookkeeping info carries
++ * `PAL_PROT_FILL_ON_FAULT`; on all other VMAs and hosts the lazy-commit path is unchanged.
++ */
++void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr));
++
++/*!
++ * \\brief Whether this PAL can fill lazily committed pages via the fill upcall
++ *
++ * True only on the SGX PAL with EDMM enabled: there, a fault on a lazily allocated
++ * page is intercepted by the PAL, the page is committed, and the fill upcall runs.
++ * On every other host (and on SGX1) lazily allocated pages are completed by the host
++ * kernel or are not lazy at all, the fill upcall never runs, and callers must not
++ * rely on it. LibOS uses this as the gate for its page cache: with a false answer,
++ * no VMA is ever marked as fill-on-fault.
++ */
++bool PalLazyPageFillSupported(void);
++
+ /*
+  * PROCESS CREATION
+  */
+diff --git a/pal/include/pal_internal.h b/pal/include/pal_internal.h
+index a8695e54..7d0ed335 100644
+--- a/pal/include/pal_internal.h
++++ b/pal/include/pal_internal.h
+@@ -315,6 +315,9 @@ const char* pal_event_name(enum pal_event event);
+ #include "uthash.h"
+ 
+ extern int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_flags);
++extern int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr);
++
++bool _PalLazyPageFillSupported(void);
+ 
+ void _PalGetLazyCommitPages(uintptr_t addr, size_t size, uint8_t* bitvector);
+ int _PalFreeThenLazyReallocCommittedPages(void* addr, uint64_t size);
+diff --git a/pal/src/host/linux-sgx/pal_exception.c b/pal/src/host/linux-sgx/pal_exception.c
+index 845b6752..098cbefe 100644
+--- a/pal/src/host/linux-sgx/pal_exception.c
++++ b/pal/src/host/linux-sgx/pal_exception.c
+@@ -525,7 +525,11 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
+         pal_prot_flags_t prot_flags;
+ 
+         if (g_mem_bkeep_get_vma_info_upcall(addr, &prot_flags) == 0) {
+-            prot_flags &= ~PAL_PROT_LAZYALLOC;
++            /* LibOS may mark a lazily allocated VMA as backed by file contents: the page then
++             * has to be filled by LibOS right after it is committed (see the fill upcall
++             * below). The bit is an internal handshake, not a protection. */
++            bool needs_fill = !!(prot_flags & PAL_PROT_FILL_ON_FAULT);
++            prot_flags &= ~(PAL_PROT_LAZYALLOC | PAL_PROT_FILL_ON_FAULT);
+ 
+             if (((ctx.err & ERRCD_W) && !(prot_flags & PAL_PROT_WRITE)) ||
+                 ((ctx.err & ERRCD_I) && !(prot_flags & PAL_PROT_EXEC)) ||
+@@ -547,11 +551,66 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
+              * This avoids a potential security issue where a malicious host could trick us into
+              * committing the page twice (which would effectively allow the host to replace a
+              * lazily-allocated page with 0s) by removing the page and forcing a page fault. */
+-            int ret = commit_lazy_alloc_pages(ALLOC_ALIGN_DOWN_PTR(addr), /*count=*/1, prot_flags);
++            uintptr_t page_addr = ALLOC_ALIGN_DOWN_PTR(addr);
++
++            /* Remember whether the page is still uncommitted (its lazy-commit tracker bit
++             * set): if the fill below fails, a page committed by this very fault must go
++             * back to the lazy state, so that a later access faults and retries the fill
++             * instead of reading the zero page committed here. */
++            uint8_t lazy_bits = 0;
++            if (needs_fill)
++                get_lazy_commit_pages_bitvector_slice(page_addr, /*page_count=*/1, &lazy_bits);
++            bool was_lazy = needs_fill && (lazy_bits & 0x1);
++
++            int ret = commit_lazy_alloc_pages(page_addr, /*count=*/1, prot_flags);
+             if (ret < 0) {
+                 log_error("failed to lazily allocate page at 0x%lx: %s", addr, pal_strerror(ret));
+                 _PalProcessExit(1);
+             }
++            if (needs_fill) {
++                /* The just-committed page is zeroed; let LibOS fill it with the contents the
++                 * VMA is backed by. The fill copies into the page, so the page must be
++                 * writable while it runs even if the VMA itself is read-only; the VMA
++                 * protection is restored before resuming, so a user store to a read-only
++                 * mapping still faults. If filling fails (e.g. the page lies beyond the
++                 * current end of the backing file), the fault must fail: propagate it
++                 * instead of silently handing out a zero page. */
++                assert(g_mem_bkeep_fill_lazy_page_upcall);
++                bool widen = !(prot_flags & PAL_PROT_WRITE);
++                if (widen) {
++                    ret = set_committed_pages_permissions(page_addr, /*page_count=*/1,
++                                                          prot_flags | PAL_PROT_WRITE);
++                    if (ret < 0) {
++                        log_error("failed to make page at 0x%lx writable for filling: %s",
++                                  addr, pal_strerror(ret));
++                        _PalProcessExit(1);
++                    }
++                }
++                ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr);
++                if (widen) {
++                    int ret2 = set_committed_pages_permissions(page_addr, /*page_count=*/1,
++                                                               prot_flags);
++                    if (ret2 < 0) {
++                        log_error("failed to restore page permissions at 0x%lx: %s", addr,
++                                  pal_strerror(ret2));
++                        _PalProcessExit(1);
++                    }
++                }
++                if (ret < 0) {
++                    if (was_lazy) {
++                        /* The fill failed: return the page committed above to the lazy
++                         * state (see the comment at `was_lazy`). */
++                        int ret2 = uncommit_then_lazy_realloc_pages(page_addr,
++                                                                    /*page_count=*/1);
++                        if (ret2 < 0) {
++                            log_error("failed to return page at 0x%lx to the lazy state: %s",
++                                      addr, pal_strerror(ret2));
++                            _PalProcessExit(1);
++                        }
++                    }
++                    goto propagate_memfault;
++                }
++            }
+             goto out;
+         } else if (ADDR_IN_PAL(uc->rip)) {
+             /* inside PAL, and we failed to get the VMA info of the faulting address or we hit a
+diff --git a/pal/src/host/linux-sgx/pal_misc.c b/pal/src/host/linux-sgx/pal_misc.c
+index 9ee161f9..6dcd229c 100644
+--- a/pal/src/host/linux-sgx/pal_misc.c
++++ b/pal/src/host/linux-sgx/pal_misc.c
+@@ -148,6 +148,13 @@ void init_tsc(void) {
+         return;
+ }
+ 
++bool _PalLazyPageFillSupported(void) {
++    /* Only with EDMM does the PAL intercept faults on lazily allocated pages and
++     * run the fill upcall after committing them; on SGX1 all pages are committed
++     * at enclave load. */
++    return g_pal_linuxsgx_state.edmm_enabled;
++}
++
+ int _PalSystemTimeQuery(uint64_t* out_usec) {
+     int ret;
+ 
+diff --git a/pal/src/host/linux/pal_misc.c b/pal/src/host/linux/pal_misc.c
+index 44da9ccd..3f47ef4d 100644
+--- a/pal/src/host/linux/pal_misc.c
++++ b/pal/src/host/linux/pal_misc.c
+@@ -25,6 +25,12 @@ int init_random(void) {
+     return 0;
+ }
+ 
++bool _PalLazyPageFillSupported(void) {
++    /* The Linux PAL cannot intercept faults on lazily allocated pages: the host
++     * kernel completes them (with zero pages) itself. */
++    return false;
++}
++
+ int _PalSystemTimeQuery(uint64_t* out_usec) {
+     struct timespec time;
+     int ret;
+diff --git a/pal/src/host/skeleton/pal_misc.c b/pal/src/host/skeleton/pal_misc.c
+index 839bcd9a..eeeabeee 100644
+--- a/pal/src/host/skeleton/pal_misc.c
++++ b/pal/src/host/skeleton/pal_misc.c
+@@ -11,6 +11,10 @@
+ #include "pal_error.h"
+ #include "pal_internal.h"
+ 
++bool _PalLazyPageFillSupported(void) {
++    return false;
++}
++
+ int _PalSystemTimeQuery(uint64_t* out_usec) {
+     return PAL_ERROR_NOTIMPLEMENTED;
+ }
+diff --git a/pal/src/pal_memory.c b/pal/src/pal_memory.c
+index 76f7af85..9399f99d 100644
+--- a/pal/src/pal_memory.c
++++ b/pal/src/pal_memory.c
+@@ -61,6 +61,7 @@ int PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot) {
+ static int (*g_mem_bkeep_alloc_upcall)(size_t size, uintptr_t* out_addr) = NULL;
+ static int (*g_mem_bkeep_free_upcall)(uintptr_t addr, size_t size) = NULL;
+ int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_prot_flags) = NULL;
++int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr) = NULL;
+ 
+ static bool g_initial_mem_disabled = false;
+ static uintptr_t g_last_alloc_addr = UINTPTR_MAX;
+@@ -79,6 +80,13 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
+     g_mem_bkeep_get_vma_info_upcall = get_vma_info;
+ }
+ 
++void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr)) {
++    if (!FIRST_TIME()) {
++        BUG();
++    }
++    g_mem_bkeep_fill_lazy_page_upcall = fill_lazy_page;
++}
++
+ static void insert_range_at(size_t idx, uintptr_t addr, size_t size, pal_prot_flags_t prot,
+                             const char* comment) {
+     assert(idx <= g_pal_public_state.initial_mem_ranges_len);
+diff --git a/pal/src/pal_misc.c b/pal/src/pal_misc.c
+index 4aa3b9da..b49e1a00 100644
+--- a/pal/src/pal_misc.c
++++ b/pal/src/pal_misc.c
+@@ -12,6 +12,10 @@ int PalSystemTimeQuery(uint64_t* time) {
+     return _PalSystemTimeQuery(time);
+ }
+ 
++bool PalLazyPageFillSupported(void) {
++    return _PalLazyPageFillSupported();
++}
++
+ int PalRandomBitsRead(void* buffer, size_t size) {
+     return _PalRandomBitsRead(buffer, size);
+ }
+diff --git a/pal/src/pal_symbols b/pal/src/pal_symbols
+index dc6365ca..cf2382b2 100644
+--- a/pal/src/pal_symbols
++++ b/pal/src/pal_symbols
+@@ -2,6 +2,8 @@ PalVirtualMemoryAlloc
+ PalVirtualMemoryFree
+ PalVirtualMemoryProtect
+ PalSetMemoryBookkeepingUpcalls
++PalSetLazyPageFillUpcall
++PalLazyPageFillSupported
+ PalThreadCreate
+ PalThreadYieldExecution
+ PalThreadExit
+diff --git a/python/graminelibos/manifest_check.py b/python/graminelibos/manifest_check.py
+index a03bda77..85f77152 100644
+--- a/python/graminelibos/manifest_check.py
++++ b/python/graminelibos/manifest_check.py
+@@ -56,6 +56,7 @@ GramineManifestSchema = Schema({
+     Required('libos'): {
+         Required('entrypoint'): str,
+         'check_invalid_pointers': bool,
++        'page_cache_pages': int,
+     },
+ 
+     Required('loader'): {
