@@ -1,0 +1,205 @@
+# Gramine manifest template for the combined node: one enclave
+# running exactly one process, the ratls-node entrypoint, which
+# assembles the node's two halves (the database and the gateway)
+# in that single process and starts the gateway once the
+# database is up.
+#
+# Filesystem layout, per the deployment rules:
+#   - program files are integrity-protected by the manifest
+#     (sgx.trusted_files below),
+#   - the CA root bundle the node's TLS verification reads is
+#     mounted at its canonical path and is integrity-protected
+#     the same way: it is a trust anchor, so it is measured,
+#     never passed through (contrast the resolver configuration
+#     below, which is deployment property and unmeasured),
+#   - the only writable path is /data, an encrypted mount holding
+#     the database data (in /data/db, which also holds the node's
+#     one configuration cache file and the database Unix socket),
+#     sealed with the MRENCLAVE key,
+#   - there are no other writable or encrypted paths. The one
+#     plain host mount beyond the program files is /qcnl (SGX
+#     form only): a narrow control channel carrying a single
+#     public value, the PCCS URL for quote generation, from the
+#     node to the container entrypoint, which owns the AESM
+#     service the quote provider runs in. The mount is neither
+#     encrypted nor measured, and nothing the node reads back
+#     from it is trusted as configuration: the URL the node
+#     publishes always comes from its own adopted configuration,
+#     and the entrypoint's applied marker on the same mount is
+#     only a status signal (see internal/ratlsboot/pccs.go).
+#
+# Deployment configuration is written here, in the manifest: the
+# database takes its configuration from the entrypoint's argv
+# (passed through to rqlited), the gateway from the loader.env
+# entries below. The two per-node values, the node ID and the
+# advertised Raft address, are the one exception: they are
+# declared as passthrough environment variables below, so the
+# operator supplies them in the container's environment at
+# start time and they never enter the signed manifest. Every
+# node of a deployment therefore runs the same signed manifest
+# and presents the same measurement, which is what the
+# identical-measurement peer rule requires. Which business
+# libraries may be loaded is decided by RATLS_HOST_PLUGIN and
+# RATLS_HOST_PLUGINS_ALLOWED, and by which mechanism
+# (RATLS_HOST_PLUGIN_MECHANISM, rendered from the same
+# declaration the deployment build used to produce the
+# library), protected by this manifest.
+# Rendered with gramine-manifest; defines: registry_rpc,
+# contract_addr, chain_id, google_ids, apple_ids, plugin,
+# plugin_deps, plugin_mechanism, tcb_policy, collateral_url, pccs_url, ntp_servers, nodes,
+# trusted_files (the exact trusted-file entries for this
+# image, generated at build time by
+# docker/gen-trusted-files.py: the entrypoint and the
+# business library, their full DT_NEEDED closure as the
+# enclave's loader resolves it, and the node's CA root
+# bundle, the one file the runtime opens beyond that
+# closure; nothing else). When
+# rendered with DIRECT=1 in the environment, the software quote
+# source file is named for both programs (used only when no
+# SGX hardware is present) and, with DATA_KEY_MODE=plain, /data
+# is a plain mount for direct-mode runs. When rendered with
+# DEBUG=1 in the environment, the enclave is signed in debug
+# mode (a test-build option; the delivered build never sets
+# it, and the node's own quote verification rejects debug
+# enclaves unless the deployment's TCB policy opts in).
+
+libos.entrypoint = "/app/ratls-node"
+loader.log_level = "error"
+
+# Gramine's flock returns ENOSYS unless this is set, and bbolt
+# (the database's storage engine) cannot open its file without
+# flock; with it, flock is emulated inside the enclave.
+sys.experimental__enable_flock = true
+
+loader.argv = [
+  "ratls-node",
+  "-raft-addr", "0.0.0.0:4002",
+  "-ratls",
+  "-ratls-registry-rpc", "{{ registry_rpc }}",
+  "-ratls-contract-addr", "{{ contract_addr }}",
+  "-ratls-chain-id", "{{ chain_id }}",
+  "-ratls-tcb-policy", '{{ tcb_policy }}',
+  "-ratls-collateral-url", "{{ collateral_url }}",
+  "-ratls-pccs-url", "{{ pccs_url }}",
+  "-ratls-ntp-servers", "{{ ntp_servers }}",
+{% if env.get('DIRECT') == '1' %}
+  "-ratls-soft-node-file", "/app/node.json",
+{% endif %}
+  "/data/db",
+]
+
+loader.env.HOME = "/data"
+# The one per-node value, taken from the host (container)
+# environment at start time rather than from this manifest, so
+# it is not part of the measurement. The entrypoint turns it
+# into the database's -raft-adv-addr flag. There is no node ID
+# passthrough: the node ID is resolved by the database from its
+# own data directory, never supplied at start time.
+loader.env.RATLS_RAFT_ADV = { passthrough = true }
+loader.env.RATLS_HOST_PORT = "3000"
+loader.env.RATLS_HOST_PLUGIN = "{{ plugin }}"
+loader.env.RATLS_HOST_PLUGINS_ALLOWED = "{{ plugin }}"
+loader.env.RATLS_HOST_PLUGIN_DEPS = "{{ plugin_deps }}"
+loader.env.RATLS_HOST_PLUGIN_MECHANISM = "{{ plugin_mechanism }}"
+loader.env.RATLS_HOST_DB_SOCKET = "/data/db/db.sock"
+loader.env.RATLS_HOST_CONFIG_CACHE = "/data/db/ratls-config.json"
+loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
+loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
+loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
+loader.env.RATLS_TCB_POLICY = '{{ tcb_policy }}'
+loader.env.RATLS_COLLATERAL_URL = "{{ collateral_url }}"
+loader.env.RATLS_PCCS_URL = "{{ pccs_url }}"
+{% if env.get('DIRECT') != '1' %}
+# The request file of the PCCS control channel (see the
+# filesystem layout above): the node publishes the PCCS URL in
+# force here, and the container entrypoint applies it to the
+# AESM service. Direct mode has no AESM service and no channel:
+# the variable is absent, and publishing is disabled.
+loader.env.RATLS_PCCS_URL_FILE = "/qcnl/pccs_url"
+{% endif %}
+loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
+# The deployment's node list as this node's initial local list,
+# the same value the deployment's setup calls write into the
+# contract. It governs only until the node first adopts the
+# contract's configuration; from then on the list comes from the
+# contract alone.
+loader.env.RATLS_NODES = '{{ nodes }}'
+loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
+loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
+loader.env.RATLS_GOOGLE_JWKS_URL = "{{ google_jwks_url }}"
+loader.env.RATLS_APPLE_JWKS_URL = "{{ apple_jwks_url }}"
+loader.env.RATLS_DEMO_CLIENT_IDS = "{{ demo_ids }}"
+loader.env.RATLS_DEMO_JWKS_URL = "{{ demo_jwks_url }}"
+loader.env.RATLS_DEMO_ISSUER = "{{ demo_issuer }}"
+{% if env.get('DIRECT') == '1' %}
+loader.env.RATLS_SOFT_NODE_FILE = "/app/node.json"
+{% endif %}
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/lib64", uri = "file:/lib64" },
+  { path = "/usr/lib", uri = "file:/usr/lib" },
+  { path = "/app", uri = "file:/app" },
+  { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:/etc/ssl/certs/ca-certificates.crt" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
+{% if env.get('DIRECT') != '1' %}
+  { path = "/qcnl", uri = "file:/qcnl" },
+{% endif %}
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/data", uri = "file:/data" },
+{% else %}
+  { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
+]
+
+sgx.trusted_files = [
+{{ trusted_files }}
+]
+
+# The container runtime's resolver configuration must be
+# readable inside the enclave: it is mounted above, and SGX
+# additionally requires every openable file to be listed here
+# or in trusted_files. Without this entry the file cannot be
+# opened, name resolution silently falls back to default
+# nameservers ([::1]:53), and the node's NTP synchronisation
+# and contract access fail. The file is passed through
+# unmeasured on purpose: which resolver the deployment uses is
+# a property of the container runtime, not of the node.
+sgx.allowed_files = [
+  "file:/etc/resolv.conf",
+{% if env.get('DIRECT') != '1' %}
+  # The PCCS control channel: the node must be able to create
+  # and replace the request file (and read the entrypoint's
+  # applied marker) under the /qcnl mount, none of which is
+  # integrity-protected, by the channel's design (see above).
+  "file:/qcnl/",
+{% endif %}
+{% if env.get('DIRECT') == '1' %}
+  # In direct mode the LibOS applies these lists too: without
+  # the entries below the node can neither read its software
+  # node file nor write under the plain data mount (in SGX
+  # mode the data mount is the encrypted one and the node
+  # file is unused).
+  "file:/app/node.json",
+  "file:/data/",
+{% endif %}
+]
+
+# The CA root bundle mounted above is deliberately not in
+# allowed_files: it is in the generated trusted_files, with
+# its hash, because it decides which certificate authorities
+# the node's TLS verification of the collateral and JWKS
+# endpoints trusts. A bundle the host could replace without
+# changing the measurement would let the host substitute the
+# node's verification results, so the bundle is part of the
+# measured set and any change to it changes the measurement.
+
+sgx.enclave_size = "1024G"
+sgx.max_threads = 32
+sgx.edmm_enable = true
+sgx.remote_attestation = "dcap"
+sgx.use_exinfo = true
+{% if env.get('DEBUG') == '1' %}
+sgx.debug = true
+{% endif %}
