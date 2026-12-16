@@ -1,6 +1,6 @@
 diff --git a/libos/include/libos_accept_driver.h b/libos/include/libos_accept_driver.h
 new file mode 100644
-index 00000000..22292347
+index 0000000..2229234
 --- /dev/null
 +++ b/libos/include/libos_accept_driver.h
 @@ -0,0 +1,23 @@
@@ -28,7 +28,7 @@ index 00000000..22292347
 +void libos_accept_driver_register(PAL_HANDLE srv);
 +void libos_accept_driver_unregister(PAL_HANDLE srv);
 diff --git a/libos/include/libos_handle.h b/libos/include/libos_handle.h
-index d0920cff..fdcd6c1d 100644
+index d0920cf..fdcd6c1 100644
 --- a/libos/include/libos_handle.h
 +++ b/libos/include/libos_handle.h
 @@ -196,6 +196,13 @@ struct libos_handle {
@@ -46,7 +46,7 @@ index d0920cff..fdcd6c1d 100644
      char* uri; /* PAL URI for this handle (if any). Does not change. */
  
 diff --git a/libos/src/fs/socket/fs.c b/libos/src/fs/socket/fs.c
-index 6542de55..239c14c1 100644
+index 6542de5..239c14c 100644
 --- a/libos/src/fs/socket/fs.c
 +++ b/libos/src/fs/socket/fs.c
 @@ -4,6 +4,7 @@
@@ -97,7 +97,7 @@ index 6542de55..239c14c1 100644
      }
 diff --git a/libos/src/libos_accept_driver.c b/libos/src/libos_accept_driver.c
 new file mode 100644
-index 00000000..6ec13157
+index 0000000..6ec1315
 --- /dev/null
 +++ b/libos/src/libos_accept_driver.c
 @@ -0,0 +1,247 @@
@@ -349,7 +349,7 @@ index 00000000..6ec13157
 +    return 0;
 +}
 diff --git a/libos/src/libos_init.c b/libos/src/libos_init.c
-index 9c0d4ccc..290a71ee 100644
+index 9c0d4cc..290a71e 100644
 --- a/libos/src/libos_init.c
 +++ b/libos/src/libos_init.c
 @@ -15,6 +15,7 @@
@@ -382,7 +382,7 @@ index 9c0d4ccc..290a71ee 100644
      }
  
 diff --git a/libos/src/libos_pollable_event.c b/libos/src/libos_pollable_event.c
-index 1c317469..baa22662 100644
+index 1c31746..baa2266 100644
 --- a/libos/src/libos_pollable_event.c
 +++ b/libos/src/libos_pollable_event.c
 @@ -4,6 +4,7 @@
@@ -402,7 +402,7 @@ index 1c317469..baa22662 100644
      PalObjectDestroy(srv_handle);
      if (!ret && tmp_ret) {
 diff --git a/libos/src/meson.build b/libos/src/meson.build
-index 8a461b2d..1bfd5a45 100644
+index 8a461b2..1bfd5a4 100644
 --- a/libos/src/meson.build
 +++ b/libos/src/meson.build
 @@ -57,6 +57,7 @@ libos_sources = files(
@@ -414,7 +414,7 @@ index 8a461b2d..1bfd5a45 100644
      'libos_call.c',
      'libos_checkpoint.c',
 diff --git a/libos/src/net/unix.c b/libos/src/net/unix.c
-index a8a1bf7f..8ea8446c 100644
+index a8a1bf7..8ea8446 100644
 --- a/libos/src/net/unix.c
 +++ b/libos/src/net/unix.c
 @@ -16,6 +16,7 @@
@@ -456,7 +456,7 @@ index a8a1bf7f..8ea8446c 100644
  }
  
 diff --git a/libos/src/sys/libos_epoll.c b/libos/src/sys/libos_epoll.c
-index b3e7a058..321d05cb 100644
+index b3e7a05..321d05c 100644
 --- a/libos/src/sys/libos_epoll.c
 +++ b/libos/src/sys/libos_epoll.c
 @@ -200,6 +200,12 @@ void maybe_epoll_et_trigger(struct libos_handle* handle, int ret, bool in, bool
@@ -552,7 +552,7 @@ index b3e7a058..321d05cb 100644
  
              if (items[i]->events & EPOLLONESHOT) {
 diff --git a/libos/src/sys/libos_pipe.c b/libos/src/sys/libos_pipe.c
-index 53af9d5e..9776a3fc 100644
+index 53af9d5..9776a3f 100644
 --- a/libos/src/sys/libos_pipe.c
 +++ b/libos/src/sys/libos_pipe.c
 @@ -5,6 +5,7 @@
@@ -637,7 +637,7 @@ index 53af9d5e..9776a3fc 100644
      PalObjectDestroy(hdl0);
      if (ret || tmp_ret) {
 diff --git a/libos/src/sys/libos_socket.c b/libos/src/sys/libos_socket.c
-index db8e07a5..b90969f9 100644
+index db8e07a..b90969f 100644
 --- a/libos/src/sys/libos_socket.c
 +++ b/libos/src/sys/libos_socket.c
 @@ -111,7 +111,13 @@ void check_connect_inprogress_on_poll(struct libos_handle* handle, bool error_ev
@@ -795,7 +795,7 @@ index db8e07a5..b90969f9 100644
      switch (level) {
          case SOL_SOCKET:
 diff --git a/pal/include/pal/pal.h b/pal/include/pal/pal.h
-index 0e2229f9..df82714e 100644
+index 0e2229f..df82714 100644
 --- a/pal/include/pal/pal.h
 +++ b/pal/include/pal/pal.h
 @@ -333,7 +333,12 @@ enum pal_create_mode {
@@ -827,7 +827,7 @@ index 0e2229f9..df82714e 100644
  int PalStreamWaitForClient(PAL_HANDLE handle, PAL_HANDLE* client, pal_stream_options_t options);
  
 diff --git a/pal/src/host/linux-sgx/pal_host.h b/pal/src/host/linux-sgx/pal_host.h
-index 388c969a..23b68d84 100644
+index 388c969..23b68d8 100644
 --- a/pal/src/host/linux-sgx/pal_host.h
 +++ b/pal/src/host/linux-sgx/pal_host.h
 @@ -29,6 +29,22 @@ struct pal_handle_thread {
@@ -936,7 +936,7 @@ index 388c969a..23b68d84 100644
 + */
 +bool pipe_handshake_wait(PAL_HANDLE handle);
 diff --git a/pal/src/host/linux-sgx/pal_object.c b/pal/src/host/linux-sgx/pal_object.c
-index 4c4146dc..f79b7463 100644
+index 4c4146d..1d66deb 100644
 --- a/pal/src/host/linux-sgx/pal_object.c
 +++ b/pal/src/host/linux-sgx/pal_object.c
 @@ -34,6 +34,8 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
@@ -973,7 +973,7 @@ index 4c4146dc..f79b7463 100644
                  }
              }
          } else {
-@@ -61,49 +75,165 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
+@@ -61,49 +75,169 @@ int _PalStreamsWaitEvents(size_t count, PAL_HANDLE* handle_array, pal_wait_flags
          }
      }
  
@@ -986,21 +986,26 @@ index 4c4146dc..f79b7463 100644
 +     * edge. A poll-driven accept loop (the shape language runtimes use: wait
 +     * for readability, accept, wait again) must observe the completed
 +     * connection on every wait, or it is stranded and the peer's request is
-+     * never served. When such a handle has connections in flight, slice the
-+     * host poll and re-check the lists between slices, so a connection
-+     * completed during the wait is also presented, within one slice of its
-+     * completion. Each slice blocks in the host poll; this is not a spin. */
-+    bool have_pending_srv = false;
++     * never served.
++     *
++     * The host fd's readability is never authoritative for such a handle: a
++     * connection can arrive at any moment during the wait and be drained from
++     * the backlog by the accept path before this wait's poll re-checks the fd,
++     * and a connection already swept into the ready list does not touch the fd
++     * at all. A single host poll for the caller's whole timeout can therefore
++     * sleep through a completed connection in both cases (arriving mid-poll,
++     * or completed before the wait began), and the list re-check below, which
++     * runs only after a poll return, is never reached. So whenever a listening
++     * handle is in the wait set at all, slice the host poll and re-check the
++     * lists between slices, so a connection completed before or during the
++     * wait is presented, within one slice of its completion. Each slice blocks
++     * in the host poll; this is not a spin. */
++    bool have_srv = false;
 +    for (size_t i = 0; i < count; i++) {
 +        PAL_HANDLE handle = handle_array[i];
 +        if (handle && handle->hdr.type == PAL_TYPE_PIPESRV) {
-+            spinlock_lock(&handle->pipe.lock);
-+            bool pending = handle->pipe.srv_pending_head != NULL;
-+            spinlock_unlock(&handle->pipe.lock);
-+            if (pending) {
-+                have_pending_srv = true;
-+                break;
-+            }
++            have_srv = true;
++            break;
 +        }
 +    }
  
@@ -1015,14 +1020,14 @@ index 4c4146dc..f79b7463 100644
 +    /* Last remaining time on the caller's budget observed inside the sliced
 +     * wait, for the write-back at `out` below. */
 +    uint64_t last_remaining_us = 0;
-+    if (have_pending_srv) {
++    if (have_srv) {
 +        uint64_t now_us;
 +        if (_PalSystemTimeQuery(&now_us) == 0) {
 +            deadline_us = timeout_us ? now_us + *timeout_us : UINT64_MAX;
 +            last_remaining_us = timeout_us ? *timeout_us : 0;
 +        } else {
 +            /* Cannot slice without a clock: fall back to a single wait. */
-+            have_pending_srv = false;
++            have_srv = false;
 +        }
      }
  
@@ -1032,7 +1037,7 @@ index 4c4146dc..f79b7463 100644
 +    while (true) {
 +        uint64_t slice_us = 0;
 +        uint64_t* wait_timeout = timeout_us;
-+        if (have_pending_srv) {
++        if (have_srv) {
 +            uint64_t now_us;
 +            if (_PalSystemTimeQuery(&now_us) != 0 || now_us >= deadline_us) {
 +                ret = PAL_ERROR_TRYAGAIN;
@@ -1137,18 +1142,17 @@ index 4c4146dc..f79b7463 100644
 +            ret = 0;
 +            goto out;
 +        }
-+        if (!have_pending_srv) {
++        if (!have_srv) {
 +            /* timed out */
 +            ret = PAL_ERROR_TRYAGAIN;
 +            goto out;
 +        }
-+        /* Nothing yet, and a listener with connections in flight is in the
-+         * set: wait another slice and re-check its lists, until the caller's
-+         * deadline. */
++        /* Nothing yet, and a listening handle is in the set: wait another
++         * slice and re-check its lists, until the caller's deadline. */
 +    }
  
  out:
-+    if (have_pending_srv && timeout_us) {
++    if (have_srv && timeout_us) {
 +        /* The sliced wait above polls on a local per-slice timeout, so the
 +         * remaining-time write-back that ocall_poll performs on the
 +         * single-wait path (where it receives the caller's own pointer)
@@ -1171,7 +1175,7 @@ index 4c4146dc..f79b7463 100644
          free(fds);
      }
 diff --git a/pal/src/host/linux-sgx/pal_pipes.c b/pal/src/host/linux-sgx/pal_pipes.c
-index 7847d376..af0bae45 100644
+index 7847d37..af0bae4 100644
 --- a/pal/src/host/linux-sgx/pal_pipes.c
 +++ b/pal/src/host/linux-sgx/pal_pipes.c
 @@ -5,14 +5,17 @@
@@ -2020,7 +2024,7 @@ index 7847d376..af0bae45 100644
      ocall_shutdown(handle->pipe.fd, shutdown);
      return 0;
 diff --git a/pal/src/host/linux/pal_pipes.c b/pal/src/host/linux/pal_pipes.c
-index c9f05841..ee422284 100644
+index c9f0584..ee42228 100644
 --- a/pal/src/host/linux/pal_pipes.c
 +++ b/pal/src/host/linux/pal_pipes.c
 @@ -96,6 +96,13 @@ static int pipe_waitforclient(PAL_HANDLE handle, PAL_HANDLE* client, pal_stream_
