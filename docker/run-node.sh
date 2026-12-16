@@ -34,6 +34,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dchain_id="${CHAIN_ID:-31337}" \
     -Dgoogle_ids="${GOOGLE_IDS:-}" -Dapple_ids="${APPLE_IDS:-}" \
     -Dgoogle_jwks_url="${GOOGLE_JWKS_URL:-}" -Dapple_jwks_url="${APPLE_JWKS_URL:-}" \
+    -Ddemo_ids="${DEMO_IDS:-}" -Ddemo_jwks_url="${DEMO_JWKS_URL:-}" -Ddemo_issuer="${DEMO_ISSUER:-}" \
     -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
     -Dpccs_url="${PCCS_URL:-}" \
     -Dntp_servers="${NTP_SERVERS:-}" \
