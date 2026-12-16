@@ -56,17 +56,33 @@
 #              measurement block when it (re)started the node,
 #              and exits (a node started by check has no
 #              supervisor until start or supervise runs).
+#   rollback   restore the most recent snapshot (taken before
+#              the last payload replacement: the whole runnable
+#              set, payload, rendered artifacts, data and the
+#              manifest's allowed files) and start the node
+#              from it directly, with no re-render. Rollback
+#              detaches the run location from the recorded
+#              drop point: the restored set stays until the
+#              next start names a source again.
 #   stop       stop the supervisor and the enclave and clear
 #              the process records (the payload hash and
 #              measurement records are kept as history).
 #   status     print the recorded state and what is alive.
 #
-# Configuration: /etc/ratls-host/config.env (written by the
-# preparation script, then operator-owned) is read when it
-# exists and its values win where set; the process environment
-# supplies the rest, and the defaults below fill what neither
-# sets. The configuration keys are the deployment set listed
-# in deploy/host/README.md, which also documents the layout.
+# Configuration: values passed with the call itself (the
+# start command's environment) win over /etc/ratls-host/
+# config.env (written by the preparation script, then
+# operator-owned), which is read when it exists; the process
+# environment supplies the rest, and the defaults below fill
+# what neither sets. The deployment system passes the
+# bootstrap configuration set (registry RPC, contract
+# address, chain ID, and the rest of the finalize set) with
+# the call; of that set, the NTP servers, the TCB policy,
+# the collateral URL and the PCCS URL have defaults (the
+# product's own, below) and fall back to them when a call
+# does not carry them. The configuration keys are the
+# deployment set listed in deploy/host/README.md, which also
+# documents the layout.
 set -u
 
 # ---------------------------------------------------------------------------
@@ -101,6 +117,17 @@ else
 fi
 
 CONFIG_FILE=${RATLS_HOST_CONFIG:-/etc/ratls-host/config.env}
+# Call-time values win over the configuration file for the
+# deployment set: the deployment system passes the bootstrap
+# configuration with the start command (in its environment),
+# and the file is the host's standing default for whatever a
+# call does not carry. Snapshot the call's values first, read
+# the file, then put the call's values back.
+CALLTIME_KEYS="REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM"
+declare -A CALLTIME_ENV=()
+for k in $CALLTIME_KEYS; do
+  if [ -n "${!k:-}" ]; then CALLTIME_ENV[$k]=${!k}; fi
+done
 if [ -f "$CONFIG_FILE" ]; then
   # The config file is operator-owned shell assignments in the
   # .env key style; it is read, never written, by this entry.
@@ -109,6 +136,9 @@ if [ -f "$CONFIG_FILE" ]; then
   . "$CONFIG_FILE"
   set +a
 fi
+for k in "${!CALLTIME_ENV[@]}"; do
+  export "$k=${CALLTIME_ENV[$k]}"
+done
 
 APP_DIR=${APP_DIR:-/app}
 STATE_DIR=${STATE_DIR:-/var/lib/ratls-host}
@@ -137,8 +167,19 @@ F_MEAS=$STATE_DIR/measurement
 F_MEAS_TIME=$STATE_DIR/measurement.time
 F_SOURCE=$STATE_DIR/source
 F_STARTED=$STATE_DIR/enclave.started
+F_CONFIG=$STATE_DIR/config.inforce
+SNAP_DIR=$STATE_DIR/snapshot
 
+# The product's own defaults for the four bootstrap values a
+# call may omit (the repository .env's NTP list, the node's
+# DefaultTCBPolicy, DefaultCollateralBaseURL and
+# DefaultPCCSURL): an omitted value renders with its default,
+# and the default is what the measurement block reports as in
+# force.
 DEFAULT_PCCS_URL="https://api.trustedservices.intel.com/sgx/certification/v4/"
+DEFAULT_COLLATERAL_URL="https://api.trustedservices.intel.com"
+DEFAULT_NTP_SERVERS="time.google.com,time.cloudflare.com,time.apple.com,pool.ntp.org"
+DEFAULT_TCB_POLICY='{"allowedStatuses":["UpToDate","ConfigurationAndSWHardeningNeeded"],"qeAllowedStatuses":["UpToDate","ConfigurationAndSWHardeningNeeded"]}'
 QCNL_CONF=/etc/sgx_default_qcnl.conf
 QPL_CONF=/etc/sgx_default_qpl.conf
 
@@ -201,27 +242,28 @@ new_token() {
 }
 
 # ---------------------------------------------------------------------------
-# Payload hash: the change criterion. The hash covers the
-# payload directory the deployment system points at (a symlink
-# to the current version directory in the standard release
-# form, a plain directory in the custom form): the resolved
-# directory's regular files, each named by its relative path
-# and hashed, the sorted list hashed again. Identical content
-# hashes identically, whatever directory holds it.
+# Payload hash: the change criterion. The hash covers a
+# payload directory's regular files, each named by its
+# relative path and hashed, the sorted list hashed again.
+# Identical content hashes identically, whatever directory
+# holds it.
 # ---------------------------------------------------------------------------
-payload_hash() {
-  # payload_hash [dir]: content hash of a payload directory
-  # (default the run location). Covers the directory's
-  # regular files: each file's sha256sum line in sorted
-  # relative-path order, the list hashed again, so identical
-  # content hashes identically in any directory.
+dir_file_hashes() {
+  # dir_file_hashes <dir>: the sha256sum lines of the
+  # directory's regular files, in sorted relative-path
+  # order: the exact stream payload_hash hashes.
   local target
-  target=$(readlink -f "${1:-$APP_DIR}" 2>/dev/null) || return 1
+  target=$(readlink -f "$1" 2>/dev/null) || return 1
   [ -d "$target" ] || return 1
   ( cd "$target" && \
     find . -type f -print0 | LC_ALL=C sort -z | \
-    while IFS= read -r -d '' f; do sha256sum "$f"; done ) | \
-    sha256sum | cut -d' ' -f1
+    while IFS= read -r -d '' f; do sha256sum "$f"; done )
+}
+
+payload_hash() {
+  # payload_hash [dir]: content hash of a payload directory
+  # (default the run location).
+  dir_file_hashes "${1:-$APP_DIR}" | sha256sum | cut -d' ' -f1
 }
 
 resolve_source() {
@@ -237,43 +279,168 @@ resolve_source() {
   printf '%s' "$APP_DIR"
 }
 
-sync_from_source() {
-  # Mirror the payload from the source directory into the
-  # run location. Runs at the head of every reconciliation
-  # pass; a failed sync changes nothing and is retried next
-  # pass, with the running node untouched.
-  local src=${SOURCE_DIR:-$APP_DIR} resolved app_resolved
-  resolved=$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")
-  app_resolved=$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "$APP_DIR")
-  [ "$resolved" = "$app_resolved" ] && return 0
-  [ -d "$resolved" ] || { log "error: the payload source $src is not a directory"; return 1; }
-  [ -f "$resolved/ratls-node" ] || { log "error: the payload source $src holds no ratls-node; refusing to sync an incomplete drop"; return 1; }
-  local hs ha hs2 f
-  hs=$(payload_hash "$resolved") || { log "error: cannot hash the payload source $src"; return 1; }
-  ha=$(payload_hash "$APP_DIR") || { log "error: cannot hash the payload in $APP_DIR"; return 1; }
-  [ "$hs" = "$ha" ] && return 0
-  # A drop still being transferred must not be copied half
-  # way: the source hash has to be stable across two reads.
-  hs2=$(payload_hash "$resolved") || return 1
-  if [ "$hs2" != "$hs" ]; then
-    log "the payload source $src is still changing; the sync waits for it to settle"
-    return 1
-  fi
-  log "syncing the payload from $src into the run location $APP_DIR"
-  mkdir -p "$APP_DIR"
-  ( cd "$resolved" && find . -type f | LC_ALL=C sort ) | while IFS= read -r f; do
-    mkdir -p "$APP_DIR/$(dirname "$f")"
-    cp -a "$resolved/$f" "$APP_DIR/$f" || exit 1
-  done || { log "error: copying the payload from $src into $APP_DIR failed"; return 1; }
-  ( cd "$APP_DIR" && find . -type f | LC_ALL=C sort ) | while IFS= read -r f; do
-    [ -f "$resolved/$f" ] || rm -f "$APP_DIR/$f"
+prospective_hash() {
+  # prospective_hash <drop>: the payload hash the run
+  # location would have if the drop were overlaid onto it
+  # now (files the drop carries replace their same-path
+  # counterparts, files it does not carry stay), computed
+  # without touching the run location.
+  local drop=$1
+  [ -d "$drop" ] || return 1
+  { dir_file_hashes "$APP_DIR" && dir_file_hashes "$drop"; } | \
+  awk '{ rel=$0; sub(/^[0-9a-f]+  \.\//, "", rel); h[rel]=$1 }
+       END { for (rel in h) print h[rel] "  ./" rel }' | \
+  LC_ALL=C sort -k 2 | sha256sum | cut -d' ' -f1
+}
+
+drop_state() {
+  # drop_state <dir>: validate a drop directory and print
+  # its own payload hash. The drop must be a directory, must
+  # carry at least one file (an empty drop carries nothing
+  # to overlay and is refused), and must be stable across
+  # two reads (a drop still being transferred is not used
+  # half way).
+  local dir=$1 resolved count h1 h2
+  resolved=$(readlink -f "$dir" 2>/dev/null || printf '%s' "$dir")
+  [ -d "$resolved" ] || { log "error: the payload source $dir is not a directory"; return 1; }
+  count=$(find "$resolved" -type f | wc -l)
+  [ "$count" -gt 0 ] || { log "error: the payload source $dir is empty; an empty drop carries nothing to overlay"; return 1; }
+  h1=$(payload_hash "$resolved") || { log "error: cannot hash the payload source $dir"; return 1; }
+  h2=$(payload_hash "$resolved") || return 1
+  [ "$h1" = "$h2" ] || { log "the payload source $dir is still changing; waiting for it to settle"; return 1; }
+  printf '%s' "$h1"
+}
+
+overlay_dir() {
+  # overlay_dir <from> <onto>: copy every regular file of
+  # the source tree over the destination tree, replacing
+  # same-path files and leaving the rest in place.
+  local from=$1 onto=$2 f
+  ( cd "$from" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    mkdir -p "$onto/$(dirname "$f")"
+    cp -a "$from/$f" "$onto/$f" || exit 1
   done
-  ha=$(payload_hash "$APP_DIR") || return 1
-  if [ "$ha" != "$hs" ]; then
-    log "error: the payload synced into $APP_DIR does not match the source $src"
-    return 1
+}
+
+copy_tree() {
+  # copy_tree <from> <onto>: copy a tree's regular files
+  # and symlinks (special files, such as the node's Unix
+  # socket in the data directory, are not content and are
+  # skipped: the node recreates them).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$from" && find . \( -type f -o -type l \) -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    mkdir -p "$onto/$(dirname "$f")"
+    cp -a "$from/$f" "$onto/$f" || exit 1
+  done
+}
+
+restore_tree() {
+  # restore_tree <snapshot-dir> <target>: make the target
+  # tree's regular files exactly the snapshot's (copy over,
+  # remove what the snapshot does not carry).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$onto" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    [ -f "$from/$f" ] || rm -f "$onto/$f"
+  done
+  copy_tree "$from" "$onto"
+}
+
+# ---------------------------------------------------------------------------
+# The snapshot: before a replacement replaces the running
+# set, the whole outgoing set is preserved as one snapshot
+# that can be run as it stands: the run location's payload,
+# the rendered artifacts (manifest, signed manifest, .sig,
+# .pagelist when the stack produces one), the node's data
+# directory, and the host files and directories the rendered
+# manifest's allowed_files point at. The snapshot is built
+# in full at the quiescent point (the old enclave stopped),
+# verified against its checklist, and only then does the
+# replacement proceed: all or nothing. A failed snapshot
+# aborts the update with the old set untouched.
+# ---------------------------------------------------------------------------
+allowed_targets() {
+  # allowed_targets: print the host paths the rendered
+  # manifest's sgx.allowed_files entries name (file: URIs).
+  [ -f "$RUN_DIR/node.manifest" ] || return 1
+  awk '/^sgx\.allowed_files = \[/{inb=1; next} inb && /^\]/{inb=0} inb{print}' \
+    "$RUN_DIR/node.manifest" | sed -n 's/.*"file:\([^"]*\)".*/\1/p'
+}
+
+snapshot_take() {
+  # snapshot_take: preserve the current runnable set (the
+  # one the records name) as $SNAP_DIR, replacing any older
+  # snapshot. Callers guarantee the enclave is stopped and
+  # the run location still holds exactly the recorded set.
+  local tmp=$STATE_DIR/snapshot.tmp.$$ a i target
+  rm -rf "$tmp"
+  mkdir -p "$tmp/payload" "$tmp/artifacts" "$tmp/data" "$tmp/allowed"
+  copy_tree "$APP_DIR" "$tmp/payload" || { rm -rf "$tmp"; return 1; }
+  [ -f "$RUN_DIR/node.manifest.sgx" ] && [ -f "$RUN_DIR/node.manifest" ] || {
+    log "error: snapshot: there is no rendered and signed manifest in $RUN_DIR; no coherent set to preserve"
+    rm -rf "$tmp"; return 1
+  }
+  for a in node.manifest node.manifest.sgx node.sig node.pagelist; do
+    if [ -f "$RUN_DIR/$a" ]; then
+      cp -a "$RUN_DIR/$a" "$tmp/artifacts/" || { rm -rf "$tmp"; return 1; }
+    fi
+  done
+  copy_tree "$DATA_DIR" "$tmp/data" || { rm -rf "$tmp"; return 1; }
+  : > "$tmp/allowed.list"
+  i=0
+  while IFS= read -r target; do
+    [ -n "$target" ] || continue
+    i=$((i + 1))
+    printf '%s\t%s\n' "$i" "$target" >> "$tmp/allowed.list"
+    if [ -d "$target" ]; then
+      mkdir -p "$tmp/allowed/$i"
+      copy_tree "$target" "$tmp/allowed/$i" || { rm -rf "$tmp"; return 1; }
+    elif [ -e "$target" ]; then
+      cp -a "$target" "$tmp/allowed/$i" || { rm -rf "$tmp"; return 1; }
+    else
+      log "error: snapshot: the allowed target $target does not exist; the snapshot would be incomplete"
+      rm -rf "$tmp"; return 1
+    fi
+  done <<EOF_ALLOWED
+$(allowed_targets)
+EOF_ALLOWED
+  {
+    printf 'PAYLOAD_HASH=%s\n' "$(read_rec "$F_HASH")"
+    printf 'MEASUREMENT=%s\n' "$(read_rec "$F_MEAS")"
+    printf 'TIME=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$tmp/meta"
+  if [ -f "$F_CONFIG" ]; then cp -a "$F_CONFIG" "$tmp/config"; fi
+  ( cd "$tmp" && find . -type f ! -name checklist.sha256 -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' f; do sha256sum "$f"; done ) > "$tmp/checklist.sha256"
+  if ! ( cd "$tmp" && sha256sum -c --quiet checklist.sha256 ); then
+    log "error: snapshot: the preserved set failed its checklist verification; discarding it"
+    rm -rf "$tmp"; return 1
   fi
+  rm -rf "$SNAP_DIR"
+  mv "$tmp" "$SNAP_DIR"
+  log "snapshot: preserved the outgoing set (payload hash $(read_rec "$F_HASH"), measurement $(read_rec "$F_MEAS")) in $SNAP_DIR"
   return 0
+}
+
+install_staged() {
+  # install_staged <dir>: replace the run location's
+  # contents with the staged set, by a rename swap where
+  # the filesystem allows it, else by an in-place content
+  # replacement. The caller has already snapshotted the
+  # outgoing set when the rename path is not taken.
+  local staged=$1 old=$STATE_DIR/appdir.outgoing
+  rm -rf "$old"
+  if mv "$APP_DIR" "$old" 2>/dev/null && mv "$staged" "$APP_DIR" 2>/dev/null; then
+    rm -rf "$old"
+    return 0
+  fi
+  if [ ! -d "$APP_DIR" ] && [ -d "$old" ]; then mv "$old" "$APP_DIR"; fi
+  [ -d "$staged" ] || return 1
+  restore_tree "$staged" "$APP_DIR"
 }
 
 # ---------------------------------------------------------------------------
@@ -400,11 +567,16 @@ PYEOF
 print_measurement_block() {
   # The measurement report: a delimited block on the caller's
   # stdout, so in a deployment system's release log it stands
-  # out at a glance. The same two values are the state records
-  # $F_MEAS and $F_MEAS_TIME.
+  # out at a glance and carries back what the enclave runs
+  # with: the measurement, the time it was produced, and the
+  # bootstrap configuration in force for the running render
+  # (the values the render used, defaults included). The same
+  # values are the state records $F_MEAS, $F_MEAS_TIME and
+  # $F_CONFIG.
   printf '%s\n' '============================================================'
   printf 'MEASUREMENT=%s\n' "$(read_rec "$F_MEAS")"
   printf 'TIME=%s\n' "$(read_rec "$F_MEAS_TIME")"
+  if [ -f "$F_CONFIG" ]; then cat "$F_CONFIG"; fi
   printf '%s\n' '============================================================'
 }
 
@@ -440,17 +612,29 @@ render_and_sign() {
     [ "$b" = "$PLUGIN_FILE" ] && continue
     plugin_deps="${plugin_deps:+$plugin_deps,}$b"
   done
+  # The bootstrap configuration in force for this render:
+  # the call's values where carried, the product's defaults
+  # for the four a call may omit. These exact values are
+  # what the signed manifest carries, and they are recorded
+  # in $F_CONFIG for the measurement block to report back.
+  local eff_registry_rpc=${REGISTRY_RPC:-http://127.0.0.1:8545}
+  local eff_contract_addr=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
+  local eff_chain_id=${CHAIN_ID:-31337}
+  local eff_ntp_servers=${NTP_SERVERS:-$DEFAULT_NTP_SERVERS}
+  local eff_tcb_policy=${TCB_POLICY:-$DEFAULT_TCB_POLICY}
+  local eff_collateral_url=${COLLATERAL_URL:-$DEFAULT_COLLATERAL_URL}
+  local eff_pccs_url=${PCCS_URL:-$DEFAULT_PCCS_URL}
   mkdir -p "$RUN_DIR"
   gramine-manifest \
-    -Dregistry_rpc="${REGISTRY_RPC:-http://127.0.0.1:8545}" \
-    -Dcontract_addr="${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}" \
-    -Dchain_id="${CHAIN_ID:-31337}" \
+    -Dregistry_rpc="$eff_registry_rpc" \
+    -Dcontract_addr="$eff_contract_addr" \
+    -Dchain_id="$eff_chain_id" \
     -Dgoogle_ids="${GOOGLE_IDS:-}" -Dapple_ids="${APPLE_IDS:-}" \
     -Dgoogle_jwks_url="${GOOGLE_JWKS_URL:-}" -Dapple_jwks_url="${APPLE_JWKS_URL:-}" \
     -Ddemo_ids="${DEMO_IDS:-}" -Ddemo_jwks_url="${DEMO_JWKS_URL:-}" -Ddemo_issuer="${DEMO_ISSUER:-}" \
-    -Dtcb_policy="${TCB_POLICY:-}" -Dcollateral_url="${COLLATERAL_URL:-}" \
-    -Dpccs_url="${PCCS_URL:-}" \
-    -Dntp_servers="${NTP_SERVERS:-}" \
+    -Dtcb_policy="$eff_tcb_policy" -Dcollateral_url="$eff_collateral_url" \
+    -Dpccs_url="$eff_pccs_url" \
+    -Dntp_servers="$eff_ntp_servers" \
     -Dnodes="${NODES:-}" \
     -Dplugin="/app/$PLUGIN_FILE" \
     -Dplugin_deps="$plugin_deps" -Dplugin_mechanism="$PLUGIN_MECHANISM" \
@@ -460,6 +644,15 @@ render_and_sign() {
     log "error: rendering the manifest from $TEMPLATE failed (see above)"
     return 1
   }
+  {
+    printf 'REGISTRY_RPC=%s\n' "$eff_registry_rpc"
+    printf 'CONTRACT_ADDR=%s\n' "$eff_contract_addr"
+    printf 'CHAIN_ID=%s\n' "$eff_chain_id"
+    printf 'NTP_SERVERS=%s\n' "$eff_ntp_servers"
+    printf 'TCB_POLICY=%s\n' "$eff_tcb_policy"
+    printf 'COLLATERAL_URL=%s\n' "$eff_collateral_url"
+    printf 'PCCS_URL=%s\n' "$eff_pccs_url"
+  } > "$F_CONFIG.tmp.$$" && mv -f "$F_CONFIG.tmp.$$" "$F_CONFIG"
   gramine-sgx-sign --manifest "$RUN_DIR/node.manifest" --key "$SIGN_KEY" \
     --output "$RUN_DIR/node.manifest.sgx" || {
     log "error: signing the rendered manifest failed (see above)"
@@ -550,18 +743,82 @@ stop_enclave() {
 }
 
 # ---------------------------------------------------------------------------
+# Applying a payload change. The replacement set is staged
+# (the run location overlaid with the drop) and hash-verified
+# before anything is touched, while the old node keeps
+# serving. Only then is the old enclave stopped, the whole
+# outgoing set snapshotted at that quiescent point, the
+# staged set installed, rendered, signed and started. A
+# failure before the snapshot leaves the old node serving; a
+# failure after it leaves the outgoing set preserved in the
+# snapshot for a human-triggered rollback, and says so.
+# ---------------------------------------------------------------------------
+apply_change() {
+  # apply_change <drop> <prospective-hash> <running|stopped>
+  local src=$1 want=$2 mode=$3 staged=$STATE_DIR/staging sh
+  rm -rf "$staged"
+  mkdir -p "$staged"
+  copy_tree "$APP_DIR" "$staged" || { rm -rf "$staged"; log "error: staging the current payload failed; nothing was changed"; return 1; }
+  overlay_dir "$src" "$staged" || { rm -rf "$staged"; log "error: overlaying the drop $src onto the staged payload failed; nothing was changed"; return 1; }
+  sh=$(payload_hash "$staged") || { rm -rf "$staged"; return 1; }
+  if [ "$sh" != "$want" ]; then
+    rm -rf "$staged"
+    log "error: the staged payload hashes to $sh, not the expected $want; nothing was changed"
+    return 1
+  fi
+  if [ ! -f "$staged/ratls-node" ] || [ ! -f "$staged/$PLUGIN_FILE" ]; then
+    rm -rf "$staged"
+    log "error: the replacement set does not hold both ratls-node and $PLUGIN_FILE; refusing to install it, nothing was changed"
+    return 1
+  fi
+  if [ "$mode" = running ]; then
+    stop_enclave || { rm -rf "$staged"; return 1; }
+  fi
+  if [ -n "$(read_rec "$F_HASH")" ] && [ "$(payload_hash)" = "$(read_rec "$F_HASH")" ]; then
+    if ! snapshot_take; then
+      rm -rf "$staged"
+      log "error: the update is aborted with the old set untouched; the snapshot could not be taken"
+      if [ "$mode" = running ]; then start_enclave || true; fi
+      return 1
+    fi
+  fi
+  install_staged "$staged" || {
+    rm -rf "$staged"
+    log "error: installing the staged payload failed; the outgoing set is preserved in $SNAP_DIR (ratls-node-host rollback)"
+    return 1
+  }
+  rm -rf "$staged"
+  render_and_sign || { log "error: rendering the replacement set failed; the outgoing set is preserved in $SNAP_DIR (ratls-node-host rollback)"; return 1; }
+  start_enclave || { log "error: starting the replacement set failed; the outgoing set is preserved in $SNAP_DIR (ratls-node-host rollback)"; return 1; }
+  OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+  OWN_ENC_START=$(read_rec "$F_ENC_START")
+  write_rec "$F_HASH" "$want"
+  write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/node.sig")"
+  write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_rec "$F_STARTED" "${SUP_TOKEN:-check}"
+  log "the node is running the payload with hash $want, measurement $(read_rec "$F_MEAS")"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # One reconciliation pass: make the enclave match the current
-# payload. The hash decides; a changed payload is rendered and
-# signed BEFORE the running enclave is touched, so a payload
-# that fails to render leaves the old node serving.
+# payload. The hash decides: the prospective hash (the run
+# location overlaid with the drop, computed without touching
+# it) against the recorded one.
 # ---------------------------------------------------------------------------
 ensure_cycle() {
-  local h recorded
-  sync_from_source || return 1
-  h=$(payload_hash) || { log "error: cannot hash the payload in $APP_DIR"; return 1; }
+  local src recorded current prospective
+  src=${SOURCE_DIR:-$APP_DIR}
   recorded=$(read_rec "$F_HASH")
+  current=$(payload_hash) || { log "error: cannot hash the payload in $APP_DIR"; return 1; }
+  if [ "$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")" = "$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "$APP_DIR")" ]; then
+    prospective=$current
+  else
+    drop_state "$src" >/dev/null || return 1
+    prospective=$(prospective_hash "$src") || { log "error: cannot compute the post-overlay payload hash for the source $src"; return 1; }
+  fi
   if enclave_alive; then
-    if [ "$h" = "$recorded" ]; then
+    if [ "$prospective" = "$recorded" ]; then
       # The running enclave already runs the recorded
       # payload: publish that this instance confirms it, so a
       # start waiting on this supervisor (including one that
@@ -574,22 +831,30 @@ ensure_cycle() {
       [ -n "$PCCS_APPLIED" ] && pccs_watch_step
       return 0
     fi
-    log "the payload changed (recorded ${recorded:-none}, current $h); re-rendering"
+    log "the payload changed (recorded ${recorded:-none}, post-overlay $prospective); replacing it"
+    apply_change "$src" "$prospective" running || return 1
+    return 0
+  fi
+  # Nothing is running.
+  if [ "$prospective" != "$current" ]; then
+    apply_change "$src" "$prospective" stopped || return 1
+    return 0
+  fi
+  if [ "$current" != "$recorded" ] || [ ! -f "$RUN_DIR/node.manifest.sgx" ]; then
+    # The run location already holds a set that was never
+    # started (an earlier attempt died after installing it):
+    # render and start it. There is no coherent older set on
+    # disk to snapshot.
     render_and_sign || return 1
-    stop_enclave || return 1
-  else
-    if [ "$h" != "$recorded" ] || [ ! -f "$RUN_DIR/node.manifest.sgx" ]; then
-      render_and_sign || return 1
-    fi
   fi
   start_enclave || return 1
   OWN_ENC_PID=$(read_rec "$F_ENC_PID")
   OWN_ENC_START=$(read_rec "$F_ENC_START")
-  write_rec "$F_HASH" "$h"
+  write_rec "$F_HASH" "$current"
   write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/node.sig")"
   write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   write_rec "$F_STARTED" "${SUP_TOKEN:-check}"
-  log "the node is running the payload with hash $h, measurement $(read_rec "$F_MEAS")"
+  log "the node is running the payload with hash $current, measurement $(read_rec "$F_MEAS")"
   return 0
 }
 
@@ -690,9 +955,10 @@ cmd_supervise() {
 }
 
 # ---------------------------------------------------------------------------
-# start: the deployment entry point. The launch first syncs
-# the run location with the source and hashes it; the hash
-# decides what kind of launch this is:
+# start: the deployment entry point. The launch first
+# computes the post-overlay hash of the run location against
+# the source, without applying anything; the hash decides
+# what kind of launch this is:
 #   * the recorded payload, already running and supervised:
 #     the launch verifies the state and exits, the recorded
 #     supervisor keeps its role (no re-render, no restart);
@@ -740,6 +1006,37 @@ wait_for_started() {
   return 1
 }
 
+# stop_recorded_instance: stop the recorded supervisor and
+# enclave (the supervisor by SIGTERM first, so it can stop
+# its own enclave, then directly); succeeds only when both
+# are gone. The caller writes its claim first where a claim
+# is in play, so the old supervisor also sees itself
+# superseded. Used by start's takeover and by rollback.
+stop_recorded_instance() {
+  local sup sup_start enc enc_start waited
+  sup=$(read_rec "$F_SUP_PID"); sup_start=$(read_rec "$F_SUP_START")
+  enc=$(read_rec "$F_ENC_PID"); enc_start=$(read_rec "$F_ENC_START")
+  if pid_alive "$sup" "$sup_start"; then
+    kill -TERM "$sup" 2>/dev/null || true
+    waited=0
+    while pid_alive "$sup" "$sup_start" && [ "$waited" -lt 100 ]; do
+      sleep 0.2; waited=$((waited + 1))
+    done
+    if pid_alive "$sup" "$sup_start"; then
+      kill -KILL "$sup" 2>/dev/null || true
+      sleep 1
+    fi
+    pid_alive "$sup" "$sup_start" && return 1
+  fi
+  if pid_alive "$enc" "$enc_start"; then
+    stop_pid_group "$enc" "$enc_start" || return 1
+    if [ "$(read_rec "$F_ENC_PID")" = "$enc" ]; then
+      rm -f "$F_ENC_PID" "$F_ENC_START"
+    fi
+  fi
+  return 0
+}
+
 cmd_start() {
   # start [SOURCE_DIR]: the payload's drop point (see
   # resolve_source for the fallbacks when it is omitted).
@@ -749,13 +1046,18 @@ cmd_start() {
   token=$(new_token)
   old_sup=$(read_rec "$F_SUP_PID"); old_sup_start=$(read_rec "$F_SUP_START")
   old_enc=$(read_rec "$F_ENC_PID"); old_enc_start=$(read_rec "$F_ENC_START")
-  # The decision phase: sync and hash the run location before
-  # any process is touched. A failed sync fails this launch
-  # and leaves a running instance exactly as it was.
+  # The decision phase: compute the post-overlay payload
+  # hash before any process is touched, without applying
+  # anything. An unusable drop fails this launch and leaves
+  # a running instance exactly as it was.
   SOURCE_DIR=$source
-  sync_from_source || die "syncing the payload from $source into the run location $APP_DIR failed; any running instance was left untouched"
   local h recorded
-  h=$(payload_hash) || die "cannot hash the payload in the run location $APP_DIR"
+  if [ "$(readlink -f "$source" 2>/dev/null || printf '%s' "$source")" = "$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "$APP_DIR")" ]; then
+    h=$(payload_hash) || die "cannot hash the payload in the run location $APP_DIR"
+  else
+    drop_state "$source" >/dev/null || die "the payload drop at $source is not usable (see above); any running instance was left untouched"
+    h=$(prospective_hash "$source") || die "cannot compute the payload hash for the drop at $source; any running instance was left untouched"
+  fi
   recorded=$(read_rec "$F_HASH")
   if [ -n "$recorded" ] && [ "$h" = "$recorded" ] && enclave_alive; then
     if supervisor_alive; then
@@ -778,26 +1080,8 @@ cmd_start() {
   # hurries it. Both old processes must be gone before the new
   # supervisor starts anything.
   write_rec "$F_CLAIM" "$token"
-  if pid_alive "$old_sup" "$old_sup_start"; then
-    kill -TERM "$old_sup" 2>/dev/null || true
-    local waited=0
-    while pid_alive "$old_sup" "$old_sup_start" && [ "$waited" -lt 100 ]; do
-      sleep 0.2; waited=$((waited + 1))
-    done
-    if pid_alive "$old_sup" "$old_sup_start"; then
-      kill -KILL "$old_sup" 2>/dev/null || true
-      sleep 1
-    fi
-    pid_alive "$old_sup" "$old_sup_start" && \
-      die "the previous supervisor (pid $old_sup) did not exit; refusing to start a second instance"
-  fi
-  if pid_alive "$old_enc" "$old_enc_start"; then
-    stop_pid_group "$old_enc" "$old_enc_start" || \
-      die "the previous enclave (pid $old_enc) did not exit; refusing to start a second enclave"
-    if [ "$(read_rec "$F_ENC_PID")" = "$old_enc" ]; then
-      rm -f "$F_ENC_PID" "$F_ENC_START"
-    fi
-  fi
+  stop_recorded_instance || \
+    die "the previous instance (supervisor ${old_sup:-none}, enclave ${old_enc:-none}) did not exit; refusing to start a second instance"
   # Detach the new supervisor: the caller's command returns,
   # the supervisor is the service from here.
   setsid nohup "$SELF_PATH" supervise --token "$token" --source "$source" >> "$SUP_LOG" 2>&1 < /dev/null &
@@ -830,6 +1114,65 @@ cmd_check() {
     return 0
   fi
   return 1
+}
+
+# ---------------------------------------------------------------------------
+# rollback: restore the most recent snapshot (the whole
+# runnable set preserved before the last replacement) and
+# start the node from it directly, with no re-render. The
+# snapshot is verified against its checklist first; an
+# incomplete one is refused, never restored onto. Rollback
+# is a human decision: nothing in this entry ever performs
+# it on its own, and a failed start of a new set leaves the
+# snapshot untouched for exactly this command.
+# ---------------------------------------------------------------------------
+cmd_rollback() {
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  local snap=$SNAP_DIR
+  [ -d "$snap" ] || die "there is no snapshot to roll back to (a snapshot is taken before a payload replacement)"
+  [ -f "$snap/artifacts/node.manifest.sgx" ] && [ -f "$snap/meta" ] || \
+    die "the snapshot in $snap is incomplete (no signed manifest or no records); refusing to roll back onto it"
+  ( cd "$snap" && sha256sum -c --quiet checklist.sha256 ) || \
+    die "the snapshot in $snap failed its checklist verification; refusing to roll back onto it"
+  local token
+  token=$(new_token)
+  write_rec "$F_CLAIM" "$token"
+  stop_recorded_instance || die "the running instance did not exit; the snapshot was not restored"
+  log "rolling back to the snapshot of $(sed -n 's/^TIME=//p' "$snap/meta") (payload hash $(sed -n 's/^PAYLOAD_HASH=//p' "$snap/meta"), measurement $(sed -n 's/^MEASUREMENT=//p' "$snap/meta"))"
+  restore_tree "$snap/payload" "$APP_DIR" || die "restoring the snapshot's payload into $APP_DIR failed"
+  local a
+  for a in node.manifest node.manifest.sgx node.sig node.pagelist; do
+    if [ -f "$snap/artifacts/$a" ]; then
+      cp -a "$snap/artifacts/$a" "$RUN_DIR/$a" || die "restoring the snapshot's artifact $a failed"
+    else
+      rm -f "$RUN_DIR/$a"
+    fi
+  done
+  restore_tree "$snap/data" "$DATA_DIR" || die "restoring the snapshot's data into $DATA_DIR failed"
+  local idx target
+  while IFS="$(printf '\t')" read -r idx target; do
+    [ -n "${idx:-}" ] || continue
+    if [ -d "$snap/allowed/$idx" ]; then
+      restore_tree "$snap/allowed/$idx" "$target" || die "restoring the snapshot's allowed directory $target failed"
+    else
+      mkdir -p "$(dirname "$target")"
+      cp -a "$snap/allowed/$idx" "$target" || die "restoring the snapshot's allowed file $target failed"
+    fi
+  done < "$snap/allowed.list"
+  write_rec "$F_HASH" "$(sed -n 's/^PAYLOAD_HASH=//p' "$snap/meta")"
+  write_rec "$F_MEAS" "$(sed -n 's/^MEASUREMENT=//p' "$snap/meta")"
+  write_rec "$F_MEAS_TIME" "$(sed -n 's/^TIME=//p' "$snap/meta")"
+  if [ -f "$snap/config" ]; then cp -a "$snap/config" "$F_CONFIG"; fi
+  # The restored set is detached from the recorded drop
+  # point: the supervisor reconciles against the run
+  # location itself, so the drop that was rolled away from
+  # is not re-applied. The next start with a source takes
+  # over from here.
+  write_rec "$F_SOURCE" "$APP_DIR"
+  setsid nohup "$SELF_PATH" supervise --token "$token" --source "$APP_DIR" >> "$SUP_LOG" 2>&1 < /dev/null &
+  log "rollback supervisor $token launched (launcher pid $!); waiting for the node to come up on the restored set"
+  wait_for_started "$token"
+  return $?
 }
 
 # ---------------------------------------------------------------------------
@@ -880,6 +1223,14 @@ cmd_status() {
   fi
   printf 'payload hash:  recorded %s\n               current  %s\n' "${recorded:-none}" "$h"
   printf 'measurement:   %s (recorded %s)\n' "$(read_rec "$F_MEAS")" "$(read_rec "$F_MEAS_TIME")"
+  if [ -f "$SNAP_DIR/meta" ]; then
+    printf 'snapshot:      payload hash %s, measurement %s (taken %s)\n' \
+      "$(sed -n 's/^PAYLOAD_HASH=//p' "$SNAP_DIR/meta")" \
+      "$(sed -n 's/^MEASUREMENT=//p' "$SNAP_DIR/meta")" \
+      "$(sed -n 's/^TIME=//p' "$SNAP_DIR/meta")"
+  else
+    printf 'snapshot:      none\n'
+  fi
   enclave_alive
 }
 
@@ -899,6 +1250,10 @@ usage: ratls-node-host <command>
              [--token T] [--source DIR] (what start detaches)
   check      one synchronous reconciliation pass and exit
              ([SOURCE_DIR] as in start)
+  rollback   restore the most recent snapshot (the whole
+             runnable set preserved before the last payload
+             replacement) and start the node from it
+             directly, with no re-render
   stop       stop the supervisor and the enclave
   status     print the recorded state (exit 0 when the
              enclave is up, 1 otherwise)
@@ -915,6 +1270,7 @@ main() {
     start) shift; cmd_start "$@" ;;
     supervise) shift; cmd_supervise "$@" ;;
     check) shift; cmd_check "$@" ;;
+    rollback) shift; cmd_rollback "$@" ;;
     stop) shift; cmd_stop "$@" ;;
     status) shift; cmd_status "$@" ;;
     -h|--help|help) usage ;;

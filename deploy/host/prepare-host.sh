@@ -106,6 +106,16 @@ say() { printf 'prepare-host: %s\n' "$*"; }
 # ---------------------------------------------------------------------------
 SGX_REPO_LIST=/etc/apt/sources.list.d/intel-sgx.list
 SGX_KEYRING=/etc/apt/keyrings/intel-sgx.gpg
+# Bootstrap: the repository key fetch below needs curl and
+# gpg, which a minimal base system does not necessarily
+# carry yet (the official container base image carries
+# neither). Both are in the package set installed further
+# down; bring just the fetch tools forward when missing.
+if ! command -v curl >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
+  say "installing the bootstrap tools the repository setup needs (curl, gnupg, ca-certificates)"
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl gnupg ca-certificates
+fi
 if [ ! -f "$SGX_KEYRING" ]; then
   say "installing the Intel SGX package repository key"
   mkdir -p /etc/apt/keyrings
