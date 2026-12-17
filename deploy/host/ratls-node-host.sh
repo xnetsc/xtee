@@ -1,98 +1,107 @@
 #!/usr/bin/env bash
-# ratls-node-host.sh -- the host-native deployment of the
-# combined ratls node, as ONE self-contained file.
+# ratls-node-host.sh -- the host-native environment
+# preparation for the combined ratls node, as ONE
+# self-contained file.
 #
 # This file is the whole delivery for the host (no-container)
 # form. The operator receives this file and nothing else: no
 # repository checkout, no configuration file, no companion
 # scripts. Run it once on an Ubuntu SGX host:
 #
-#   sudo bash ratls-node-host.sh --payload-url https://.../payload.tar.gz
+#   sudo bash ratls-node-host.sh
 #
-# and it does everything, in this order:
+# and it prepares the host completely, in this order:
 #
-#   1. The kernel step. The node needs the host kernel to
-#      carry the fix for the SGX driver's EAUG/EREMOVE data
-#      race (a page removed while a fault on it is being
-#      served can leave a dangling PTE to a freed EPC page,
-#      after which the enclave thread that touches the page
-#      never returns). The step checks the running kernel
-#      for the fix by disassembly and replaces it only when
-#      the fix is absent: it downloads the fixed kernel's
-#      packages from this project's kernel release (SHA-256
-#      verified against values compiled into this file),
-#      installs them, and sets the fixed kernel as the boot
-#      target with the previous kernel kept as the fallback.
-#      When it has installed the kernel it STOPS, with a
-#      prominent reboot notice: the fix is not in effect
-#      until the host reboots, and the node is not started.
-#      Reboot, then run this same command again. A kernel
-#      that already carries the fix (including the fixed
-#      kernel itself) makes the step a no-op.
-#   2. Host preparation: the Intel SGX runtime (the PSW with
+#   1. Host preparation: the Intel SGX runtime (the PSW with
 #      the system AESM service, the DCAP quote components
 #      and the QCNL configuration with the initial PCCS
 #      URL), and the patched Gramine release asset
 #      (downloaded from this project's GitHub releases,
 #      SHA-256 verified, installed over /).
-#   3. The environment layer: the entry program
+#   2. The environment layer: the entry program
 #      ratls-node-host, the manifest template and the
 #      trusted-file generator, all embedded in this file and
 #      written out under /opt/ratls-host, the entry linked
 #      into PATH; the operator configuration file
-#      /etc/ratls-host/config.env, assembled from this
-#      command's own environment (below); the enclave
-#      signing key, generated once when absent (it defines
-#      this host's signer fingerprint; keep it and back it
-#      up); and the runtime directories.
-#   4. The start: the payload (the node binary ratls-node
-#      and the business library business.so, plus any
-#      dependency libraries packaged with it) is handed to
-#      the entry, which mirrors it into the run location,
-#      renders and signs the manifest, and starts or takes
-#      over the node under its content-hash semantics. The
-#      command returns once the node is up, and the last
-#      thing printed is the entry's measurement block
-#      (MEASUREMENT and TIME between separator lines).
+#      /etc/ratls-host/config.env, seeded from this command's
+#      own environment (below); the enclave signing key,
+#      generated once when absent (it defines this host's
+#      signer fingerprint; keep it and back it up); and the
+#      runtime directories.
+#   3. The kernel step, last. The node needs the host kernel
+#      to carry the fix for the SGX driver's EAUG/EREMOVE
+#      data race (a page removed while a fault on it is
+#      being served can leave a dangling PTE to a freed EPC
+#      page, after which the enclave thread that touches the
+#      page never returns). The step checks the running
+#      kernel for the fix by disassembly and replaces it
+#      only when the fix is absent: it downloads the fixed
+#      kernel's packages from this project's kernel release
+#      (SHA-256 verified against values compiled into this
+#      file), installs them, and sets the fixed kernel as
+#      the boot target with the previous kernel kept as the
+#      fallback. When it has installed the kernel, the run
+#      ends there: its last output is a prominent demand to
+#      reboot, because the fix is not in effect until the
+#      host reboots. A kernel that already carries the fix
+#      (including the fixed kernel itself) makes the step a
+#      no-op, and the run ends with the readiness summary.
+#
+# That is the whole job, and its ending needs nothing from
+# anyone afterwards. This file is environment preparation
+# only: it neither carries nor starts the node, it leaves
+# no process of this deployment running, and it registers
+# no autostart. The deployment system (Spug) later pushes
+# the payload (the node binary ratls-node and the business
+# library business.so, plus any dependency libraries
+# packaged with it) to its drop point and calls the entry
+# by name with the drop point as its argument, once per
+# push:
+#
+#   ratls-node-host start /path/to/the/pushed/payload
+#
+# The entry does that call's work (mirror the payload into
+# the run location, render and sign the manifest, start or
+# take over the node under its content-hash semantics,
+# print the measurement block) and the call returns; the
+# supervisor the first start launches stays with the node
+# it started, supervising it from then on, and at that
+# first launch, not before, the entry registers its own
+# boot autostart (a systemd unit for its supervise
+# command), so a later host reboot, including the one the
+# kernel step demanded, brings the node back with no
+# command from anyone. No flow in this deployment asks for
+# this script, or any script, to be run again after a
+# reboot or at any other time.
 #
 # Everything this file needs is either embedded in it (the
 # entry program, the manifest template, the trusted-file
 # generator, the kernel step) or downloaded by it from the
 # project's releases with SHA-256 verification (the Gramine
-# asset, the kernel packages, and the payload when it is
-# given as a URL). It never reads a repository checkout.
+# asset and the kernel packages). It never reads a
+# repository checkout, and it takes no payload and no
+# arguments.
 #
-# The payload, one of:
-#   --payload-dir DIR    a directory holding the payload
-#                        files (ratls-node, business.so, ...)
-#   --payload-url URL    a .tar.gz of the payload files at
-#                        its root; its SHA-256 comes from
-#                        --payload-sha256 or from <URL>.sha256
-#   PAYLOAD_DIR / PAYLOAD_URL / PAYLOAD_SHA256
-#                        the same as environment variables
-#   SPUG_DST_DIR         a deployment system's drop point,
-#                        taken as the payload directory
-# With no payload named, an already recorded source is
-# reused (a rerun after the kernel reboot needs the payload
-# named again only if nothing was ever delivered here).
-#
-# The deployment configuration is this command's environment
-# (there is no configuration file to prepare): REGISTRY_RPC,
-# CONTRACT_ADDR, CHAIN_ID, NODES (a JSON array of raft
-# addresses), RATLS_RAFT_ADV (this node's advertised raft
-# address), the OAuth values (GOOGLE_IDS, APPLE_IDS,
-# GOOGLE_JWKS_URL, APPLE_JWKS_URL, DEMO_IDS, DEMO_JWKS_URL,
-# DEMO_ISSUER), TCB_POLICY, COLLATERAL_URL, PCCS_URL,
-# NTP_SERVERS, PLUGIN_SHA256 and RATLS_HOST_PLUGIN_MECHANISM.
-# Values given here are written into
-# /etc/ratls-host/config.env, which the entry reads as its
-# standing defaults on later calls; a value passed with a
-# later call wins over the file for that call. Four values
+# The deployment configuration can be seeded through this
+# command's environment (there is no configuration file to
+# prepare): REGISTRY_RPC, CONTRACT_ADDR, CHAIN_ID, NODES (a
+# JSON array of raft addresses), RATLS_RAFT_ADV (this node's
+# advertised raft address), the OAuth values (GOOGLE_IDS,
+# APPLE_IDS, GOOGLE_JWKS_URL, APPLE_JWKS_URL, DEMO_IDS,
+# DEMO_JWKS_URL, DEMO_ISSUER), TCB_POLICY, COLLATERAL_URL,
+# PCCS_URL, NTP_SERVERS, PLUGIN_SHA256 and
+# RATLS_HOST_PLUGIN_MECHANISM. Values given here are written
+# into /etc/ratls-host/config.env, which the entry reads as
+# its standing defaults; the deployment system passes the
+# same set with each of its calls, and a value passed with a
+# call wins over the file for that call. Seeding is optional:
+# nothing in this run requires any of these values, because
+# starting the node is not this run's business. Four values
 # have built-in defaults when nothing sets them: NTP_SERVERS,
 # TCB_POLICY, COLLATERAL_URL and PCCS_URL (see the entry).
 #
-# Other commands, once the start above has installed the
-# entry (they forward to it and need nothing else here):
+# Other commands, once the preparation above has installed
+# the entry (they forward to it and need nothing else here):
 #   ratls-node-host.sh status | stop | rollback | check
 #
 # Location and release knobs (environment, all optional):
@@ -157,53 +166,26 @@ fi
 # ---------------------------------------------------------------------------
 # Mode dispatch: the operational commands forward to the
 # installed entry. They are the only modes that do not run
-# the full flow, and they need the entry to exist already.
+# the preparation, and they need the entry to exist already.
+# The preparation itself takes no arguments: a payload path
+# is the entry's argument (the deployment system's call),
+# never this script's.
 # ---------------------------------------------------------------------------
 case "${1:-}" in
   status|stop|rollback|check|supervise)
     if [ ! -x "$ENTRY_BIN" ]; then
-      echo "$PROG: $ENTRY_BIN is not installed; run the full start first (see the header of this file)" >&2
+      echo "$PROG: $ENTRY_BIN is not installed; run the preparation first (this same file with no arguments)" >&2
       exit 1
     fi
     exec "$ENTRY_BIN" "$@"
     ;;
+  "")
+    ;;
+  *)
+    echo "$PROG: this script takes no arguments (it prepares the host; the payload is the entry's business, called by the deployment system). See the header of this file." >&2
+    exit 2
+    ;;
 esac
-
-# ---------------------------------------------------------------------------
-# Start options: the payload source. Everything else is the
-# environment (see the header).
-# ---------------------------------------------------------------------------
-PAYLOAD_DIR=${PAYLOAD_DIR:-}
-PAYLOAD_URL=${PAYLOAD_URL:-}
-PAYLOAD_SHA256=${PAYLOAD_SHA256:-}
-while [ $# -gt 0 ]; do
-  case "$1" in
-    start)
-      shift ;;
-    --payload-dir)
-      [ $# -ge 2 ] || { echo "$PROG: --payload-dir needs a value: the directory holding the payload files" >&2; exit 2; }
-      PAYLOAD_DIR=$2; shift 2 ;;
-    --payload-url)
-      [ $# -ge 2 ] || { echo "$PROG: --payload-url needs a value: the .tar.gz of the payload files" >&2; exit 2; }
-      PAYLOAD_URL=$2; shift 2 ;;
-    --payload-sha256)
-      [ $# -ge 2 ] || { echo "$PROG: --payload-sha256 needs a value: the SHA-256 of the payload tarball" >&2; exit 2; }
-      PAYLOAD_SHA256=$2; shift 2 ;;
-    -*)
-      echo "$PROG: unknown option $1 (the deployment configuration is the environment; see the header of this file)" >&2
-      exit 2 ;;
-    *)
-      if [ -z "$PAYLOAD_DIR" ]; then
-        PAYLOAD_DIR=$1; shift
-      else
-        echo "$PROG: unexpected argument $1" >&2
-        exit 2
-      fi ;;
-  esac
-done
-if [ -z "$PAYLOAD_DIR" ] && [ -n "${SPUG_DST_DIR:-}" ]; then
-  PAYLOAD_DIR=$SPUG_DST_DIR
-fi
 
 EMBED_DIR=$(mktemp -d)
 trap 'rm -rf "$EMBED_DIR"' EXIT
@@ -505,6 +487,14 @@ write_entry() {
 #     takeover (that is what a push followed by a launch
 #     means), replaces the old instance, and never lets two
 #     supervisors or two enclaves coexist.
+#   * boot autostart: the first time a supervisor runs, it
+#     registers a systemd unit for its own supervise command
+#     (see register_boot_autostart), so a host reboot brings
+#     the supervisor, and with it the node, back without any
+#     further command. Registration happens at that moment
+#     and not before: until a node has been started once
+#     there is nothing to bring back, and the environment
+#     preparation installs no unit and starts no process.
 #
 # Commands:
 #   start      the deployment entry point:
@@ -1356,6 +1346,56 @@ STOP=0
 OWN_ENC_PID=""
 OWN_ENC_START=""
 
+# ---------------------------------------------------------------------------
+# Boot autostart: the first supervisor to run registers a
+# systemd unit that runs this entry's supervise command, so
+# a host reboot brings the supervisor (and with it the
+# node) back on its own. Registration is the supervisor's
+# own act, at its first launch: the preparation of the host
+# installs no unit and starts no process of this deployment,
+# and a host that has never started a node has nothing to
+# bring back. Idempotent: a unit already carrying exactly
+# this content is left alone. Best effort by design: a
+# registration failure is logged and the supervisor runs on;
+# the node it protects matters more than its own return.
+# ---------------------------------------------------------------------------
+BOOT_UNIT=${RATLS_HOST_BOOT_UNIT:-/etc/systemd/system/ratls-node.service}
+
+register_boot_autostart() {
+  local unit_content
+  unit_content="[Unit]
+Description=ratls node (host form, entry supervisor)
+After=network.target aesmd.service
+Wants=aesmd.service
+
+[Service]
+Type=simple
+ExecStart=$SELF_PATH supervise
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"
+  if [ -f "$BOOT_UNIT" ] && [ "$(cat "$BOOT_UNIT" 2>/dev/null)" = "$unit_content" ] && \
+     [ -L "/etc/systemd/system/multi-user.target.wants/ratls-node.service" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$BOOT_UNIT")" || { log "boot autostart: cannot create $(dirname "$BOOT_UNIT"); the supervisor runs without a boot registration"; return 0; }
+  printf '%s' "$unit_content" > "$BOOT_UNIT" || { log "boot autostart: cannot write $BOOT_UNIT; the supervisor runs without a boot registration"; return 0; }
+  if command -v systemctl >/dev/null 2>&1 && systemctl enable ratls-node.service >/dev/null 2>&1; then
+    log "boot autostart registered: $BOOT_UNIT (enabled with systemctl)"
+  else
+    mkdir -p /etc/systemd/system/multi-user.target.wants 2>/dev/null
+    ln -sfn "$BOOT_UNIT" /etc/systemd/system/multi-user.target.wants/ratls-node.service 2>/dev/null || true
+    log "boot autostart registered: $BOOT_UNIT (enablement laid down as the multi-user.target.wants symlink; systemctl was not usable here)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
 cmd_supervise() {
   local token="" source=""
   while [ $# -gt 0 ]; do
@@ -1386,6 +1426,7 @@ cmd_supervise() {
   write_rec "$F_SUP_START" "$(proc_start "$$")"
   rm -f "$F_STARTED"
   log "supervisor $token running (pid $$), source $SOURCE_DIR, run location $APP_DIR, state $STATE_DIR"
+  register_boot_autostart
   pccs_seed
   trap 'STOP=1' TERM INT
   while [ "$STOP" = "0" ]; do
@@ -2248,63 +2289,7 @@ RATLS_EOF_GEN_TRUSTED
 }
 
 # ---------------------------------------------------------------------------
-# Bootstrap tools: the kernel check below disassembles the
-# running kernel, and the downloads need curl. A minimal
-# base system does not necessarily carry them; install what
-# is missing, naming it.
-# ---------------------------------------------------------------------------
-BOOTSTRAP_PKGS=()
-command -v curl >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(curl ca-certificates)
-command -v gpg >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(gnupg)
-command -v objdump >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
-command -v readelf >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
-command -v zstd >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(zstd)
-command -v xz >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(xz-utils)
-command -v lz4 >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(lz4)
-if [ "${#BOOTSTRAP_PKGS[@]}" -gt 0 ]; then
-  say "installing the bootstrap tools this script needs: ${BOOTSTRAP_PKGS[*]}"
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${BOOTSTRAP_PKGS[@]}"
-fi
-
-# ---------------------------------------------------------------------------
-# Step 1, the kernel step: the embedded update-kernel.sh is
-# the one implementation. It checks first and replaces only
-# on failure. When it has just installed the fixed kernel,
-# this run stops here: the fix is not in effect until the
-# reboot, and nothing else in this script is worth doing on
-# a kernel that is about to be replaced.
-# ---------------------------------------------------------------------------
-write_update_kernel "$EMBED_DIR/update-kernel.sh"
-KERNEL_OUT=$(bash "$EMBED_DIR/update-kernel.sh" 2>&1) && KERNEL_RC=0 || KERNEL_RC=$?
-printf '%s\n' "$KERNEL_OUT"
-if [ "$KERNEL_RC" != "0" ]; then
-  echo "$PROG: the kernel step failed (see its output above); nothing else was done" >&2
-  exit "$KERNEL_RC"
-fi
-case "$KERNEL_OUT" in
-  *KERNEL_STEP_RESULT=installed-reboot-required*)
-    cat <<EOF
-
-====================================================================
-  KERNEL REPLACED: A REBOOT IS REQUIRED BEFORE THE NODE START
-
-  The kernel step installed the fixed kernel and set it as
-  the boot target, but this host is still RUNNING the
-  unfixed kernel, so this run stops here and the node was
-  NOT started. Reboot the host, then run this same command
-  again: the kernel step will report itself a no-op and the
-  run will continue to the preparation and the start.
-====================================================================
-
-EOF
-    exit 1
-    ;;
-esac
-say "kernel step: the running kernel carries the fix (or is the fixed kernel); continuing"
-
-# ---------------------------------------------------------------------------
-# Step 2, host preparation: the Intel SGX runtime. The
+# Step 1, host preparation: the Intel SGX runtime. The
 # package set mirrors the container image's gramine-base and
 # node stages (the same Intel repository, the same
 # packages), plus the DCAP quote provider library that
@@ -2377,9 +2362,11 @@ cp -f "$QCNL_CONF" "$QPL_CONF"
 # ---------------------------------------------------------------------------
 # The AESM service: the system's own service (the container
 # form runs a private copy inside the image; the host form
-# deliberately does not). Enabled and running here; the
-# entry's supervisor restarts it when the node publishes a
-# new PCCS URL, it does not start its own.
+# deliberately does not). It is enabled here so the system
+# brings it up at boot, and started now so the preparation
+# can verify it; the entry does not run one of its own, its
+# supervisor only restarts this service when the node
+# publishes a new PCCS URL.
 # ---------------------------------------------------------------------------
 if [ -d /run/systemd/system ]; then
   systemctl enable aesmd >/dev/null 2>&1 || true
@@ -2441,11 +2428,11 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 3, the environment layer: the entry program, the
+# Step 2, the environment layer: the entry program, the
 # manifest template and the trusted-file generator are
 # embedded in this file and written out at the fixed
-# location, the entry linked into PATH so it can also be
-# called by its bare name afterwards.
+# location, the entry linked into PATH so the deployment
+# system can call it by its bare name.
 # ---------------------------------------------------------------------------
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib"
 write_entry "$INSTALL_DIR/bin/ratls-node-host"
@@ -2457,13 +2444,14 @@ ln -sfn "$INSTALL_DIR/bin/ratls-node-host" "$PATH_LINK"
 say "installed the entry program at $INSTALL_DIR/bin/ratls-node-host (PATH link $PATH_LINK)"
 
 # ---------------------------------------------------------------------------
-# The operator configuration: assembled from this command's
+# The operator configuration: seeded from this command's
 # environment. Every known key that this command's
 # environment carries (non-empty) is written into
 # $CONFIG_DIR/config.env; keys it does not carry keep the
 # value the file already holds. The entry reads the file as
-# its standing defaults, and a value passed with a later
-# call wins over the file for that call.
+# its standing defaults, and a value passed with one of the
+# deployment system's calls wins over the file for that
+# call. Seeding is optional: no value is required here.
 # ---------------------------------------------------------------------------
 mkdir -p "$CONFIG_DIR"
 CONFIG_FILE=$CONFIG_DIR/config.env
@@ -2475,6 +2463,7 @@ CONFIG_KEYS=(
   TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS
   PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM
 )
+SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
   val=${!key:-}
   if [ -n "$val" ]; then
@@ -2484,12 +2473,13 @@ for key in "${CONFIG_KEYS[@]}"; do
     else
       printf '%s=%s\n' "$key" "$val" >> "$CONFIG_FILE"
     fi
+    SEEDED=$((SEEDED + 1))
   fi
 done
 if ! grep -q "^RATLS_HOST_PLUGIN_MECHANISM=" "$CONFIG_FILE"; then
   printf 'RATLS_HOST_PLUGIN_MECHANISM=capi\n' >> "$CONFIG_FILE"
 fi
-say "operator configuration at $CONFIG_FILE (values from this command's environment applied)"
+say "operator configuration at $CONFIG_FILE ($SEEDED value(s) seeded from this command's environment)"
 
 if [ ! -f "$SIGN_KEY" ]; then
   openssl genrsa -3 -out "$SIGN_KEY" 3072 2>/dev/null
@@ -2507,50 +2497,9 @@ fi
 say "runtime directories ready: $STATE_DIR, $DATA_DIR/db, $QCNL_DIR, run location $APP_DIR"
 
 # ---------------------------------------------------------------------------
-# The payload: resolve the source the entry will be given.
-# A URL payload is downloaded, checksum-verified and
-# extracted to a staging drop under the state directory,
-# replacing any previous download.
-# ---------------------------------------------------------------------------
-SOURCE=""
-if [ -n "$PAYLOAD_URL" ]; then
-  DL_DIR=$STATE_DIR/payload-download
-  DROP_DIR=$STATE_DIR/payload-drop
-  rm -rf "$DL_DIR" "$DROP_DIR"
-  mkdir -p "$DL_DIR" "$DROP_DIR"
-  say "downloading the payload from $PAYLOAD_URL"
-  if ! curl -fsSL -o "$DL_DIR/payload.tar.gz" "$PAYLOAD_URL"; then
-    echo "$PROG: downloading the payload from $PAYLOAD_URL failed (see the curl error above); the node was not started" >&2
-    exit 1
-  fi
-  if [ -z "$PAYLOAD_SHA256" ]; then
-    if ! curl -fsSL -o "$DL_DIR/payload.tar.gz.sha256" "$PAYLOAD_URL.sha256"; then
-      echo "$PROG: no --payload-sha256 was given and $PAYLOAD_URL.sha256 could not be fetched; name one of the two so the payload is verified before it is used" >&2
-      exit 1
-    fi
-    PAYLOAD_SHA256=$(cut -d' ' -f1 "$DL_DIR/payload.tar.gz.sha256")
-  fi
-  (cd "$DL_DIR" && echo "$PAYLOAD_SHA256  payload.tar.gz" | sha256sum -c -)
-  tar -xzf "$DL_DIR/payload.tar.gz" -C "$DROP_DIR"
-  for f in ratls-node business.so; do
-    if [ ! -f "$DROP_DIR/$f" ]; then
-      echo "$PROG: the payload tarball does not carry $f at its root; the payload is the node binary ratls-node and the business library business.so (plus any dependency libraries), packed at the tarball's root" >&2
-      exit 1
-    fi
-  done
-  SOURCE=$DROP_DIR
-  say "payload verified and staged at $DROP_DIR"
-elif [ -n "$PAYLOAD_DIR" ]; then
-  if [ ! -d "$PAYLOAD_DIR" ]; then
-    echo "$PROG: the payload directory $PAYLOAD_DIR does not exist" >&2
-    exit 1
-  fi
-  SOURCE=$PAYLOAD_DIR
-fi
-
-# ---------------------------------------------------------------------------
 # Self-check: name anything that is still missing, in the
-# terms an operator can act on.
+# terms an operator can act on. The environment only: no
+# configuration value and no payload is this run's business.
 # ---------------------------------------------------------------------------
 FAIL=0
 check() {
@@ -2572,25 +2521,82 @@ command -v gramine-manifest >/dev/null 2>&1 && command -v gramine-sgx-sign >/dev
 [ -r "$SIGN_KEY" ]; check $? "signing key $SIGN_KEY readable" "point SIGN_KEY at the operator key"
 [ -f "$INSTALL_DIR/lib/node.manifest.template" ]; check $? "manifest template installed at $INSTALL_DIR/lib/" "rerun this script"
 [ -d "$APP_DIR" ] && [ ! -L "$APP_DIR" ]; check $? "payload run location $APP_DIR is a real directory" "the run location is the environment's own directory, not a symlink: remove the symlink and rerun"
-for key in REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV; do
-  grep -q "^$key=..*" "$CONFIG_FILE"; check $? "configuration value $key is set" "pass it in this command's environment (see the header of this file)"
-done
 if [ "$FAIL" != "0" ]; then
-  echo "$PROG: the self-check found missing pieces (above); the node was not started" >&2
+  echo "$PROG: the self-check found missing pieces (above); the preparation is incomplete" >&2
   exit 1
 fi
 say "self-check passed"
 
 # ---------------------------------------------------------------------------
-# Step 4, the start: the entry takes the payload from the
-# resolved source (or, with no source named, from its
-# recorded source or the run location), mirrors it into the
-# run location, renders and signs, and starts or takes over
-# the node. It returns once the node is up, and its
-# measurement block is the last output of this script.
+# Bootstrap tools for the kernel check: it disassembles the
+# running kernel, and a minimal base system does not
+# necessarily carry the tools. Install what is missing,
+# naming it.
 # ---------------------------------------------------------------------------
-if [ -n "$SOURCE" ]; then
-  "$PATH_LINK" start "$SOURCE"
-else
-  "$PATH_LINK" start
+BOOTSTRAP_PKGS=()
+command -v curl >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(curl ca-certificates)
+command -v gpg >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(gnupg)
+command -v objdump >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
+command -v readelf >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
+command -v zstd >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(zstd)
+command -v xz >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(xz-utils)
+command -v lz4 >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(lz4)
+if [ "${#BOOTSTRAP_PKGS[@]}" -gt 0 ]; then
+  say "installing the tools the kernel check needs: ${BOOTSTRAP_PKGS[*]}"
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${BOOTSTRAP_PKGS[@]}"
 fi
+
+# ---------------------------------------------------------------------------
+# Step 3, the kernel step, last: the embedded
+# update-kernel.sh is the one implementation. It checks
+# first and replaces only on failure. When it has just
+# installed the fixed kernel, this run ends with the reboot
+# demand as its last output: the preparation is already
+# complete at that point, and after the reboot nothing
+# needs this script again.
+# ---------------------------------------------------------------------------
+write_update_kernel "$EMBED_DIR/update-kernel.sh"
+KERNEL_OUT=$(bash "$EMBED_DIR/update-kernel.sh" 2>&1) && KERNEL_RC=0 || KERNEL_RC=$?
+printf '%s\n' "$KERNEL_OUT"
+if [ "$KERNEL_RC" != "0" ]; then
+  echo "$PROG: the kernel step failed (see its output above); the preparation above is in place, the kernel is unchanged" >&2
+  exit "$KERNEL_RC"
+fi
+case "$KERNEL_OUT" in
+  *KERNEL_STEP_RESULT=installed-reboot-required*)
+    cat <<EOF
+
+====================================================================
+  KERNEL REPLACED: REBOOT THIS HOST
+
+  The kernel step installed the fixed kernel and set it as
+  the boot target, but this host is still RUNNING the
+  unfixed kernel: the fix takes effect only at the reboot.
+  Everything else in this preparation is already complete,
+  and nothing needs to be run again after the reboot.
+====================================================================
+
+EOF
+    exit 0
+    ;;
+esac
+
+say "kernel step: the running kernel carries the fix (or is the fixed kernel); nothing to replace"
+cat <<EOF
+
+====================================================================
+  HOST READY
+
+  The environment for the host form is prepared: the SGX
+  runtime and the AESM service, the QCNL configuration, the
+  patched Gramine ($TAG), the entry program
+  ($PATH_LINK), the manifest template, the signing key and
+  the configuration at $CONFIG_FILE. No process of this
+  deployment is running and no autostart is registered:
+  the deployment system pushes the payload and calls
+  ratls-node-host with the payload's path, and the node is
+  brought up by that call.
+====================================================================
+
+EOF

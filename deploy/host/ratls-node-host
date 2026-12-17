@@ -32,6 +32,14 @@
 #     takeover (that is what a push followed by a launch
 #     means), replaces the old instance, and never lets two
 #     supervisors or two enclaves coexist.
+#   * boot autostart: the first time a supervisor runs, it
+#     registers a systemd unit for its own supervise command
+#     (see register_boot_autostart), so a host reboot brings
+#     the supervisor, and with it the node, back without any
+#     further command. Registration happens at that moment
+#     and not before: until a node has been started once
+#     there is nothing to bring back, and the environment
+#     preparation installs no unit and starts no process.
 #
 # Commands:
 #   start      the deployment entry point:
@@ -883,6 +891,56 @@ STOP=0
 OWN_ENC_PID=""
 OWN_ENC_START=""
 
+# ---------------------------------------------------------------------------
+# Boot autostart: the first supervisor to run registers a
+# systemd unit that runs this entry's supervise command, so
+# a host reboot brings the supervisor (and with it the
+# node) back on its own. Registration is the supervisor's
+# own act, at its first launch: the preparation of the host
+# installs no unit and starts no process of this deployment,
+# and a host that has never started a node has nothing to
+# bring back. Idempotent: a unit already carrying exactly
+# this content is left alone. Best effort by design: a
+# registration failure is logged and the supervisor runs on;
+# the node it protects matters more than its own return.
+# ---------------------------------------------------------------------------
+BOOT_UNIT=${RATLS_HOST_BOOT_UNIT:-/etc/systemd/system/ratls-node.service}
+
+register_boot_autostart() {
+  local unit_content
+  unit_content="[Unit]
+Description=ratls node (host form, entry supervisor)
+After=network.target aesmd.service
+Wants=aesmd.service
+
+[Service]
+Type=simple
+ExecStart=$SELF_PATH supervise
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"
+  if [ -f "$BOOT_UNIT" ] && [ "$(cat "$BOOT_UNIT" 2>/dev/null)" = "$unit_content" ] && \
+     [ -L "/etc/systemd/system/multi-user.target.wants/ratls-node.service" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$BOOT_UNIT")" || { log "boot autostart: cannot create $(dirname "$BOOT_UNIT"); the supervisor runs without a boot registration"; return 0; }
+  printf '%s' "$unit_content" > "$BOOT_UNIT" || { log "boot autostart: cannot write $BOOT_UNIT; the supervisor runs without a boot registration"; return 0; }
+  if command -v systemctl >/dev/null 2>&1 && systemctl enable ratls-node.service >/dev/null 2>&1; then
+    log "boot autostart registered: $BOOT_UNIT (enabled with systemctl)"
+  else
+    mkdir -p /etc/systemd/system/multi-user.target.wants 2>/dev/null
+    ln -sfn "$BOOT_UNIT" /etc/systemd/system/multi-user.target.wants/ratls-node.service 2>/dev/null || true
+    log "boot autostart registered: $BOOT_UNIT (enablement laid down as the multi-user.target.wants symlink; systemctl was not usable here)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
 cmd_supervise() {
   local token="" source=""
   while [ $# -gt 0 ]; do
@@ -913,6 +971,7 @@ cmd_supervise() {
   write_rec "$F_SUP_START" "$(proc_start "$$")"
   rm -f "$F_STARTED"
   log "supervisor $token running (pid $$), source $SOURCE_DIR, run location $APP_DIR, state $STATE_DIR"
+  register_boot_autostart
   pccs_seed
   trap 'STOP=1' TERM INT
   while [ "$STOP" = "0" ]; do

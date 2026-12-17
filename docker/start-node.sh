@@ -37,10 +37,15 @@
 # replaces it only when the fix is absent. When it has just
 # installed the fixed kernel, the fix is not in effect until
 # the host reboots, so this script stops there, with the
-# step's reboot notice, instead of starting the node on the
-# unfixed kernel; rerunning this script after the reboot
-# starts the node. The step runs as root (it re-runs itself
-# through sudo when needed).
+# step's reboot demand as its last word, instead of starting
+# the node on the unfixed kernel. Nothing asks anyone to run
+# this script again by hand: after the reboot, the start
+# flow is brought back by the deployment's own mechanism
+# (the container's restart policy, or the host autostart
+# that invokes this script), and on that entry the kernel
+# step finds the running kernel fixed and the node starts.
+# The step runs as root (it re-runs itself through sudo when
+# needed).
 #
 # The image comes from ratls-node.tar next to this script when
 # that file is present: its .sha256 is verified first when
@@ -119,7 +124,23 @@ if [ "$KRC" != "0" ]; then
 fi
 case "$KOUT" in
   *KERNEL_STEP_RESULT=installed-reboot-required*)
-    echo "start-node: the fixed kernel is installed but is not the running kernel yet; reboot this host, then run this script again to start the node" >&2
+    cat >&2 <<'EOF'
+
+====================================================================
+  KERNEL REPLACED: REBOOT THIS HOST
+
+  start-node: the fixed kernel is installed and set as the
+  boot target, but this host is still RUNNING the unfixed
+  kernel, so the node is not started in this run. Reboot
+  the host. After the reboot, this start flow returns on
+  its own through the deployment's restart mechanism (the
+  container restart policy or the host autostart that
+  invokes this script); the kernel step then finds the
+  running kernel fixed and the node starts. No manual
+  rerun is needed or asked for.
+====================================================================
+
+EOF
     exit 1 ;;
 esac
 
