@@ -1,0 +1,45 @@
+name: kernel-release-upload
+
+# Upload the fixed-kernel release assets to a kernel
+# release that already exists. The kernel packages are
+# built and verified on SGX hardware, not in CI, so they
+# reach this repository as a temporary branch whose tree
+# is exactly the asset files; this workflow is dispatched
+# by hand with that branch as an input, uploads the files
+# to the named release, and the branch is deleted
+# afterwards. What the kernel is and why it exists are
+# documented in the release notes of the kernel release
+# and in deploy/kernel/update-kernel.sh, the install
+# script both deployment forms run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to upload the assets to"
+        required: true
+      assets_ref:
+        description: "Ref whose tree is exactly the asset files"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the asset files
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.assets_ref }}
+
+      - name: Upload the assets to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -la
+          gh release upload "${{ inputs.tag }}" \
+            linux-image-*.deb linux-headers-*.deb \
+            sgx-v6-on-6.8.diff update-kernel.sh \
+            --repo "$GITHUB_REPOSITORY" --clobber
