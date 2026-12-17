@@ -95,7 +95,7 @@ contract MeasurementRegistry {
     // the key's type and kemTypes lists every session
     // key-negotiation type the key may use; both are named in
     // the TLS parameter style (for example "ed25519" and
-    // "MLKEM768"), the one vocabulary the registration, the login
+    // "X25519MLKEM768"), the one vocabulary the registration, the login
     // request and the gateway's checks all share. A login may
     // use only a listed negotiation type.
     struct LoginKey {

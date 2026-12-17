@@ -2,7 +2,6 @@ package appgw
 
 import (
 	"bytes"
-	"crypto/mlkem"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -31,16 +30,16 @@ type AuthSigner interface {
 
 // AuthResponseDigest computes the digest the host signs over an
 // /auth response. The signed content is canonical: the session id,
-// the ML-KEM ciphertext (base64, as transmitted), the expiry, the
-// user id the host authenticated, and the hash of the client's
-// ML-KEM encapsulation key the session was established for, in a
-// fixed textual form with a domain separator. The key hash binds
-// the response to the client's own key: a captured response
-// replayed into a later /auth exchange was signed for a different
-// key and fails the client's verification. Clients recompute this
-// digest from the response fields and their own key and verify
-// the signature under the public key of the identity certificate
-// carried in the same response.
+// the key-agreement ciphertext (base64, as transmitted), the
+// expiry, the user id the host authenticated, and the hash of the
+// client's combined encapsulation key the session was established
+// for, in a fixed textual form with a domain separator. The key
+// hash binds the response to the client's own key: a captured
+// response replayed into a later /auth exchange was signed for a
+// different key and fails the client's verification. Clients
+// recompute this digest from the response fields and their own
+// key and verify the signature under the public key of the
+// identity certificate carried in the same response.
 func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID string, kemKeyHash []byte) []byte {
 	h := sha256.New()
 	fmt.Fprintf(h, "ratls-auth-response-v1\n%s\n%s\n%d\n%s\n%x\n", sessionID, kemCiphertext, expiresAt, userID, kemKeyHash)
@@ -203,13 +202,14 @@ type authRequest struct {
 	Provider string `json:"provider"`
 	IDToken  string `json:"idToken"`
 	// KemKey is the app client's session negotiation key,
-	// base64 encoded: the encapsulation key of the negotiation
-	// type the login declares (KemType; in the OAuth flow, where
-	// the type is not declared, ML-KEM-768 as it has always
-	// been). In the OAuth flow the key is bound to the ID token:
-	// the token's nonce claim must be the SHA-256 hash of these
-	// key bytes, so a key that did not go through the OAuth flow
-	// has no relation to the credential and is rejected.
+	// base64 encoded: the combined encapsulation key of the
+	// negotiation type the login declares (KemType; in the OAuth
+	// flow, where the type is not declared, the one type the
+	// flow uses, X25519MLKEM768). In the OAuth flow the key is
+	// bound to the ID token: the token's nonce claim must be
+	// the SHA-256 hash of these key bytes, so a key that did
+	// not go through the OAuth flow has no relation to the
+	// credential and is rejected.
 	KemKey string `json:"kemKey"`
 
 	// Public-key login fields (provider "pubkey" only). PublicKey
@@ -252,9 +252,10 @@ type authResponse struct {
 // session establishment (completeAuth).
 //
 // The OAuth flow performs OAuth verification, key binding
-// verification, and ML-KEM key agreement in one step, then stores
-// the session (key, user id, expiry) in the database and returns
-// the session parameters signed with the host's RA-TLS identity.
+// verification, and X25519MLKEM768 hybrid key agreement in one
+// step, then stores the session (key, user id, expiry) in the
+// database and returns the session parameters signed with the
+// host's RA-TLS identity.
 //
 // The binding is the point of the flow: the client's encapsulation
 // key participates in the OAuth flow itself, carried as the
@@ -319,12 +320,11 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		authFail(fmt.Errorf("submitted key does not match the key bound in the token"))
 		return
 	}
-	ek, err := mlkem.NewEncapsulationKey768(kemBytes)
+	shared, ciphertext, err := EncapsulateHybrid(kemBytes)
 	if err != nil {
 		http.Error(w, "bad kemKey", http.StatusBadRequest)
 		return
 	}
-	shared, ciphertext := ek.Encapsulate()
 	s.completeAuth(w, r, userID, req.Provider, kemBytes, shared, ciphertext)
 }
 
@@ -465,13 +465,13 @@ func (s *Server) handlePubkeyAuth(w http.ResponseWriter, r *http.Request, req *a
 		authFail(fmt.Errorf("no login key is registered under the presented key's hash %x", keyHash))
 		return
 	}
-	actualType, determinable := classifyLoginKey(pubKey)
+	actualTypes, determinable := classifyLoginKey(pubKey)
 	if !determinable {
 		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the presented public key's type cannot be determined: it matches no supported key type's byte shape", keyHash, keyType))
 		return
 	}
-	if actualType != keyType {
-		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the presented public key is actually %q", keyHash, keyType, actualType))
+	if !contains(actualTypes, keyType) {
+		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the presented public key is actually %s", keyHash, keyType, describeLoginKeyTypes(actualTypes)))
 		return
 	}
 	verify, ok := loginKeyVerifiers[keyType]

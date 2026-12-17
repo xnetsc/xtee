@@ -21,7 +21,7 @@ func TestFollowingRegistryLoginKey(t *testing.T) {
 		addrA: {chainID: 31337, hasChain: true, version: 1,
 			db: [][32]byte{meas(0xa1)},
 			loginKeys: map[[32]byte]fakeLoginKey{
-				hash: {keyType: "ed25519", kemTypes: []string{"MLKEM768"}},
+				hash: {keyType: "ed25519", kemTypes: []string{"X25519MLKEM768"}},
 			}},
 	})
 	srv := httptest.NewServer(chain)
@@ -38,8 +38,8 @@ func TestFollowingRegistryLoginKey(t *testing.T) {
 	if keyType != "ed25519" {
 		t.Fatalf("LoginKey keyType = %q, want ed25519", keyType)
 	}
-	if len(kemTypes) != 1 || kemTypes[0] != "MLKEM768" {
-		t.Fatalf("LoginKey kemTypes = %v, want [MLKEM768]", kemTypes)
+	if len(kemTypes) != 1 || kemTypes[0] != "X25519MLKEM768" {
+		t.Fatalf("LoginKey kemTypes = %v, want [X25519MLKEM768]", kemTypes)
 	}
 
 	if _, _, found, err := f.LoginKey(ctx, meas(0x99)); err != nil || found {
@@ -57,7 +57,7 @@ func TestEthRegistryLoginKey(t *testing.T) {
 		addrA: {chainID: 31337, hasChain: true, version: 1,
 			db: [][32]byte{meas(0xa1)},
 			loginKeys: map[[32]byte]fakeLoginKey{
-				hash: {keyType: "mldsa65", kemTypes: []string{"MLKEM768", "MLKEM1024"}},
+				hash: {keyType: "mldsa65", kemTypes: []string{"X25519MLKEM768", "SecP256r1MLKEM768"}},
 			}},
 	})
 	srv := httptest.NewServer(chain)
@@ -73,7 +73,7 @@ func TestEthRegistryLoginKey(t *testing.T) {
 	if !found || keyType != "mldsa65" {
 		t.Fatalf("LoginKey = (%q, %v), want (mldsa65, true)", keyType, found)
 	}
-	if len(kemTypes) != 2 || kemTypes[0] != "MLKEM768" || kemTypes[1] != "MLKEM1024" {
+	if len(kemTypes) != 2 || kemTypes[0] != "X25519MLKEM768" || kemTypes[1] != "SecP256r1MLKEM768" {
 		t.Fatalf("LoginKey kemTypes = %v, want both registered types in order", kemTypes)
 	}
 }

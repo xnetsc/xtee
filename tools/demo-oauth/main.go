@@ -33,9 +33,10 @@
 // the registered client id; an authorization request naming
 // any other client id is refused. The nonce claim, when the
 // flow carries one, is signed into the token unchanged: that
-// is how the framework binds a token to the exact ML-KEM
-// encapsulation key the app client submits to /auth (the
-// client places the key's SHA-256 hash in the nonce).
+// is how the framework binds a token to the exact combined
+// (X25519MLKEM768) encapsulation key the app client submits
+// to /auth (the client places the key's SHA-256 hash in the
+// nonce).
 //
 // Usage:
 //

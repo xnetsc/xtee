@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -285,9 +284,9 @@ func TestOAuthVerifyKeyAddedLater(t *testing.T) {
 }
 
 // TestAuthEndpointProviders runs the full /auth flow once per
-// provider: OAuth verification, ML-KEM key agreement, session
-// creation, and an encrypted round trip to the business logic that
-// observes the authenticated user id.
+// provider: OAuth verification, X25519MLKEM768 hybrid key
+// agreement, session creation, and an encrypted round trip to
+// the business logic that observes the authenticated user id.
 func TestAuthEndpointProviders(t *testing.T) {
 	f := newOAuthFixture(t)
 
@@ -430,11 +429,11 @@ func (f *fakeAuthSigner) Sign(digest []byte) ([]byte, error) {
 // token carrying it, as the OAuth flow would.
 func doAuth(t *testing.T, baseURL, provider string, mint func(nonce string) string) (string, []byte) {
 	t.Helper()
-	dk, err := mlkem.GenerateKey768()
+	dk, err := GenerateHybridKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	token := mint(keyBindingNonce(ekBytes))
 	reqBody, _ := json.Marshal(map[string]any{
 		"provider": provider,
@@ -461,6 +460,9 @@ func doAuth(t *testing.T, baseURL, provider string, mint func(nonce string) stri
 	ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(ct) != HybridCiphertextSize {
+		t.Fatalf("kemCiphertext is %d bytes, want the hybrid ciphertext's %d", len(ct), HybridCiphertextSize)
 	}
 	shared, err := dk.Decapsulate(ct)
 	if err != nil {
@@ -509,9 +511,9 @@ func TestAuthNonceBinding(t *testing.T) {
 		claims["nonce"] = keyBindingNonce(ekBytes)
 		return mintToken(t, f.googleKey, "google-1", claims)
 	}
-	newKey := func() *mlkem.DecapsulationKey768 {
+	newKey := func() *HybridDecapsulationKey {
 		t.Helper()
-		dk, err := mlkem.GenerateKey768()
+		dk, err := GenerateHybridKey()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -521,7 +523,7 @@ func TestAuthNonceBinding(t *testing.T) {
 	// Token bound to key A, request submits key B: rejected, and
 	// no session is created.
 	dkA, dkB := newKey(), newKey()
-	status, raw := post(boundToken(dkA.EncapsulationKey().Bytes()), dkB.EncapsulationKey().Bytes())
+	status, raw := post(boundToken(dkA.EncapsulationKey()), dkB.EncapsulationKey())
 	if status != http.StatusUnauthorized {
 		t.Fatalf("mismatched key: status = %d, want 401, body = %s", status, raw)
 	}
@@ -532,7 +534,7 @@ func TestAuthNonceBinding(t *testing.T) {
 	// Token without a nonce: rejected even with a well-formed key.
 	dk := newKey()
 	status, raw = post(mintToken(t, f.googleKey, "google-1",
-		validClaims(googleIssuer, googleClientID, "user-google")), dk.EncapsulationKey().Bytes())
+		validClaims(googleIssuer, googleClientID, "user-google")), dk.EncapsulationKey())
 	if status != http.StatusUnauthorized {
 		t.Fatalf("missing nonce: status = %d, want 401, body = %s", status, raw)
 	}
@@ -544,7 +546,7 @@ func TestAuthNonceBinding(t *testing.T) {
 	// carries the host certificate and a signature that verifies
 	// over the canonical response digest.
 	dk = newKey()
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	status, raw = post(boundToken(ekBytes), ekBytes)
 	if status != http.StatusOK {
 		t.Fatalf("bound request: status = %d, body = %s", status, raw)

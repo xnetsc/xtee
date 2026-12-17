@@ -197,7 +197,7 @@ already filled in; just click through the steps.</p>
 <div class="detailwrap" id="detail-2">
 <p>The page makes a fresh key pair, on its own, as soon as the page is ready; no click is needed. The public half goes to the node; the private half never leaves this browser. The button below makes a fresh pair again, if you want one.</p>
 <details class="fold"><summary>Details</summary>
-<p>The page generates a key pair with a modern, quantum-resistant method (ML-KEM-768). The public key goes to the node when you finish signing in; a fingerprint (SHA-256) of it rides in the token as a one-time binding code, so the token ends up tied to exactly this key.</p></details>
+<p>The page generates a key pair with the modern hybrid method X25519MLKEM768: a classical X25519 key and a quantum-resistant ML-KEM-768 key, joined into one combined public key. The public key goes to the node when you finish signing in; a fingerprint (SHA-256) of it rides in the token as a one-time binding code, so the token ends up tied to exactly this key.</p></details>
 <button id="btn-kem">Make the key</button>
 <div class="out" id="kem-out"></div>
 </div>
@@ -35049,26 +35049,31 @@ var NoblePQ = (() => {
 // channel, written against the same shapes the Go client library
 // (internal/appclient) and the gateway (internal/appgw) implement:
 //
-//   - an ML-KEM-768 key pair is generated; the SHA-256 hash of the
-//     encapsulation key is bound into an OAuth ID token as its
-//     nonce claim;
+//   - a combined X25519MLKEM768 key pair is generated (RFC
+//     10024: the ML-KEM-768 encapsulation key followed by the
+//     X25519 public key); the SHA-256 hash of the combined key
+//     is bound into an OAuth ID token as its nonce claim;
 //   - the token and the key go to the gateway's /auth endpoint,
-//     which encapsulates to the key and returns the session
-//     parameters signed with the host's RA-TLS identity;
+//     which answers with the combined ciphertext (the ML-KEM
+//     ciphertext followed by the host's ephemeral X25519 public
+//     key) and returns the session parameters signed with the
+//     host's RA-TLS identity;
 //   - the client verifies the host's attestation (the quote inside
 //     the identity certificate, its collateral, the report-data
 //     binding of the certificate key, and the response signature)
 //     before using the session;
-//   - the session key is HKDF-SHA256 of the ML-KEM shared secret
-//     and the session id, and later traffic is AES-256-GCM
-//     envelopes under that key, each bound to its sequence
-//     number, method and target. A request may instead declare
-//     the streaming envelope (internal/appgw stream.go): the
-//     same key and the same bindings, with the one encryption
-//     layer cut into separately sealed frames.
+//   - the session key is HKDF-SHA256 of the combined shared
+//     secret (the ML-KEM shared secret followed by the X25519
+//     shared secret) and the session id, and later traffic is
+//     AES-256-GCM envelopes under that key, each bound to its
+//     sequence number, method and target. A request may instead
+//     declare the streaming envelope (internal/appgw stream.go):
+//     the same key and the same bindings, with the one
+//     encryption layer cut into separately sealed frames.
 //
 // The core is environment-agnostic: it uses the NoblePQ bundle
-// (ML-KEM, ML-DSA, SHA-2, HKDF), the SGX quote verifier
+// (ML-KEM, ML-DSA, SHA-2, HKDF), its own X25519 below (the
+// bundle carries none), the SGX quote verifier
 // (window.SGXQuoteVerifier) and the platform fetch and WebCrypto.
 // The demo page drives it from the DOM; the verification harness
 // drives the identical code under Node.
@@ -35132,6 +35137,109 @@ function bytesEqual(a, b) {
   var d = 0;
   for (var i = 0; i < a.length; i++) d |= a[i] ^ b[i];
   return d === 0;
+}
+
+// ----------------------------------------------------------------
+// X25519 (RFC 7748), the classical half of the hybrid key
+// agreement: the Montgomery ladder over GF(2^255 - 19),
+// implemented on BigInt. The Noble bundle this page carries has
+// no X25519, so the core implements the function itself; the Go
+// client uses crypto/ecdh for the same function, and the
+// verification harness checks this implementation against the
+// RFC's test vectors.
+
+var X25519_P = (1n << 255n) - 19n;
+var X25519_A24 = 121665n;
+
+function x25519Mod(x) {
+  var r = x % X25519_P;
+  return r < 0n ? r + X25519_P : r;
+}
+
+function x25519Pow(base, exp) {
+  var result = 1n;
+  var b = x25519Mod(base);
+  var e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = x25519Mod(result * b);
+    b = x25519Mod(b * b);
+    e >>= 1n;
+  }
+  return result;
+}
+
+function bytesToIntLE(b) {
+  var x = 0n;
+  for (var i = b.length - 1; i >= 0; i--) x = (x << 8n) | BigInt(b[i]);
+  return x;
+}
+
+function intToBytesLE(x, len) {
+  var out = new Uint8Array(len);
+  for (var i = 0; i < len; i++) { out[i] = Number(x & 0xffn); x >>= 8n; }
+  return out;
+}
+
+// x25519 runs the X25519 function: the clamped scalar applied
+// to the given u-coordinate, the result as 32 little-endian
+// bytes. An all-zero result means the given public key was a
+// low-order point; the agreement is refused then, as RFC 7748
+// permits and the Go implementation does.
+function x25519(scalar, uBytes) {
+  var k = Uint8Array.from(scalar);
+  k[0] &= 248;
+  k[31] &= 127;
+  k[31] |= 64;
+  var e = bytesToIntLE(k);
+  var u = Uint8Array.from(uBytes);
+  u[31] &= 127;
+  var x1 = x25519Mod(bytesToIntLE(u));
+  var x2 = 1n, z2 = 0n, x3 = x1, z3 = 1n;
+  var swap = 0n, tmp;
+  for (var t = 254; t >= 0; t--) {
+    var bit = (e >> BigInt(t)) & 1n;
+    swap ^= bit;
+    if (swap === 1n) {
+      tmp = x2; x2 = x3; x3 = tmp;
+      tmp = z2; z2 = z3; z3 = tmp;
+    }
+    swap = bit;
+    var a = x25519Mod(x2 + z2);
+    var aa = x25519Mod(a * a);
+    var b = x25519Mod(x2 - z2);
+    var bb = x25519Mod(b * b);
+    var ee = x25519Mod(aa - bb);
+    var c = x25519Mod(x3 + z3);
+    var d = x25519Mod(x3 - z3);
+    var da = x25519Mod(d * a);
+    var cb = x25519Mod(c * b);
+    x3 = x25519Mod((da + cb) * (da + cb));
+    z3 = x25519Mod(x1 * x25519Mod((da - cb) * (da - cb)));
+    x2 = x25519Mod(aa * bb);
+    z2 = x25519Mod(ee * x25519Mod(aa + X25519_A24 * ee));
+  }
+  if (swap === 1n) {
+    tmp = x2; x2 = x3; x3 = tmp;
+    tmp = z2; z2 = z3; z3 = tmp;
+  }
+  var out = intToBytesLE(x25519Mod(x2 * x25519Pow(z2, X25519_P - 2n)), 32);
+  var allZero = true;
+  for (var i = 0; i < 32; i++) if (out[i] !== 0) { allZero = false; break; }
+  if (allZero) throw new Error('X25519 agreement produced an all-zero secret (low-order public key)');
+  return out;
+}
+
+var X25519_BASE = new Uint8Array(32);
+X25519_BASE[0] = 9;
+
+function x25519PublicKey(privateKey) {
+  return x25519(privateKey, X25519_BASE);
+}
+
+function randomBytes(n) {
+  var b = new Uint8Array(n);
+  global.crypto.getRandomValues(b);
+  return b;
 }
 
 // ----------------------------------------------------------------
@@ -35346,7 +35454,7 @@ function parseQuote(raw) {
 // ID token handling. The page only decodes the token: the gateway
 // verifies its signature against the provider's JWKS. What the
 // client itself must check before /auth is the key binding: the
-// nonce claim must be the base64url SHA-256 of its own
+// nonce claim must be the base64url SHA-256 of its own combined
 // encapsulation key (internal/appclient.KeyBindingNonce).
 
 function keyBindingNonce(encapsulationKey) {
@@ -36196,8 +36304,30 @@ global.XTCore = {
   CONFIG_EXTENSION_OID: CONFIG_EXTENSION_OID,
   sha256: function (b) { return NP.sha256(b); },
   sha512: function (b) { return NP.sha512(b); },
-  kemKeygen: function () { return NP.ml_kem768.keygen(); },
-  kemDecapsulate: function (ct, sk) { return NP.ml_kem768.decapsulate(ct, sk); }
+  x25519: x25519, x25519PublicKey: x25519PublicKey,
+  // The hybrid key pair, in the byte shapes the gateway works
+  // with: the public key is the ML-KEM-768 encapsulation key
+  // followed by the X25519 public key, and the secret key is
+  // the ML-KEM-768 secret key followed by the X25519 private
+  // key, so the page's state keeps treating both as plain byte
+  // strings. Decapsulation answers the combined ciphertext
+  // (ML-KEM ciphertext, then the host's ephemeral X25519
+  // public key) with the combined shared secret (ML-KEM shared
+  // secret, then the X25519 shared secret).
+  kemKeygen: function () {
+    var kem = NP.ml_kem768.keygen();
+    var xPriv = randomBytes(32);
+    return {
+      publicKey: concat(kem.publicKey, x25519PublicKey(xPriv)),
+      secretKey: concat(kem.secretKey, xPriv)
+    };
+  },
+  kemDecapsulate: function (ct, sk) {
+    var kemShared = NP.ml_kem768.decapsulate(
+      ct.subarray(0, ct.length - 32), sk.subarray(0, sk.length - 32));
+    var xShared = x25519(sk.subarray(sk.length - 32), ct.subarray(ct.length - 32));
+    return concat(kemShared, xShared);
+  }
 };
 
 })(typeof window !== 'undefined' ? window : globalThis);

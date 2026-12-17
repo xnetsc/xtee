@@ -16,7 +16,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -80,11 +79,11 @@ func run() error {
 	client := &http.Client{Timeout: 15 * time.Second}
 	ctx := context.Background()
 
-	dk, err := mlkem.GenerateKey768()
+	dk, err := appgw.GenerateHybridKey()
 	if err != nil {
 		return err
 	}
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	token, err := appclient.FetchBoundToken(ctx, client, *mint, ekBytes)
 	if err != nil {
 		return err
@@ -109,7 +108,7 @@ func run() error {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return err
 	}
-	if err := auth.Verify(rootPEM, *collat, expected, *user, dk.EncapsulationKey().Bytes(), policy); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user, dk.EncapsulationKey(), policy); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)

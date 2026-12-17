@@ -2,19 +2,27 @@ package appgw
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/cloudflare/circl/sign/ed448"
 )
 
 // Public-key login is the login method for deployments without
@@ -49,13 +57,29 @@ import (
 // Login key types, named as the TLS signature schemes are named
 // in the TLS parameter registries: the one vocabulary the
 // contract registration, the login request and the gateway's
-// checks and error reports all share. Adding a type is adding
-// one verifier and one classifier shape below; registrations,
-// the challenge flow and session establishment do not change.
+// checks and error reports all share. The wired set is the
+// signature schemes of the TLS 1.3 handshake, each an algorithm
+// of a published standard. Deliberately not wired: the
+// rsa_pkcs1_* schemes (TLS 1.3 does not permit PKCS#1 v1.5 for
+// handshake signatures), the brainpool schemes (no Go standard
+// library implementation exists), and mldsa44 and mldsa87 (not
+// called for; mldsa65 is the wired ML-DSA size). Adding a type
+// is adding one verifier and one classifier shape below;
+// registrations, the challenge flow and session establishment
+// do not change.
 const (
-	LoginKeyTypeEd25519   = "ed25519"
-	LoginKeyTypeECDSAP256 = "ecdsa_secp256r1_sha256"
-	LoginKeyTypeMLDSA65   = "mldsa65"
+	LoginKeyTypeEd25519       = "ed25519"
+	LoginKeyTypeEd448         = "ed448"
+	LoginKeyTypeECDSAP256     = "ecdsa_secp256r1_sha256"
+	LoginKeyTypeECDSAP384     = "ecdsa_secp384r1_sha384"
+	LoginKeyTypeECDSAP521     = "ecdsa_secp521r1_sha512"
+	LoginKeyTypeRSAPSSRSAE256 = "rsa_pss_rsae_sha256"
+	LoginKeyTypeRSAPSSRSAE384 = "rsa_pss_rsae_sha384"
+	LoginKeyTypeRSAPSSRSAE512 = "rsa_pss_rsae_sha512"
+	LoginKeyTypeRSAPSSPSS256  = "rsa_pss_pss_sha256"
+	LoginKeyTypeRSAPSSPSS384  = "rsa_pss_pss_sha384"
+	LoginKeyTypeRSAPSSPSS512  = "rsa_pss_pss_sha512"
+	LoginKeyTypeMLDSA65       = "mldsa65"
 )
 
 // Session key-negotiation types, named as the TLS named groups
@@ -63,9 +87,12 @@ const (
 // registration's recorded list, the login request's declaration
 // of the type it used, and the gateway's checks all use these
 // names. Adding a type is adding one encapsulator and one
-// classifier shape below.
+// classifier shape below. The one type wired is the hybrid of
+// RFC 10024, the post-quantum key agreement TLS 1.3
+// standardises; the pure ML-KEM groups stand in the TLS
+// registry only on a draft and are not used.
 const (
-	KemTypeMLKEM768 = "MLKEM768"
+	KemTypeX25519MLKEM768 = "X25519MLKEM768"
 )
 
 // pubkeyProvider is the provider name a public-key login carries
@@ -123,9 +150,18 @@ func SupportedKemTypes() []string {
 type loginKeyVerifier func(pubKey, message, signature []byte) error
 
 var loginKeyVerifiers = map[string]loginKeyVerifier{
-	LoginKeyTypeEd25519:   verifyEd25519Login,
-	LoginKeyTypeECDSAP256: verifyECDSAP256Login,
-	LoginKeyTypeMLDSA65:   verifyMLDSA65Login,
+	LoginKeyTypeEd25519:       verifyEd25519Login,
+	LoginKeyTypeEd448:         verifyEd448Login,
+	LoginKeyTypeECDSAP256:     ecdsaLoginVerifier(elliptic.P256(), sha256Digest),
+	LoginKeyTypeECDSAP384:     ecdsaLoginVerifier(elliptic.P384(), sha384Digest),
+	LoginKeyTypeECDSAP521:     ecdsaLoginVerifier(elliptic.P521(), sha512Digest),
+	LoginKeyTypeRSAPSSRSAE256: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA256, sha256Digest),
+	LoginKeyTypeRSAPSSRSAE384: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA384, sha384Digest),
+	LoginKeyTypeRSAPSSRSAE512: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA512, sha512Digest),
+	LoginKeyTypeRSAPSSPSS256:  rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA256, sha256Digest),
+	LoginKeyTypeRSAPSSPSS384:  rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA384, sha384Digest),
+	LoginKeyTypeRSAPSSPSS512:  rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA512, sha512Digest),
+	LoginKeyTypeMLDSA65:       verifyMLDSA65Login,
 }
 
 // verifyEd25519Login verifies an Ed25519 login signature. The
@@ -140,21 +176,41 @@ func verifyEd25519Login(pubKey, message, signature []byte) error {
 	return nil
 }
 
-// verifyECDSAP256Login verifies an ECDSA P-256 login signature.
-// The canonical public key form is the 65-byte uncompressed
-// SEC 1 point encoding; the signature is ASN.1 DER over the
-// SHA-256 digest of the message.
-func verifyECDSAP256Login(pubKey, message, signature []byte) error {
-	x, y := elliptic.Unmarshal(elliptic.P256(), pubKey)
-	if x == nil {
-		return fmt.Errorf("public key is not an uncompressed P-256 point")
+// verifyEd448Login verifies an Ed448 login signature. The
+// canonical public key form is the raw 57-byte key.
+func verifyEd448Login(pubKey, message, signature []byte) error {
+	if len(pubKey) != ed448.PublicKeySize {
+		return fmt.Errorf("Ed448 public key is %d bytes, want %d", len(pubKey), ed448.PublicKeySize)
 	}
-	digest := sha256.Sum256(message)
-	key := &ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}
-	if !ecdsa.VerifyASN1(key, digest[:], signature) {
-		return fmt.Errorf("ECDSA P-256 signature does not verify")
+	if !ed448.Verify(ed448.PublicKey(pubKey), message, signature, "") {
+		return fmt.Errorf("Ed448 signature does not verify")
 	}
 	return nil
+}
+
+// Message digests for the hash-named types, in the one place
+// both the ECDSA and the RSA-PSS verifiers take them from.
+func sha256Digest(message []byte) []byte { h := sha256.Sum256(message); return h[:] }
+func sha384Digest(message []byte) []byte { h := sha512.Sum384(message); return h[:] }
+func sha512Digest(message []byte) []byte { h := sha512.Sum512(message); return h[:] }
+
+// ecdsaLoginVerifier verifies an ECDSA login signature on one
+// curve under one message digest. The canonical public key form
+// is the uncompressed SEC 1 point encoding on the curve (65
+// bytes on P-256, 97 on P-384, 133 on P-521); the signature is
+// ASN.1 DER over the digest, as the TLS schemes carry it.
+func ecdsaLoginVerifier(curve elliptic.Curve, digestOf func([]byte) []byte) loginKeyVerifier {
+	return func(pubKey, message, signature []byte) error {
+		x, y := elliptic.Unmarshal(curve, pubKey)
+		if x == nil {
+			return fmt.Errorf("public key is not an uncompressed %s point", curve.Params().Name)
+		}
+		key := &ecdsa.PublicKey{Curve: curve, X: x, Y: y}
+		if !ecdsa.VerifyASN1(key, digestOf(message), signature) {
+			return fmt.Errorf("ECDSA %s signature does not verify", curve.Params().Name)
+		}
+		return nil
+	}
 }
 
 // verifyMLDSA65Login verifies an ML-DSA-65 login signature. The
@@ -170,33 +226,238 @@ func verifyMLDSA65Login(pubKey, message, signature []byte) error {
 	return nil
 }
 
-// classifyLoginKey determines a presented login public key's
-// actual type from the key bytes themselves. Every supported
-// type has exactly one canonical byte shape, and the shapes are
-// told apart by length and form: 32 bytes for Ed25519, the
-// 65-byte uncompressed point that lies on P-256 for ECDSA, and
-// the ML-DSA-65 encoding length with an encoding that parses
-// for ML-DSA. The second result is false when the bytes match
-// no supported shape: such a key has no determinable type, and
-// a login presenting it is refused rather than guessed at.
-func classifyLoginKey(pubKey []byte) (string, bool) {
-	switch {
-	case len(pubKey) == ed25519.PublicKeySize:
-		return LoginKeyTypeEd25519, true
-	case isP256Point(pubKey):
-		return LoginKeyTypeECDSAP256, true
-	case len(pubKey) == mldsa.MLDSA65().PublicKeySize():
-		if _, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pubKey); err == nil {
-			return LoginKeyTypeMLDSA65, true
-		}
-	}
-	return "", false
+// The RSA login key families, told apart by the algorithm of
+// the key's SubjectPublicKeyInfo: the rsa_pss_rsae_* types
+// carry an ordinary RSA key (algorithm rsaEncryption), the
+// rsa_pss_pss_* types an RSASSA-PSS key (algorithm
+// id-RSASSA-PSS). The hash in a type's name is a property of
+// the signature, not of the key bytes: one RSA key serves all
+// three hash variants of its family, so a key's shape
+// determines its family and the signature itself, verified
+// under the registered type, determines the rest.
+const (
+	rsaFamilyRSAE = "rsae"
+	rsaFamilyPSS  = "pss"
+)
+
+var (
+	oidRSAEncryption = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}
+	oidRSASSAPSS     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 10}
+	oidMGF1          = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
+	oidSHA256        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+	oidSHA384        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 2}
+	oidSHA512        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
+)
+
+// subjectPublicKeyInfo is the DER carrier of an RSA login
+// public key: the canonical byte form of every RSA type.
+type subjectPublicKeyInfo struct {
+	Algorithm        pkix.AlgorithmIdentifier
+	SubjectPublicKey asn1.BitString
 }
 
-// isP256Point reports whether b is the uncompressed SEC 1
-// encoding of a point on P-256.
-func isP256Point(b []byte) bool {
-	x, _ := elliptic.Unmarshal(elliptic.P256(), b)
+type rsaPublicKeyASN1 struct {
+	N *big.Int
+	E int
+}
+
+// parseRSALoginKey parses a presented RSA login public key in
+// its canonical SubjectPublicKeyInfo form and returns the key
+// and its family (rsaFamilyRSAE or rsaFamilyPSS), judged by
+// the SPKI algorithm alone.
+func parseRSALoginKey(pubKey []byte) (*rsa.PublicKey, string, error) {
+	var spki subjectPublicKeyInfo
+	rest, err := asn1.Unmarshal(pubKey, &spki)
+	if err != nil {
+		return nil, "", fmt.Errorf("public key is not a DER SubjectPublicKeyInfo: %w", err)
+	}
+	if len(rest) != 0 {
+		return nil, "", fmt.Errorf("public key carries %d trailing bytes after the SubjectPublicKeyInfo", len(rest))
+	}
+	var family string
+	switch {
+	case spki.Algorithm.Algorithm.Equal(oidRSAEncryption):
+		family = rsaFamilyRSAE
+	case spki.Algorithm.Algorithm.Equal(oidRSASSAPSS):
+		family = rsaFamilyPSS
+	default:
+		return nil, "", fmt.Errorf("SubjectPublicKeyInfo algorithm %s is not an RSA algorithm", spki.Algorithm.Algorithm)
+	}
+	if spki.SubjectPublicKey.BitLength%8 != 0 {
+		return nil, "", fmt.Errorf("SubjectPublicKeyInfo public key is not a whole number of bytes")
+	}
+	var inner rsaPublicKeyASN1
+	rest, err = asn1.Unmarshal(spki.SubjectPublicKey.Bytes, &inner)
+	if err != nil {
+		return nil, "", fmt.Errorf("SubjectPublicKeyInfo does not carry an RSA public key: %w", err)
+	}
+	if len(rest) != 0 {
+		return nil, "", fmt.Errorf("RSA public key carries %d trailing bytes", len(rest))
+	}
+	if inner.N == nil || inner.N.Sign() <= 0 || inner.E < 3 || inner.E%2 == 0 {
+		return nil, "", fmt.Errorf("RSA public key parameters are not usable (modulus or exponent invalid)")
+	}
+	return &rsa.PublicKey{N: inner.N, E: inner.E}, family, nil
+}
+
+// MarshalRSAPSSPublicKey returns the canonical byte form of an
+// RSA login public key under one of the rsa_pss_pss_* types:
+// the DER SubjectPublicKeyInfo whose algorithm is
+// id-RSASSA-PSS, with parameters restricting the key to the
+// given hash — that hash for the PSS hash and for the MGF1
+// hash, and a salt length equal to the hash's size — the form
+// TLS carries such keys in. Clients build their presented key
+// bytes with it; the gateway only ever parses the form.
+func MarshalRSAPSSPublicKey(key *rsa.PublicKey, hash crypto.Hash) ([]byte, error) {
+	hashOID, err := hashOID(hash)
+	if err != nil {
+		return nil, err
+	}
+	hashAlgID, err := asn1.Marshal(pkix.AlgorithmIdentifier{
+		Algorithm:  hashOID,
+		Parameters: asn1.RawValue{Tag: asn1.TagNull},
+	})
+	if err != nil {
+		return nil, err
+	}
+	params, err := asn1.Marshal(rsaPSSParameters{
+		HashAlgorithm: pkix.AlgorithmIdentifier{
+			Algorithm:  hashOID,
+			Parameters: asn1.RawValue{Tag: asn1.TagNull},
+		},
+		MGF: pkix.AlgorithmIdentifier{
+			Algorithm:  oidMGF1,
+			Parameters: asn1.RawValue{FullBytes: hashAlgID},
+		},
+		SaltLength: hash.Size(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	inner, err := asn1.Marshal(rsaPublicKeyASN1{N: key.N, E: key.E})
+	if err != nil {
+		return nil, err
+	}
+	return asn1.Marshal(subjectPublicKeyInfo{
+		Algorithm: pkix.AlgorithmIdentifier{
+			Algorithm:  oidRSASSAPSS,
+			Parameters: asn1.RawValue{FullBytes: params},
+		},
+		SubjectPublicKey: asn1.BitString{Bytes: inner, BitLength: len(inner) * 8},
+	})
+}
+
+// rsaPSSParameters is the RSASSA-PSS-params structure of the
+// rsa_pss_pss_* canonical form (RFC 8017 A.2.3); the trailer
+// field keeps its default and is not encoded.
+type rsaPSSParameters struct {
+	HashAlgorithm pkix.AlgorithmIdentifier `asn1:"optional,tag:0"`
+	MGF           pkix.AlgorithmIdentifier `asn1:"optional,tag:1"`
+	SaltLength    int                      `asn1:"optional,tag:2"`
+	TrailerField  int                      `asn1:"optional,tag:3,default:1"`
+}
+
+func hashOID(hash crypto.Hash) (asn1.ObjectIdentifier, error) {
+	switch hash {
+	case crypto.SHA256:
+		return oidSHA256, nil
+	case crypto.SHA384:
+		return oidSHA384, nil
+	case crypto.SHA512:
+		return oidSHA512, nil
+	}
+	return nil, fmt.Errorf("no RSASSA-PSS hash algorithm OID for %s", hash)
+}
+
+// rsaPSSLoginVerifier verifies an RSA-PSS login signature for
+// one family and hash: the presented key must be of the
+// family, and the signature must verify as RSA-PSS over the
+// type's digest with a salt length equal to the digest size,
+// the form the TLS schemes prescribe.
+func rsaPSSLoginVerifier(family string, hash crypto.Hash, digestOf func([]byte) []byte) loginKeyVerifier {
+	return func(pubKey, message, signature []byte) error {
+		key, fam, err := parseRSALoginKey(pubKey)
+		if err != nil {
+			return err
+		}
+		if fam != family {
+			return fmt.Errorf("public key is an %s key, not an %s key", rsaFamilyName(fam), rsaFamilyName(family))
+		}
+		opts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hash}
+		if err := rsa.VerifyPSS(key, hash, digestOf(message), signature, opts); err != nil {
+			return fmt.Errorf("RSA-PSS signature does not verify: %w", err)
+		}
+		return nil
+	}
+}
+
+func rsaFamilyName(family string) string {
+	if family == rsaFamilyPSS {
+		return "id-RSASSA-PSS"
+	}
+	return "rsaEncryption"
+}
+
+// classifyLoginKey determines a presented login public key's
+// actual types from the key bytes themselves. Every supported
+// type has exactly one canonical byte shape, and the shapes are
+// told apart by length and form: 32 bytes for Ed25519, 57 for
+// Ed448, the uncompressed point that lies on the curve for
+// ECDSA (its length naming the curve), the DER
+// SubjectPublicKeyInfo for RSA (its algorithm naming the
+// family), and the ML-DSA-65 encoding length with an encoding
+// that parses for ML-DSA. Most shapes name exactly one type;
+// an RSA shape names its family's three hash variants, among
+// which the registered type must stand — the signature,
+// verified under that type, is what tells them apart. The
+// second result is false when the bytes match no supported
+// shape: such a key has no determinable type, and a login
+// presenting it is refused rather than guessed at.
+func classifyLoginKey(pubKey []byte) ([]string, bool) {
+	switch {
+	case len(pubKey) == ed25519.PublicKeySize:
+		return []string{LoginKeyTypeEd25519}, true
+	case len(pubKey) == ed448.PublicKeySize:
+		return []string{LoginKeyTypeEd448}, true
+	case isECPoint(elliptic.P256(), pubKey):
+		return []string{LoginKeyTypeECDSAP256}, true
+	case isECPoint(elliptic.P384(), pubKey):
+		return []string{LoginKeyTypeECDSAP384}, true
+	case isECPoint(elliptic.P521(), pubKey):
+		return []string{LoginKeyTypeECDSAP521}, true
+	}
+	if _, family, err := parseRSALoginKey(pubKey); err == nil {
+		if family == rsaFamilyPSS {
+			return []string{LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512}, true
+		}
+		return []string{LoginKeyTypeRSAPSSRSAE256, LoginKeyTypeRSAPSSRSAE384, LoginKeyTypeRSAPSSRSAE512}, true
+	}
+	if len(pubKey) == mldsa.MLDSA65().PublicKeySize() {
+		if _, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pubKey); err == nil {
+			return []string{LoginKeyTypeMLDSA65}, true
+		}
+	}
+	return nil, false
+}
+
+// describeLoginKeyTypes renders a classified key's actual
+// types for the gateway's error reports: the one type, or the
+// family's list when the shape names several.
+func describeLoginKeyTypes(types []string) string {
+	quoted := make([]string, len(types))
+	for i, t := range types {
+		quoted[i] = fmt.Sprintf("%q", t)
+	}
+	if len(quoted) == 1 {
+		return quoted[0]
+	}
+	return "one of " + strings.Join(quoted, ", ")
+}
+
+// isECPoint reports whether b is the uncompressed SEC 1
+// encoding of a point on the curve.
+func isECPoint(curve elliptic.Curve, b []byte) bool {
+	x, _ := elliptic.Unmarshal(curve, b)
 	return x != nil
 }
 
@@ -206,26 +467,23 @@ func isP256Point(b []byte) bool {
 type kemEncapsulator func(kemKey []byte) (shared, ciphertext []byte, err error)
 
 var kemEncapsulators = map[string]kemEncapsulator{
-	KemTypeMLKEM768: encapsulateMLKEM768,
+	KemTypeX25519MLKEM768: encapsulateX25519MLKEM768,
 }
 
-func encapsulateMLKEM768(kemKey []byte) (shared, ciphertext []byte, err error) {
-	ek, err := mlkem.NewEncapsulationKey768(kemKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	shared, ciphertext = ek.Encapsulate()
-	return shared, ciphertext, nil
+func encapsulateX25519MLKEM768(kemKey []byte) (shared, ciphertext []byte, err error) {
+	return EncapsulateHybrid(kemKey)
 }
 
 // classifyKemKey determines a presented session negotiation
 // key's actual type from the key bytes themselves, by the same
 // rule as classifyLoginKey: the bytes must parse as the type's
-// encapsulation key. The second result is false when they parse
-// as no supported type.
+// encapsulation key. A bare ML-KEM-768 encapsulation key does
+// not parse as the hybrid's combined key (it lacks the X25519
+// half) and is refused here. The second result is false when
+// they parse as no supported type.
 func classifyKemKey(kemKey []byte) (string, bool) {
-	if _, err := mlkem.NewEncapsulationKey768(kemKey); err == nil {
-		return KemTypeMLKEM768, true
+	if _, _, err := ParseHybridEncapsulationKey(kemKey); err == nil {
+		return KemTypeX25519MLKEM768, true
 	}
 	return "", false
 }

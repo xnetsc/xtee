@@ -302,8 +302,8 @@ func TestLoginKeyCalls(t *testing.T) {
 	}
 	hexOf := func(h [32]byte) string { return "0x" + common.Bytes2Hex(h[:]) }
 	keys := []loginKeyInput{
-		{PubKeyHash: hexOf(h1), KeyType: "ed25519", KemTypes: []string{"MLKEM768"}},
-		{PubKeyHash: hexOf(h2), KeyType: "mldsa65", KemTypes: []string{"MLKEM768", "MLKEM1024"}},
+		{PubKeyHash: hexOf(h1), KeyType: "ed25519", KemTypes: []string{"X25519MLKEM768"}},
+		{PubKeyHash: hexOf(h2), KeyType: "mldsa65", KemTypes: []string{"X25519MLKEM768", "SecP256r1MLKEM768"}},
 	}
 	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	doc, err := loginKeyCalls(addr, big.NewInt(31337), keys, []string{hexOf(h3)})
@@ -344,7 +344,7 @@ func TestLoginKeyCalls(t *testing.T) {
 		t.Errorf("decoded key types = %v", args[1])
 	}
 	decodedKems, ok := args[2].([][]string)
-	if !ok || !reflect.DeepEqual(decodedKems, [][]string{{"MLKEM768"}, {"MLKEM768", "MLKEM1024"}}) {
+	if !ok || !reflect.DeepEqual(decodedKems, [][]string{{"X25519MLKEM768"}, {"X25519MLKEM768", "SecP256r1MLKEM768"}}) {
 		t.Errorf("decoded kem types = %v", args[2])
 	}
 	setParams, ok := set.Parameters.(map[string]interface{})
@@ -392,9 +392,9 @@ func TestLoginKeyCallsValidation(t *testing.T) {
 		remove []string
 	}{
 		"nothing to do":      {},
-		"zero hash":          {keys: []loginKeyInput{{PubKeyHash: "0x" + strings.Repeat("00", 32), KeyType: "ed25519", KemTypes: []string{"MLKEM768"}}}},
-		"short hash":         {keys: []loginKeyInput{{PubKeyHash: "0x1234", KeyType: "ed25519", KemTypes: []string{"MLKEM768"}}}},
-		"empty key type":     {keys: []loginKeyInput{{PubKeyHash: good, KemTypes: []string{"MLKEM768"}}}},
+		"zero hash":          {keys: []loginKeyInput{{PubKeyHash: "0x" + strings.Repeat("00", 32), KeyType: "ed25519", KemTypes: []string{"X25519MLKEM768"}}}},
+		"short hash":         {keys: []loginKeyInput{{PubKeyHash: "0x1234", KeyType: "ed25519", KemTypes: []string{"X25519MLKEM768"}}}},
+		"empty key type":     {keys: []loginKeyInput{{PubKeyHash: good, KemTypes: []string{"X25519MLKEM768"}}}},
 		"no kem types":       {keys: []loginKeyInput{{PubKeyHash: good, KeyType: "ed25519"}}},
 		"empty kem type":     {keys: []loginKeyInput{{PubKeyHash: good, KeyType: "ed25519", KemTypes: []string{""}}}},
 		"remove a zero hash": {remove: []string{"0x" + strings.Repeat("00", 32)}},

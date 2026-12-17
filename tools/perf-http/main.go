@@ -1,9 +1,10 @@
 // Command perf-http benchmarks the framework host's app-facing
-// HTTP service: /auth throughput (OAuth verification plus ML-KEM
-// session establishment), and session-envelope POST /notes and
-// GET /notes against the example business library. The client side
-// mirrors tools/e2e-appclient: each authentication generates a
-// fresh ML-KEM key, fetches an identity token bound to that key
+// HTTP service: /auth throughput (OAuth verification plus
+// X25519MLKEM768 hybrid session establishment), and
+// session-envelope POST /notes and GET /notes against the
+// example business library. The client side mirrors
+// tools/e2e-appclient: each authentication generates a fresh
+// hybrid key, fetches an identity token bound to that key
 // from the test minter, verifies the /auth response's attestation
 // binding (identity certificate quote chain, measurement, response
 // signature) before using the session, derives the session key,
@@ -16,7 +17,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
@@ -68,11 +68,11 @@ type session struct {
 // attestation verification, decapsulation) and returns the
 // established session.
 func authenticate(base, _ string) (*session, error) {
-	dk, err := mlkem.GenerateKey768()
+	dk, err := appgw.GenerateHybridKey()
 	if err != nil {
 		return nil, err
 	}
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	token, err := appclient.FetchBoundToken(context.Background(), client, authConfig.mint, ekBytes)
 	if err != nil {
 		return nil, err
@@ -95,7 +95,7 @@ func authenticate(base, _ string) (*session, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return nil, err
 	}
-	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, dk.EncapsulationKey().Bytes(), authConfig.policy); err != nil {
+	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, dk.EncapsulationKey(), authConfig.policy); err != nil {
 		return nil, fmt.Errorf("auth response verification: %w", err)
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)

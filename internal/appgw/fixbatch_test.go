@@ -2,7 +2,6 @@ package appgw
 
 import (
 	"context"
-	"crypto/mlkem"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -178,11 +177,11 @@ func boundGoogleToken(t *testing.T, f *oauthFixture, ekBytes []byte) string {
 // session is created.
 func TestAuthSignerFailureLeavesNoSession(t *testing.T) {
 	f := newOAuthFixture(t)
-	dk, err := mlkem.GenerateKey768()
+	dk, err := GenerateHybridKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	token := boundGoogleToken(t, f, ekBytes)
 
 	// Sign failure: session created, then deleted on the way out.
@@ -232,11 +231,11 @@ func TestAuthResponseReplayedAgainstDifferentKeyRejected(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	dk, err := mlkem.GenerateKey768()
+	dk, err := GenerateHybridKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	status, raw := postAuth(t, ts.URL, boundGoogleToken(t, f, ekBytes), ekBytes)
 	if status != http.StatusOK {
 		t.Fatalf("/auth status = %d, body = %s", status, raw)
@@ -263,11 +262,11 @@ func TestAuthResponseReplayedAgainstDifferentKeyRejected(t *testing.T) {
 		t.Fatalf("response does not verify for its own client key: %v", err)
 	}
 
-	other, err := mlkem.GenerateKey768()
+	other, err := GenerateHybridKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherHash := sha256.Sum256(other.EncapsulationKey().Bytes())
+	otherHash := sha256.Sum256(other.EncapsulationKey())
 	digest = AuthResponseDigest(authResp.SessionID, authResp.KemCiphertext, authResp.ExpiresAt, authResp.UserID, otherHash[:])
 	if err := mldsa.Verify(pub, digest, sig, nil); err == nil {
 		t.Fatal("captured /auth response verifies against a different client key")

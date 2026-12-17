@@ -2,9 +2,10 @@
 // of the framework host. It performs session establishment exactly
 // as a production app client does:
 //
-//   - it generates an ML-KEM-768 key pair and obtains an identity
-//     token bound to that key (the key's SHA-256 hash rides in the
-//     token's nonce claim, under the provider's signature);
+//   - it generates an X25519MLKEM768 hybrid key pair and obtains
+//     an identity token bound to that key (the combined key's
+//     SHA-256 hash rides in the token's nonce claim, under the
+//     provider's signature);
 //   - it submits token and key to /auth;
 //   - it verifies the /auth response's attestation binding before
 //     using the session: the host's RA-TLS identity certificate
@@ -23,7 +24,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
 	"flag"
@@ -90,11 +90,11 @@ func run() error {
 	client := &http.Client{Timeout: 15 * time.Second}
 	ctx := context.Background()
 
-	dk, err := mlkem.GenerateKey768()
+	dk, err := appgw.GenerateHybridKey()
 	if err != nil {
 		return err
 	}
-	ekBytes := dk.EncapsulationKey().Bytes()
+	ekBytes := dk.EncapsulationKey()
 	token, err := appclient.FetchBoundToken(ctx, client, *mint, ekBytes)
 	if err != nil {
 		return err

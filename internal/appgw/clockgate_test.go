@@ -2,7 +2,6 @@ package appgw
 
 import (
 	"context"
-	"crypto/mlkem"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -49,11 +48,11 @@ func TestClockGateRefusesUntilInitialised(t *testing.T) {
 
 	postAuth := func() int {
 		t.Helper()
-		dk, err := mlkem.GenerateKey768()
+		dk, err := GenerateHybridKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		ekBytes := dk.EncapsulationKey().Bytes()
+		ekBytes := dk.EncapsulationKey()
 		claims := validClaims(googleIssuer, googleClientID, "user-gate")
 		claims["nonce"] = keyBindingNonce(ekBytes)
 		token := mintToken(t, f.googleKey, "google-1", claims)

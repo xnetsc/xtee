@@ -565,7 +565,7 @@ func loginKeyCalls(contract common.Address, chainID *big.Int, keys []loginKeyInp
 				return nil, fmt.Errorf("login key %s carries no key type; name the key's type (for example \"ed25519\")", k.PubKeyHash)
 			}
 			if len(k.KemTypes) == 0 {
-				return nil, fmt.Errorf("login key %s lists no session key-negotiation types; record every type the key may use (for example \"MLKEM768\")", k.PubKeyHash)
+				return nil, fmt.Errorf("login key %s lists no session key-negotiation types; record every type the key may use (for example \"X25519MLKEM768\")", k.PubKeyHash)
 			}
 			for _, kt := range k.KemTypes {
 				if kt == "" {

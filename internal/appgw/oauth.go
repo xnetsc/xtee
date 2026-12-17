@@ -91,11 +91,11 @@ func b64urlDecode(s string) ([]byte, error) {
 // "apple" or "demo") and returns the user id (the token subject) and the
 // token's nonce claim. The nonce is how the client's key-negotiation
 // public key participates in the OAuth flow: the client places the
-// SHA-256 hash of its ML-KEM encapsulation key in the nonce when it
-// starts the flow, the provider signs it into the token, and the
-// caller of Verify (the /auth handler) checks the submitted key
-// against it. Verify returns the nonce as found, possibly empty;
-// requiring its presence is the handler's decision.
+// SHA-256 hash of its combined (X25519MLKEM768) encapsulation key
+// in the nonce when it starts the flow, the provider signs it into
+// the token, and the caller of Verify (the /auth handler) checks
+// the submitted key against it. Verify returns the nonce as found,
+// possibly empty; requiring its presence is the handler's decision.
 func (v *OAuthVerifier) Verify(ctx context.Context, provider, token string) (string, string, error) {
 	var issuers, audiences []string
 	var jwksURL string

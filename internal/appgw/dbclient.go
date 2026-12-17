@@ -1,7 +1,8 @@
 // Package appgw is the application gateway that runs inside the
 // combined node of the trusted framework: it authenticates app
 // clients with Google or Apple OAuth, establishes a per-session
-// encrypted channel by ML-KEM key agreement at authentication time,
+// encrypted channel by X25519MLKEM768 hybrid key agreement at
+// authentication time,
 // stores sessions in the node's own database, and forwards
 // decrypted requests in plaintext over a Unix socket to the
 // business logic.

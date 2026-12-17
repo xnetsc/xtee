@@ -335,7 +335,8 @@ func rowInt64(v any) (int64, bool) {
 }
 
 // DeriveSessionKey derives the session encryption key from the
-// ML-KEM shared secret and the session id.
+// shared secret the session key negotiation produced and the
+// session id.
 func DeriveSessionKey(sharedSecret []byte, sessionID string) ([]byte, error) {
 	return hkdf.Key(sha256.New, sharedSecret, []byte(sessionID), "rqlite-ratls app session v1", 32)
 }

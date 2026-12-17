@@ -1,19 +1,23 @@
 // Package appclient provides the app client side of session
 // establishment with a framework host: obtaining an ID token bound
-// to a freshly generated ML-KEM key, and verifying the host's
-// attestation binding on the /auth response before the session is
-// used. It is shared by the test and benchmark tools; a production
-// app client performs exactly the same steps.
+// to a freshly generated hybrid (X25519MLKEM768) key, and
+// verifying the host's attestation binding on the /auth response
+// before the session is used. It is shared by the test and
+// benchmark tools; a production app client performs exactly the
+// same steps.
 package appclient
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
@@ -25,16 +29,18 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/cloudflare/circl/sign/ed448"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
-// KeyBindingNonce computes the nonce that binds an ML-KEM-768
-// encapsulation key to an ID token: the base64url encoding (no
-// padding) of the SHA-256 hash of the key bytes. The client places
-// this value in the OAuth flow, the provider signs it into the
-// token, and the host checks the submitted key against it.
+// KeyBindingNonce computes the nonce that binds a combined
+// (X25519MLKEM768) encapsulation key to an ID token: the
+// base64url encoding (no padding) of the SHA-256 hash of the
+// combined key bytes. The client places this value in the OAuth
+// flow, the provider signs it into the token, and the host
+// checks the submitted key against it.
 func KeyBindingNonce(encapsulationKey []byte) string {
 	h := sha256.Sum256(encapsulationKey)
 	return base64.RawURLEncoding.EncodeToString(h[:])
@@ -111,6 +117,105 @@ func NewECDSAP256PubkeyLogin(key *ecdsa.PrivateKey) *PubkeyLogin {
 			return ecdsa.SignASN1(rand.Reader, key, digest[:])
 		},
 	}
+}
+
+// NewECDSAP384PubkeyLogin builds the credential for an ECDSA
+// P-384 login key. The public key's canonical form is the
+// uncompressed SEC 1 point encoding; signatures are ASN.1 DER
+// over the message's SHA-384 digest, the gateway's form.
+func NewECDSAP384PubkeyLogin(key *ecdsa.PrivateKey) *PubkeyLogin {
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeECDSAP384,
+		PublicKey: elliptic.Marshal(elliptic.P384(), key.X, key.Y),
+		sign: func(message []byte) ([]byte, error) {
+			digest := sha512.Sum384(message)
+			return ecdsa.SignASN1(rand.Reader, key, digest[:])
+		},
+	}
+}
+
+// NewECDSAP521PubkeyLogin builds the credential for an ECDSA
+// P-521 login key. The public key's canonical form is the
+// uncompressed SEC 1 point encoding; signatures are ASN.1 DER
+// over the message's SHA-512 digest, the gateway's form.
+func NewECDSAP521PubkeyLogin(key *ecdsa.PrivateKey) *PubkeyLogin {
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeECDSAP521,
+		PublicKey: elliptic.Marshal(elliptic.P521(), key.X, key.Y),
+		sign: func(message []byte) ([]byte, error) {
+			digest := sha512.Sum512(message)
+			return ecdsa.SignASN1(rand.Reader, key, digest[:])
+		},
+	}
+}
+
+// NewEd448PubkeyLogin builds the credential for an Ed448 login
+// key.
+func NewEd448PubkeyLogin(key ed448.PrivateKey) *PubkeyLogin {
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeEd448,
+		PublicKey: key.Public().(ed448.PublicKey),
+		sign: func(message []byte) ([]byte, error) {
+			return ed448.Sign(key, message, ""), nil
+		},
+	}
+}
+
+// NewRSAPubkeyLogin builds the credential for an RSA login key
+// under one of the RSA-PSS types (the appgw.LoginKeyTypeRSAPSS*
+// names). The type fixes both the public key's canonical form
+// and the signature: under an rsa_pss_rsae_* type the key bytes
+// are the ordinary SubjectPublicKeyInfo of the RSA key; under
+// an rsa_pss_pss_* type they are the id-RSASSA-PSS
+// SubjectPublicKeyInfo restricted to the type's hash
+// (appgw.MarshalRSAPSSPublicKey). Signatures are RSA-PSS over
+// the type's digest with a salt length equal to the digest
+// size, the form the TLS schemes prescribe.
+func NewRSAPubkeyLogin(keyType string, key *rsa.PrivateKey) (*PubkeyLogin, error) {
+	var hash crypto.Hash
+	var pubKey []byte
+	var err error
+	switch keyType {
+	case appgw.LoginKeyTypeRSAPSSRSAE256, appgw.LoginKeyTypeRSAPSSPSS256:
+		hash = crypto.SHA256
+	case appgw.LoginKeyTypeRSAPSSRSAE384, appgw.LoginKeyTypeRSAPSSPSS384:
+		hash = crypto.SHA384
+	case appgw.LoginKeyTypeRSAPSSRSAE512, appgw.LoginKeyTypeRSAPSSPSS512:
+		hash = crypto.SHA512
+	default:
+		return nil, fmt.Errorf("key type %q is not an RSA login key type", keyType)
+	}
+	switch keyType {
+	case appgw.LoginKeyTypeRSAPSSRSAE256, appgw.LoginKeyTypeRSAPSSRSAE384, appgw.LoginKeyTypeRSAPSSRSAE512:
+		pubKey, err = x509.MarshalPKIXPublicKey(key.Public())
+		if err != nil {
+			return nil, err
+		}
+	default:
+		pubKey, err = appgw.MarshalRSAPSSPublicKey(&key.PublicKey, hash)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &PubkeyLogin{
+		KeyType:   keyType,
+		PublicKey: pubKey,
+		sign: func(message []byte) ([]byte, error) {
+			var digest []byte
+			switch hash {
+			case crypto.SHA256:
+				h := sha256.Sum256(message)
+				digest = h[:]
+			case crypto.SHA384:
+				h := sha512.Sum384(message)
+				digest = h[:]
+			case crypto.SHA512:
+				h := sha512.Sum512(message)
+				digest = h[:]
+			}
+			return rsa.SignPSS(rand.Reader, key, hash, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hash})
+		},
+	}, nil
 }
 
 // NewMLDSA65PubkeyLogin builds the credential for an ML-DSA-65

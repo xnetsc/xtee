@@ -2,19 +2,25 @@ package appclient_test
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/ed448"
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
@@ -60,12 +66,35 @@ func (g *stubPubkeyGateway) handler(t *testing.T) http.Handler {
 	return mux
 }
 
+// parseRSASPki reads an RSA public key out of its DER
+// SubjectPublicKeyInfo, of either RSA algorithm form. The
+// standard library's x509 parser knows no RSASSA-PSS public
+// keys, so the stub gateway walks the DER itself, as the real
+// gateway does by its own parser.
+func parseRSASPki(der []byte) *rsa.PublicKey {
+	var spki struct {
+		Algorithm        pkix.AlgorithmIdentifier
+		SubjectPublicKey asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(der, &spki); err != nil {
+		return nil
+	}
+	var inner struct {
+		N *big.Int
+		E int
+	}
+	if _, err := asn1.Unmarshal(spki.SubjectPublicKey.Bytes, &inner); err != nil || inner.N == nil {
+		return nil
+	}
+	return &rsa.PublicKey{N: inner.N, E: inner.E}
+}
+
 func TestAuthenticatePubkey(t *testing.T) {
-	dk, err := mlkem.GenerateKey768()
+	dk, err := appgw.GenerateHybridKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	kemBytes := dk.EncapsulationKey().Bytes()
+	kemBytes := dk.EncapsulationKey()
 
 	cases := map[string]struct {
 		build  func(t *testing.T) *appclient.PubkeyLogin
@@ -116,6 +145,101 @@ func TestAuthenticatePubkey(t *testing.T) {
 				return mldsa.Verify(pub, message, sig, nil) == nil
 			},
 		},
+		appgw.LoginKeyTypeEd448: {
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				_, priv, err := ed448.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return appclient.NewEd448PubkeyLogin(priv)
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				return ed448.Verify(ed448.PublicKey(pubKey), message, sig, "")
+			},
+		},
+		appgw.LoginKeyTypeECDSAP384: {
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return appclient.NewECDSAP384PubkeyLogin(priv)
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				x, y := elliptic.Unmarshal(elliptic.P384(), pubKey)
+				if x == nil {
+					return false
+				}
+				digest := sha512.Sum384(message)
+				return ecdsa.VerifyASN1(&ecdsa.PublicKey{Curve: elliptic.P384(), X: x, Y: y}, digest[:], sig)
+			},
+		},
+		appgw.LoginKeyTypeECDSAP521: {
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				priv, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return appclient.NewECDSAP521PubkeyLogin(priv)
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				x, y := elliptic.Unmarshal(elliptic.P521(), pubKey)
+				if x == nil {
+					return false
+				}
+				digest := sha512.Sum512(message)
+				return ecdsa.VerifyASN1(&ecdsa.PublicKey{Curve: elliptic.P521(), X: x, Y: y}, digest[:], sig)
+			},
+		},
+	}
+	// The six RSA types share one generated RSA key; the stub
+	// verifies each under its type's hash through the standard
+	// library's own SPKI parser, a different code path from the
+	// gateway's.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaHashes := map[string]crypto.Hash{
+		appgw.LoginKeyTypeRSAPSSRSAE256: crypto.SHA256,
+		appgw.LoginKeyTypeRSAPSSRSAE384: crypto.SHA384,
+		appgw.LoginKeyTypeRSAPSSRSAE512: crypto.SHA512,
+		appgw.LoginKeyTypeRSAPSSPSS256:  crypto.SHA256,
+		appgw.LoginKeyTypeRSAPSSPSS384:  crypto.SHA384,
+		appgw.LoginKeyTypeRSAPSSPSS512:  crypto.SHA512,
+	}
+	for keyType, hash := range rsaHashes {
+		cases[keyType] = struct {
+			build  func(t *testing.T) *appclient.PubkeyLogin
+			verify func(pubKey, message, sig []byte) bool
+		}{
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				login, err := appclient.NewRSAPubkeyLogin(keyType, rsaKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return login
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				pub := parseRSASPki(pubKey)
+				if pub == nil {
+					return false
+				}
+				var digest []byte
+				switch hash {
+				case crypto.SHA256:
+					h := sha256.Sum256(message)
+					digest = h[:]
+				case crypto.SHA384:
+					h := sha512.Sum384(message)
+					digest = h[:]
+				case crypto.SHA512:
+					h := sha512.Sum512(message)
+					digest = h[:]
+				}
+				return rsa.VerifyPSS(pub, hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hash}) == nil
+			},
+		}
 	}
 	for keyType, tc := range cases {
 		t.Run(keyType, func(t *testing.T) {
@@ -127,7 +251,7 @@ func TestAuthenticatePubkey(t *testing.T) {
 			ts := httptest.NewServer(gw.handler(t))
 			defer ts.Close()
 
-			resp, err := appclient.AuthenticatePubkey(context.Background(), ts.Client(), ts.URL, login, appgw.KemTypeMLKEM768, kemBytes)
+			resp, err := appclient.AuthenticatePubkey(context.Background(), ts.Client(), ts.URL, login, appgw.KemTypeX25519MLKEM768, kemBytes)
 			if err != nil {
 				t.Fatalf("AuthenticatePubkey: %v", err)
 			}
@@ -143,8 +267,8 @@ func TestAuthenticatePubkey(t *testing.T) {
 			if gw.got["challenge"] != "the-challenge" {
 				t.Fatalf("request challenge = %v, want the issued challenge", gw.got["challenge"])
 			}
-			if gw.got["kemType"] != appgw.KemTypeMLKEM768 {
-				t.Fatalf("request kemType = %v, want %s", gw.got["kemType"], appgw.KemTypeMLKEM768)
+			if gw.got["kemType"] != appgw.KemTypeX25519MLKEM768 {
+				t.Fatalf("request kemType = %v, want %s", gw.got["kemType"], appgw.KemTypeX25519MLKEM768)
 			}
 			gotKey, _ := base64.StdEncoding.DecodeString(gw.got["publicKey"].(string))
 			if string(gotKey) != string(login.PublicKey) {

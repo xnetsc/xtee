@@ -3,7 +3,8 @@
 // signed Google-shaped identity tokens. A token request may carry
 // a "nonce" query parameter, which is signed into the token as its
 // nonce claim: that is how the tests bind a token to the exact
-// ML-KEM encapsulation key the app client will submit to /auth.
+// combined (X25519MLKEM768) encapsulation key the app client
+// will submit to /auth.
 // It also prints one unbound token at startup. Used by the e2e and
 // perf scripts only; not part of any deployment.
 //
