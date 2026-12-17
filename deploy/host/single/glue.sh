@@ -191,6 +191,29 @@ EMBED_DIR=$(mktemp -d)
 trap 'rm -rf "$EMBED_DIR"' EXIT
 
 # ---------------------------------------------------------------------------
+# Bootstrap tools: this run fetches a repository key with
+# curl and gpg before anything else, downloads release
+# assets with curl, and the kernel check at the end
+# disassembles the running kernel. A clean Ubuntu does not
+# necessarily carry the tools; install what is missing,
+# naming it. (apt-get itself is the one tool every Ubuntu
+# has.)
+# ---------------------------------------------------------------------------
+BOOTSTRAP_PKGS=()
+command -v curl >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(curl ca-certificates)
+command -v gpg >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(gnupg)
+command -v objdump >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
+command -v readelf >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
+command -v zstd >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(zstd)
+command -v xz >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(xz-utils)
+command -v lz4 >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(lz4)
+if [ "${#BOOTSTRAP_PKGS[@]}" -gt 0 ]; then
+  say "installing the bootstrap tools this script needs: ${BOOTSTRAP_PKGS[*]}"
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${BOOTSTRAP_PKGS[@]}"
+fi
+
+# ---------------------------------------------------------------------------
 # Embedded files. Each write_* function materializes one
 # file embedded in this script (the entry program, the
 # manifest template, the trusted-file generator, the kernel
@@ -460,27 +483,8 @@ fi
 say "self-check passed"
 
 # ---------------------------------------------------------------------------
-# Bootstrap tools for the kernel check: it disassembles the
-# running kernel, and a minimal base system does not
-# necessarily carry the tools. Install what is missing,
-# naming it.
-# ---------------------------------------------------------------------------
-BOOTSTRAP_PKGS=()
-command -v curl >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(curl ca-certificates)
-command -v gpg >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(gnupg)
-command -v objdump >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
-command -v readelf >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
-command -v zstd >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(zstd)
-command -v xz >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(xz-utils)
-command -v lz4 >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(lz4)
-if [ "${#BOOTSTRAP_PKGS[@]}" -gt 0 ]; then
-  say "installing the tools the kernel check needs: ${BOOTSTRAP_PKGS[*]}"
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${BOOTSTRAP_PKGS[@]}"
-fi
-
-# ---------------------------------------------------------------------------
-# Step 3, the kernel step, last: the embedded
+# Step 3, the kernel step, last (its tools were installed
+# with the bootstrap set at the top of this run): the embedded
 # update-kernel.sh is the one implementation. It checks
 # first and replaces only on failure. When it has just
 # installed the fixed kernel, this run ends with the reboot
