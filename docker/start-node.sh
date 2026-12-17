@@ -30,6 +30,18 @@
 #               port 3000 (default: 3000)
 #   --name      container name (default: ratls-node)
 #
+# Before the node starts, this script runs the bundle's
+# update-kernel.sh on this host: the kernel step. The node
+# needs the host kernel to carry the SGX EAUG/EREMOVE race
+# fix; the step checks the running kernel for the fix and
+# replaces it only when the fix is absent. When it has just
+# installed the fixed kernel, the fix is not in effect until
+# the host reboots, so this script stops there, with the
+# step's reboot notice, instead of starting the node on the
+# unfixed kernel; rerunning this script after the reboot
+# starts the node. The step runs as root (it re-runs itself
+# through sudo when needed).
+#
 # The image comes from ratls-node.tar next to this script when
 # that file is present: its .sha256 is verified first when
 # present too, and the tar is loaded with docker load, so the
@@ -89,6 +101,27 @@ if [ ! -e /dev/sgx_enclave ]; then
   echo "start-node: /dev/sgx_enclave is not present; the node runs only on SGX hardware" >&2
   exit 1
 fi
+
+# The kernel step (see the header): a complete bundle always
+# carries update-kernel.sh next to this script; its absence
+# means the bundle is damaged, and the step's own failure
+# stops the start, because the node must not run on a kernel
+# the step could not check.
+if [ ! -f update-kernel.sh ]; then
+  echo "start-node: update-kernel.sh is missing next to this script; the bundle is incomplete (rebuild it with docker/finalize.sh)" >&2
+  exit 1
+fi
+KOUT=$(bash update-kernel.sh 2>&1) && KRC=0 || KRC=$?
+printf '%s\n' "$KOUT"
+if [ "$KRC" != "0" ]; then
+  echo "start-node: the kernel step failed (see its output above); the node was not started" >&2
+  exit 1
+fi
+case "$KOUT" in
+  *KERNEL_STEP_RESULT=installed-reboot-required*)
+    echo "start-node: the fixed kernel is installed but is not the running kernel yet; reboot this host, then run this script again to start the node" >&2
+    exit 1 ;;
+esac
 
 if [ -f ratls-node.tar ]; then
   if [ -f ratls-node.tar.sha256 ]; then

@@ -18,6 +18,13 @@
 # update, and it ends with a self-check that names anything
 # still missing. It installs:
 #
+#   * the fixed host kernel, through the kernel step in
+#     deploy/kernel/update-kernel.sh: the running kernel is
+#     checked for the SGX EAUG/EREMOVE race fix and replaced
+#     only when the fix is absent; when a replacement
+#     happens, the fix takes effect only at the next reboot,
+#     and the reboot notice is repeated as this script's
+#     final output, after the self-check;
 #   * the Intel SGX runtime: the PSW with the AESM service
 #     (enabled and running as the system aesmd service), the
 #     DCAP quote components and the QCNL configuration, with
@@ -66,6 +73,10 @@
 #   QCNL_DIR            PCCS channel (default: /qcnl)
 #   SIGN_KEY            enclave signing key path (default:
 #                       $CONFIG_DIR/enclave-key.pem)
+#   KERNEL_RELEASE, KERNEL_ASSET_BASE, KERNEL_RELEASE_REPO,
+#   KERNEL_RELEASE_TAG  passed through to the kernel step
+#                       (deploy/kernel/update-kernel.sh); see
+#                       that script for their meaning.
 #
 # Run it as root (or through sudo, which it re-execs).
 set -euo pipefail
@@ -95,6 +106,34 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 say() { printf 'prepare-host: %s\n' "$*"; }
+
+# ---------------------------------------------------------------------------
+# The kernel step: the one implementation is
+# deploy/kernel/update-kernel.sh in this checkout. It checks
+# the running kernel for the SGX EAUG/EREMOVE race fix by
+# disassembly and replaces the kernel only when the fix is
+# absent; a host whose kernel already carries the fix (this
+# fixed kernel itself, or any other build of the same fix)
+# makes the step a no-op. When it installs the fixed kernel,
+# the fix is not in effect until the host reboots: remember
+# that here and repeat the notice as this script's final
+# output, after the self-check.
+# ---------------------------------------------------------------------------
+KERNEL_SCRIPT=$REPO_DIR/deploy/kernel/update-kernel.sh
+[ -f "$KERNEL_SCRIPT" ] || {
+  echo "prepare-host: $KERNEL_SCRIPT is missing; this checkout is incomplete (the kernel step is part of the preparation)" >&2
+  exit 1
+}
+KERNEL_REBOOT=0
+KERNEL_OUT=$(bash "$KERNEL_SCRIPT" 2>&1) || {
+  printf '%s\n' "$KERNEL_OUT"
+  echo "prepare-host: the kernel step failed (see its output above); the host is not prepared" >&2
+  exit 1
+}
+printf '%s\n' "$KERNEL_OUT"
+case "$KERNEL_OUT" in
+  *KERNEL_STEP_RESULT=installed-reboot-required*) KERNEL_REBOOT=1 ;;
+esac
 
 # ---------------------------------------------------------------------------
 # Packages: the SGX runtime and the Gramine tooling's needs.
@@ -370,3 +409,24 @@ if [ "$FAIL" != "0" ]; then
   exit 1
 fi
 say "self-check passed: the host is ready. Next: fill in $CONFIG_DIR/config.env, have the deployment system deliver the payload to its drop point, and call: ratls-node-host start"
+if [ "$KERNEL_REBOOT" = "1" ]; then
+  cat <<EOF
+
+====================================================================
+  KERNEL REPLACED: A REBOOT IS REQUIRED
+
+  The kernel step installed the fixed kernel and set it as
+  the boot target, but this host is still RUNNING the
+  unfixed kernel. The EAUG/EREMOVE race fix is NOT in
+  effect, and the node must not be started, until the host
+  reboots into the new kernel.
+
+  Reboot at the next maintenance moment, then rerun this
+  script (it is idempotent and will report the kernel step
+  as a no-op) before the first node start. The previous
+  kernel remains installed and listed in the boot menu as
+  the fallback entry.
+====================================================================
+
+EOF
+fi

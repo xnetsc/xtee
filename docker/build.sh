@@ -10,6 +10,9 @@
 #                             their own wallet, through contract-deploy
 #   contract-deploy           the operator-side deployment tool binary
 #   start-*.sh                paired start scripts, copied into docker/dist
+#   update-kernel.sh          the host kernel step, copied from
+#                             deploy/kernel/; start-node.sh runs it on
+#                             the run machine's host before starting
 #   .env                      the configuration this build used
 #
 # No build step uses a private key. Contract deployment and
@@ -395,7 +398,8 @@ if [ "${FINALIZE:-0}" = "1" ]; then
 fi
 
 cp docker/start-node.sh docker/start-node-direct.sh "$DIST/"
-chmod +x "$DIST/"start-*.sh
+cp deploy/kernel/update-kernel.sh "$DIST/"
+chmod +x "$DIST/"start-*.sh "$DIST/update-kernel.sh"
 [ -f .env ] && cp .env "$DIST/.env"
 
 if [ "${FINALIZE:-0}" = "1" ]; then

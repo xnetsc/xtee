@@ -11,10 +11,12 @@ configuration set.
 The split of responsibilities in this form:
 
 * **The environment layer** (this directory, installed once per
-  host by `prepare-host.sh`): the Intel SGX runtime with the
-  system AESM service, the DCAP quote components and QCNL
-  configuration, the patched Gramine release asset, the entry
-  program `ratls-node-host`, and the manifest template it renders.
+  host by `prepare-host.sh`): the fixed host kernel (the kernel
+  step in `deploy/kernel/`, invoked by the preparation script),
+  the Intel SGX runtime with the system AESM service, the DCAP
+  quote components and QCNL configuration, the patched Gramine
+  release asset, the entry program `ratls-node-host`, and the
+  manifest template it renders.
   These belong to the host, are versioned with the environment,
   and are never pushed by the deployment system.
 * **The application payload** (pushed by the deployment system):
@@ -91,6 +93,22 @@ location. The enclave never starts from Spug's path.
    ```
    bash deploy/host/prepare-host.sh
    ```
+
+   Its first step is the kernel step (`deploy/kernel/update-kernel.sh`,
+   the one implementation, shared with the container form): the
+   running kernel is checked by disassembly for the SGX
+   EAUG/EREMOVE race fix and replaced only when the fix is
+   absent, with the fixed kernel's packages downloaded from this
+   repository's `kernel-6.8.0-151-sgxfix` release and SHA-256
+   verified, the fixed kernel set as the boot target and the
+   previous kernel kept in the boot menu as the fallback entry.
+   When the step has replaced the kernel, the preparation script
+   ends, after its self-check, with a prominent reboot notice:
+   the fix is not in effect, and the node must not be started,
+   until the host reboots into the new kernel; reboot and rerun
+   the script (the kernel step then reports itself a no-op)
+   before the first start. A host already running a kernel that
+   carries the fix makes the step a no-op with no notice.
 
    It installs the SGX packages and the patched Gramine asset
    (downloaded from this repository's GitHub releases for the
