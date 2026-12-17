@@ -1,0 +1,48 @@
+# Manifest template for the pagelist tests. Render and sign on the stage
+# machine (see README.md). The data files under data/ must exist before
+# rendering: gramine-manifest expands sgx.trusted_files and the signer emits
+# the one merged per-page hash list as the binary sidecar file
+# pagelist.pagelist next to the rendered manifest; the manifest anchors it
+# with sgx.page_list_sha256 and locates each file's segment with the entry's
+# page_offset/page_count keys. After rendering/signing, the harness tampers
+# with the host copies of data/tamper.bin and data/readtamper.bin and
+# replaces data/mismatch.bin (see README.md); the signed manifest and the
+# list stay as signed.
+#
+# libos.page_cache_pages is set to 64 so the no_evict case can prove that
+# filled trusted pages are not page-cache residents: the case touches 256
+# pages, four times the cap.
+#
+# For the SGX1 baseline render, pass -Dedmm=false to gramine-manifest: both
+# EDMM switches go off together, the PAL lazy-fill capability gate stays
+# closed, and the mechanism must stay inactive (pristine behavior expected).
+
+libos.entrypoint = "{{ entrypoint }}"
+libos.page_cache_pages = 64
+
+loader.env.LD_LIBRARY_PATH = "/lib"
+loader.insecure__use_cmdline_argv = true
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir(libc) }}" },
+  { path = "/{{ entrypoint }}", uri = "file:{{ execdir }}/{{ entrypoint }}" },
+  { path = "/data", uri = "file:{{ execdir }}/data" },
+  { type = "tmpfs", path = "/tmp" },
+]
+
+sgx.trusted_files = [
+  "file:{{ gramine.runtimedir(libc) }}/",
+  "file:{{ execdir }}/{{ entrypoint }}",
+  "file:{{ execdir }}/data/demand.bin",
+  "file:{{ execdir }}/data/tamper.bin",
+  "file:{{ execdir }}/data/mismatch.bin",
+  "file:{{ execdir }}/data/noevict.bin",
+  "file:{{ execdir }}/data/read.bin",
+  "file:{{ execdir }}/data/readtamper.bin",
+]
+
+sgx.enclave_size = "256M"
+sgx.max_threads = 4
+sgx.debug = true
+sgx.edmm_enable = {{ 'true' if edmm else 'false' }}
+sgx.use_exinfo = {{ 'true' if edmm else 'false' }}
