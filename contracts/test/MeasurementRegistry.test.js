@@ -400,6 +400,9 @@ describe("MeasurementRegistry", function () {
     await step(contract.setConfig([key], [ethers.toUtf8Bytes("https://rpc.example.invalid")]));
     await step(contract.addNodeMeasurements([M(1)]));
     await step(contract.removeNodeMeasurements([M(1)]));
+    const loginHash = ethers.sha256(ethers.toUtf8Bytes("a login public key"));
+    await step(contract.setLoginKeys([loginHash], ["ed25519"], [["MLKEM768"]]));
+    await step(contract.removeLoginKeys([loginHash]));
     await step(contract.setUpgradeTarget(M(9)));
     await step(contract.clearUpgradeTarget());
     const fresh = makePasskey();
@@ -514,5 +517,83 @@ describe("MeasurementRegistry", function () {
   it("zero measurements are rejected everywhere", async function () {
     await expect(contract.addNodeMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
     await expect(contract.setUpgradeTarget(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
+  });
+
+  // The hash of a stand-in login public key, computed the way a
+  // registration's hash always is: SHA-256 over the key's own
+  // bytes. The contract stores only the hash.
+  const loginHashOf = (label) => ethers.sha256(ethers.toUtf8Bytes(label));
+
+  it("owner registers a login key under its hash and reads it back", async function () {
+    const hash = loginHashOf("alice login key");
+    await contract.setLoginKeys([hash], ["ed25519"], [["MLKEM768"]]);
+    const [keyType, kemTypes] = await contract.getLoginKey(hash);
+    expect(keyType).to.equal("ed25519");
+    expect(kemTypes).to.deep.equal(["MLKEM768"]);
+    // A hash without a registration reads as no key at all.
+    const [noType, noKems] = await contract.getLoginKey(loginHashOf("nobody"));
+    expect(noType).to.equal("");
+    expect(noKems).to.deep.equal([]);
+  });
+
+  it("re-registering a login key replaces its record whole", async function () {
+    const hash = loginHashOf("alice login key");
+    await contract.setLoginKeys([hash], ["ed25519"], [["MLKEM768"]]);
+    await contract.setLoginKeys([hash], ["mldsa65"], [["MLKEM768", "MLKEM1024"]]);
+    const [keyType, kemTypes] = await contract.getLoginKey(hash);
+    expect(keyType).to.equal("mldsa65");
+    expect(kemTypes).to.deep.equal(["MLKEM768", "MLKEM1024"]);
+  });
+
+  it("passkey registers login keys through executeWithPasskey", async function () {
+    const hash = loginHashOf("bob login key");
+    const data = contract.interface.encodeFunctionData("setLoginKeys", [
+      [hash],
+      ["ecdsa_secp256r1_sha256"],
+      [["MLKEM768"]],
+    ]);
+    await passkeyCall(contract, relayer, authenticator, data);
+    const [keyType, kemTypes] = await contract.getLoginKey(hash);
+    expect(keyType).to.equal("ecdsa_secp256r1_sha256");
+    expect(kemTypes).to.deep.equal(["MLKEM768"]);
+  });
+
+  it("strangers cannot manage login keys", async function () {
+    const hash = loginHashOf("alice login key");
+    await expect(
+      contract.connect(other).setLoginKeys([hash], ["ed25519"], [["MLKEM768"]])
+    ).to.be.revertedWith("only owner or passkey");
+    await contract.setLoginKeys([hash], ["ed25519"], [["MLKEM768"]]);
+    await expect(contract.connect(other).removeLoginKeys([hash])).to.be.revertedWith("only owner or passkey");
+    const [keyType] = await contract.getLoginKey(hash);
+    expect(keyType).to.equal("ed25519");
+  });
+
+  it("removing a login key deletes it; removing an absent one is a no-op", async function () {
+    const hash = loginHashOf("alice login key");
+    await contract.setLoginKeys([hash], ["ed25519"], [["MLKEM768"]]);
+    await contract.removeLoginKeys([hash]);
+    const [keyType, kemTypes] = await contract.getLoginKey(hash);
+    expect(keyType).to.equal("");
+    expect(kemTypes).to.deep.equal([]);
+    await contract.removeLoginKeys([loginHashOf("never registered")]);
+  });
+
+  it("login key registration validates its inputs", async function () {
+    const hash = loginHashOf("alice login key");
+    const v0 = await contract.configVersion();
+    await expect(
+      contract.setLoginKeys([hash], ["ed25519", "mldsa65"], [["MLKEM768"]])
+    ).to.be.revertedWith("length mismatch");
+    await expect(
+      contract.setLoginKeys([ethers.ZeroHash], ["ed25519"], [["MLKEM768"]])
+    ).to.be.revertedWith("zero pubkey hash");
+    await expect(contract.setLoginKeys([hash], [""], [["MLKEM768"]])).to.be.revertedWith("empty key type");
+    await expect(contract.setLoginKeys([hash], ["ed25519"], [[]])).to.be.revertedWith("no kem types");
+    await expect(contract.setLoginKeys([hash], ["ed25519"], [[""]])).to.be.revertedWith("empty kem type");
+    // None of the rejected calls changed anything.
+    expect(await contract.configVersion()).to.equal(v0);
+    const [keyType] = await contract.getLoginKey(hash);
+    expect(keyType).to.equal("");
   });
 });

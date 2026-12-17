@@ -16,6 +16,17 @@ import {WebAuthn} from "@openzeppelin/contracts/utils/cryptography/WebAuthn.sol"
 ///   single new measurement allowed to connect to the old nodes for
 ///   full data synchronisation only. Zero means no upgrade in
 ///   progress.
+/// - login keys: the public-key login registrations for
+///   deployments without an OAuth provider, keyed by the
+///   SHA-256 hash of the login public key (over the key's own
+///   bytes). Under each hash the contract records the key's type
+///   and the session key-negotiation types the key may use, both
+///   named in the TLS parameter style. Gateways authenticate a
+///   client by hashing the public key it presents, reading the
+///   record under that hash, and verifying the key's signature
+///   on a one-time challenge. The public key itself never enters
+///   the contract, and no private key is ever recorded anywhere
+///   in this system.
 ///
 /// Authority model:
 /// - the owner key is a cold key. It can perform every operation,
@@ -52,8 +63,9 @@ contract MeasurementRegistry {
     // Configuration version. It increases on every configuration
     // change — setConfig, setSuccessor, the node list changes
     // (addNodeMeasurements, removeNodeMeasurements), the upgrade
-    // target changes (setUpgradeTarget, clearUpgradeTarget) and
-    // the passkey changes (setPasskey, clearPasskey) — and never
+    // target changes (setUpgradeTarget, clearUpgradeTarget), the
+    // passkey changes (setPasskey, clearPasskey) and the login key
+    // changes (setLoginKeys, removeLoginKeys) — and never
     // decreases. Every state a reader's configuration identity
     // covers is behind this counter, so a version increase is
     // what tells readers any of it changed. The
@@ -77,12 +89,30 @@ contract MeasurementRegistry {
     mapping(bytes32 => bool) public isNodeMeasurement;
     mapping(bytes32 => uint256) private _nodeIndex;
 
+    // One public-key login registration, stored under the
+    // SHA-256 hash of the login public key's own bytes — the
+    // only form in which the key is ever recorded. keyType names
+    // the key's type and kemTypes lists every session
+    // key-negotiation type the key may use; both are named in
+    // the TLS parameter style (for example "ed25519" and
+    // "MLKEM768"), the one vocabulary the registration, the login
+    // request and the gateway's checks all share. A login may
+    // use only a listed negotiation type.
+    struct LoginKey {
+        string keyType;
+        string[] kemTypes;
+    }
+
+    mapping(bytes32 => LoginKey) private _loginKeys;
+
     bool private _passkeyCall;
 
     event OwnerChanged(address indexed newOwner);
     event PasskeyChanged();
     event NodeMeasurementsAdded(bytes32[] measurements);
     event NodeMeasurementsRemoved(bytes32[] measurements);
+    event LoginKeysSet(bytes32[] pubKeyHashes);
+    event LoginKeysRemoved(bytes32[] pubKeyHashes);
     event UpgradeTargetSet(bytes32 measurement);
     event UpgradeTargetCleared();
     event SuccessorSet(address indexed successor);
@@ -251,6 +281,66 @@ contract MeasurementRegistry {
 
     function nodeMeasurements() external view returns (bytes32[] memory) {
         return _nodeList;
+    }
+
+    // ----- login keys -----
+
+    /// @notice Register or replace login keys, one entry per
+    /// public key across the three arrays, each entry keyed by
+    /// the SHA-256 hash of the key's own bytes. Under the hash
+    /// the record carries the key's type and the full list of
+    /// session key-negotiation types the key may use: every type
+    /// the key supports is recorded, and a login presenting a
+    /// type outside the recorded list is refused.
+    /// Re-registering a hash replaces its record whole.
+    function setLoginKeys(
+        bytes32[] calldata pubKeyHashes,
+        string[] calldata keyTypes,
+        string[][] calldata kemTypes
+    ) external onlyManager {
+        require(
+            pubKeyHashes.length == keyTypes.length && pubKeyHashes.length == kemTypes.length,
+            "length mismatch"
+        );
+        for (uint256 i = 0; i < pubKeyHashes.length; i++) {
+            require(pubKeyHashes[i] != bytes32(0), "zero pubkey hash");
+            require(bytes(keyTypes[i]).length != 0, "empty key type");
+            require(kemTypes[i].length != 0, "no kem types");
+            for (uint256 j = 0; j < kemTypes[i].length; j++) {
+                require(bytes(kemTypes[i][j]).length != 0, "empty kem type");
+            }
+            LoginKey storage k = _loginKeys[pubKeyHashes[i]];
+            k.keyType = keyTypes[i];
+            delete k.kemTypes;
+            for (uint256 j = 0; j < kemTypes[i].length; j++) {
+                k.kemTypes.push(kemTypes[i][j]);
+            }
+        }
+        configVersion += 1;
+        emit LoginKeysSet(pubKeyHashes);
+    }
+
+    /// @notice Remove the login keys under the named public key
+    /// hashes. Removing a hash that has no registration is a
+    /// no-op.
+    function removeLoginKeys(bytes32[] calldata pubKeyHashes) external onlyManager {
+        for (uint256 i = 0; i < pubKeyHashes.length; i++) {
+            delete _loginKeys[pubKeyHashes[i]];
+        }
+        configVersion += 1;
+        emit LoginKeysRemoved(pubKeyHashes);
+    }
+
+    /// @notice Read the login key registration under one public
+    /// key hash. A hash without a registration reads as an empty
+    /// key type and an empty list.
+    function getLoginKey(bytes32 pubKeyHash)
+        external
+        view
+        returns (string memory keyType, string[] memory kemTypes)
+    {
+        LoginKey storage k = _loginKeys[pubKeyHash];
+        return (k.keyType, k.kemTypes);
     }
 
     // ----- upgrade target -----

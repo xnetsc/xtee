@@ -368,6 +368,20 @@ func (b *Boot) Nodes() []string {
 // Refresh re-reads the registry lists.
 func (b *Boot) Refresh(ctx context.Context) error { return b.Holder.Refresh(ctx) }
 
+// LoginKey returns the public-key login registration recorded
+// under pubKeyHash in the registry contract this process
+// follows, through the follower's contract channel: the
+// gateway's login lookups ride the same channel as every other
+// contract fact this process acts on. Without a contract
+// follower (a registry file deployment) there is no contract to
+// read registrations from, and the lookup fails.
+func (b *Boot) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyType string, kemTypes []string, found bool, err error) {
+	if b.follower == nil {
+		return "", nil, false, fmt.Errorf("no registry contract is followed: public-key login registrations are unavailable")
+	}
+	return b.follower.LoginKey(ctx, pubKeyHash)
+}
+
 func envFallback(p *Params) error {
 	if p.RegistryRPC == "" {
 		p.RegistryRPC = os.Getenv("RATLS_REGISTRY_RPC")

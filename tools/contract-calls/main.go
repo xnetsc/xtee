@@ -32,6 +32,17 @@
 //	        broadcasts them in order with the contract owner's
 //	        key (or, once set, through the passkey).
 //
+//	login-keys
+//	        Print the calls that register or remove public-key
+//	        login keys in the contract: the registrations a
+//	        deployment without an OAuth provider authenticates
+//	        its clients against, each keyed by the SHA-256 hash
+//	        of the login public key's own bytes and carrying the
+//	        key's type and the session key-negotiation types the
+//	        key may use. The operator broadcasts them with the
+//	        contract owner's key (or, once set, through the
+//	        passkey), like every management call.
+//
 // The build runs this tool inside the image build (see
 // docker/Dockerfile): deploy on every build, calls during
 // finalize, and only when finalize was given a real contract
@@ -58,7 +69,9 @@ import (
 const registryABI = `[
   {"type":"constructor","stateMutability":"nonpayable","inputs":[{"name":"initialConfigVersion","type":"uint256"}]},
   {"type":"function","name":"addNodeMeasurements","stateMutability":"nonpayable","inputs":[{"name":"ms","type":"bytes32[]"}],"outputs":[]},
-  {"type":"function","name":"setConfig","stateMutability":"nonpayable","inputs":[{"name":"keys","type":"bytes32[]"},{"name":"values","type":"bytes[]"}],"outputs":[]}
+  {"type":"function","name":"setConfig","stateMutability":"nonpayable","inputs":[{"name":"keys","type":"bytes32[]"},{"name":"values","type":"bytes[]"}],"outputs":[]},
+  {"type":"function","name":"setLoginKeys","stateMutability":"nonpayable","inputs":[{"name":"pubKeyHashes","type":"bytes32[]"},{"name":"keyTypes","type":"string[]"},{"name":"kemTypes","type":"string[][]"}],"outputs":[]},
+  {"type":"function","name":"removeLoginKeys","stateMutability":"nonpayable","inputs":[{"name":"pubKeyHashes","type":"bytes32[]"}],"outputs":[]}
 ]`
 
 const contractName = "MeasurementRegistry"
@@ -79,6 +92,16 @@ const (
 		"on, the node address list, and, when supplied, the TCB policy for collateral " +
 		"verification, the NTP server list for the coordinated clock, and the collateral " +
 		"endpoint URL."
+	setLoginKeysDescription = "Register (or replace) public-key login keys in the contract, one " +
+		"record per key, keyed by the SHA-256 hash of the login public key's own bytes: the " +
+		"public key itself is never recorded, only its hash. Each record names the key's type " +
+		"and lists every session key-negotiation type the key may use, in the TLS parameter " +
+		"naming style; a login whose declared negotiation type is outside the recorded list " +
+		"is refused. Gateways read these records through the contract and authenticate a " +
+		"client presenting the key by verifying its signature on a one-time challenge."
+	removeLoginKeysDescription = "Remove the public-key login registrations under the named " +
+		"public key hashes. A key whose registration is removed can no longer log in. " +
+		"Removing a hash with no registration is a no-op."
 )
 
 func parseABI() (abi.ABI, error) {
@@ -146,6 +169,31 @@ type configEntryAnnotation struct {
 
 type setConfigParameters struct {
 	Entries []configEntryAnnotation `json:"entries"`
+}
+
+// loginKeyInput is one login key of the login-keys --keys
+// input: the SHA-256 hash of the login public key's own bytes
+// (0x-prefixed hex), the key's type and the session
+// key-negotiation types it may use, under their TLS-style
+// names.
+type loginKeyInput struct {
+	PubKeyHash string   `json:"pubKeyHash"`
+	KeyType    string   `json:"keyType"`
+	KemTypes   []string `json:"kemTypes"`
+}
+
+type loginKeyAnnotation struct {
+	PubKeyHash string   `json:"pubKeyHash"`
+	KeyType    string   `json:"keyType"`
+	KemTypes   []string `json:"kemTypes"`
+}
+
+type setLoginKeysParameters struct {
+	Keys []loginKeyAnnotation `json:"keys"`
+}
+
+type removeLoginKeysParameters struct {
+	PubKeyHashes []string `json:"pubKeyHashes"`
 }
 
 // deploymentPayload builds the deploy document from a compiled
@@ -465,6 +513,118 @@ func runCalls(args []string) error {
 	return printJSON(doc)
 }
 
+// parsePubKeyHash validates one 0x-prefixed public key hash
+// input: exactly 32 bytes and never the zero hash, which the
+// contract itself refuses — the operator hears it here, in
+// words, instead of from a reverted transaction.
+func parsePubKeyHash(s string) ([32]byte, error) {
+	var out [32]byte
+	b := common.FromHex(s)
+	if len(b) != 32 {
+		return out, fmt.Errorf("public key hash %q is %d bytes, want 32 (a 0x-prefixed SHA-256 hash)", s, len(b))
+	}
+	copy(out[:], b)
+	if out == [32]byte{} {
+		return out, fmt.Errorf("public key hash %q is the zero hash; a registration needs the SHA-256 hash of a real public key", s)
+	}
+	return out, nil
+}
+
+// loginKeyCalls builds the login-keys document: the setLoginKeys
+// call registering the given keys, then the removeLoginKeys call
+// removing the given hashes, each only when its input is
+// non-empty. The inputs are validated against the contract's own
+// requirements (non-empty key type, at least one negotiation
+// type, no empty type name) so a malformed registration is
+// reported here rather than reverting on chain.
+func loginKeyCalls(contract common.Address, chainID *big.Int, keys []loginKeyInput, remove []string) (*callsJSON, error) {
+	if len(keys) == 0 && len(remove) == 0 {
+		return nil, fmt.Errorf("nothing to do: give --keys, --remove, or both")
+	}
+	parsed, err := parseABI()
+	if err != nil {
+		return nil, err
+	}
+	to := contract.Hex()
+	doc := &callsJSON{
+		ChainID:         json.RawMessage(chainID.String()),
+		Contract:        contractName,
+		ContractAddress: to,
+	}
+	if len(keys) > 0 {
+		hashes := make([][32]byte, len(keys))
+		keyTypes := make([]string, len(keys))
+		kemTypes := make([][]string, len(keys))
+		annotations := make([]loginKeyAnnotation, len(keys))
+		for i, k := range keys {
+			h, err := parsePubKeyHash(k.PubKeyHash)
+			if err != nil {
+				return nil, err
+			}
+			if k.KeyType == "" {
+				return nil, fmt.Errorf("login key %s carries no key type; name the key's type (for example \"ed25519\")", k.PubKeyHash)
+			}
+			if len(k.KemTypes) == 0 {
+				return nil, fmt.Errorf("login key %s lists no session key-negotiation types; record every type the key may use (for example \"MLKEM768\")", k.PubKeyHash)
+			}
+			for _, kt := range k.KemTypes {
+				if kt == "" {
+					return nil, fmt.Errorf("login key %s lists an empty session key-negotiation type", k.PubKeyHash)
+				}
+			}
+			hashes[i] = h
+			keyTypes[i] = k.KeyType
+			kemTypes[i] = k.KemTypes
+			annotations[i] = loginKeyAnnotation{
+				PubKeyHash: "0x" + common.Bytes2Hex(h[:]),
+				KeyType:    k.KeyType,
+				KemTypes:   k.KemTypes,
+			}
+		}
+		data, err := parsed.Pack("setLoginKeys", hashes, keyTypes, kemTypes)
+		if err != nil {
+			return nil, fmt.Errorf("encoding setLoginKeys: %w", err)
+		}
+		doc.Calls = append(doc.Calls, callJSON{
+			Label:       "setLoginKeys",
+			Contract:    contractName,
+			Function:    parsed.Methods["setLoginKeys"].Sig,
+			Description: setLoginKeysDescription,
+			Parameters:  setLoginKeysParameters{Keys: annotations},
+			To:          to,
+			Value:       "0",
+			Data:        "0x" + common.Bytes2Hex(data),
+		})
+	}
+	if len(remove) > 0 {
+		hashes := make([][32]byte, len(remove))
+		shown := make([]string, len(remove))
+		for i, s := range remove {
+			h, err := parsePubKeyHash(s)
+			if err != nil {
+				return nil, err
+			}
+			hashes[i] = h
+			shown[i] = "0x" + common.Bytes2Hex(h[:])
+		}
+		data, err := parsed.Pack("removeLoginKeys", hashes)
+		if err != nil {
+			return nil, fmt.Errorf("encoding removeLoginKeys: %w", err)
+		}
+		doc.Calls = append(doc.Calls, callJSON{
+			Label:       "removeLoginKeys",
+			Contract:    contractName,
+			Function:    parsed.Methods["removeLoginKeys"].Sig,
+			Description: removeLoginKeysDescription,
+			Parameters:  removeLoginKeysParameters{PubKeyHashes: shown},
+			To:          to,
+			Value:       "0",
+			Data:        "0x" + common.Bytes2Hex(data),
+		})
+	}
+	return doc, nil
+}
+
 func printJSON(doc interface{}) error {
 	b, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -474,6 +634,41 @@ func printJSON(doc interface{}) error {
 	return nil
 }
 
+func runLoginKeys(args []string) error {
+	fs := flag.NewFlagSet("login-keys", flag.ContinueOnError)
+	addr := fs.String("contract-addr", "", "deployed registry contract address")
+	chainID := fs.String("chain-id", "", "chain id of the deployment (decimal)")
+	keysJSON := fs.String("keys", "", `login keys to register, a JSON array of {"pubKeyHash","keyType","kemTypes"} objects`)
+	removeJSON := fs.String("remove", "", "public key hashes to remove, a JSON array of 0x-prefixed hashes")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !common.IsHexAddress(*addr) {
+		return fmt.Errorf("--contract-addr %q is not an address", *addr)
+	}
+	chain, err := parseDecimal(*chainID, "chain id")
+	if err != nil {
+		return err
+	}
+	var keys []loginKeyInput
+	if *keysJSON != "" {
+		if err := json.Unmarshal([]byte(*keysJSON), &keys); err != nil {
+			return fmt.Errorf("--keys is not a JSON array of {\"pubKeyHash\",\"keyType\",\"kemTypes\"} objects: %w", err)
+		}
+	}
+	var remove []string
+	if *removeJSON != "" {
+		if err := json.Unmarshal([]byte(*removeJSON), &remove); err != nil {
+			return fmt.Errorf("--remove is not a JSON array of 0x-prefixed public key hashes: %w", err)
+		}
+	}
+	doc, err := loginKeyCalls(common.HexToAddress(*addr), chain, keys, remove)
+	if err != nil {
+		return err
+	}
+	return printJSON(doc)
+}
+
 func main() {
 	var err error
 	switch {
@@ -481,8 +676,10 @@ func main() {
 		err = runDeploy(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "calls":
 		err = runCalls(os.Args[2:])
+	case len(os.Args) >= 2 && os.Args[1] == "login-keys":
+		err = runLoginKeys(os.Args[2:])
 	default:
-		err = fmt.Errorf("usage: contract-calls deploy|calls [flags]")
+		err = fmt.Errorf("usage: contract-calls deploy|calls|login-keys [flags]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "contract-calls:", err)

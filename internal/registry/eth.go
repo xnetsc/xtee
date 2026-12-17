@@ -19,7 +19,8 @@ const contractABI = `[
   {"type":"function","name":"upgradeTarget","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32"}]},
   {"type":"function","name":"successor","stateMutability":"view","inputs":[],"outputs":[{"type":"address"}]},
   {"type":"function","name":"getConfig","stateMutability":"view","inputs":[{"name":"key","type":"bytes32"}],"outputs":[{"type":"bytes"}]},
-  {"type":"function","name":"configVersion","stateMutability":"view","inputs":[],"outputs":[{"type":"uint256"}]}
+  {"type":"function","name":"configVersion","stateMutability":"view","inputs":[],"outputs":[{"type":"uint256"}]},
+  {"type":"function","name":"getLoginKey","stateMutability":"view","inputs":[{"name":"pubKeyHash","type":"bytes32"}],"outputs":[{"name":"keyType","type":"string"},{"name":"kemTypes","type":"string[]"}]}
 ]`
 
 // EthRegistry reads the measurement lists from the MeasurementRegistry
@@ -152,6 +153,35 @@ func (r *EthRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error)
 		return zero, false, nil
 	}
 	return m, true, nil
+}
+
+// LoginKey returns the public-key login registration recorded
+// under pubKeyHash, the SHA-256 hash of a login public key's own
+// bytes: the key's type and the session key-negotiation types
+// the key may use. found is false when no registration stands
+// under the hash (the contract reads an unregistered hash as an
+// empty type and an empty list, and a registration always
+// carries a type).
+func (r *EthRegistry) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyType string, kemTypes []string, found bool, err error) {
+	res, err := r.callRaw(ctx, "getLoginKey", pubKeyHash)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if len(res) != 2 {
+		return "", nil, false, fmt.Errorf("call getLoginKey: %d results", len(res))
+	}
+	keyType, ok := res[0].(string)
+	if !ok {
+		return "", nil, false, fmt.Errorf("call getLoginKey: unexpected key type %T", res[0])
+	}
+	kemTypes, ok = res[1].([]string)
+	if !ok {
+		return "", nil, false, fmt.Errorf("call getLoginKey: unexpected kem types type %T", res[1])
+	}
+	if keyType == "" {
+		return "", nil, false, nil
+	}
+	return keyType, kemTypes, true, nil
 }
 
 // ConfigVersion returns the contract's configuration version.

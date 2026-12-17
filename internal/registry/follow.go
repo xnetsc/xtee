@@ -2135,6 +2135,26 @@ func (f *FollowingRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, 
 	return up, has, err
 }
 
+// LoginKey returns the public-key login registration recorded
+// under pubKeyHash in the contract this follower currently
+// follows, read live through the same channel as every other
+// contract fact: the active contract binding ensure maintains,
+// following migration exactly as the measurement reads do.
+// Unlike the measurement lists there is no cached fallback: a
+// login registration is an authentication fact, judged at login
+// time, and a read that cannot reach the contract fails the
+// lookup rather than answering from a stale record — a removed
+// key must stop authenticating when its removal is read, and
+// must never authenticate on the strength of a copy the contract
+// can no longer confirm.
+func (f *FollowingRegistry) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyType string, kemTypes []string, found bool, err error) {
+	reg, err := f.ensure(ctx)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return reg.LoginKey(ctx, pubKeyHash)
+}
+
 // MarshalResolved serialises a ResolvedConfig for storage.
 func MarshalResolved(c ResolvedConfig) (string, error) {
 	b, err := json.Marshal(c)

@@ -53,6 +53,17 @@ type fakeContract struct {
 	// endpoint whose code view disagrees with its call view,
 	// to exercise the candidate gate's code check itself.
 	noCodeAt bool
+	// loginKeys holds the contract's public-key login
+	// registrations by public key hash, served by getLoginKey.
+	loginKeys map[[32]byte]fakeLoginKey
+}
+
+// fakeLoginKey is one login key registration as the contract
+// stores it under the key's hash: the key type and the session
+// key-negotiation types.
+type fakeLoginKey struct {
+	keyType  string
+	kemTypes []string
 }
 
 // fakeChain is a minimal JSON-RPC endpoint answering the calls
@@ -206,6 +217,17 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 				return nil, fmt.Errorf("target read failed")
 			}
 			return m.Outputs.Pack(c.upgrade)
+		case "getLoginKey":
+			args, err := m.Inputs.Unpack(data[4:])
+			if err != nil {
+				return nil, err
+			}
+			hash := args[0].([32]byte)
+			k, ok := c.loginKeys[hash]
+			if !ok {
+				return m.Outputs.Pack("", []string{})
+			}
+			return m.Outputs.Pack(k.keyType, k.kemTypes)
 		}
 		return nil, fmt.Errorf("unhandled method %s", name)
 	}

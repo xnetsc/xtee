@@ -147,7 +147,13 @@ type Config struct {
 	DemoClientIDs   []string
 	DemoJWKSURL     string
 	DemoIssuer      string
-	SessionTTL      time.Duration
+	// PubKeyLogin enables public-key login at the gateway: the
+	// login method for deployments without an OAuth provider.
+	// The registrations it authenticates against live in the
+	// registry contract this node follows, read through the boot
+	// object's contract channel.
+	PubKeyLogin bool
+	SessionTTL  time.Duration
 }
 
 func splitCSV(s string) []string {
@@ -191,6 +197,13 @@ func ConfigFromEnv() (*Config, error) {
 		DemoJWKSURL:     os.Getenv("RATLS_DEMO_JWKS_URL"),
 		DemoIssuer:      os.Getenv("RATLS_DEMO_ISSUER"),
 		SessionTTL:      24 * time.Hour,
+	}
+	if v := os.Getenv("RATLS_PUBKEY_LOGIN"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("RATLS_PUBKEY_LOGIN: %w", err)
+		}
+		c.PubKeyLogin = b
 	}
 	if v := os.Getenv("RATLS_CHAIN_ID"); v != "" {
 		n, err := strconv.ParseUint(v, 10, 64)
@@ -396,6 +409,15 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// database every time. The database remains the system of
 	// record; the cache only spares the read on the hot path.
 	gw := appgw.NewServer(verifier, appgw.NewCachedSessions(sessions), pluginTransport)
+	gw.Now = boot.Clock.Now
+	// Public-key login, where the deployment enables it: the
+	// gateway reads the registrations from the same registry
+	// contract this node follows, through the boot object's
+	// contract channel — the channel every other contract fact
+	// reaches this process through.
+	if cfg.PubKeyLogin {
+		gw.LoginKeys = boot
+	}
 	// The gateway refuses every app request until the coordinated
 	// clock has adopted an anchor: all time on its serving path is
 	// coordinated time (the session store and the OAuth verifier

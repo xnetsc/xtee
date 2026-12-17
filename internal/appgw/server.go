@@ -48,14 +48,27 @@ func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID
 }
 
 // Server is the framework host's app-facing HTTP server. It
-// terminates OAuth authentication and the session encrypted channel,
-// and forwards every other request, decrypted, to the business
-// logic through the host's plugin transport (an in-process,
-// event-driven hop with no socket), returning the business logic's
-// response re-encrypted into the session channel.
+// terminates client authentication — OAuth identity tokens, and
+// public-key login where the deployment enables it — and the
+// session encrypted channel, and forwards every other request,
+// decrypted, to the business logic through the host's plugin
+// transport (an in-process, event-driven hop with no socket),
+// returning the business logic's response re-encrypted into the
+// session channel.
 type Server struct {
 	Verifier *OAuthVerifier
 	Sessions SessionRepository
+	// LoginKeys is the source of the public-key login
+	// registrations (see LoginKeySource). It must be set for
+	// public-key login to be served; without it the method is
+	// disabled and a public-key login attempt fails closed,
+	// exactly as an OAuth provider with no configuration
+	// verifies nothing.
+	LoginKeys LoginKeySource
+	// Now supplies the current time for the public-key login
+	// challenge expiry: the host wires it to the coordinated
+	// clock. When nil, the system wall clock is used.
+	Now func() time.Time
 	// Signer is the host's RA-TLS identity, used to sign /auth
 	// responses. It must be set before the server serves /auth;
 	// without it /auth fails closed.
@@ -74,6 +87,25 @@ type Server struct {
 	Transport http.RoundTripper
 
 	httpClient *http.Client
+	challenges *challengeStore
+}
+
+// now returns the gateway's current time: Now when set, the
+// system wall clock otherwise.
+func (s *Server) now() time.Time {
+	if s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
+}
+
+// loginChallenges returns the server's challenge store,
+// creating it on first use.
+func (s *Server) loginChallenges() *challengeStore {
+	if s.challenges == nil {
+		s.challenges = &challengeStore{now: s.now}
+	}
+	return s.challenges
 }
 
 // NewServer creates a Server forwarding through the given
@@ -112,6 +144,7 @@ const EnvelopeHeader = "X-Envelope"
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/auth", s.handleAuth)
+	mux.HandleFunc("/auth/challenge", s.handleAuthChallenge)
 	mux.HandleFunc("/", s.handleForward)
 	return corsHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.ClockReady != nil && !s.ClockReady() {
@@ -169,12 +202,32 @@ func corsHandler(next http.Handler) http.Handler {
 type authRequest struct {
 	Provider string `json:"provider"`
 	IDToken  string `json:"idToken"`
-	// KemKey is the app client's ML-KEM-768 encapsulation key,
-	// base64 encoded. The key is bound to the ID token: the token's
-	// nonce claim must be the SHA-256 hash of these key bytes, so a
-	// key that did not go through the OAuth flow has no relation to
-	// the credential and is rejected.
+	// KemKey is the app client's session negotiation key,
+	// base64 encoded: the encapsulation key of the negotiation
+	// type the login declares (KemType; in the OAuth flow, where
+	// the type is not declared, ML-KEM-768 as it has always
+	// been). In the OAuth flow the key is bound to the ID token:
+	// the token's nonce claim must be the SHA-256 hash of these
+	// key bytes, so a key that did not go through the OAuth flow
+	// has no relation to the credential and is rejected.
 	KemKey string `json:"kemKey"`
+
+	// Public-key login fields (provider "pubkey" only). PublicKey
+	// is the login public key itself, base64 encoded, in its
+	// type's canonical byte form; Challenge is a live challenge
+	// value from /auth/challenge; Signature is the login private
+	// key's signature over LoginMessage of the challenge, base64
+	// encoded; KemType declares the session key-negotiation type
+	// this login uses, and KemKey above is that type's
+	// encapsulation key. The declarations are checked against
+	// facts, never taken on trust: the registration is read under
+	// the presented key's own hash, the key's type is determined
+	// from its bytes, and the negotiation type must be in the
+	// registration's recorded list.
+	PublicKey string `json:"publicKey"`
+	KemType   string `json:"kemType"`
+	Challenge string `json:"challenge"`
+	Signature string `json:"signature"`
 }
 
 type authResponse struct {
@@ -192,10 +245,16 @@ type authResponse struct {
 	Signature       string `json:"signature"`
 }
 
-// handleAuth performs OAuth verification, key binding verification,
-// and ML-KEM key agreement in one step, then stores the session
-// (key, user id, expiry) in the database and returns the session
-// parameters signed with the host's RA-TLS identity.
+// handleAuth performs one login and establishes the session it
+// authenticates. The provider field selects the method: an OAuth
+// provider name runs the OAuth flow below; "pubkey" runs
+// public-key login (handlePubkeyAuth). Both end in the same
+// session establishment (completeAuth).
+//
+// The OAuth flow performs OAuth verification, key binding
+// verification, and ML-KEM key agreement in one step, then stores
+// the session (key, user id, expiry) in the database and returns
+// the session parameters signed with the host's RA-TLS identity.
 //
 // The binding is the point of the flow: the client's encapsulation
 // key participates in the OAuth flow itself, carried as the
@@ -232,6 +291,10 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		log.Printf("appgw: authentication failed (provider %s, client %s): %v", req.Provider, r.RemoteAddr, err)
 		http.Error(w, "authentication failed", http.StatusUnauthorized)
 	}
+	if req.Provider == pubkeyProvider {
+		s.handlePubkeyAuth(w, r, &req, authFail)
+		return
+	}
 	userID, nonce, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
 	if err != nil {
 		authFail(err)
@@ -262,6 +325,21 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shared, ciphertext := ek.Encapsulate()
+	s.completeAuth(w, r, userID, req.Provider, kemBytes, shared, ciphertext)
+}
+
+// completeAuth establishes the session for an authenticated
+// identity and answers the /auth exchange. Every login method
+// ends here, after its own verification has passed in full:
+// OAuth after the token and key binding checks, public-key login
+// after the registration, key and signature checks and its key
+// negotiation. It derives the session key from the shared secret
+// the negotiation produced, stores the session (key, user id,
+// provider, expiry), and signs the response with the host's
+// RA-TLS identity; the signed digest binds the response to the
+// hash of the client's encapsulation key bytes, as it always
+// has, whatever the login method was.
+func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, provider string, kemBytes, shared, ciphertext []byte) {
 	sessionID, err := NewSessionID()
 	if err != nil {
 		http.Error(w, "session create failed", http.StatusInternalServerError)
@@ -272,7 +350,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "key derivation failed", http.StatusInternalServerError)
 		return
 	}
-	sess, err := s.Sessions.CreateWithID(r.Context(), sessionID, userID, req.Provider, sessKey)
+	sess, err := s.Sessions.CreateWithID(r.Context(), sessionID, userID, provider, sessKey)
 	if err != nil {
 		http.Error(w, "session create failed", http.StatusInternalServerError)
 		return
@@ -283,6 +361,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     sess.ExpiresAt,
 		UserID:        userID,
 	}
+	keyHash := sha256.Sum256(kemBytes)
 	digest := AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID, keyHash[:])
 	sig, err := s.Signer.Sign(digest)
 	if err != nil {
@@ -299,6 +378,136 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	resp.Signature = base64.StdEncoding.EncodeToString(sig)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+type challengeResponse struct {
+	Challenge string `json:"challenge"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+// handleAuthChallenge issues the one-time challenge a public-key
+// login signs: a fresh random value, held in this gateway's
+// memory, valid for loginChallengeTTL and consumed by being
+// presented. The challenge carries no authority by itself — it
+// only makes the login signature fresh — so issuing one
+// requires no credential and names no identity.
+func (s *Server) handleAuthChallenge(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.LoginKeys == nil {
+		http.Error(w, "public-key login is not enabled", http.StatusNotFound)
+		return
+	}
+	value, expires, err := s.loginChallenges().issue()
+	if err != nil {
+		http.Error(w, "challenge issue failed", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(challengeResponse{Challenge: value, ExpiresAt: expires.Unix()})
+}
+
+// handlePubkeyAuth performs public-key login, in the flow's two
+// steps. First the presented login key is checked against its
+// contract registration: the challenge is live; the key is
+// hashed and a registration stands under the hash; the key's
+// actual type, determined from its bytes, is the registered
+// type; and the signature over the challenge verifies under the
+// key. Only then does key negotiation begin: the negotiation
+// type the request declares must be in the registration's
+// recorded list, and the presented negotiation key's actual
+// type must be the declared type; the session is then
+// established exactly as an OAuth login establishes it, under
+// the key's identity handle (LoginUserID). Any check that fails
+// ends the login before any negotiation: no session is created.
+func (s *Server) handlePubkeyAuth(w http.ResponseWriter, r *http.Request, req *authRequest, authFail func(error)) {
+	if s.LoginKeys == nil {
+		authFail(fmt.Errorf("public-key login is not enabled on this deployment"))
+		return
+	}
+	pubKey, err := base64.StdEncoding.DecodeString(req.PublicKey)
+	if err != nil {
+		http.Error(w, "bad publicKey", http.StatusBadRequest)
+		return
+	}
+	kemBytes, err := base64.StdEncoding.DecodeString(req.KemKey)
+	if err != nil {
+		http.Error(w, "bad kemKey", http.StatusBadRequest)
+		return
+	}
+	sig, err := base64.StdEncoding.DecodeString(req.Signature)
+	if err != nil {
+		http.Error(w, "bad signature", http.StatusBadRequest)
+		return
+	}
+	// Step one: the presented key against its registration. The
+	// challenge is consumed by being presented, before any check
+	// that could be retried with it.
+	rec, ok := s.loginChallenges().take(req.Challenge)
+	if !ok {
+		authFail(fmt.Errorf("unknown login challenge"))
+		return
+	}
+	if !s.now().Before(rec.expiresAt) {
+		authFail(fmt.Errorf("login challenge expired"))
+		return
+	}
+	keyHash := sha256.Sum256(pubKey)
+	keyType, kemTypes, found, err := s.LoginKeys.LoginKey(r.Context(), keyHash)
+	if err != nil {
+		log.Printf("appgw: looking up the login key registration under hash %x failed: %v; refusing the login", keyHash, err)
+		http.Error(w, "login key lookup failed", http.StatusInternalServerError)
+		return
+	}
+	if !found {
+		authFail(fmt.Errorf("no login key is registered under the presented key's hash %x", keyHash))
+		return
+	}
+	actualType, determinable := classifyLoginKey(pubKey)
+	if !determinable {
+		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the presented public key's type cannot be determined: it matches no supported key type's byte shape", keyHash, keyType))
+		return
+	}
+	if actualType != keyType {
+		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the presented public key is actually %q", keyHash, keyType, actualType))
+		return
+	}
+	verify, ok := loginKeyVerifiers[keyType]
+	if !ok {
+		authFail(fmt.Errorf("registered key type %q is not supported by this gateway", keyType))
+		return
+	}
+	if err := verify(pubKey, LoginMessage(req.Challenge), sig); err != nil {
+		authFail(err)
+		return
+	}
+	// Step two: key negotiation, under the registration's list.
+	if !contains(kemTypes, req.KemType) {
+		authFail(fmt.Errorf("session key type %q is not in the list registered under hash %x", req.KemType, keyHash))
+		return
+	}
+	actualKemType, determinable := classifyKemKey(kemBytes)
+	if !determinable {
+		authFail(fmt.Errorf("the login declares session key type %q, but the presented negotiation key's type cannot be determined: it parses as no supported type", req.KemType))
+		return
+	}
+	if actualKemType != req.KemType {
+		authFail(fmt.Errorf("the login declares session key type %q, but the presented negotiation key is actually %q", req.KemType, actualKemType))
+		return
+	}
+	encapsulate, ok := kemEncapsulators[req.KemType]
+	if !ok {
+		authFail(fmt.Errorf("session key type %q is not supported by this gateway", req.KemType))
+		return
+	}
+	shared, ciphertext, err := encapsulate(kemBytes)
+	if err != nil {
+		http.Error(w, "bad kemKey", http.StatusBadRequest)
+		return
+	}
+	s.completeAuth(w, r, LoginUserID(pubKey), pubkeyProvider, kemBytes, shared, ciphertext)
 }
 
 // handleForward decrypts the request envelope with the session key,

@@ -293,6 +293,118 @@ func TestParseNodeList(t *testing.T) {
 	}
 }
 
+func TestLoginKeyCalls(t *testing.T) {
+	var h1, h2, h3 [32]byte
+	for i := range h1 {
+		h1[i] = byte(i + 1)
+		h2[i] = byte(0x40 + i)
+		h3[i] = byte(0x80 + i)
+	}
+	hexOf := func(h [32]byte) string { return "0x" + common.Bytes2Hex(h[:]) }
+	keys := []loginKeyInput{
+		{PubKeyHash: hexOf(h1), KeyType: "ed25519", KemTypes: []string{"MLKEM768"}},
+		{PubKeyHash: hexOf(h2), KeyType: "mldsa65", KemTypes: []string{"MLKEM768", "MLKEM1024"}},
+	}
+	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	doc, err := loginKeyCalls(addr, big.NewInt(31337), keys, []string{hexOf(h3)})
+	if err != nil {
+		t.Fatalf("loginKeyCalls: %v", err)
+	}
+	out := roundTrip(t, doc)
+	if len(out.Calls) != 2 {
+		t.Fatalf("calls = %d, want 2", len(out.Calls))
+	}
+	parsed, err := parseABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First call: setLoginKeys. The hashes, types and lists
+	// decoded from the data field must equal the annotated keys.
+	set := out.Calls[0]
+	if set.Function != "setLoginKeys(bytes32[],string[],string[][])" {
+		t.Errorf("set function = %q", set.Function)
+	}
+	if set.Description == "" || set.To != addr.Hex() || set.Value != "0" {
+		t.Errorf("set call annotation incomplete: %+v", set)
+	}
+	method, args := decodeCall(t, parsed, set.Data)
+	if method.Name != "setLoginKeys" {
+		t.Fatalf("decoded method = %s", method.Name)
+	}
+	decodedHashes, ok := args[0].([][32]byte)
+	if !ok {
+		t.Fatalf("decoded hashes type %T", args[0])
+	}
+	if !reflect.DeepEqual(decodedHashes, [][32]byte{h1, h2}) {
+		t.Errorf("decoded hashes differ from the inputs")
+	}
+	decodedTypes, ok := args[1].([]string)
+	if !ok || !reflect.DeepEqual(decodedTypes, []string{"ed25519", "mldsa65"}) {
+		t.Errorf("decoded key types = %v", args[1])
+	}
+	decodedKems, ok := args[2].([][]string)
+	if !ok || !reflect.DeepEqual(decodedKems, [][]string{{"MLKEM768"}, {"MLKEM768", "MLKEM1024"}}) {
+		t.Errorf("decoded kem types = %v", args[2])
+	}
+	setParams, ok := set.Parameters.(map[string]interface{})
+	if !ok {
+		t.Fatalf("set parameters type %T", set.Parameters)
+	}
+	shownKeys, ok := setParams["keys"].([]interface{})
+	if !ok || len(shownKeys) != 2 {
+		t.Fatalf("annotated keys = %v", setParams["keys"])
+	}
+	for i, raw := range shownKeys {
+		shown, ok := raw.(map[string]interface{})
+		if !ok {
+			t.Fatalf("annotated key %d type %T", i, raw)
+		}
+		if shown["pubKeyHash"] != hexOf(decodedHashes[i]) {
+			t.Errorf("key %d: annotated hash %v, decoded %s", i, shown["pubKeyHash"], hexOf(decodedHashes[i]))
+		}
+		if shown["keyType"] != decodedTypes[i] {
+			t.Errorf("key %d: annotated type %v, decoded %s", i, shown["keyType"], decodedTypes[i])
+		}
+	}
+
+	// Second call: removeLoginKeys with exactly the removed hash.
+	rem := out.Calls[1]
+	if rem.Function != "removeLoginKeys(bytes32[])" {
+		t.Errorf("remove function = %q", rem.Function)
+	}
+	method, args = decodeCall(t, parsed, rem.Data)
+	if method.Name != "removeLoginKeys" {
+		t.Fatalf("decoded method = %s", method.Name)
+	}
+	decodedRemoved, ok := args[0].([][32]byte)
+	if !ok || !reflect.DeepEqual(decodedRemoved, [][32]byte{h3}) {
+		t.Errorf("decoded removals = %v", args[0])
+	}
+}
+
+func TestLoginKeyCallsValidation(t *testing.T) {
+	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	chainID := big.NewInt(1)
+	good := "0x" + strings.Repeat("ab", 32)
+	for name, tc := range map[string]struct {
+		keys   []loginKeyInput
+		remove []string
+	}{
+		"nothing to do":      {},
+		"zero hash":          {keys: []loginKeyInput{{PubKeyHash: "0x" + strings.Repeat("00", 32), KeyType: "ed25519", KemTypes: []string{"MLKEM768"}}}},
+		"short hash":         {keys: []loginKeyInput{{PubKeyHash: "0x1234", KeyType: "ed25519", KemTypes: []string{"MLKEM768"}}}},
+		"empty key type":     {keys: []loginKeyInput{{PubKeyHash: good, KemTypes: []string{"MLKEM768"}}}},
+		"no kem types":       {keys: []loginKeyInput{{PubKeyHash: good, KeyType: "ed25519"}}},
+		"empty kem type":     {keys: []loginKeyInput{{PubKeyHash: good, KeyType: "ed25519", KemTypes: []string{""}}}},
+		"remove a zero hash": {remove: []string{"0x" + strings.Repeat("00", 32)}},
+	} {
+		if _, err := loginKeyCalls(addr, chainID, tc.keys, tc.remove); err == nil {
+			t.Errorf("%s: want an error", name)
+		}
+	}
+}
+
 func TestReadMeasurements(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "measurements.json")
 	hex := "0x" + strings.Repeat("ab", 32)

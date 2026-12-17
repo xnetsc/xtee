@@ -8,11 +8,16 @@ package appclient
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/mldsa"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -59,6 +64,153 @@ func FetchBoundToken(ctx context.Context, client *http.Client, mintURL string, e
 		return "", err
 	}
 	return strings.TrimSpace(string(raw)), nil
+}
+
+// PubkeyLogin is a client's public-key login credential: a
+// login key pair whose public key is registered in the registry
+// contract (under the key's SHA-256 hash) for a deployment
+// without an OAuth provider. The private key never leaves the
+// client; a login presents the public key and proves possession
+// of the private key by signing the gateway's one-time
+// challenge. The session the login establishes is held under
+// the key's identity handle, appgw.LoginUserID of the public
+// key.
+type PubkeyLogin struct {
+	// KeyType is the key's type, under its TLS-style name
+	// (appgw.LoginKeyType*).
+	KeyType string
+	// PublicKey is the login public key in its type's canonical
+	// byte form: the bytes the registration's hash is taken over
+	// and the bytes a login presents.
+	PublicKey []byte
+	sign      func(message []byte) ([]byte, error)
+}
+
+// NewEd25519PubkeyLogin builds the credential for an Ed25519
+// login key.
+func NewEd25519PubkeyLogin(key ed25519.PrivateKey) *PubkeyLogin {
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeEd25519,
+		PublicKey: key.Public().(ed25519.PublicKey),
+		sign: func(message []byte) ([]byte, error) {
+			return ed25519.Sign(key, message), nil
+		},
+	}
+}
+
+// NewECDSAP256PubkeyLogin builds the credential for an ECDSA
+// P-256 login key. The public key's canonical form is the
+// uncompressed SEC 1 point encoding; signatures are ASN.1 DER
+// over the message's SHA-256 digest, the gateway's form.
+func NewECDSAP256PubkeyLogin(key *ecdsa.PrivateKey) *PubkeyLogin {
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeECDSAP256,
+		PublicKey: elliptic.Marshal(elliptic.P256(), key.X, key.Y),
+		sign: func(message []byte) ([]byte, error) {
+			digest := sha256.Sum256(message)
+			return ecdsa.SignASN1(rand.Reader, key, digest[:])
+		},
+	}
+}
+
+// NewMLDSA65PubkeyLogin builds the credential for an ML-DSA-65
+// login key.
+func NewMLDSA65PubkeyLogin(key *mldsa.PrivateKey) *PubkeyLogin {
+	pub := key.Public().(*mldsa.PublicKey)
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeMLDSA65,
+		PublicKey: pub.Bytes(),
+		sign: func(message []byte) ([]byte, error) {
+			return key.Sign(rand.Reader, message, nil)
+		},
+	}
+}
+
+// AuthenticatePubkey performs public-key login against the
+// gateway at baseURL (the gateway's /auth address root): it
+// fetches a one-time challenge, signs it with the login key,
+// and submits the login — the public key, the signature, the
+// declared session key-negotiation type (kemType, an
+// appgw.KemType* name) and the encapsulation key of that type —
+// returning the host's /auth response. The caller verifies the
+// response with AuthResponse.Verify before using the session,
+// exactly as for an OAuth login, with the expected user id
+// appgw.LoginUserID of the login public key and ownKemKey the
+// encapsulation key submitted here.
+func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string, login *PubkeyLogin, kemType string, encapsulationKey []byte) (*AuthResponse, error) {
+	challenge, err := fetchLoginChallenge(ctx, client, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := login.sign(appgw.LoginMessage(challenge))
+	if err != nil {
+		return nil, fmt.Errorf("sign login challenge: %w", err)
+	}
+	reqBody, err := json.Marshal(map[string]any{
+		"provider":  "pubkey",
+		"publicKey": base64.StdEncoding.EncodeToString(login.PublicKey),
+		"kemType":   kemType,
+		"kemKey":    base64.StdEncoding.EncodeToString(encapsulationKey),
+		"challenge": challenge,
+		"signature": base64.StdEncoding.EncodeToString(sig),
+	})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth", strings.NewReader(string(reqBody)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("public-key login: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		return nil, fmt.Errorf("public-key login: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+	var out AuthResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("public-key login response: %w", err)
+	}
+	return &out, nil
+}
+
+// fetchLoginChallenge asks the gateway for the one-time
+// challenge a public-key login signs.
+func fetchLoginChallenge(ctx context.Context, client *http.Client, baseURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/challenge", strings.NewReader("{}"))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch login challenge: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode/100 != 2 {
+		return "", fmt.Errorf("fetch login challenge: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+	}
+	var out struct {
+		Challenge string `json:"challenge"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", fmt.Errorf("login challenge response: %w", err)
+	}
+	if out.Challenge == "" {
+		return "", fmt.Errorf("login challenge response carries no challenge")
+	}
+	return out.Challenge, nil
 }
 
 // Sequencer issues the sequence numbers for one session's
