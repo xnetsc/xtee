@@ -2,7 +2,7 @@
 # ratls-node-host -- the host-native entry program for the
 # combined ratls node: it runs the node directly on an SGX
 # host, with no container. It is part of the host environment,
-# not of the application payload: deploy/host/prepare-host.sh
+# not of the application payload: deploy/host/ratls-node-host.sh
 # installs it (with the manifest template it renders) at a
 # fixed location and links it into PATH, and the deployment
 # system (Spug) only pushes the program binaries and calls
@@ -451,7 +451,7 @@ install_staged() {
 # and restarting the AESM service; the applied marker is
 # written only once the service is back, and the node waits
 # on the marker. On the host the AESM service is the system's
-# own aesmd service, prepared by prepare-host.sh; the
+# own aesmd service, prepared by ratls-node-host.sh; the
 # supervisor restarts it, it does not run a private copy.
 # ---------------------------------------------------------------------------
 QCNL_REQUEST=$QCNL_DIR/pccs_url
@@ -509,7 +509,7 @@ pccs_seed() {
         log "error: the AESM service did not come back after the initial PCCS URL change; the published channel keeps governing from here"
       fi
     else
-      log "error: $QCNL_CONF or $QPL_CONF is missing; run deploy/host/prepare-host.sh to prepare the QCNL configuration"
+      log "error: $QCNL_CONF or $QPL_CONF is missing; run deploy/host/ratls-node-host.sh to prepare the QCNL configuration"
     fi
   fi
   printf '%s\n' "$PCCS_APPLIED" > "$QCNL_APPLIED"
@@ -585,9 +585,9 @@ render_and_sign() {
   [ -e /dev/sgx_enclave ] || { log "error: /dev/sgx_enclave is not present; this entry runs the node on SGX hardware only"; return 1; }
   [ -f "$APP_DIR/ratls-node" ] || { log "error: $APP_DIR/ratls-node is missing; the payload directory must hold the node binary and its accompanying files (the deployment system pushes them there)"; return 1; }
   [ -f "$APP_DIR/$PLUGIN_FILE" ] || { log "error: $APP_DIR/$PLUGIN_FILE is missing; the payload must carry the business library $PLUGIN_FILE"; return 1; }
-  [ -r "$SIGN_KEY" ] || { log "error: the signing key $SIGN_KEY is not readable; prepare-host.sh installs one, or point SIGN_KEY at the operator key"; return 1; }
-  [ -f "$TEMPLATE" ] || { log "error: the manifest template $TEMPLATE is missing; run deploy/host/prepare-host.sh to install the environment"; return 1; }
-  [ -f "$GEN_TRUSTED" ] || { log "error: the trusted-file generator $GEN_TRUSTED is missing; run deploy/host/prepare-host.sh to install the environment"; return 1; }
+  [ -r "$SIGN_KEY" ] || { log "error: the signing key $SIGN_KEY is not readable; ratls-node-host.sh installs one, or point SIGN_KEY at the operator key"; return 1; }
+  [ -f "$TEMPLATE" ] || { log "error: the manifest template $TEMPLATE is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
+  [ -f "$GEN_TRUSTED" ] || { log "error: the trusted-file generator $GEN_TRUSTED is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
   [ -f "$CA_BUNDLE" ] || { log "error: the CA root bundle $CA_BUNDLE is missing; install the ca-certificates package"; return 1; }
   if [ "$APP_DIR" != "/app" ]; then
     log "warning: APP_DIR is $APP_DIR, but the installed manifest template mounts the payload at the host path /app; the deployment path must be /app for this template"
@@ -600,7 +600,7 @@ render_and_sign() {
       return 1
     fi
   fi
-  rt=$(runtime_dir) || { log "error: no Gramine runtime directory found under /usr; run deploy/host/prepare-host.sh to install the patched Gramine"; return 1; }
+  rt=$(runtime_dir) || { log "error: no Gramine runtime directory found under /usr; run deploy/host/ratls-node-host.sh to install the patched Gramine"; return 1; }
   trusted=$(python3 "$GEN_TRUSTED" --runtime-dir "$rt" --app-dir "$APP_DIR" --ca-bundle "$CA_BUNDLE") || {
     log "error: computing the trusted files for the payload in $APP_DIR failed (see above)"
     return 1
@@ -676,7 +676,7 @@ start_enclave() {
   [ -n "${NODES:-}" ] || { log "error: NODES is not configured; set it in $CONFIG_FILE (the deployment's node list, a JSON array of raft addresses)"; return 1; }
   [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_FILE (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
   if [ ! -S /var/run/aesmd/aesm.socket ]; then
-    log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (prepare-host.sh enables it)"
+    log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (ratls-node-host.sh enables it)"
     return 1
   fi
   mkdir -p "$DATA_DIR/db" "$QCNL_DIR" "$RUN_DIR"
