@@ -96,6 +96,34 @@ func (goFramework) FrameworkReady() bool {
 	return frameworkReady()
 }
 
+// ClientInfo is the Go form of the client information query:
+// the same clientInfo resolution the C form's client_info
+// callback runs, over the same client registry binding and
+// the same session records.
+func (goFramework) ClientInfo(clientID uint64) (*pluginapi.ClientInfo, error) {
+	return clientInfo(clientID)
+}
+
+func (goFramework) JWTStatus() (*pluginapi.JWTStatus, error) {
+	return jwtStatusTyped()
+}
+
+func (goFramework) JWTIssue(cloud, audience string) (string, error) {
+	return jwtIssue(cloud, audience)
+}
+
+func (goFramework) JWTIssuerInfo() ([]byte, error) {
+	return jwtIssuerInfo()
+}
+
+func (goFramework) HTTPRequestFull(method, url string, headers map[string]string, body []byte, caPEM []byte, clientCertPEM []byte, clientKeyPEM []byte) (*pluginapi.HTTPResult, error) {
+	status, respHeaders, respBody, err := httpRequestFull(method, url, headers, body, caPEM, clientCertPEM, clientKeyPEM)
+	if err != nil {
+		return nil, err
+	}
+	return &pluginapi.HTTPResult{Status: status, Headers: respHeaders, Body: respBody}, nil
+}
+
 // goEvents adapts a Go plugin's pluginapi.Events to the
 // transport's return-code form: a non-nil error from open or
 // data becomes the non-zero code that refuses or kills the

@@ -92,6 +92,135 @@ type Framework interface {
 	// not ready). It may be called at any time. It is the
 	// Go form of framework_ready.
 	FrameworkReady() bool
+
+	// ClientInfo returns the verified identity information
+	// of the client with the given id: the facts the host
+	// itself verified when that client's session was
+	// established, stored in the session's record at login
+	// and read back from it here, never assembled from the
+	// client's requests. A client id names one forwarded
+	// request for its whole life, from the open event until
+	// the client ends; the information is queryable exactly
+	// while the client lives, and an id always yields its
+	// own client's information, never another's. A nil
+	// result with a nil error reports that the client has
+	// no verified information: the id is unknown or already
+	// ended, or no authenticated session stands behind the
+	// client. It is the Go form of client_info.
+	ClientInfo(clientID uint64) (*ClientInfo, error)
+
+	// JWTStatus reports the state of the JWT interface
+	// suite: the framework host as the cluster's OIDC
+	// identity provider. The host's part is exactly three
+	// things: it provides the documents an identity provider
+	// must provide for registration (JWTIssuerInfo), it signs
+	// locally and returns the JWT (JWTIssue), and it
+	// maintains the keys and certificates signing requires.
+	// What the business logic does with a token after
+	// issuance is its own business: the host exchanges
+	// nothing and calls no cloud API, and verification is
+	// not a suite entry (whoever holds the JWKS verifies
+	// with it themselves). The suite is purely local: no
+	// method performs a network action, and no method hands
+	// out key material. When the feature is not configured
+	// on this node, JWTStatus still answers, with Configured
+	// false, and the other suite methods fail with an error
+	// saying so. It is the Go form of jwt_status.
+	JWTStatus() (*JWTStatus, error)
+
+	// JWTIssue signs a fresh JWT locally and returns it.
+	// cloud names the registration the token is for,
+	// "aliyun" or "aws"; empty takes the issuer's registered
+	// values, which are the same for both clouds. audience
+	// is the token's aud; empty takes the registered client
+	// ID, and any other value is refused, because the role
+	// trust policies pin the audience. Tokens live five
+	// minutes. The signing key never leaves the host; only
+	// the signed token crosses. It is the Go form of
+	// jwt_issue.
+	JWTIssue(cloud, audience string) (string, error)
+
+	// JWTIssuerInfo returns the registration information
+	// document: everything an operator registers this issuer
+	// with, per cloud, rendered from the same source as the
+	// node's registration endpoint, its startup print and
+	// its publish-directory files. The document is JSON text
+	// and contains no secret material. It is the Go form of
+	// jwt_issuer_info.
+	JWTIssuerInfo() ([]byte, error)
+
+	// HTTPRequestFull is the generic HTTP callback's
+	// complete form: the Go form of http_request_full. Like
+	// HTTPRequest it is a separate, purely generic framework
+	// function, unrelated to the JWT suite: one ordinary HTTP
+	// request out, the response back, no signing, no
+	// credential injection, nothing cloud-shaped, and no
+	// host-side restriction on the destination. Signing a
+	// cloud request with credentials the library itself
+	// holds is the library's own local computation; this
+	// method adds nothing for it. The differences from
+	// HTTPRequest are the shape: the body is arbitrary bytes
+	// in both directions, and the TLS options are given in
+	// full generic form, per request: caPEM is the request's
+	// own TLS trust roots (a PEM bundle, or nil to use the
+	// host's default roots) — an endpoint served by a
+	// private CA, a dedicated KMS instance endpoint being
+	// the standing example, is reachable only with its CA
+	// named here — and clientCertPEM with clientKeyPEM are
+	// the request's own client certificate and private key
+	// (PEM, both or neither), presented when the endpoint
+	// asks for one and used for that request's connection
+	// only. The TLS shape is the general one, not cut to
+	// any one cloud's needs.
+	HTTPRequestFull(method, url string, headers map[string]string, body []byte, caPEM []byte, clientCertPEM []byte, clientKeyPEM []byte) (*HTTPResult, error)
+}
+
+// ClientInfo is the verified identity information of one
+// client: the Go form of the JSON object client_info returns.
+// UserID is the session's identity handle and Provider the
+// login method that established it: an OAuth provider's name
+// ("google", "apple", "demo") or "pubkey". Exactly one of
+// OAuth and Pubkey is set, the one matching the method.
+type ClientInfo struct {
+	UserID   string      `json:"userId"`
+	Provider string      `json:"provider"`
+	OAuth    *OAuthInfo  `json:"oauth,omitempty"`
+	Pubkey   *PubkeyInfo `json:"pubkey,omitempty"`
+}
+
+// OAuthInfo is the identity information of a client that
+// logged in with OAuth: the claim set of the ID token the
+// host verified at login, carried as the token carried it
+// (subject, issuer, and whatever further claims the token
+// held, numbers as float64 as in QueryResult).
+type OAuthInfo struct {
+	Claims map[string]any `json:"claims"`
+}
+
+// PubkeyInfo is the identity information of a client that
+// logged in with a public key: the facts of the key's
+// contract registration, read at login. KeyHash is the
+// SHA-256 hash of the login public key in the 0x-prefixed
+// hex form that is also the session's user id, KeyType the
+// key's registered type, and KemTypes the session
+// key-negotiation types its registration records.
+type PubkeyInfo struct {
+	KeyHash  string   `json:"keyHash"`
+	KeyType  string   `json:"keyType"`
+	KemTypes []string `json:"kemTypes"`
+}
+
+// JWTStatus is the status answer of the JWT interface suite:
+// the Go form of the JSON object jwt_status returns.
+type JWTStatus struct {
+	Configured  bool   `json:"configured"`
+	Ready       bool   `json:"ready"`
+	Cloud       string `json:"cloud"`
+	Issuer      string `json:"issuer"`
+	KID         string `json:"kid,omitempty"`
+	ProviderARN string `json:"provider_arn,omitempty"`
+	RoleARN     string `json:"role_arn,omitempty"`
+	Detail      string `json:"detail,omitempty"`
 }
 
 // QueryResult is the result of DBQuery: the Go form of the JSON

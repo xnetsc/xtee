@@ -105,6 +105,7 @@ import (
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
 )
 
@@ -153,7 +154,16 @@ type Config struct {
 	// registry contract this node follows, read through the boot
 	// object's contract channel.
 	PubKeyLogin bool
-	SessionTTL  time.Duration
+	// OIDCKMS, when non-nil, enables the node's OIDC issuer and
+	// KMS credential chain (the RATLS_OIDC_KMS switch and its
+	// companion variables, parsed by the oidckms package): the
+	// node is its own identity provider, registers once with
+	// Alibaba Cloud RAM, and provisions its KMS keys with
+	// credentials the issuer's tokens exchange for. Nil means
+	// the feature is absent: no endpoints, no provisioning, no
+	// state.
+	OIDCKMS    *oidckms.Config
+	SessionTTL time.Duration
 }
 
 func splitCSV(s string) []string {
@@ -205,6 +215,11 @@ func ConfigFromEnv() (*Config, error) {
 		}
 		c.PubKeyLogin = b
 	}
+	oidcCfg, err := oidckms.ConfigFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	c.OIDCKMS = oidcCfg
 	if v := os.Getenv("RATLS_CHAIN_ID"); v != "" {
 		n, err := strconv.ParseUint(v, 10, 64)
 		if err != nil {
@@ -353,6 +368,21 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 		log.Printf("framework host: the database has a leader, session table created")
 	}
 
+	// The OIDC issuer and KMS credential chain, where the
+	// deployment enables it: set up over the same database
+	// channel, on the coordinated clock, with its artifacts
+	// published and its registration information printed in
+	// full at this start (as at every start), and its
+	// provisioning loop running for the node's lifetime.
+	var oidcIssuer *oidckms.Issuer
+	if cfg.OIDCKMS != nil {
+		issuer, err := setupOIDCKMS(ctx, cfg.OIDCKMS, dbClient, boot.Clock.Now)
+		if err != nil {
+			return err
+		}
+		oidcIssuer = issuer
+	}
+
 	// Expired sessions are swept periodically, rows and replay
 	// state together, so sessions nobody ever looks up again do
 	// not accumulate in the database.
@@ -432,9 +462,13 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// same source the boot object generated the host's RA-TLS
 	// identity from.
 	gw.QuoteSource = boot.QuoteSource()
+	handler := gw.Handler()
+	if oidcIssuer != nil {
+		handler = oidcIssuer.Handler(handler)
+	}
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),
-		Handler: gw.Handler(),
+		Handler: handler,
 	}
 	go func() {
 		<-ctx.Done()
@@ -445,6 +479,73 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 		return err
 	}
 	return nil
+}
+
+// setupOIDCKMS builds the node's OIDC issuer over the node's
+// database channel: it loads the issuer address's TLS chain
+// (whose fingerprints the registration information carries),
+// creates the feature's state table, publishes the artifacts
+// into the publish directory, prints the registration
+// information in full (two blocks, one per cloud — as it does
+// at every start, first install, restart and post-update start
+// alike), starts the signing key's lifecycle loop (which
+// re-publishes and re-prints whenever the key state changes),
+// and puts the JWT interface suite at the framework services'
+// disposal for the business plugin. The host's part ends
+// there: it signs, and the plugin spends the tokens. A chain
+// file that cannot be read or parsed fails the start with the
+// reason and the remedy: without it the registration
+// information would be incomplete, which is a defect, not a
+// state to serve in.
+func setupOIDCKMS(ctx context.Context, oc *oidckms.Config, dbClient *appgw.HTTPDBClient, now func() time.Time) (*oidckms.Issuer, error) {
+	chain, err := oidckms.LoadTLSChain(oc.TLSChainFile)
+	if err != nil {
+		return nil, err
+	}
+	store := &oidckms.Store{DB: dbClient, Now: now}
+	if err := store.EnsureSchema(ctx); err != nil {
+		return nil, fmt.Errorf("create the oidc-kms state table: %w", err)
+	}
+	issuer := oidckms.NewIssuer(oc, store, chain)
+	issuer.Now = now
+	km := oidckms.NewKeyManager(oc, issuer)
+	km.IsLeader = func(ctx context.Context) (bool, error) {
+		return oidckms.IsLeader(ctx, dbClient)
+	}
+	km.Logf = log.Printf
+	refresh := func() {
+		changed, err := issuer.PublishArtifacts(ctx)
+		if err != nil {
+			log.Printf("oidc-kms: publish the issuer artifacts: %v", err)
+		}
+		for _, name := range changed {
+			log.Printf("oidc-kms: publish artifact updated: %s in %s; place it at the issuer address, unchanged", name, oc.PublishDir)
+		}
+		printRegistrationBlocks(ctx, issuer)
+	}
+	km.OnStateChange = refresh
+	refresh()
+	go km.Run(ctx)
+	frameworkServices.jwt = oidckms.NewService(oc, issuer)
+	log.Printf("oidc-kms: issuer running: issuer %s, publish directory %s; the JWT interface suite is available to the business plugin", oc.IssuerURL, oc.PublishDir)
+	return issuer, nil
+}
+
+// printRegistrationBlocks prints the registration information
+// to the log in its two per-cloud blocks, each block the exact
+// bytes of that cloud's section of the registration document
+// (and of that cloud's registration file). A render failure is
+// logged as itself rather than silently skipped: a start
+// without the full information is a defect an operator must
+// see.
+func printRegistrationBlocks(ctx context.Context, issuer *oidckms.Issuer) {
+	aliyun, aws, err := issuer.RegistrationSections(ctx)
+	if err != nil {
+		log.Printf("oidc-kms: render the registration information: %v", err)
+		return
+	}
+	log.Printf("----- OIDC registration information: aliyun -----\n%s\n----- end of OIDC registration information: aliyun -----", aliyun)
+	log.Printf("----- OIDC registration information: aws -----\n%s\n----- end of OIDC registration information: aws -----", aws)
 }
 
 // schemaNotReady reports whether a schema-creation error means

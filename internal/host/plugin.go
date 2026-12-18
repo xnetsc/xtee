@@ -5,6 +5,7 @@ package host
 #cgo LDFLAGS: -ldl
 
 #include <stdlib.h>
+#include <string.h>
 #include <dlfcn.h>
 #include "ratls_plugin.h"
 
@@ -15,10 +16,15 @@ extern void hostFreeString(char *s);
 extern int64_t hostNowUnixNano(void);
 extern int hostClientSend(uint64_t client_id, void *data, size_t len);
 extern int hostFrameworkReady(void);
+extern int hostClientInfo(uint64_t client_id, char **info_json_out, char **err_out);
+extern int hostJWTStatus(char **result_json_out, char **err_out);
+extern int hostJWTIssue(char *cloud, char *audience, char **token_out, char **err_out);
+extern int hostJWTIssuerInfo(char **result_json_out, char **err_out);
+extern int hostHTTPRequestFull(char *method, char *url, char *headers_json, void *body, size_t body_len, char *ca_pem, char *client_cert_pem, char *client_key_pem, char **result_json_out, char **err_out);
 
 static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	static RatlsFrameworkAPI api;
-	api.version = 3;
+	api.version = 6;
 	api.db_execute = (int (*)(const char *, const char *, char **))hostDBExecute;
 	api.db_query = (int (*)(const char *, const char *, char **, char **))hostDBQuery;
 	api.http_request = (int (*)(const char *, const char *, const char *, const char *, char **, char **))hostHTTPRequest;
@@ -26,6 +32,11 @@ static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	api.now_unix_nano = hostNowUnixNano;
 	api.client_send = (RatlsStreamFunc)hostClientSend;
 	api.framework_ready = hostFrameworkReady;
+	api.client_info = hostClientInfo;
+	api.jwt_status = hostJWTStatus;
+	api.jwt_issue = (int (*)(const char *, const char *, char **, char **))hostJWTIssue;
+	api.jwt_issuer_info = hostJWTIssuerInfo;
+	api.http_request_full = (int (*)(const char *, const char *, const char *, const void *, size_t, const char *, const char *, const char *, char **, char **))hostHTTPRequestFull;
 	return &api;
 }
 
@@ -50,6 +61,7 @@ import "C"
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -63,6 +75,8 @@ import (
 	"unsafe"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/oidckms"
+	"github.com/rqlite/rqlite/v10/pluginapi"
 )
 
 // frameworkServices backs the C callbacks handed to the business
@@ -70,6 +84,11 @@ import (
 var frameworkServices struct {
 	db  appgw.DBClient
 	net *http.Client
+	// jwt is the JWT interface suite's service, installed by
+	// Run only when the OIDC issuer feature is configured;
+	// nil is the unconfigured state the suite's entries
+	// answer from (see jwtapi.go).
+	jwt *oidckms.Service
 	// now supplies the coordinated time for the now_unix_nano
 	// framework callback: the host's coordinated clock.
 	now func() time.Time
@@ -79,6 +98,13 @@ var frameworkServices struct {
 	// the moment the framework is initialised for the
 	// business library; before that it reads false.
 	ready atomic.Bool
+	// sessions is the session repository the client_info
+	// query reads: the same repository the gateway serves
+	// from, wired by Run. A client id resolves through the
+	// binding recorded in the client registry to its
+	// session, and the answer is read out of that session's
+	// stored record.
+	sessions appgw.SessionRepository
 }
 
 func setErr(errOut **C.char, err error) {
@@ -192,6 +218,87 @@ func hostHTTPRequest(method, url, headersJSON, body *C.char, resultJSONOut **C.c
 	return 0
 }
 
+//export hostJWTStatus
+func hostJWTStatus(resultJSONOut **C.char, errOut **C.char) C.int {
+	out, err := jwtStatusJSON()
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	*resultJSONOut = C.CString(out)
+	return 0
+}
+
+//export hostJWTIssue
+func hostJWTIssue(cloud, audience *C.char, tokenOut **C.char, errOut **C.char) C.int {
+	var cloudStr, audienceStr string
+	if cloud != nil {
+		cloudStr = C.GoString(cloud)
+	}
+	if audience != nil {
+		audienceStr = C.GoString(audience)
+	}
+	token, err := jwtIssue(cloudStr, audienceStr)
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	*tokenOut = C.CString(token)
+	return 0
+}
+
+//export hostJWTIssuerInfo
+func hostJWTIssuerInfo(resultJSONOut **C.char, errOut **C.char) C.int {
+	out, err := jwtIssuerInfo()
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	*resultJSONOut = C.CString(string(out))
+	return 0
+}
+
+//export hostHTTPRequestFull
+func hostHTTPRequestFull(method, url, headersJSON *C.char, body unsafe.Pointer, bodyLen C.size_t, caPEM, clientCertPEM, clientKeyPEM *C.char, resultJSONOut **C.char, errOut **C.char) C.int {
+	var headers map[string]string
+	if headersJSON != nil {
+		if err := json.Unmarshal([]byte(C.GoString(headersJSON)), &headers); err != nil {
+			setErr(errOut, fmt.Errorf("bad headers JSON: %w", err))
+			return 1
+		}
+	}
+	var bodyBytes []byte
+	if bodyLen > 0 {
+		bodyBytes = C.GoBytes(body, C.int(bodyLen))
+	}
+	var caBytes, certBytes, keyBytes []byte
+	if caPEM != nil {
+		caBytes = []byte(C.GoString(caPEM))
+	}
+	if clientCertPEM != nil {
+		certBytes = []byte(C.GoString(clientCertPEM))
+	}
+	if clientKeyPEM != nil {
+		keyBytes = []byte(C.GoString(clientKeyPEM))
+	}
+	status, respHeaders, respBody, err := httpRequestFull(C.GoString(method), C.GoString(url), headers, bodyBytes, caBytes, certBytes, keyBytes)
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	out, err := json.Marshal(map[string]any{
+		"status":      status,
+		"headers":     respHeaders,
+		"body_base64": base64.StdEncoding.EncodeToString(respBody),
+	})
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	*resultJSONOut = C.CString(string(out))
+	return 0
+}
+
 //export hostFreeString
 func hostFreeString(s *C.char) {
 	C.free(unsafe.Pointer(s))
@@ -210,6 +317,81 @@ func hostFrameworkReady() C.int {
 	if frameworkReady() {
 		return 1
 	}
+	return 0
+}
+
+// clientInfo answers the framework's client information query
+// for one client id: the verified identity information of the
+// session that client's forwarded request belongs to, read out
+// of the session's stored record. The correspondence runs
+// through the binding the transport recorded when it assigned
+// the id (see pluginClient.sessionID): the id resolves to its
+// session, and the answer is the identity handle, the login
+// method and the detailed information the login stored in that
+// session's record. Nothing is assembled or derived at query
+// time beyond shaping the stored record into the answer: the
+// facts are exactly what was stored when the session was
+// created.
+//
+// A nil result with a nil error is the answer "no verified
+// information", and it is the answer in each of these cases:
+// the id is not in the client registry (unknown, or the client
+// already ended: the binding dies with the registration, so a
+// closed client is unqueryable exactly as onClientClose says
+// it is gone), the client's request carried no session, the
+// session repository is not wired, or the session itself is
+// gone. An id can only ever resolve through its own binding,
+// so one client's information is never another's answer.
+func clientInfo(clientID uint64) (*pluginapi.ClientInfo, error) {
+	pluginClients.Lock()
+	c := pluginClients.m[clientID]
+	pluginClients.Unlock()
+	if c == nil || c.sessionID == "" || frameworkServices.sessions == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	sess, err := frameworkServices.sessions.Get(ctx, c.sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil {
+		return nil, nil
+	}
+	info := &pluginapi.ClientInfo{UserID: sess.UserID, Provider: sess.Provider}
+	if sess.Details != nil {
+		// The stored details and the answer's method parts
+		// share one JSON shape by contract: the transfer
+		// carries the stored facts into the answer unchanged,
+		// it derives nothing.
+		raw, err := json.Marshal(sess.Details)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, info); err != nil {
+			return nil, err
+		}
+	}
+	return info, nil
+}
+
+//export hostClientInfo
+func hostClientInfo(clientID C.uint64_t, infoJSONOut **C.char, errOut **C.char) C.int {
+	info, err := clientInfo(uint64(clientID))
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	if info == nil {
+		*infoJSONOut = nil
+		return 0
+	}
+	out, err := json.Marshal(info)
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	*infoJSONOut = C.CString(string(out))
 	return 0
 }
 
@@ -239,6 +421,18 @@ type pluginClient struct {
 	// the host delivers no further events for it (not even the
 	// close event), and further sends for it fail.
 	ended atomic.Bool
+	// sessionID is the session the forwarded request belongs
+	// to, taken from the request the gateway handed the
+	// transport (the gateway sets the session id header from
+	// its session record on every request it forwards). It is
+	// recorded at the moment the client id is assigned, in the
+	// same registration that makes the id live, and it dies
+	// with that registration: it is the binding the client
+	// information query resolves through. A client whose
+	// request carried no session id (the transport driven
+	// without the gateway) has none, and queries for it find
+	// no verified information.
+	sessionID string
 }
 
 var pluginClients = struct {
@@ -399,7 +593,11 @@ func (b *clientBody) Close() error {
 func (t *pluginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	id := t.nextID.Add(1)
 	pr, pw := io.Pipe()
-	c := &pluginClient{pw: pw}
+	// The id is bound to its session at the moment it is
+	// assigned, from the session context the gateway stamped
+	// on the request it is forwarding: the binding is part of
+	// the client registration below, born and retired with it.
+	c := &pluginClient{pw: pw, sessionID: req.Header.Get("X-Session-Id")}
 	pluginClients.Lock()
 	pluginClients.m[id] = c
 	pluginClients.Unlock()
