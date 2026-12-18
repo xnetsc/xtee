@@ -6,7 +6,7 @@ The framework is the shell. The business library is the application.
 
 ## Components
 
-**Combined node** (`cmd/ratls-node` starts `cmd/rqlited` and `cmd/ratls-host` in one enclave). There is one node type, one manifest, one measurement, one deployment unit.
+**Combined node** (`cmd/ratls`, built with no `ratls_embed` build tags, starts `cmd/rqlited` and `cmd/ratls-host` in one enclave). There is one node type, one manifest, one measurement, one deployment unit.
 
 The database service is rqlite (Raft replicated SQLite) extended with RA-TLS. Nodes authenticate each other with RA-TLS certificates that carry a DCAP quote; a node only accepts peers whose enclave measurement is identical to its own, plus, during upgrades, the measurement paired with its own in the registry contract's upgrade correspondence, which may join for full data synchronisation only and never as a voter. Node to node synchronisation runs over WSS (WebSocket over RA-TLS), because plain TCP is hard to route in complex networks. The database HTTP API is served on a Unix socket inside the enclave and has no external listener; the only consumer is the node's own gateway.
 
@@ -27,7 +27,7 @@ The framework host is the node's gateway to the application clients. It authenti
 
 | Path | Contents |
 |---|---|
-| `cmd/ratls-node` | combined node entrypoint: starts the node's two programs in the enclave |
+| `cmd/ratls` | the framework's one entrypoint package: with no `ratls_embed` build tags it builds the combined node (starts the node's two programs in the enclave); with `-tags "ratls_embed ratls_embed_capi"` and `-buildmode=c-shared`, or `-tags "ratls_embed ratls_embed_goplugin"` and `-buildmode=plugin`, it builds the embedded form's library |
 | `cmd/rqlited` | database service binary (rqlite with RA-TLS wiring) |
 | `cmd/ratls-host` | framework host (gateway) binary |
 | `cmd/ratls-softauth` | issues software quote material for testing without SGX hardware |

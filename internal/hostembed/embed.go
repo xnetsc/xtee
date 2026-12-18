@@ -3,7 +3,7 @@ package hostembed
 // The framework's embedded form: the plugin interface's second
 // form, in which the framework itself is the plugin. An
 // external main program (the host) loads the framework library
-// (one of the cmd/ratls-embed-* builds), resolves the one
+// (one of the cmd/ratls builds under the ratls_embed tags), resolves the one
 // bootstrap symbol of the embedapi contract, and calls it once:
 // EmbedNew below is what that call reaches. Everything the
 // host may ever call comes back in the returned embedapi.API

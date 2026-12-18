@@ -28,10 +28,13 @@
 # Run it as root, with no arguments:
 #   sudo bash ratls-embed-host.sh
 #
-# The payload this form runs (the embedding host program and
-# the framework library ratls-embed.so, plus any dependency
-# libraries) is not this file's business: the deployment
-# system pushes it and calls the installed entry with it:
+# The payload this form runs is not this file's business:
+# the deployment system pushes it and calls the installed
+# entry with it. It takes one of two shapes: the dynamic
+# routes' pair (the embedding host program and the framework
+# library ratls-embed.so, plus any dependency libraries), or
+# the static route's single host binary with the framework
+# library linked into it.
 #
 #   ratls-embed-host start /path/to/the/pushed/payload
 #
@@ -432,11 +435,16 @@ write_entry() {
 # only pushes the program binaries and calls this entry by
 # its bare name.
 #
-# In this form the payload is a pair: the embedding host
-# program (the enclave's entrypoint; the example host program
-# in examples/embed-host is the reference instance) and the
-# framework library ratls-embed.so it loads. The measurement
-# covers both, together with their dependency closure.
+# The payload takes one of two shapes, and the entry follows
+# the shape it finds: on the dynamic routes it is a pair, the
+# embedding host program (the enclave's entrypoint; the
+# example host program in examples/embed-host is the
+# reference instance) and the framework library
+# ratls-embed.so it loads; on the static route it is the one
+# host binary alone, the framework library linked into it
+# when the host was built, and no library file exists. The
+# measurement covers what is there, together with its
+# dependency closure: the pair, or the single binary.
 #
 # What the entry owns (the deployment system does none of
 # this: it transfers files and runs one command that must
@@ -920,7 +928,16 @@ render_and_sign() {
   # Fails (returns 1) with the reason logged when the payload
   # or the configuration is incomplete.
   [ -f "$APP_DIR/embed-host" ] || { log "error: the payload in $APP_DIR has no embed-host (the embedding host program); the payload is incomplete"; return 1; }
-  [ -f "$APP_DIR/ratls-embed.so" ] || { log "error: the payload in $APP_DIR has no ratls-embed.so (the framework library); the payload is incomplete"; return 1; }
+  # The payload's shape follows from what is beside the host
+  # program: a ratls-embed.so there is the dynamic routes'
+  # pair, and the render names it in loader.argv; its absence
+  # is the static route's single binary, the framework
+  # library linked into the host program, and the render
+  # names no library. Neither shape is an error.
+  local embed_library=""
+  if [ -f "$APP_DIR/ratls-embed.so" ]; then
+    embed_library=/app/ratls-embed.so
+  fi
   local missing=""
   [ -n "${REGISTRY_RPC:-}" ] || missing="$missing REGISTRY_RPC"
   [ -n "${CONTRACT_ADDR:-}" ] || missing="$missing CONTRACT_ADDR"
@@ -937,6 +954,7 @@ render_and_sign() {
   gramine-manifest \
     -Dregistry_rpc="$REGISTRY_RPC" \
     -Dcontract_addr="$CONTRACT_ADDR" \
+    -Dembed_library="$embed_library" \
     -Dtrusted_files="$trusted" \
     -Darch_libdir="$ARCH_LIBDIR" \
     "$TEMPLATE" "$RUN_DIR/embed.manifest" || {
@@ -948,6 +966,11 @@ render_and_sign() {
   {
     printf 'REGISTRY_RPC=%s\n' "${REGISTRY_RPC}"
     printf 'CONTRACT_ADDR=%s\n' "${CONTRACT_ADDR}"
+    if [ -n "$embed_library" ]; then
+      printf 'PAYLOAD_FORM=pair (embed-host and ratls-embed.so)\n'
+    else
+      printf 'PAYLOAD_FORM=single binary (embed-host, the framework library linked in)\n'
+    fi
   } > "$F_CONFIG"
   write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
   write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -1069,9 +1092,9 @@ apply_change() {
     log "error: the staged payload hashes to $sh, not the expected $want; nothing was changed"
     return 1
   fi
-  if [ ! -f "$staged/embed-host" ] || [ ! -f "$staged/ratls-embed.so" ]; then
+  if [ ! -f "$staged/embed-host" ]; then
     rm -rf "$staged"
-    log "error: the replacement set does not hold both embed-host and ratls-embed.so; refusing to install it, nothing was changed"
+    log "error: the replacement set does not hold embed-host (the embedding host program); refusing to install it, nothing was changed"
     return 1
   fi
   if [ "$mode" = running ]; then
@@ -1637,22 +1660,38 @@ write_template() {
   cat > "$1" <<'RATLS_EOF_TEMPLATE'
 # Gramine manifest template for the plugin interface's second
 # form (the embedded form): one enclave running exactly one
-# process, the embedding host program, which loads the
-# framework library beside it and drives it through the
-# bootstrap the library exports. The main executable is the
-# host program, not a framework binary: whose code the
-# enclave runs is the host's, and the framework is present as
-# the library the host loads.
+# process, the embedding host program, which drives the
+# framework through the bootstrap the framework exports. The
+# main executable is the host program, not a framework binary:
+# whose code the enclave runs is the host's, and the framework
+# is present as the library the host carries.
+#
+# The library reaches the host in one of two shapes, and this
+# one template serves both, through the embed_library render
+# define below:
+#   - the dynamic routes (c-shared, Go plugin): the library
+#     is a file beside the host program, /app/ratls-embed.so,
+#     the host loads it at run time, and loader.argv carries
+#     its path as the host program's one argument
+#     (embed_library set to that path at render time);
+#   - the static route (c-archive): the library is linked
+#     into the host program when the host itself is built.
+#     There is no library file and no library argument:
+#     embed_library renders empty, loader.argv carries the
+#     program name alone, and the measured set is the one
+#     host binary and its DT_NEEDED closure.
 #
 # Filesystem layout, per the deployment rules:
 #   - program files are integrity-protected by the manifest
 #     (sgx.trusted_files below): the host program, the
-#     framework library, and their full DT_NEEDED closure as
-#     the enclave's loader resolves it. The measurement
-#     therefore covers both sides of this form at once: the
-#     host program the deployment ships and the framework
-#     library it loads. Neither side can be replaced without
-#     changing the measurement.
+#     framework library where it is a file of its own, and
+#     their full DT_NEEDED closure as the enclave's loader
+#     resolves it. The measurement therefore covers both
+#     sides of this form at once: the host program the
+#     deployment ships and the framework library it carries,
+#     as a loaded file or linked into the host binary.
+#     Neither side can be replaced without changing the
+#     measurement.
 #   - the CA root bundle the framework's TLS verification
 #     reads is mounted at its canonical path and is
 #     integrity-protected the same way: it is a trust anchor,
@@ -1674,8 +1713,10 @@ write_template() {
 #
 # Deployment configuration reaches the host program through
 # this manifest's own channels, the same channels the first
-# form uses: the loader.argv below carries the framework
-# library's path (the host example's one argument), and the
+# form uses: on the dynamic routes the loader.argv below
+# carries the framework library's path (the host example's
+# one argument); on the static route it carries the program
+# name alone, there being no library file to name. The
 # loader.env entries carry the chain values the host hands
 # to the bootstrap as the node's configuration (the
 # registry RPC endpoint and the registry contract address).
@@ -1684,13 +1725,15 @@ write_template() {
 # and which library may be run is decided by what the
 # deployment stages into /app, protected by this manifest.
 # Rendered with gramine-manifest; defines: registry_rpc,
-# contract_addr, trusted_files (the exact trusted-file
-# entries for this image, generated at build time by
-# docker/gen-trusted-files.py: the host program and the
-# framework library, their full DT_NEEDED closure as the
-# enclave's loader resolves it, and the CA root bundle, the
-# one file the runtime opens beyond that closure; nothing
-# else). When rendered with DIRECT=1 in the environment and
+# contract_addr, embed_library, trusted_files (the exact
+# trusted-file entries for this image, generated at build
+# time by docker/gen-trusted-files.py: the host program and,
+# on the dynamic routes, the framework library, their full
+# DT_NEEDED closure as the enclave's loader resolves it, and
+# the CA root bundle, the one file the runtime opens beyond
+# that closure; nothing else). embed_library is the library
+# path loader.argv names on the dynamic routes and empty on
+# the static route; every render site passes it. When rendered with DIRECT=1 in the environment and
 # DATA_KEY_MODE=plain, /data is a plain mount for
 # direct-mode runs. When rendered with DEBUG=1 in the
 # environment, the enclave is signed in debug mode (a
@@ -1708,7 +1751,9 @@ sys.experimental__enable_flock = true
 
 loader.argv = [
   "embed-host",
-  "/app/ratls-embed.so",
+{% if embed_library %}
+  "{{ embed_library }}",
+{% endif %}
 ]
 
 loader.env.HOME = "/data"

@@ -1,8 +1,11 @@
-// Command ratls-embed-goplugin is the framework in its
-// embedded form (the plugin interface's second form), built
-// as a Go plugin library:
+//go:build ratls_embed && ratls_embed_goplugin && !ratls_embed_capi
+
+// Command ratls, built with the ratls_embed and
+// ratls_embed_goplugin build tags, is the framework in its
+// embedded form (the plugin interface's second form),
+// built as a Go plugin library:
 //
-//	go build -buildmode=plugin -o ratls-embed.so .
+//	go build -tags "ratls_embed ratls_embed_goplugin" -buildmode=plugin -o ratls-embed.so ./cmd/ratls
 //
 // An embedding main program (the host) loads the result with
 // plugin.Open, resolves the one symbol the embedapi contract

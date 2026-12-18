@@ -1,4 +1,8 @@
-// Command ratls-node is the combined node: the single process
+//go:build !ratls_embed && !ratls_embed_capi && !ratls_embed_goplugin
+
+// Command ratls, built with none of the ratls_embed build
+// tags, is the combined node (the framework's first form):
+// the single process
 // the enclave manifest names as its entrypoint. It assembles the
 // node's two halves in this one process: the rqlite database
 // (rqlitedsvc.Run) and the framework host (host.Run). The

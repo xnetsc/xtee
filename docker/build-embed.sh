@@ -15,11 +15,12 @@
 #
 # The build route is declared once, by EMBED_MECHANISM
 # (default capi), and the one declaration drives both sides:
-# this build produces the payload pair (the embedding host
-# program and the framework library it loads) in the named
-# form, staged in the image under the uniform names the
-# manifest template names (/app/embed-host,
-# /app/ratls-embed.so).
+# this build produces the payload in the named form, staged
+# in the image under the uniform names the manifest template
+# names (/app/embed-host, and /app/ratls-embed.so beside it
+# on the dynamic routes; the static route, EMBED_MECHANISM=
+# carchive, links the library into the host program and
+# stages /app/embed-host alone).
 #
 # This build does not sign the manifest and produces no
 # measurement: the contract parameters in .env are
@@ -70,14 +71,14 @@ REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
 
 # The build route is declared once, by EMBED_MECHANISM
 # (default capi), and the one declaration drives both sides:
-# this build produces the packaged payload pair in the named
+# this build produces the packaged payload in the named
 # form, and the image's entrypoint and manifest are built
-# around that same pair.
+# around that same payload.
 EMBED_MECHANISM=${EMBED_MECHANISM:-capi}
 case "$EMBED_MECHANISM" in
-  capi|goplugin) ;;
+  capi|goplugin|carchive) ;;
   *)
-    echo "error: unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin)" >&2
+    echo "error: unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin, carchive)" >&2
     exit 1
     ;;
 esac

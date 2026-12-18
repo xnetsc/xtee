@@ -1,8 +1,18 @@
-// Command ratls-embed-capi is the framework in its embedded
-// form (the plugin interface's second form), built as a
-// C-shared library:
+//go:build ratls_embed && ratls_embed_capi && !ratls_embed_goplugin
+
+// Command ratls, built with the ratls_embed and
+// ratls_embed_capi build tags, is the framework in its
+// embedded form (the plugin interface's second form) in
+// its C ABI routes. The one file serves both routes; only
+// the build mode differs:
 //
-//	go build -buildmode=c-shared -o ratls-embed.so .
+//	go build -tags "ratls_embed ratls_embed_capi" -buildmode=c-shared -o ratls-embed.so ./cmd/ratls
+//	go build -tags "ratls_embed ratls_embed_capi" -buildmode=c-archive -o libratls-embed.a ./cmd/ratls
+//
+// The c-shared route's library is loaded by the host at
+// run time (dlopen); the c-archive route's library is
+// linked into the host program when the host itself is
+// built, and no library file exists at run time.
 //
 // An embedding main program (the host) loads the result with
 // dlopen, resolves the one symbol the embedapi contract's C

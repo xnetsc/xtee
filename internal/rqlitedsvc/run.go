@@ -1,6 +1,6 @@
 // Package rqlitedsvc is the rqlite server as a callable entry
 // point: Run is the former main function of the rqlited command,
-// renamed so the combined node (cmd/ratls-node) can start the
+// renamed so the combined node (cmd/ratls) can start the
 // database half of the node in its own process. The standalone
 // rqlited command is a thin main over Run.
 package rqlitedsvc
@@ -93,7 +93,7 @@ var ratlsBoot *ratlsboot.Boot
 // half ends the whole process.
 
 // dbServing is closed the first time Run's database HTTP service
-// is serving. The combined node (cmd/ratls-node) runs Run in its
+// is serving. The combined node (cmd/ratls) runs Run in its
 // own process and waits on DBServerReady before starting the
 // gateway, so the gateway's first connection to the database is
 // made only once the database is accepting connections on its

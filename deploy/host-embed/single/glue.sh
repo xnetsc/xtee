@@ -28,10 +28,13 @@
 # Run it as root, with no arguments:
 #   sudo bash ratls-embed-host.sh
 #
-# The payload this form runs (the embedding host program and
-# the framework library ratls-embed.so, plus any dependency
-# libraries) is not this file's business: the deployment
-# system pushes it and calls the installed entry with it:
+# The payload this form runs is not this file's business:
+# the deployment system pushes it and calls the installed
+# entry with it. It takes one of two shapes: the dynamic
+# routes' pair (the embedding host program and the framework
+# library ratls-embed.so, plus any dependency libraries), or
+# the static route's single host binary with the framework
+# library linked into it.
 #
 #   ratls-embed-host start /path/to/the/pushed/payload
 #

@@ -70,7 +70,7 @@ ENV GOPROXY=off GOFLAGS=-mod=mod
 # the same module mode the host above builds in.
 ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG RATLS_HOST_PLUGIN_SOURCE=
-RUN go build -o /out/ratls-node ./cmd/ratls-node \
+RUN go build -o /out/ratls-node ./cmd/ratls \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
  && go build -o /out/contract-calls ./tools/contract-calls \
  && go build -o /out/contract-deploy ./tools/contract-deploy \

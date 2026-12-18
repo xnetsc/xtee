@@ -10,11 +10,16 @@
 # only pushes the program binaries and calls this entry by
 # its bare name.
 #
-# In this form the payload is a pair: the embedding host
-# program (the enclave's entrypoint; the example host program
-# in examples/embed-host is the reference instance) and the
-# framework library ratls-embed.so it loads. The measurement
-# covers both, together with their dependency closure.
+# The payload takes one of two shapes, and the entry follows
+# the shape it finds: on the dynamic routes it is a pair, the
+# embedding host program (the enclave's entrypoint; the
+# example host program in examples/embed-host is the
+# reference instance) and the framework library
+# ratls-embed.so it loads; on the static route it is the one
+# host binary alone, the framework library linked into it
+# when the host was built, and no library file exists. The
+# measurement covers what is there, together with its
+# dependency closure: the pair, or the single binary.
 #
 # What the entry owns (the deployment system does none of
 # this: it transfers files and runs one command that must
@@ -498,7 +503,16 @@ render_and_sign() {
   # Fails (returns 1) with the reason logged when the payload
   # or the configuration is incomplete.
   [ -f "$APP_DIR/embed-host" ] || { log "error: the payload in $APP_DIR has no embed-host (the embedding host program); the payload is incomplete"; return 1; }
-  [ -f "$APP_DIR/ratls-embed.so" ] || { log "error: the payload in $APP_DIR has no ratls-embed.so (the framework library); the payload is incomplete"; return 1; }
+  # The payload's shape follows from what is beside the host
+  # program: a ratls-embed.so there is the dynamic routes'
+  # pair, and the render names it in loader.argv; its absence
+  # is the static route's single binary, the framework
+  # library linked into the host program, and the render
+  # names no library. Neither shape is an error.
+  local embed_library=""
+  if [ -f "$APP_DIR/ratls-embed.so" ]; then
+    embed_library=/app/ratls-embed.so
+  fi
   local missing=""
   [ -n "${REGISTRY_RPC:-}" ] || missing="$missing REGISTRY_RPC"
   [ -n "${CONTRACT_ADDR:-}" ] || missing="$missing CONTRACT_ADDR"
@@ -515,6 +529,7 @@ render_and_sign() {
   gramine-manifest \
     -Dregistry_rpc="$REGISTRY_RPC" \
     -Dcontract_addr="$CONTRACT_ADDR" \
+    -Dembed_library="$embed_library" \
     -Dtrusted_files="$trusted" \
     -Darch_libdir="$ARCH_LIBDIR" \
     "$TEMPLATE" "$RUN_DIR/embed.manifest" || {
@@ -526,6 +541,11 @@ render_and_sign() {
   {
     printf 'REGISTRY_RPC=%s\n' "${REGISTRY_RPC}"
     printf 'CONTRACT_ADDR=%s\n' "${CONTRACT_ADDR}"
+    if [ -n "$embed_library" ]; then
+      printf 'PAYLOAD_FORM=pair (embed-host and ratls-embed.so)\n'
+    else
+      printf 'PAYLOAD_FORM=single binary (embed-host, the framework library linked in)\n'
+    fi
   } > "$F_CONFIG"
   write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
   write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -647,9 +667,9 @@ apply_change() {
     log "error: the staged payload hashes to $sh, not the expected $want; nothing was changed"
     return 1
   fi
-  if [ ! -f "$staged/embed-host" ] || [ ! -f "$staged/ratls-embed.so" ]; then
+  if [ ! -f "$staged/embed-host" ]; then
     rm -rf "$staged"
-    log "error: the replacement set does not hold both embed-host and ratls-embed.so; refusing to install it, nothing was changed"
+    log "error: the replacement set does not hold embed-host (the embedding host program); refusing to install it, nothing was changed"
     return 1
   fi
   if [ "$mode" = running ]; then

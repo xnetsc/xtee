@@ -74,10 +74,15 @@ program's bootstrap call.
 
 ## Running
 
-The deployment system pushes the payload (the host program
+The deployment system pushes the payload to its drop point
+and calls the entry by its bare name. The payload takes one
+of two shapes: the dynamic routes' pair (the host program
 under the name `embed-host`, the library under the name
-`ratls-embed.so`, plus any dependency libraries) to its drop
-point and calls the entry by its bare name:
+`ratls-embed.so`, plus any dependency libraries), or the
+static route's single binary (the host program under the
+name `embed-host`, the framework library linked into it, no
+library file). The entry follows the shape it finds; the
+measurement block it prints names the shape it rendered.
 
     ratls-embed-host start /path/to/the/pushed/payload
 
