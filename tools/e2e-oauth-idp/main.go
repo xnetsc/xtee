@@ -81,14 +81,14 @@ type provider struct {
 
 func (p *provider) sign(claims map[string]any) string {
 	headerRaw, _ := json.Marshal(map[string]any{
-		"alg": "RS256",
+		"alg": "PS256",
 		"kid": p.kid,
 		"typ": "JWT",
 	})
 	payloadRaw, _ := json.Marshal(claims)
 	input := b64(headerRaw) + "." + b64(payloadRaw)
 	h := sha256.Sum256([]byte(input))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, p.key, crypto.SHA256, h[:])
+	sig, err := rsa.SignPSS(rand.Reader, p.key, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
 	if err != nil {
 		panic(err)
 	}
@@ -157,11 +157,11 @@ func main() {
 
 	gn, ge := jwkFields(&google.key.PublicKey)
 	googleJWKS, _ := json.Marshal(map[string]any{
-		"keys": []googleJWK{{Kty: "RSA", Use: "sig", Kid: google.kid, Alg: "RS256", N: gn, E: ge}},
+		"keys": []googleJWK{{Kty: "RSA", Use: "sig", Kid: google.kid, Alg: "PS256", N: gn, E: ge}},
 	})
 	an, ae := jwkFields(&apple.key.PublicKey)
 	appleJWKS, _ := json.Marshal(map[string]any{
-		"keys": []appleJWK{{Kty: "RSA", Kid: apple.kid, Use: "sig", Alg: "RS256", N: an, E: ae}},
+		"keys": []appleJWK{{Kty: "RSA", Kid: apple.kid, Use: "sig", Alg: "PS256", N: an, E: ae}},
 	})
 
 	jwksMux := http.NewServeMux()

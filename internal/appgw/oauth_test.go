@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
@@ -84,9 +86,30 @@ func (j *testJWKS) fetchCount() int {
 	return j.fetches
 }
 
-// mintToken signs a JWT with the given key and kid. Claims are the
+// mintToken signs a JWT with the given key and kid, under
+// PS256: the RSA algorithm of the login signature menu (the
+// RSASSA-PKCS1-v1_5 algorithms are outside the menu and the
+// verifier refuses them; see TestOAuthVerifyRS256Refused).
+// Claims are the
 // full claim set; callers set iss, aud, sub, and exp explicitly.
 func mintToken(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
+	t.Helper()
+	header, _ := json.Marshal(map[string]any{"alg": "PS256", "kid": kid, "typ": "JWT"})
+	payload, _ := json.Marshal(claims)
+	input := base64.RawURLEncoding.EncodeToString(header) + "." +
+		base64.RawURLEncoding.EncodeToString(payload)
+	h := sha256.Sum256([]byte(input))
+	sig, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+// mintTokenRS256 signs a JWT the way a provider outside this
+// system's signature menu signs: RS256, a correct
+// RSASSA-PKCS1-v1_5 signature under the given key.
+func mintTokenRS256(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
 	t.Helper()
 	header, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": kid, "typ": "JWT"})
 	payload, _ := json.Marshal(claims)
@@ -202,16 +225,17 @@ func TestOAuthVerifyRejections(t *testing.T) {
 	// A token whose payload segment is not base64url at all, signed
 	// over that exact signing input so the failure is the payload
 	// decode, not the signature.
-	header, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "google-1", "typ": "JWT"})
+	header, _ := json.Marshal(map[string]any{"alg": "PS256", "kid": "google-1", "typ": "JWT"})
 	badPayloadInput := base64.RawURLEncoding.EncodeToString(header) + ".%%%"
 	h := sha256.Sum256([]byte(badPayloadInput))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, f.googleKey, crypto.SHA256, h[:])
+	sig, err := rsa.SignPSS(rand.Reader, f.googleKey, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
 	if err != nil {
 		t.Fatal(err)
 	}
 	badPayloadToken := badPayloadInput + "." + base64.RawURLEncoding.EncodeToString(sig)
 
-	// A token with a non-RS256 alg header.
+	// A token with an alg header the signature menu does not
+	// carry at all.
 	hsHeader, _ := json.Marshal(map[string]any{"alg": "HS256", "kid": "google-1", "typ": "JWT"})
 	hsPayload, _ := json.Marshal(validClaims(googleIssuer, googleClientID, "user-google"))
 	hsToken := base64.RawURLEncoding.EncodeToString(hsHeader) + "." +
@@ -639,4 +663,182 @@ func TestOAuthVerifyBogusKidFetchDamping(t *testing.T) {
 	if n := f.google.fetchCount(); n != 1 {
 		t.Fatalf("JWKS fetches = %d, want at most 1 inside the refetch interval", n)
 	}
+}
+
+// TestOAuthVerifyRS256Refused pins the signature alignment: a
+// token signed correctly under RS256, valid in every other
+// respect (the provider's own published key, the right issuer,
+// audience and expiry), is refused, because RS256 is not in
+// the login signature menu the OAuth path now shares with
+// public-key login. The refusal names the menu, not the
+// signature.
+func TestOAuthVerifyRS256Refused(t *testing.T) {
+	f := newOAuthFixture(t)
+	tok := mintTokenRS256(t, f.googleKey, "google-1",
+		validClaims(googleIssuer, googleClientID, "user-google"))
+	_, _, _, err := f.verifier.Verify(context.Background(), "google", tok)
+	if err == nil {
+		t.Fatal("Verify accepted an RS256 token, want refusal")
+	}
+	if !strings.Contains(err.Error(), "not in the login signature menu") {
+		t.Fatalf("Verify error = %q, want the menu refusal", err)
+	}
+}
+
+// TestOAuthVerifyES256 runs a token of another family of the
+// menu through the OAuth path: an EC P-256 provider key
+// published in the JWKS, an ES256 signature in the JWS
+// fixed-width encoding.
+func TestOAuthVerifyES256(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		set := map[string]any{"keys": []map[string]any{{
+			"kid": "ec-1",
+			"kty": "EC",
+			"crv": "P-256",
+			"x":   base64.RawURLEncoding.EncodeToString(padCoord(priv.PublicKey.X, 32)),
+			"y":   base64.RawURLEncoding.EncodeToString(padCoord(priv.PublicKey.Y, 32)),
+		}}}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(set)
+	}))
+	defer jwksSrv.Close()
+	verifier := NewOAuthVerifier([]string{googleClientID}, nil)
+	verifier.GoogleJWKSURL = jwksSrv.URL
+
+	header, _ := json.Marshal(map[string]any{"alg": "ES256", "kid": "ec-1", "typ": "JWT"})
+	payload, _ := json.Marshal(validClaims(googleIssuer, googleClientID, "user-ec"))
+	input := base64.RawURLEncoding.EncodeToString(header) + "." +
+		base64.RawURLEncoding.EncodeToString(payload)
+	h := sha256.Sum256([]byte(input))
+	r, s, err := ecdsa.Sign(rand.Reader, priv, h[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := append(padCoord(r, 32), padCoord(s, 32)...)
+	tok := input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	uid, _, _, err := verifier.Verify(context.Background(), "google", tok)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if uid != "user-ec" {
+		t.Fatalf("user id = %q, want %q", uid, "user-ec")
+	}
+}
+
+// TestAuthEndpointNegotiationGroups runs the OAuth /auth flow
+// once per sampled group of the negotiation menu beyond the
+// hybrid: the request declares the group, the token's nonce
+// binds the group's key (the binding is over the key bytes,
+// the same for every group), and the session is established
+// under the agreement's key, proven by a sealed round trip.
+// The mismatch legs pin the discipline: a declared type the
+// presented key does not match is refused, as on the
+// public-key path.
+func TestAuthEndpointNegotiationGroups(t *testing.T) {
+	f := newOAuthFixture(t)
+	biz := http.NewServeMux()
+	biz.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "user=%s provider=%s", r.Header.Get("X-User-Id"), r.Header.Get("X-User-Provider"))
+	})
+	db := &stubDB{sessions: map[string][]any{}}
+	store := &SessionStore{DB: db, TTL: time.Hour}
+	srv := NewServer(f.verifier, store, businessTransport(biz))
+	srv.Signer = newFakeAuthSigner(t)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(t *testing.T, kemType string, dk kemClientKey) (int, []byte) {
+		t.Helper()
+		ekBytes := dk.EncapsulationKey()
+		claims := validClaims(googleIssuer, googleClientID, "user-google")
+		claims["nonce"] = keyBindingNonce(ekBytes)
+		token := mintToken(t, f.googleKey, "google-1", claims)
+		reqBody, _ := json.Marshal(map[string]any{
+			"provider": "google",
+			"idToken":  token,
+			"kemType":  kemType,
+			"kemKey":   base64.StdEncoding.EncodeToString(ekBytes),
+		})
+		resp, err := http.Post(ts.URL+"/auth", "application/json", strings.NewReader(string(reqBody)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, raw
+	}
+
+	for _, kemType := range []string{
+		KemTypeSecp384r1, KemTypeSecp521r1, KemTypeX25519, KemTypeX448,
+		KemTypeSecP256r1MLKEM768, KemTypeSecP384r1MLKEM1024,
+		KemTypeFFDHE2048, KemTypeFFDHE4096,
+	} {
+		t.Run(kemType, func(t *testing.T) {
+			dk := generateKemClientKey(t, kemType)
+			status, raw := post(t, kemType, dk)
+			if status != http.StatusOK {
+				t.Fatalf("/auth status = %d, body = %s", status, raw)
+			}
+			var authResp struct {
+				SessionID     string `json:"sessionId"`
+				KemCiphertext string `json:"kemCiphertext"`
+			}
+			if err := json.Unmarshal(raw, &authResp); err != nil {
+				t.Fatal(err)
+			}
+			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared, err := dk.Decapsulate(ct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessKey, err := DeriveSessionKey(shared, authResp.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := SealRequest(sessKey, 1, http.MethodPost, "/whoami", []byte("ping"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := EncodeEnvelope(env)
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/whoami", strings.NewReader(string(body)))
+			req.Header.Set("X-Session-Id", authResp.SessionID)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			respRaw, _ := io.ReadAll(resp.Body)
+			respEnv, err := DecodeEnvelope(respRaw)
+			if err != nil {
+				t.Fatalf("response not an envelope: %v (%s)", err, respRaw)
+			}
+			_, plain, err := OpenResponse(sessKey, respEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "user=user-google provider=google"; string(plain) != want {
+				t.Fatalf("business logic saw %q, want %q", plain, want)
+			}
+		})
+	}
+
+	t.Run("declared secp256r1, presented x25519", func(t *testing.T) {
+		status, raw := post(t, KemTypeSecp256r1, generateKemClientKey(t, KemTypeX25519))
+		if status != http.StatusUnauthorized {
+			t.Fatalf("/auth status = %d, want 401, body = %s", status, raw)
+		}
+	})
+	t.Run("declared MLKEM768, presented hybrid", func(t *testing.T) {
+		status, raw := post(t, "MLKEM768", generateKemClientKey(t, KemTypeX25519MLKEM768))
+		if status != http.StatusUnauthorized {
+			t.Fatalf("/auth status = %d, want 401, body = %s", status, raw)
+		}
+	})
 }

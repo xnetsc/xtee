@@ -15,6 +15,7 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -355,7 +356,10 @@ func TestAuthenticatePubkey(t *testing.T) {
 // also lives), declares the group and submits its encapsulation
 // key, and the request carries both unchanged.
 func TestAuthenticatePubkeyECDHNegotiation(t *testing.T) {
-	for _, kemType := range []string{appgw.KemTypeSecp256r1, appgw.KemTypeSecp256k1} {
+	for _, kemType := range []string{
+		appgw.KemTypeSecp256r1, appgw.KemTypeSecp384r1, appgw.KemTypeSecp521r1,
+		appgw.KemTypeX25519, appgw.KemTypeX448, appgw.KemTypeSecp256k1,
+	} {
 		t.Run(kemType, func(t *testing.T) {
 			_, priv, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
@@ -385,6 +389,119 @@ func TestAuthenticatePubkeyECDHNegotiation(t *testing.T) {
 			gotKem, _ := base64.StdEncoding.DecodeString(gw.got["kemKey"].(string))
 			if string(gotKem) != string(dk.EncapsulationKey()) {
 				t.Fatal("request kemKey differs from the generated encapsulation key")
+			}
+		})
+	}
+}
+
+// TestAuthenticatePubkeyHybridAndFFDHENegotiation runs
+// public-key login once per remaining family of the
+// negotiation menu: the two SecP hybrids of RFC 10024 beside
+// X25519MLKEM768, and the finite field groups of RFC 7919.
+// The client generates each group's key through appgw,
+// declares the group and submits its encapsulation key, and
+// the request carries both unchanged.
+func TestAuthenticatePubkeyHybridAndFFDHENegotiation(t *testing.T) {
+	generate := func(t *testing.T, kemType string) (encapsulationKey []byte) {
+		t.Helper()
+		switch kemType {
+		case appgw.KemTypeSecP256r1MLKEM768, appgw.KemTypeSecP384r1MLKEM1024:
+			dk, err := appgw.GenerateSecPMLKEMKey(kemType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dk.EncapsulationKey()
+		default:
+			dk, err := appgw.GenerateFFDHEKey(kemType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return dk.EncapsulationKey()
+		}
+	}
+	for _, kemType := range []string{
+		appgw.KemTypeSecP256r1MLKEM768, appgw.KemTypeSecP384r1MLKEM1024,
+		appgw.KemTypeFFDHE2048, appgw.KemTypeFFDHE3072, appgw.KemTypeFFDHE4096,
+		appgw.KemTypeFFDHE6144, appgw.KemTypeFFDHE8192,
+	} {
+		t.Run(kemType, func(t *testing.T) {
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			login := appclient.NewEd25519PubkeyLogin(priv)
+			kemBytes := generate(t, kemType)
+			gw := &stubPubkeyGateway{challenge: "the-challenge", verify: func(pubKey, message, sig []byte) bool {
+				return ed25519.Verify(ed25519.PublicKey(pubKey), message, sig)
+			}}
+			ts := httptest.NewServer(gw.handler(t))
+			defer ts.Close()
+
+			resp, err := appclient.AuthenticatePubkey(context.Background(), ts.Client(), ts.URL, login, kemType, kemBytes)
+			if err != nil {
+				t.Fatalf("AuthenticatePubkey: %v", err)
+			}
+			if resp.SessionID != "sess-1" {
+				t.Fatalf("session id = %q, want sess-1", resp.SessionID)
+			}
+			if gw.got["kemType"] != kemType {
+				t.Fatalf("request kemType = %v, want %s", gw.got["kemType"], kemType)
+			}
+			gotKem, _ := base64.StdEncoding.DecodeString(gw.got["kemKey"].(string))
+			if string(gotKem) != string(kemBytes) {
+				t.Fatal("request kemKey differs from the generated encapsulation key")
+			}
+		})
+	}
+}
+
+// TestAuthenticateOAuthNegotiation runs OAuth login once per
+// sampled negotiation group through appclient: the request
+// carries the provider, the token, the declared group and
+// its encapsulation key unchanged.
+func TestAuthenticateOAuthNegotiation(t *testing.T) {
+	for _, kemType := range []string{appgw.KemTypeSecp384r1, appgw.KemTypeX25519, appgw.KemTypeFFDHE2048} {
+		t.Run(kemType, func(t *testing.T) {
+			var kemBytes []byte
+			switch kemType {
+			case appgw.KemTypeFFDHE2048:
+				fk, err := appgw.GenerateFFDHEKey(kemType)
+				if err != nil {
+					t.Fatal(err)
+				}
+				kemBytes = fk.EncapsulationKey()
+			default:
+				dk, err := appgw.GenerateECDHKey(kemType)
+				if err != nil {
+					t.Fatal(err)
+				}
+				kemBytes = dk.EncapsulationKey()
+			}
+			var got map[string]any
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &got)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"sessionId":"sess-1"}`))
+			}))
+			defer ts.Close()
+
+			resp, err := appclient.AuthenticateOAuth(context.Background(), ts.Client(), ts.URL, "demo", "the-token", kemType, kemBytes)
+			if err != nil {
+				t.Fatalf("AuthenticateOAuth: %v", err)
+			}
+			if resp.SessionID != "sess-1" {
+				t.Fatalf("session id = %q, want sess-1", resp.SessionID)
+			}
+			if got["provider"] != "demo" || got["idToken"] != "the-token" {
+				t.Fatalf("request provider/idToken = %v/%v, want demo/the-token", got["provider"], got["idToken"])
+			}
+			if got["kemType"] != kemType {
+				t.Fatalf("request kemType = %v, want %s", got["kemType"], kemType)
+			}
+			gotKem, _ := base64.StdEncoding.DecodeString(got["kemKey"].(string))
+			if string(gotKem) != string(kemBytes) {
+				t.Fatal("request kemKey differs from the submitted encapsulation key")
 			}
 		})
 	}

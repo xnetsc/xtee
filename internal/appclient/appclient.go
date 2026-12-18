@@ -1,6 +1,7 @@
 // Package appclient provides the app client side of session
 // establishment with a framework host: obtaining an ID token bound
-// to a freshly generated hybrid (X25519MLKEM768) key, and
+// to a freshly generated session negotiation key (of any group
+// of the negotiation menu), and
 // verifying the host's attestation binding on the /auth response
 // before the session is used. It is shared by the test and
 // benchmark tools; a production app client performs exactly the
@@ -37,10 +38,11 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
-// KeyBindingNonce computes the nonce that binds a combined
-// (X25519MLKEM768) encapsulation key to an ID token: the
+// KeyBindingNonce computes the nonce that binds a session
+// negotiation key to an ID token: the
 // base64url encoding (no padding) of the SHA-256 hash of the
-// combined key bytes. The client places this value in the OAuth
+// key bytes. The binding is over the key bytes, the same for
+// every negotiation group. The client places this value in the OAuth
 // flow, the provider signs it into the token, and the host
 // checks the submitted key against it.
 func KeyBindingNonce(encapsulationKey []byte) string {
@@ -333,6 +335,36 @@ func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string
 // and ownKemKey the encapsulation key the token carries.
 func AuthenticateJWT(ctx context.Context, client *http.Client, baseURL string, token string) (*AuthResponse, error) {
 	return submitAuth(ctx, client, baseURL, "application/jwt", "JWT login", []byte(token))
+}
+
+// AuthenticateOAuth performs OAuth login against the gateway
+// at baseURL: it submits the provider name, the ID token the
+// client obtained from that provider, the declared session
+// key-negotiation type (kemType, an appgw.KemType* name) and
+// the encapsulation key of that type. The token must carry
+// the key binding for the submitted key (KeyBindingNonce of
+// the encapsulation key, placed in the OAuth flow before the
+// token was issued): the gateway checks the submitted key
+// against the token's signed nonce and refuses a key the
+// token does not bind. The negotiation menu is the same one
+// public-key login uses; a login that declares no type
+// (kemType empty) submits no declaration and the gateway uses
+// X25519MLKEM768, the type this flow has always used. The
+// caller verifies the response with AuthResponse.Verify
+// before using the session, with the expected user id the
+// token's subject and ownKemKey the encapsulation key
+// submitted here.
+func AuthenticateOAuth(ctx context.Context, client *http.Client, baseURL string, provider, idToken, kemType string, encapsulationKey []byte) (*AuthResponse, error) {
+	reqBody, err := json.Marshal(map[string]any{
+		"provider": provider,
+		"idToken":  idToken,
+		"kemType":  kemType,
+		"kemKey":   base64.StdEncoding.EncodeToString(encapsulationKey),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return submitAuth(ctx, client, baseURL, "application/json", "OAuth login", reqBody)
 }
 
 // submitAuth posts one login presentation to the gateway's

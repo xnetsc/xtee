@@ -27,7 +27,7 @@
 //     clients (the reference app client drives /auth the same
 //     way a production app client does).
 //
-// Tokens are RS256 JWTs whose issuer (iss) is this server's
+// Tokens are PS256 JWTs whose issuer (iss) is this server's
 // own identifier: the service address it is started with,
 // never an external provider's name. The audience is always
 // the registered client id; an authorization request naming
@@ -92,11 +92,11 @@ func (s *server) mint(subject, nonce string) string {
 	if nonce != "" {
 		claims["nonce"] = nonce
 	}
-	header := b64([]byte(`{"alg":"RS256","kid":"` + s.kid + `","typ":"JWT"}`))
+	header := b64([]byte(`{"alg":"PS256","kid":"` + s.kid + `","typ":"JWT"}`))
 	payloadRaw, _ := json.Marshal(claims)
 	input := header + "." + b64(payloadRaw)
 	h := sha256.Sum256([]byte(input))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, s.key, crypto.SHA256, h[:])
+	sig, err := rsa.SignPSS(rand.Reader, s.key, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
 	if err != nil {
 		panic(err)
 	}

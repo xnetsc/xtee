@@ -70,11 +70,11 @@ func main() {
 		if nonce != "" {
 			claims["nonce"] = nonce
 		}
-		header := b64([]byte(`{"alg":"RS256","kid":"e2e-1","typ":"JWT"}`))
+		header := b64([]byte(`{"alg":"PS256","kid":"e2e-1","typ":"JWT"}`))
 		payloadRaw, _ := json.Marshal(claims)
 		input := header + "." + b64(payloadRaw)
 		h := sha256.Sum256([]byte(input))
-		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, h[:])
+		sig, err := rsa.SignPSS(rand.Reader, key, crypto.SHA256, h[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
 		if err != nil {
 			panic(err)
 		}

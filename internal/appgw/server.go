@@ -202,14 +202,12 @@ type authRequest struct {
 	Provider string `json:"provider"`
 	IDToken  string `json:"idToken"`
 	// KemKey is the app client's session negotiation key,
-	// base64 encoded: the combined encapsulation key of the
-	// negotiation type the login declares (KemType; in the OAuth
-	// flow, where the type is not declared, the one type the
-	// flow uses, X25519MLKEM768). In the OAuth flow the key is
-	// bound to the ID token: the token's nonce claim must be
-	// the SHA-256 hash of these key bytes, so a key that did
-	// not go through the OAuth flow has no relation to the
-	// credential and is rejected.
+	// base64 encoded: the encapsulation key of the negotiation
+	// type the login declares (KemType). In the OAuth flow the
+	// key is bound to the ID token: the token's nonce claim
+	// must be the SHA-256 hash of these key bytes, so a key
+	// that did not go through the OAuth flow has no relation to
+	// the credential and is rejected.
 	KemKey string `json:"kemKey"`
 
 	// Public-key login fields (provider "pubkey" only). PublicKey
@@ -219,7 +217,11 @@ type authRequest struct {
 	// key's signature over LoginMessage of the challenge, base64
 	// encoded; KemType declares the session key-negotiation type
 	// this login uses, and KemKey above is that type's
-	// encapsulation key. The declarations are checked against
+	// encapsulation key. An OAuth login declares KemType the
+	// same way; a declaration the OAuth flow has never required
+	// may be omitted there, and the flow then uses the type it
+	// has always used, X25519MLKEM768. The declarations are
+	// checked against
 	// facts, never taken on trust: the registration is read under
 	// the presented key's own hash, the key's type is determined
 	// from its bytes, and the negotiation type must be in the
@@ -252,19 +254,26 @@ type authResponse struct {
 // session establishment (completeAuth).
 //
 // The OAuth flow performs OAuth verification, key binding
-// verification, and X25519MLKEM768 hybrid key agreement in one
-// step, then stores the session (key, user id, expiry) in the
-// database and returns the session parameters signed with the
-// host's RA-TLS identity.
+// verification, and session key negotiation in one step, then
+// stores the session (key, user id, expiry) in the database
+// and returns the session parameters signed with the host's
+// RA-TLS identity. The negotiation is the same menu on this
+// path as on the public-key path (user ruling 2026-12-17):
+// the request declares the negotiation type it used, any type
+// of the menu may be declared, and the presented key's actual
+// type, determined from its bytes, must be the declared type.
+// An OAuth request that declares no type uses X25519MLKEM768,
+// the type this flow has always used.
 //
-// The binding is the point of the flow: the client's encapsulation
-// key participates in the OAuth flow itself, carried as the
-// SHA-256 hash of the key bytes in the ID token's nonce claim,
-// under the provider's signature. Verification is mandatory and
-// happens before any encapsulation or session creation: a token
-// without a nonce, or a submitted key whose hash differs from the
-// nonce, is rejected, because such a key has no proven relation to
-// the authenticated user.
+// The binding is the point of the flow: the client's
+// encapsulation key participates in the OAuth flow itself,
+// carried as the SHA-256 hash of the key bytes in the ID
+// token's nonce claim, under the provider's signature, for
+// every negotiation type alike. Verification is mandatory and
+// happens before any encapsulation or session creation: a
+// token without a nonce, or a submitted key whose hash differs
+// from the nonce, is rejected, because such a key has no
+// proven relation to the authenticated user.
 func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -337,7 +346,31 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		authFail(fmt.Errorf("submitted key does not match the key bound in the token"))
 		return
 	}
-	shared, ciphertext, err := EncapsulateHybrid(kemBytes)
+	// Key negotiation, on the same terms as public-key login:
+	// the declared type (X25519MLKEM768 when the request
+	// declares none, this flow's standing type) must be a type
+	// this gateway supports, and the presented key's actual
+	// type, determined from its bytes, must be the declared
+	// type.
+	kemType := req.KemType
+	if kemType == "" {
+		kemType = KemTypeX25519MLKEM768
+	}
+	actualKemType, determinable := classifyKemKey(kemBytes)
+	if !determinable {
+		authFail(fmt.Errorf("the login declares session key type %q, but the presented negotiation key's type cannot be determined: it parses as no supported type", kemType))
+		return
+	}
+	if actualKemType != kemType {
+		authFail(fmt.Errorf("the login declares session key type %q, but the presented negotiation key is actually %q", kemType, actualKemType))
+		return
+	}
+	encapsulate, ok := kemEncapsulators[kemType]
+	if !ok {
+		authFail(fmt.Errorf("session key type %q is not supported by this gateway", kemType))
+		return
+	}
+	shared, ciphertext, err := encapsulate(kemBytes)
 	if err != nil {
 		http.Error(w, "bad kemKey", http.StatusBadRequest)
 		return

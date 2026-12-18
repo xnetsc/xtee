@@ -3,6 +3,7 @@ package appgw
 import (
 	"context"
 	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -67,14 +68,20 @@ import (
 // names are composed) and the Ethereum personal_sign form of
 // EIP-191 (ecdsa_secp256k1_personal_sign); both names are
 // standard names, and the exception opens no other curve and
-// no other form (see secp256k1.go). Deliberately not wired: the
-// rsa_pkcs1_* schemes (TLS 1.3 does not permit PKCS#1 v1.5 for
-// handshake signatures), the brainpool schemes (no Go standard
-// library implementation exists), and mldsa44 and mldsa87 (not
-// called for; mldsa65 is the wired ML-DSA size). Adding a type
-// is adding one verifier and one classifier shape below;
-// registrations, the challenge flow and session establishment
-// do not change.
+// no other form (see secp256k1.go). The menu is one menu for
+// every login path: the field form's signatures, the JWT
+// form's, and the OAuth providers' token signatures are all
+// verified against it, and an algorithm outside it is refused
+// on every path (see oauth.go). Deliberately not wired, by
+// the user's final ruling of 2026-12-17 confirming the
+// morning's exclusions and closing the menu: the rsa_pkcs1_*
+// schemes (TLS 1.3 does not permit PKCS#1 v1.5 for handshake
+// signatures) and the brainpool schemes (no implementation
+// exists and none is to be imported); and mldsa44 and
+// mldsa87 (not called for; mldsa65 is the wired ML-DSA size).
+// Adding a type is adding one verifier and one classifier
+// shape below; registrations, the challenge flow and session
+// establishment do not change.
 const (
 	LoginKeyTypeEd25519       = "ed25519"
 	LoginKeyTypeEd448         = "ed448"
@@ -97,21 +104,38 @@ const (
 // registration's recorded list, the login request's declaration
 // of the type it used, and the gateway's checks all use these
 // names. Adding a type is adding one encapsulator and one
-// classifier shape below. The hybrid of RFC 10024 is the
-// post-quantum key agreement TLS 1.3 standardises, and the one
-// type the OAuth flow uses; the pure ML-KEM groups stand in the
-// TLS registry only on a draft and are not used. Beside it, two
-// ECDH groups are wired for public-key login registrations
-// (user ruling 2026-12-17: the negotiation side carries both
-// curves too): secp256r1, a TLS 1.3 group, and secp256k1, a
-// registered group name (RFC 8422) that is the negotiation half
-// of the same single secp256k1 exception as the login signature
-// forms. Their wire form and shared secret shape are in
-// ecdh.go.
+// classifier shape below. The wired set is the whole of the
+// TLS 1.3 standard's key agreement (user ruling 2026-12-17:
+// every negotiation algorithm in the TLS 1.3 standard is
+// supported, on every login path alike): the ECDHE groups and
+// the finite field groups of RFC 8446 and RFC 7919, and the
+// three post-quantum hybrid groups of RFC 10024. The pure
+// ML-KEM groups stand in the TLS registry only on a document
+// that is not a published RFC and are not used. Beside the
+// standard set, one exception, made by the user's explicit
+// ruling (2026-12-17) for this curve alone: secp256k1, a
+// registered group name (RFC 8422) with no TLS 1.3 group of
+// its own, the negotiation half of the same single secp256k1
+// exception as the login signature forms. The brainpool
+// groups stand outside the set by the same ruling that keeps
+// their signature schemes out (see the login key types
+// above). The wire forms and shared secret shapes are in
+// hybrid.go, ecdh.go and ffdhe.go.
 const (
-	KemTypeX25519MLKEM768 = "X25519MLKEM768"
-	KemTypeSecp256r1      = "secp256r1"
-	KemTypeSecp256k1      = "secp256k1"
+	KemTypeX25519MLKEM768     = "X25519MLKEM768"
+	KemTypeSecP256r1MLKEM768  = "SecP256r1MLKEM768"
+	KemTypeSecP384r1MLKEM1024 = "SecP384r1MLKEM1024"
+	KemTypeSecp256r1          = "secp256r1"
+	KemTypeSecp384r1          = "secp384r1"
+	KemTypeSecp521r1          = "secp521r1"
+	KemTypeX25519             = "x25519"
+	KemTypeX448               = "x448"
+	KemTypeSecp256k1          = "secp256k1"
+	KemTypeFFDHE2048          = "ffdhe2048"
+	KemTypeFFDHE3072          = "ffdhe3072"
+	KemTypeFFDHE4096          = "ffdhe4096"
+	KemTypeFFDHE6144          = "ffdhe6144"
+	KemTypeFFDHE8192          = "ffdhe8192"
 )
 
 // pubkeyProvider is the provider name a public-key login carries
@@ -493,9 +517,20 @@ func isECPoint(curve elliptic.Curve, b []byte) bool {
 type kemEncapsulator func(kemKey []byte) (shared, ciphertext []byte, err error)
 
 var kemEncapsulators = map[string]kemEncapsulator{
-	KemTypeX25519MLKEM768: encapsulateX25519MLKEM768,
-	KemTypeSecp256r1:      encapsulateSecp256r1,
-	KemTypeSecp256k1:      encapsulateSecp256k1,
+	KemTypeX25519MLKEM768:     encapsulateX25519MLKEM768,
+	KemTypeSecP256r1MLKEM768:  encapsulateSecPMLKEM(KemTypeSecP256r1MLKEM768),
+	KemTypeSecP384r1MLKEM1024: encapsulateSecPMLKEM(KemTypeSecP384r1MLKEM1024),
+	KemTypeSecp256r1:          encapsulateStdECDH(KemTypeSecp256r1, ecdh.P256()),
+	KemTypeSecp384r1:          encapsulateStdECDH(KemTypeSecp384r1, ecdh.P384()),
+	KemTypeSecp521r1:          encapsulateStdECDH(KemTypeSecp521r1, ecdh.P521()),
+	KemTypeX25519:             encapsulateStdECDH(KemTypeX25519, ecdh.X25519()),
+	KemTypeX448:               encapsulateX448,
+	KemTypeSecp256k1:          encapsulateSecp256k1,
+	KemTypeFFDHE2048:          encapsulateFFDHE(KemTypeFFDHE2048),
+	KemTypeFFDHE3072:          encapsulateFFDHE(KemTypeFFDHE3072),
+	KemTypeFFDHE4096:          encapsulateFFDHE(KemTypeFFDHE4096),
+	KemTypeFFDHE6144:          encapsulateFFDHE(KemTypeFFDHE6144),
+	KemTypeFFDHE8192:          encapsulateFFDHE(KemTypeFFDHE8192),
 }
 
 func encapsulateX25519MLKEM768(kemKey []byte) (shared, ciphertext []byte, err error) {
@@ -506,20 +541,50 @@ func encapsulateX25519MLKEM768(kemKey []byte) (shared, ciphertext []byte, err er
 // key's actual type from the key bytes themselves, by the same
 // rule as classifyLoginKey: the bytes must parse as the type's
 // encapsulation key. A bare ML-KEM-768 encapsulation key does
-// not parse as the hybrid's combined key (it lacks the X25519
-// half) and is refused here. An ECDH negotiation key is the
-// uncompressed point, and its type is the curve the point lies
-// on, secp256r1 judged before secp256k1. The second result is
-// false when they parse as no supported type.
+// not parse as a hybrid's combined key (it lacks the other
+// half) and is refused here. The combined keys are told apart
+// by their total length and the curve their point lies on.
+// An ECDH negotiation key is the uncompressed point, and its
+// type is the curve the point lies on, secp256r1 judged before
+// secp256k1. The Montgomery keys are their raw lengths. A
+// finite field key is its group's fixed length with a value
+// in the group's range (see ffdhe.go), and the lengths name
+// the groups without overlap. The second result is false when
+// they parse as no supported type.
 func classifyKemKey(kemKey []byte) (string, bool) {
 	if _, _, err := ParseHybridEncapsulationKey(kemKey); err == nil {
 		return KemTypeX25519MLKEM768, true
 	}
+	if _, _, err := parseSecPMLKEMEncapsulationKey(KemTypeSecP256r1MLKEM768, kemKey); err == nil {
+		return KemTypeSecP256r1MLKEM768, true
+	}
+	if _, _, err := parseSecPMLKEMEncapsulationKey(KemTypeSecP384r1MLKEM1024, kemKey); err == nil {
+		return KemTypeSecP384r1MLKEM1024, true
+	}
 	if isECPoint(elliptic.P256(), kemKey) {
 		return KemTypeSecp256r1, true
 	}
+	if isECPoint(elliptic.P384(), kemKey) {
+		return KemTypeSecp384r1, true
+	}
+	if isECPoint(elliptic.P521(), kemKey) {
+		return KemTypeSecp521r1, true
+	}
 	if _, err := parseSecp256k1Point(kemKey); err == nil {
 		return KemTypeSecp256k1, true
+	}
+	switch len(kemKey) {
+	case 32:
+		return KemTypeX25519, true
+	case 56:
+		return KemTypeX448, true
+	}
+	for _, name := range []string{KemTypeFFDHE2048, KemTypeFFDHE3072, KemTypeFFDHE4096, KemTypeFFDHE6144, KemTypeFFDHE8192} {
+		if len(kemKey) == ffdheGroups[name].size {
+			if _, err := ffdheGroups[name].parsePublic(kemKey); err == nil {
+				return name, true
+			}
+		}
 	}
 	return "", false
 }
