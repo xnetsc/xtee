@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -712,6 +713,75 @@ func TestOAuthVerifyES256(t *testing.T) {
 	}
 	if uid != "user-ec" {
 		t.Fatalf("user id = %q, want %q", uid, "user-ec")
+	}
+}
+
+// TestOAuthVerifyMLDSA65 runs a post-quantum token through
+// the OAuth path (Segment 47): the provider publishes an
+// ML-DSA-65 key in its JWKS in the AKP form of RFC 9964, and
+// the ID token is signed with ML-DSA-65. The verifier reduces
+// the JWKS entry and judges the token's alg through the same
+// jwk machinery the JWT login form uses
+// (jwkPublicKey.canonicalKey and jwsDeclaredKeyType in
+// jwtauth.go), so the post-quantum type stands on this path
+// by those same entries, not by a second implementation. The
+// refusal legs pin the shared judgement: an alg that names
+// no type over the key's form is refused before the signature
+// is judged, and a signature under another key does not
+// verify.
+func TestOAuthVerifyMLDSA65(t *testing.T) {
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := priv.Public().(*mldsa.PublicKey).Bytes()
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		set := map[string]any{"keys": []map[string]any{{
+			"kid": "pq-1",
+			"kty": "AKP",
+			"pub": base64.RawURLEncoding.EncodeToString(pub),
+		}}}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(set)
+	}))
+	defer jwksSrv.Close()
+	verifier := NewOAuthVerifier([]string{googleClientID}, nil)
+	verifier.GoogleJWKSURL = jwksSrv.URL
+
+	mint := func(t *testing.T, alg string, key *mldsa.PrivateKey) string {
+		t.Helper()
+		header, _ := json.Marshal(map[string]any{"alg": alg, "kid": "pq-1", "typ": "JWT"})
+		payload, _ := json.Marshal(validClaims(googleIssuer, googleClientID, "user-pq"))
+		input := base64.RawURLEncoding.EncodeToString(header) + "." +
+			base64.RawURLEncoding.EncodeToString(payload)
+		sig, err := key.Sign(rand.Reader, []byte(input), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return input + "." + base64.RawURLEncoding.EncodeToString(sig)
+	}
+
+	tok := mint(t, "ML-DSA-65", priv)
+	uid, _, _, err := verifier.Verify(context.Background(), "google", tok)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if uid != "user-pq" {
+		t.Fatalf("user id = %q, want %q", uid, "user-pq")
+	}
+
+	mismatched := mint(t, "ES256", priv)
+	if _, _, _, err := verifier.Verify(context.Background(), "google", mismatched); err == nil {
+		t.Fatal("Verify accepted a token whose alg names no type over its key's form")
+	}
+
+	other, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged := mint(t, "ML-DSA-65", other)
+	if _, _, _, err := verifier.Verify(context.Background(), "google", forged); err == nil {
+		t.Fatal("Verify accepted an ML-DSA-65 token signed under the wrong key")
 	}
 }
 

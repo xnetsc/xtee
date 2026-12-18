@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -178,6 +179,31 @@ func secp256k1Issuer(t *testing.T) jwtIssuerMaterial {
 	}
 }
 
+// mldsa65Issuer builds the issuer material for the ML-DSA-65
+// type: the canonical public key is the raw FIPS 204
+// encoding, the JWK is the AKP form of RFC 9964 carrying that
+// encoding in its pub member, and the signer produces the raw
+// ML-DSA signature over the signing input, under the empty
+// context RFC 9964 prescribes (the field form's own
+// verification, reused unchanged).
+func mldsa65Issuer(t *testing.T) jwtIssuerMaterial {
+	t.Helper()
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := priv.Public().(*mldsa.PublicKey).Bytes()
+	return jwtIssuerMaterial{
+		keyType: LoginKeyTypeMLDSA65,
+		alg:     "ML-DSA-65",
+		pubKey:  pub,
+		jwk:     map[string]any{"kty": "AKP", "pub": b64urlBytes(pub)},
+		sign: func(signingInput []byte) ([]byte, error) {
+			return priv.Sign(rand.Reader, signingInput, nil)
+		},
+	}
+}
+
 // issueToken signs a login token over the given claims with
 // the issuer material, as the issuer the client logged in to
 // would: the challenge the client carried there stands in the
@@ -269,6 +295,7 @@ func TestJWTLoginSucceeds(t *testing.T) {
 		LoginKeyTypeRSAPKCS1SHA256: rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA256, crypto.SHA256, "RS256"),
 		LoginKeyTypeRSAPKCS1SHA384: rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA384, crypto.SHA384, "RS384"),
 		LoginKeyTypeRSAPKCS1SHA512: rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA512, crypto.SHA512, "RS512"),
+		LoginKeyTypeMLDSA65:        mldsa65Issuer(t),
 	}
 	for keyType, issuer := range issuers {
 		t.Run(keyType, func(t *testing.T) {
@@ -338,6 +365,82 @@ func TestJWTLoginSucceeds(t *testing.T) {
 				t.Fatalf("business logic saw %q, want %q", plain, want)
 			}
 		})
+	}
+}
+
+// TestJWTLoginMLDSA65 runs the JWT form's post-quantum leg
+// end to end (Segment 47): the issuer's ML-DSA-65 key stands
+// registered under the hash of its raw FIPS 204 encoding, the
+// token carries the key in the AKP form of RFC 9964 and
+// declares the ML-DSA-65 alg, and the gateway judges the
+// registration's consistency by the alg, verifies the
+// signature with the field form's own ML-DSA verifier, takes
+// the composed nonce apart, negotiates the session and
+// answers an encrypted round trip under the session key the
+// negotiation produced.
+func TestJWTLoginMLDSA65(t *testing.T) {
+	f := newPubkeyFixture(t)
+	issuer := mldsa65Issuer(t)
+	f.keys.register(issuer.keyType, issuer.pubKey, []string{KemTypeX25519MLKEM768})
+	claims, dk := goodJWTClaims(t, f.challenge(t))
+	token := issueToken(t, issuer, claims)
+	status, raw := postToken(t, f.ts.URL, token, "application/jwt")
+	if status != http.StatusOK {
+		t.Fatalf("/auth status = %d, body = %s", status, raw)
+	}
+	var authResp struct {
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
+		UserID         string `json:"userId"`
+	}
+	if err := json.Unmarshal(raw, &authResp); err != nil {
+		t.Fatal(err)
+	}
+	if authResp.UserID != "user-123" {
+		t.Fatalf("authenticated user = %q, want the token subject %q", authResp.UserID, "user-123")
+	}
+	row, ok := f.db.sessions[authResp.SessionID]
+	if !ok {
+		t.Fatalf("session %q not stored", authResp.SessionID)
+	}
+	if row[0] != "user-123" || row[1] != "https://issuer.example" {
+		t.Fatalf("stored session = (%v, %v), want (user-123, https://issuer.example)", row[0], row[1])
+	}
+	ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := dk.Decapsulate(ct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessKey, err := DeriveSessionKey(shared, authResp.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := SealRequest(sessKey, 1, http.MethodPost, "/whoami", []byte("ping"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := EncodeEnvelope(env)
+	req, _ := http.NewRequest(http.MethodPost, f.ts.URL+"/whoami", strings.NewReader(string(body)))
+	req.Header.Set("X-Session-Id", authResp.SessionID)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	respRaw, _ := io.ReadAll(resp.Body)
+	respEnv, err := DecodeEnvelope(respRaw)
+	if err != nil {
+		t.Fatalf("response not an envelope: %v (%s)", err, respRaw)
+	}
+	_, plain, err := OpenResponse(sessKey, respEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "user=user-123 provider=https://issuer.example"; string(plain) != want {
+		t.Fatalf("business logic saw %q, want %q", plain, want)
 	}
 }
 
@@ -643,14 +746,33 @@ func TestJWTLoginRejections(t *testing.T) {
 		}
 	})
 
-	t.Run("mldsa65 has no JOSE form", func(t *testing.T) {
+	t.Run("AKP key that is not an ML-DSA-65 key", func(t *testing.T) {
 		f := newPubkeyFixture(t)
+		// The AKP form carries exactly the ML-DSA-65 public
+		// key encoding; bytes of any other size do not
+		// reduce to a login key, and the token is refused
+		// at the parse.
 		header, _ := json.Marshal(map[string]any{"alg": "ML-DSA-65", "typ": "JWT", "jwk": map[string]any{"kty": "AKP", "pub": b64urlBytes([]byte("not-a-real-key"))}})
 		payload, _ := json.Marshal(map[string]any{"nonce": "x"})
 		token := b64urlBytes(header) + "." + b64urlBytes(payload) + "." + b64urlBytes([]byte("sig"))
 		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
 		if status != http.StatusBadRequest {
-			t.Fatalf("/auth status = %d, body = %s, want 400: no standard JOSE form carries the key", status, raw)
+			t.Fatalf("/auth status = %d, body = %s, want 400: the AKP form carries no key but the ML-DSA-65 encoding", status, raw)
+		}
+	})
+
+	t.Run("ML-DSA-65 token against a different registered type", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		issuer := mldsa65Issuer(t)
+		// The key stands registered under another type; the
+		// token declares mldsa65 by its alg over its AKP key,
+		// and the declared type is not the registered one.
+		f.keys.register(LoginKeyTypeEd25519, issuer.pubKey, []string{KemTypeX25519MLKEM768})
+		claims, _ := goodJWTClaims(t, f.challenge(t))
+		token := issueToken(t, issuer, claims)
+		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
+		if status != http.StatusUnauthorized {
+			t.Fatalf("/auth status = %d, body = %s, want 401", status, raw)
 		}
 	})
 

@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -118,6 +119,7 @@ type jwkPublicKey struct {
 	Y   string `json:"y"`
 	N   string `json:"n"`
 	E   string `json:"e"`
+	Pub string `json:"pub"`
 }
 
 // canonicalKey reduces a JWK to the login key's canonical byte
@@ -129,7 +131,13 @@ type jwkPublicKey struct {
 // the NIST curves, the SubjectPublicKeyInfo for secp256k1 and
 // for RSA (an ordinary rsaEncryption key: a JWK carries no
 // id-RSASSA-PSS key restriction, so an rsa_pss_pss_* key has
-// no JWK form and cannot be presented in a token).
+// no JWK form and cannot be presented in a token), and the
+// raw FIPS 204 encoding for ML-DSA-65, which a token carries
+// in the AKP key form of RFC 9964 (the pub member is the raw
+// public key itself, so the canonical form is those bytes
+// unchanged; of the sizes that RFC registers, ML-DSA-65 is
+// the one in the login key menu, so the AKP form carries
+// exactly that size here).
 func (j *jwkPublicKey) canonicalKey() ([]byte, string, error) {
 	switch j.Kty {
 	case "OKP":
@@ -214,23 +222,34 @@ func (j *jwkPublicKey) canonicalKey() ([]byte, string, error) {
 			return nil, "", err
 		}
 		return canonical, "RSA", nil
+	case "AKP":
+		pub, err := b64urlDecode(j.Pub)
+		if err != nil {
+			return nil, "", fmt.Errorf("jwk pub member is not base64url: %w", err)
+		}
+		if len(pub) != mldsa.MLDSA65().PublicKeySize() {
+			return nil, "", fmt.Errorf("AKP public key is %d bytes, want %d (the ML-DSA-65 encoding)", len(pub), mldsa.MLDSA65().PublicKeySize())
+		}
+		return pub, "ML-DSA-65", nil
 	}
 	return nil, "", fmt.Errorf("jwk key type %q carries no login key", j.Kty)
 }
 
 // jwsDeclaredKeyType names the login key type a token declares
 // by its alg (the JOSE algorithm identifier of RFC 7518 and
-// RFC 8812) together with the form of the key its jwk carries.
-// The empty string names no type: the pair declares nothing
-// this gateway can judge, and the login is refused rather than
-// guessed at. Two registered types have no entry by
-// construction: ecdsa_secp256k1_personal_sign, whose signature
-// is an EIP-191 wrapping of a message and not a JWS signature
-// over a signing input at all, and mldsa65, for which JOSE has
-// no standard algorithm identifier or key form (only drafts
-// name them, and a draft does not make a standard). A key
-// registered under either type logs in by the JSON field form,
-// never by a token.
+// RFC 8812, and of RFC 9964 for ML-DSA) together with the form
+// of the key its jwk carries. The empty string names no type:
+// the pair declares nothing this gateway can judge, and the
+// login is refused rather than guessed at. One registered type
+// has no entry by construction:
+// ecdsa_secp256k1_personal_sign, whose signature is an EIP-191
+// wrapping of a message and not a JWS signature over a signing
+// input at all; a key registered under it logs in by the JSON
+// field form, never by a token. RFC 9964 also registers the
+// ML-DSA-44 and ML-DSA-87 algorithms; neither size is in the
+// login key menu, so neither has an entry here, and a token
+// declaring one is refused like any other declaration this
+// gateway cannot judge.
 func jwsDeclaredKeyType(alg, form string) string {
 	switch alg {
 	case "EdDSA":
@@ -280,6 +299,10 @@ func jwsDeclaredKeyType(alg, form string) string {
 		if form == "RSA" {
 			return LoginKeyTypeRSAPKCS1SHA512
 		}
+	case "ML-DSA-65":
+		if form == "ML-DSA-65" {
+			return LoginKeyTypeMLDSA65
+		}
 	}
 	return ""
 }
@@ -291,9 +314,10 @@ func jwsDeclaredKeyType(alg, form string) string {
 // joined by a dot) in the JOSE signature encoding of the
 // type's algorithm. The encodings differ from the JSON field
 // form's: an ECDSA signature is the fixed-width r and s
-// concatenated, not ASN.1 DER; the EdDSA, RSA-PSS and
-// PKCS#1 v1.5 constructions are the field form's own, over
-// this input.
+// concatenated, not ASN.1 DER; the EdDSA, RSA-PSS, PKCS#1
+// v1.5 and ML-DSA constructions are the field form's own,
+// over this input (ML-DSA under the empty context RFC 9964
+// prescribes, which is how the field form verifies it too).
 func verifyLoginTokenSignature(keyType string, pubKey, signingInput, signature []byte) error {
 	switch keyType {
 	case LoginKeyTypeEd25519:
@@ -338,6 +362,8 @@ func verifyLoginTokenSignature(keyType string, pubKey, signingInput, signature [
 		return verifyJWSPKCS1v15(pubKey, signingInput, signature, crypto.SHA384, sha384Digest)
 	case LoginKeyTypeRSAPKCS1SHA512:
 		return verifyJWSPKCS1v15(pubKey, signingInput, signature, crypto.SHA512, sha512Digest)
+	case LoginKeyTypeMLDSA65:
+		return verifyMLDSA65Login(pubKey, signingInput, signature)
 	}
 	return fmt.Errorf("registered key type %q cannot sign a login token", keyType)
 }
