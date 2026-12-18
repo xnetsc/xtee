@@ -1,13 +1,13 @@
-/* ratls_embed.h: the interface between an embedding main
+/* ratls_init.h: the interface between an embedding main
  * program (the host) and the framework in its embedded form,
  * the plugin interface's second form: the framework itself is
  * the plugin.
  *
  * The host loads the framework library, resolves the one
- * bootstrap symbol RatlsEmbedNew, and calls it once with the
+ * bootstrap symbol RatlsInit, and calls it once with the
  * deployment configuration (as JSON). Everything else the
  * host may ever call comes back from that call in the
- * returned RatlsEmbedAPI. There is no other host-callable
+ * returned RatlsAPI. There is no other host-callable
  * entry: nothing is fetched from the library afterwards (no
  * further dlsym), and no entry exists outside the returned
  * set. All deinitialisation is the returned set's close
@@ -19,18 +19,16 @@
  * through the handler exactly as it came.
  *
  * The naming follows the Go contract in contract.go, whose
- * semantics this header mirrors exactly: the bootstrap the
- * user's shape calls init is a constructor here too
- * (RatlsEmbedNew), because Go reserves "init" for package
- * initialisers that take no arguments, return nothing and
- * cannot be called; the teardown the shape calls finit is the
+ * semantics this header mirrors exactly: the bootstrap is
+ * named for what it does, initialising the node — Init in
+ * the Go form, RatlsInit here; the teardown is the
  * returned set's close, the standard Go lifecycle name.
  *
  * In this form the framework opens no client-facing listener,
  * loads no business library, calls no start entry point, and
  * sends nothing anywhere. The host owns the process and the
  * network: it drives the framework by function calls (client
- * data in through on_data, data to send in through send_data,
+ * data in through on_client_data, data to send in through send_data,
  * results back through the handlers those calls carry), and
  * the bytes the framework produces reach the network only
  * because the host sends what the handlers hand it. The
@@ -43,7 +41,7 @@
  * session id, carried inside the auth response itself. The
  * client id belongs to the data stage alone: when the first
  * data of a flow arrives, the host brings the session id to
- * on_connect and on_connect returns the client id — the
+ * on_client_connect and on_client_connect returns the client id — the
  * moment the first form's forwarding layer mints its
  * per-request id — and from then on every call for that flow
  * is addressed by the client id, which the flow's end
@@ -54,21 +52,21 @@
  * The processing boundary of the data stage is the first
  * form's gateway boundary exactly. The framework does not
  * interpret the body it carries: it verifies and decrypts it
- * (on_data) or signs and encrypts it (send_data), and moves
+ * (on_client_data) or signs and encrypts it (send_data), and moves
  * it. Of the request head it reads only the fields the
  * envelope and session mechanisms require (the request
  * line's method and target, X-Envelope-Stream, Content-Length
  * and X-Envelope); every other header passes with the
  * plaintext to the handler unexamined. The plaintext leaves
  * the framework through exactly one opening: the handler an
- * on_data call carries. This function layer carries no
+ * on_client_data call carries. This function layer carries no
  * anti-replay semantics of its own and none may be added to
  * it: anti-replay is the envelope and session layer's
  * existing mechanism (a per-session request sequence with a
  * sliding window), kept as it is in that inner layer.
  */
-#ifndef RATLS_EMBED_H
-#define RATLS_EMBED_H
+#ifndef RATLS_INIT_H
+#define RATLS_INIT_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -77,11 +75,11 @@
 extern "C" {
 #endif
 
-/* The handler an on_data call carries: the framework calls
+/* The handler an on_client_data call carries: the framework calls
  * it to hand the host the decrypted plaintext of the flow's
  * request — the one opening plaintext ever leaves through.
  * context is the host's own custom parameter, given with the
- * on_data call that produced this delivery: the framework
+ * on_client_data call that produced this delivery: the framework
  * does not look at it, does not change it, and hands it back
  * exactly as it came. method and target are the request's,
  * verified against its envelope. headers is the request's
@@ -97,7 +95,7 @@ extern "C" {
  * frame's plaintext in the streaming form (one delivery per
  * frame, final set on the last frame's delivery). The
  * buffers are valid only for the duration of the call. */
-typedef void (*RatlsEmbedOnDataHandler)(void *context,
+typedef void (*RatlsOnClientDataHandler)(void *context,
                                         const char *method,
                                         const char *target,
                                         const char *headers,
@@ -112,18 +110,18 @@ typedef void (*RatlsEmbedOnDataHandler)(void *context,
  * custom parameter, given with that send_data call, handed
  * back exactly as it came. The data is valid only for the
  * duration of the call. */
-typedef void (*RatlsEmbedSendDataHandler)(void *context,
+typedef void (*RatlsSendDataHandler)(void *context,
                                           const void *data,
                                           size_t len);
 
 /* The complete host-callable interface set of the embedded
- * form, returned by RatlsEmbedNew. Every field must be set.
+ * form, returned by RatlsInit. Every field must be set.
  * Calls for one client or session are sequential; calls for
  * different ones may be concurrent. Every entry that carries
  * a handler also carries the host's context parameter, which
  * comes back through that handler exactly as it went in —
  * no exceptions. */
-typedef struct RatlsEmbedAPI {
+typedef struct RatlsAPI {
   /* API version. Currently 1. New fields are only ever
    * appended. */
   uint32_t version;
@@ -138,19 +136,19 @@ typedef struct RatlsEmbedAPI {
    * itself refuses (the node is closed). An authentication
    * failure is not an edge refusal: it is the response's own
    * status, inside the returned stream. */
-  int (*client_challenge)(const void *request, size_t len,
+  int (*on_client_challenge)(const void *request, size_t len,
                           char **resp_out, char **err_out);
 
   /* The authentication handler: the body of the client's
    * login request (the first form's /auth body) in, the
    * exchange's raw HTTP response stream out, as
-   * client_challenge. Inside this entry the framework runs
+   * on_client_challenge. Inside this entry the framework runs
    * the login in full (challenge judgement, verification,
    * key negotiation, session creation and storage, and the
    * binding of the session to the authenticated identity).
    * What the login produces is a session id, named inside
    * the response; there is still no client id. */
-  int (*client_auth)(const void *request, size_t len,
+  int (*on_client_auth)(const void *request, size_t len,
                      char **resp_out, char **err_out);
 
   /* Opens a data flow: the host calls it when the first
@@ -161,10 +159,10 @@ typedef struct RatlsEmbedAPI {
    * begins to forward. The session is judged before the id
    * is minted: an unknown or expired session id is refused
    * and the return is 0, no flow existing. Every later call
-   * for this flow (on_data, send_data, on_close) is
+   * for this flow (on_client_data, send_data, on_client_close) is
    * addressed by the returned id, and the flow's end retires
    * it. One call per data flow. */
-  uint64_t (*on_connect)(const char *session_id);
+  uint64_t (*on_client_connect)(const char *session_id);
 
   /* The inbound data entry: the host calls it when it
    * receives data from a client, addressed by the flow's
@@ -188,8 +186,8 @@ typedef struct RatlsEmbedAPI {
    * does not free); the flow is destroyed with it. Any other
    * non-zero return is -1, an edge failure (the flow is
    * unknown, or the node is closed). */
-  int (*on_data)(uint64_t client_id, const void *data,
-                 size_t len, RatlsEmbedOnDataHandler handler,
+  int (*on_client_data)(uint64_t client_id, const void *data,
+                 size_t len, RatlsOnClientDataHandler handler,
                  void *context, const char **refusal_out);
 
   /* The outbound data entry: the host calls it with data it
@@ -212,7 +210,7 @@ typedef struct RatlsEmbedAPI {
    * when the flow is unknown, its request was not accepted
    * yet, or the node is closed. */
   int (*send_data)(uint64_t client_id, const void *data,
-                   size_t len, RatlsEmbedSendDataHandler handler,
+                   size_t len, RatlsSendDataHandler handler,
                    void *context);
 
   /* The disconnect report, and nothing else: the host calls
@@ -225,32 +223,32 @@ typedef struct RatlsEmbedAPI {
    * any later call or query for it finds nothing. The
    * session the flow served lives by its own lifetime, as in
    * the first form. The return value is ignored. */
-  int (*on_close)(uint64_t client_id);
+  int (*on_client_close)(uint64_t client_id);
 
   /* The whole deinitialisation: retires every live flow and
    * binding, stops the node's services and releases its
    * resources. After this call every entry of this set
    * fails, this one included (a second call fails). */
   int (*close)(void);
-} RatlsEmbedAPI;
+} RatlsAPI;
 
 /* The one entry point the host resolves after loading the
  * library. config_json is the deployment configuration as a
  * JSON object with the fields of the Go contract's Config
  * (dataDir, registryRpc, contractAddr, sessionTtlSeconds).
  * On success the entry point stores a pointer to the
- * library's RatlsEmbedAPI in *api_out (valid until its close
+ * library's RatlsAPI in *api_out (valid until its close
  * entry is called) and returns 0. On failure it returns
  * non-zero and, when err_out is not NULL, stores in *err_out
  * a message the host frees with free(). */
-typedef int (*RatlsEmbedNewFunc)(const char *config_json,
-                                 const RatlsEmbedAPI **api_out,
+typedef int (*RatlsInitFunc)(const char *config_json,
+                                 const RatlsAPI **api_out,
                                  char **err_out);
 
-#define RATLS_EMBED_NEW_NAME "RatlsEmbedNew"
+#define RATLS_INIT_NAME "RatlsInit"
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* RATLS_EMBED_H */
+#endif /* RATLS_INIT_H */

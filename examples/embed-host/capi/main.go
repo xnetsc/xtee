@@ -1,13 +1,13 @@
 // Command embed-host-capi is the embedded-form host example
 // for the C build route: it loads the framework library built
 // with -buildmode=c-shared through dlopen, resolves its one
-// bootstrap symbol (RatlsEmbedNew), and runs the shared
+// bootstrap symbol (RatlsInit), and runs the shared
 // scenario (examples/embed-host/driver) against the node the
 // bootstrap returns, through the returned C table alone.
 //
 // The host's handlers cross the C boundary as function
 // pointers whose context is a token into this program's own
-// registry: each OnData or SendData call registers its Go
+// registry: each OnClientData or SendData call registers its Go
 // handler and the host's context object under a fresh token,
 // passes the token as the C context, and the trampoline
 // callbacks hand the token back, so the framework returns the
@@ -20,21 +20,21 @@ package main
 
 /*
 #cgo LDFLAGS: -ldl
-#cgo CFLAGS: -I${SRCDIR}/../../../embedapi
+#cgo CFLAGS: -I${SRCDIR}/../../../initapi
 
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
-#include "ratls_embed.h"
+#include "ratls_init.h"
 
-extern void goEmbedOnData(void *context, char *method, char *target, char *headers, void *body, size_t body_len, int final);
-extern void goEmbedSendData(void *context, void *data, size_t len);
+extern void goOnClientData(void *context, char *method, char *target, char *headers, void *body, size_t body_len, int final);
+extern void goSendData(void *context, void *data, size_t len);
 
-static void onDataTrampoline(void *context, const char *method, const char *target, const char *headers, const void *body, size_t body_len, int final) {
-	goEmbedOnData(context, (char *)method, (char *)target, (char *)headers, (void *)body, body_len, final);
+static void onClientDataTrampoline(void *context, const char *method, const char *target, const char *headers, const void *body, size_t body_len, int final) {
+	goOnClientData(context, (char *)method, (char *)target, (char *)headers, (void *)body, body_len, final);
 }
 static void sendDataTrampoline(void *context, const void *data, size_t len) {
-	goEmbedSendData(context, (void *)data, len);
+	goSendData(context, (void *)data, len);
 }
 
 // The call context the host passes is a token into the Go
@@ -53,22 +53,22 @@ static void *loadLibrary(const char *path) { return dlopen(path, RTLD_NOW | RTLD
 static void *loadSymbol(void *handle, const char *name) { return dlsym(handle, name); }
 static const char *loadError(void) { return dlerror(); }
 
-static int callNew(RatlsEmbedNewFunc fn, const char *config_json, const RatlsEmbedAPI **api_out, char **err_out) {
+static int callInit(RatlsInitFunc fn, const char *config_json, const RatlsAPI **api_out, char **err_out) {
 	return fn(config_json, api_out, err_out);
 }
 static int callAuth(int (*fn)(const void *, size_t, char **, char **), const void *req, size_t len, char **resp, char **err) {
 	return fn(req, len, resp, err);
 }
-static uint64_t callOnConnect(uint64_t (*fn)(const char *), const char *session_id) {
+static uint64_t callOnClientConnect(uint64_t (*fn)(const char *), const char *session_id) {
 	return fn(session_id);
 }
-static int callOnData(int (*fn)(uint64_t, const void *, size_t, RatlsEmbedOnDataHandler, void *, const char **), uint64_t id, const void *data, size_t len, void *context, const char **refusal_out) {
-	return fn(id, data, len, onDataTrampoline, context, refusal_out);
+static int callOnClientData(int (*fn)(uint64_t, const void *, size_t, RatlsOnClientDataHandler, void *, const char **), uint64_t id, const void *data, size_t len, void *context, const char **refusal_out) {
+	return fn(id, data, len, onClientDataTrampoline, context, refusal_out);
 }
-static int callSendData(int (*fn)(uint64_t, const void *, size_t, RatlsEmbedSendDataHandler, void *), uint64_t id, const void *data, size_t len, void *context) {
+static int callSendData(int (*fn)(uint64_t, const void *, size_t, RatlsSendDataHandler, void *), uint64_t id, const void *data, size_t len, void *context) {
 	return fn(id, data, len, sendDataTrampoline, context);
 }
-static int callOnClose(int (*fn)(uint64_t), uint64_t id) { return fn(id); }
+static int callOnClientClose(int (*fn)(uint64_t), uint64_t id) { return fn(id); }
 static int callClose(int (*fn)(void)) { return fn(); }
 */
 import "C"
@@ -84,16 +84,16 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
 	"github.com/rqlite/rqlite/v10/examples/embed-host/driver"
+	"github.com/rqlite/rqlite/v10/initapi"
 )
 
 // pending is one in-flight call's handler and context, held
 // under a token for the duration of the call.
 type pending struct {
-	onData   embedapi.OnDataHandler
-	sendData embedapi.SendDataHandler
-	ctx      any
+	onClientData initapi.OnClientDataHandler
+	sendData     initapi.SendDataHandler
+	ctx          any
 }
 
 var (
@@ -122,10 +122,10 @@ func dropPending(token uint64) {
 	delete(pendingMap, token)
 }
 
-//export goEmbedOnData
-func goEmbedOnData(context unsafe.Pointer, method, target, headers *C.char, body unsafe.Pointer, bodyLen C.size_t, final C.int) {
+//export goOnClientData
+func goOnClientData(context unsafe.Pointer, method, target, headers *C.char, body unsafe.Pointer, bodyLen C.size_t, final C.int) {
 	p := takePending(uint64(C.callCtxToken(context)))
-	if p == nil || p.onData == nil {
+	if p == nil || p.onClientData == nil {
 		return
 	}
 	var hdr http.Header
@@ -136,11 +136,11 @@ func goEmbedOnData(context unsafe.Pointer, method, target, headers *C.char, body
 	if bodyLen > 0 {
 		b = C.GoBytes(body, C.int(bodyLen))
 	}
-	p.onData(p.ctx, C.GoString(method), C.GoString(target), hdr, b, final != 0)
+	p.onClientData(p.ctx, C.GoString(method), C.GoString(target), hdr, b, final != 0)
 }
 
-//export goEmbedSendData
-func goEmbedSendData(context unsafe.Pointer, data unsafe.Pointer, length C.size_t) {
+//export goSendData
+func goSendData(context unsafe.Pointer, data unsafe.Pointer, length C.size_t) {
 	p := takePending(uint64(C.callCtxToken(context)))
 	if p == nil || p.sendData == nil {
 		return
@@ -169,7 +169,7 @@ func parseHeaderBlock(block string) http.Header {
 // capiNode is the driver's view of the node: the returned C
 // table, spoken to through the shims above.
 type capiNode struct {
-	api *C.RatlsEmbedAPI
+	api *C.RatlsAPI
 }
 
 func (n *capiNode) callAuth(which int, body []byte) ([]byte, error) {
@@ -180,9 +180,9 @@ func (n *capiNode) callAuth(which int, body []byte) ([]byte, error) {
 		dataPtr = unsafe.Pointer(&body[0])
 	}
 	if which == 0 {
-		rc = C.callAuth(n.api.client_challenge, dataPtr, C.size_t(len(body)), &resp, &errOut)
+		rc = C.callAuth(n.api.on_client_challenge, dataPtr, C.size_t(len(body)), &resp, &errOut)
 	} else {
-		rc = C.callAuth(n.api.client_auth, dataPtr, C.size_t(len(body)), &resp, &errOut)
+		rc = C.callAuth(n.api.on_client_auth, dataPtr, C.size_t(len(body)), &resp, &errOut)
 	}
 	if rc != 0 {
 		msg := "the entry refused"
@@ -197,21 +197,21 @@ func (n *capiNode) callAuth(which int, body []byte) ([]byte, error) {
 	return []byte(out), nil
 }
 
-func (n *capiNode) ClientChallenge(request []byte) ([]byte, error) { return n.callAuth(0, request) }
-func (n *capiNode) ClientAuth(request []byte) ([]byte, error)      { return n.callAuth(1, request) }
+func (n *capiNode) OnClientChallenge(request []byte) ([]byte, error) { return n.callAuth(0, request) }
+func (n *capiNode) OnClientAuth(request []byte) ([]byte, error)      { return n.callAuth(1, request) }
 
-func (n *capiNode) OnConnect(sessionID string) (uint64, error) {
+func (n *capiNode) OnClientConnect(sessionID string) (uint64, error) {
 	cSession := C.CString(sessionID)
 	defer C.free(unsafe.Pointer(cSession))
-	id := C.callOnConnect(n.api.on_connect, cSession)
+	id := C.callOnClientConnect(n.api.on_client_connect, cSession)
 	if id == 0 {
-		return 0, fmt.Errorf("embedded form (C route): OnConnect refused the session (unknown or expired, or the node is closed)")
+		return 0, fmt.Errorf("embedded form (C route): OnClientConnect refused the session (unknown or expired, or the node is closed)")
 	}
 	return uint64(id), nil
 }
 
-func (n *capiNode) OnData(clientID uint64, data []byte, handler embedapi.OnDataHandler, ctx any) error {
-	token := registerPending(&pending{onData: handler, ctx: ctx})
+func (n *capiNode) OnClientData(clientID uint64, data []byte, handler initapi.OnClientDataHandler, ctx any) error {
+	token := registerPending(&pending{onClientData: handler, ctx: ctx})
 	defer dropPending(token)
 	var dataPtr unsafe.Pointer
 	if len(data) > 0 {
@@ -220,7 +220,7 @@ func (n *capiNode) OnData(clientID uint64, data []byte, handler embedapi.OnDataH
 	box := C.newCallCtx(C.uintptr_t(token))
 	defer C.freeCallCtx(box)
 	var refusal *C.char
-	rc := C.callOnData(n.api.on_data, C.uint64_t(clientID), dataPtr, C.size_t(len(data)), box, &refusal)
+	rc := C.callOnClientData(n.api.on_client_data, C.uint64_t(clientID), dataPtr, C.size_t(len(data)), box, &refusal)
 	switch {
 	case rc == 0:
 		return nil
@@ -229,13 +229,13 @@ func (n *capiNode) OnData(clientID uint64, data []byte, handler embedapi.OnDataH
 		if refusal != nil {
 			body = C.GoString(refusal)
 		}
-		return &embedapi.Refusal{Status: int(rc), Body: body}
+		return &initapi.Refusal{Status: int(rc), Body: body}
 	default:
-		return fmt.Errorf("embedded form (C route): OnData for client %d failed at the edge (unknown client or closed node)", clientID)
+		return fmt.Errorf("embedded form (C route): OnClientData for client %d failed at the edge (unknown client or closed node)", clientID)
 	}
 }
 
-func (n *capiNode) SendData(clientID uint64, data []byte, handler embedapi.SendDataHandler, ctx any) error {
+func (n *capiNode) SendData(clientID uint64, data []byte, handler initapi.SendDataHandler, ctx any) error {
 	token := registerPending(&pending{sendData: handler, ctx: ctx})
 	defer dropPending(token)
 	var dataPtr unsafe.Pointer
@@ -251,8 +251,8 @@ func (n *capiNode) SendData(clientID uint64, data []byte, handler embedapi.SendD
 	return nil
 }
 
-func (n *capiNode) OnClose(clientID uint64) {
-	_ = C.callOnClose(n.api.on_close, C.uint64_t(clientID))
+func (n *capiNode) OnClientClose(clientID uint64) {
+	_ = C.callOnClientClose(n.api.on_client_close, C.uint64_t(clientID))
 }
 
 func (n *capiNode) Close() error {
@@ -274,25 +274,25 @@ func main() {
 		fmt.Fprintln(os.Stderr, "embed-host: loading the library:", C.GoString(C.loadError()))
 		os.Exit(1)
 	}
-	cName := C.CString(embedapi.NewSymbol)
+	cName := C.CString(initapi.InitSymbol)
 	defer C.free(unsafe.Pointer(cName))
 	sym := C.loadSymbol(handle, cName)
 	if sym == nil {
 		fmt.Fprintln(os.Stderr, "embed-host: resolving the bootstrap symbol:", C.GoString(C.loadError()))
 		os.Exit(1)
 	}
-	newFn := C.RatlsEmbedNewFunc(sym)
+	initFn := C.RatlsInitFunc(sym)
 
-	starter := func(cfg embedapi.Config) (embedapi.API, error) {
+	starter := func(cfg initapi.Config) (initapi.API, error) {
 		raw, err := json.Marshal(cfg)
 		if err != nil {
 			return nil, err
 		}
 		cCfg := C.CString(string(raw))
 		defer C.free(unsafe.Pointer(cCfg))
-		var api *C.RatlsEmbedAPI
+		var api *C.RatlsAPI
 		var errOut *C.char
-		if rc := C.callNew(newFn, cCfg, &api, &errOut); rc != 0 {
+		if rc := C.callInit(initFn, cCfg, &api, &errOut); rc != 0 {
 			msg := "the bootstrap refused"
 			if errOut != nil {
 				msg = C.GoString(errOut)

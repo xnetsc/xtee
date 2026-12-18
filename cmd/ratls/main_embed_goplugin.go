@@ -8,24 +8,24 @@
 //	go build -tags "ratls_embed ratls_embed_goplugin" -buildmode=plugin -o ratls-embed.so ./cmd/ratls
 //
 // An embedding main program (the host) loads the result with
-// plugin.Open, resolves the one symbol the embedapi contract
-// names (RatlsEmbedNew), and calls it once: the call returns
+// plugin.Open, resolves the one symbol the initapi contract
+// names (RatlsInit), and calls it once: the call returns
 // the complete host-callable interface set, and everything
 // the host may ever call is in that set. The framework in
 // this form is the plugin: it opens no client-facing
 // listener, loads no business library and calls no start
 // entry point. The business logic is the host's own code,
-// reached through the OnData entry's handler parameter;
+// reached through the OnClientData entry's handler parameter;
 // nothing of it is compiled in here.
 package main
 
 import (
-	"github.com/rqlite/rqlite/v10/embedapi"
-	"github.com/rqlite/rqlite/v10/internal/hostembed"
+	"github.com/rqlite/rqlite/v10/initapi"
+	"github.com/rqlite/rqlite/v10/internal/libnode"
 )
 
-// RatlsEmbedNew is the library's one bootstrap symbol, of the
-// embedapi contract's NewFunc type.
-var RatlsEmbedNew embedapi.NewFunc = hostembed.EmbedNew
+// RatlsInit is the library's one bootstrap symbol, of the
+// initapi contract's InitFunc type.
+var RatlsInit initapi.InitFunc = libnode.Init
 
 func main() {}

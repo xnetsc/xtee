@@ -19,10 +19,10 @@
 //   - an authentication request's body goes to the matching
 //     auth entry, and the exchange's response stream is the
 //     entry's return value (no id of any kind is involved);
-//   - a data request is opened with OnConnect, which takes
+//   - a data request is opened with OnClientConnect, which takes
 //     the session id the request names and returns the flow's
 //     client id; the request stream then goes in through
-//     OnData under that id, with the host's business handler
+//     OnClientData under that id, with the host's business handler
 //     and a per-flow context object as its parameters, and
 //     the framework verifies, decrypts and hands the
 //     plaintext (header and body) to that handler, returning
@@ -45,16 +45,16 @@
 // as it goes, in the form's own identity timing and layering:
 // authentication with no client id anywhere; message-form
 // traffic (the default form, no parameter given); one client
-// id per flow, minted at OnConnect and destroyed at the
+// id per flow, minted at OnClientConnect and destroyed at the
 // flow's end; the context parameter returning untouched
 // through both handler-carrying entries; refusal of an
-// unknown session at OnConnect; the envelope's refusal of a
+// unknown session at OnClientConnect; the envelope's refusal of a
 // request sealed under another session's key; streaming-form
 // traffic with plaintext and ciphertext both provably flowing
 // before the request stream ends; replay refusal by the
 // session layer's own window (keyed by the session, as in the
 // first form); the ordered end (SendData's empty call)
-// clearing the id's resources; the disconnect end (OnClose)
+// clearing the id's resources; the disconnect end (OnClientClose)
 // destroying an in-flight flow with the session itself
 // surviving; the host-visible surface audit; and Close (the
 // form's finit) with its after-close refusals. Every check
@@ -85,8 +85,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
 	"github.com/rqlite/rqlite/v10/examples/embed-host/chainstub"
+	"github.com/rqlite/rqlite/v10/initapi"
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
@@ -95,11 +95,11 @@ import (
 // of the reaching (dlopen, plugin.Open, or a direct import of
 // the framework package; then the one bootstrap call),
 // parameterised so this scenario is written once.
-type Starter func(cfg embedapi.Config) (embedapi.API, error)
+type Starter func(cfg initapi.Config) (initapi.API, error)
 
 // flowCtx is the host's own per-flow context object for the
-// OnData direction: the custom parameter the host passes with
-// its OnData calls. The framework never looks at it; the
+// OnClientData direction: the custom parameter the host passes with
+// its OnClientData calls. The framework never looks at it; the
 // business handler finds its flow's state in it, and the
 // scenario checks that every value the handler was called
 // with is this very object.
@@ -125,7 +125,7 @@ type sendCtx struct {
 }
 
 // business is the host's business logic: the notes service,
-// served through the OnData handler. Its store is the host's
+// served through the OnClientData handler. Its store is the host's
 // own (in-memory here), as the host's resources are its own
 // business in this form.
 type business struct {
@@ -137,7 +137,7 @@ func newBusiness() *business {
 	return &business{notes: make(map[string][]string)}
 }
 
-// onPlaintext is the business's OnData handler: the framework
+// onPlaintext is the business's OnClientData handler: the framework
 // calls it with the decrypted plaintext of one delivery. It
 // accumulates the body (a streaming request arrives in
 // several deliveries) and, at the final delivery, routes the
@@ -223,7 +223,7 @@ func collect(ctx any, data []byte) {
 // the form prescribes and responses back. It records every
 // flow it ran, for the scenario's audits.
 type transport struct {
-	node embedapi.API
+	node initapi.API
 	biz  *business
 
 	mu    sync.Mutex
@@ -247,9 +247,9 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err != nil {
 			return nil, err
 		}
-		entry := t.node.ClientAuth
+		entry := t.node.OnClientAuth
 		if req.URL.Path == "/auth/challenge" {
-			entry = t.node.ClientChallenge
+			entry = t.node.OnClientChallenge
 		}
 		raw, err := entry(body)
 		if err != nil {
@@ -262,7 +262,7 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	}
 
-	// The data stage: OnConnect exchanges the session id the
+	// The data stage: OnClientConnect exchanges the session id the
 	// request names for the flow's client id.
 	sessionID := req.Header.Get("X-Session-Id")
 	var buf bytes.Buffer
@@ -311,22 +311,22 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // runFlow runs one whole raw request through a fresh data flow
-// and, on acceptance, its response back: OnConnect, the
-// request stream through OnData with the business handler, the
+// and, on acceptance, its response back: OnClientConnect, the
+// request stream through OnClientData with the business handler, the
 // response stream through SendData with the result handler.
 // It returns the flow's id and contexts, or the framework's
 // refusal of the request.
-func (t *transport) runFlow(sessionID string, raw []byte) (uint64, *flowCtx, *sendCtx, *embedapi.Refusal, error) {
-	id, err := t.node.OnConnect(sessionID)
+func (t *transport) runFlow(sessionID string, raw []byte) (uint64, *flowCtx, *sendCtx, *initapi.Refusal, error) {
+	id, err := t.node.OnClientConnect(sessionID)
 	if err != nil {
 		return 0, nil, nil, nil, err
 	}
 	if id == 0 {
-		return 0, nil, nil, nil, fmt.Errorf("OnConnect minted no client id for the session the request names")
+		return 0, nil, nil, nil, fmt.Errorf("OnClientConnect minted no client id for the session the request names")
 	}
 	fc := &flowCtx{}
 	if err := deliverRequest(t.node, id, raw, t.biz.onPlaintext, fc); err != nil {
-		var refusal *embedapi.Refusal
+		var refusal *initapi.Refusal
 		if errors.As(err, &refusal) {
 			t.record(id, fc, nil)
 			return id, fc, nil, refusal, nil
@@ -356,7 +356,7 @@ func (t *transport) record(id uint64, fc *flowCtx, sc *sendCtx) {
 	t.flows = append(t.flows, &flowRecord{id: id, fc: fc, sc: sc})
 }
 
-// mintedIDs returns every client id OnConnect minted for this
+// mintedIDs returns every client id OnClientConnect minted for this
 // transport, in order.
 func (t *transport) mintedIDs() []uint64 {
 	t.mu.Lock()
@@ -375,16 +375,16 @@ func (t *transport) records() []*flowRecord {
 	return append([]*flowRecord(nil), t.flows...)
 }
 
-// deliverRequest sends one raw request stream through OnData
+// deliverRequest sends one raw request stream through OnClientData
 // under one client id: the head on its own, then the body in
 // pieces of at most 8192 bytes, then the empty call that
 // signals the stream has no more data.
-func deliverRequest(node embedapi.API, clientID uint64, raw []byte, handler embedapi.OnDataHandler, ctx any) error {
+func deliverRequest(node initapi.API, clientID uint64, raw []byte, handler initapi.OnClientDataHandler, ctx any) error {
 	headEnd := bytes.Index(raw, []byte("\r\n\r\n"))
 	if headEnd < 0 {
 		return fmt.Errorf("the serialised request carries no complete head")
 	}
-	if err := node.OnData(clientID, raw[:headEnd+4], handler, ctx); err != nil {
+	if err := node.OnClientData(clientID, raw[:headEnd+4], handler, ctx); err != nil {
 		return err
 	}
 	rest := raw[headEnd+4:]
@@ -393,19 +393,19 @@ func deliverRequest(node embedapi.API, clientID uint64, raw []byte, handler embe
 		if len(rest) < n {
 			n = len(rest)
 		}
-		if err := node.OnData(clientID, rest[:n], handler, ctx); err != nil {
+		if err := node.OnClientData(clientID, rest[:n], handler, ctx); err != nil {
 			return err
 		}
 		rest = rest[n:]
 	}
-	return node.OnData(clientID, nil, handler, ctx)
+	return node.OnClientData(clientID, nil, handler, ctx)
 }
 
 // deliverResponse sends one plaintext response stream through
 // SendData under one client id: the head on its own, then the
 // body in pieces, then the empty call that completes the
 // response and ends the id.
-func deliverResponse(node embedapi.API, clientID uint64, raw []byte, sc *sendCtx) error {
+func deliverResponse(node initapi.API, clientID uint64, raw []byte, sc *sendCtx) error {
 	headEnd := bytes.Index(raw, []byte("\r\n\r\n"))
 	if headEnd < 0 {
 		return fmt.Errorf("the response stream carries no complete head")
@@ -568,7 +568,7 @@ func Run(start Starter) error {
 	}
 	defer os.RemoveAll(dataDir)
 
-	cfg := embedapi.Config{
+	cfg := initapi.Config{
 		DataDir:      dataDir,
 		RegistryRPC:  chainSrv.URL,
 		ContractAddr: chainstub.ContractAddress.Hex(),
@@ -613,19 +613,19 @@ func Run(start Starter) error {
 	if len(ids) != 2 || ids[0] == 0 || ids[1] == 0 || ids[0] == ids[1] {
 		return fmt.Errorf("two data flows minted ids %v, want two distinct non-zero ids", ids)
 	}
-	step(fmt.Sprintf("data: two message-form flows ran under client ids %d and %d, one id per flow, minted by OnConnect at each flow's first data; the plaintext reached the host's business handler and nowhere else", ids[0], ids[1]))
+	step(fmt.Sprintf("data: two message-form flows ran under client ids %d and %d, one id per flow, minted by OnClientConnect at each flow's first data; the plaintext reached the host's business handler and nowhere else", ids[0], ids[1]))
 
 	// --- The context rule, verified for each handler-carrying
 	// entry: the host's custom parameter came back through
-	// the handler exactly as it went in, for OnData and for
+	// the handler exactly as it went in, for OnClientData and for
 	// SendData alike, with no exception. ---
 	for _, rec := range tr.records() {
 		if rec.fc == nil || len(rec.fc.ctxSeen) == 0 {
-			return fmt.Errorf("flow %d: the OnData handler was never called", rec.id)
+			return fmt.Errorf("flow %d: the OnClientData handler was never called", rec.id)
 		}
 		for _, seen := range rec.fc.ctxSeen {
 			if seen != any(rec.fc) {
-				return fmt.Errorf("flow %d: the OnData handler received a context that is not the object the host passed", rec.id)
+				return fmt.Errorf("flow %d: the OnClientData handler received a context that is not the object the host passed", rec.id)
 			}
 		}
 		if rec.sc == nil || len(rec.sc.ctxSeen) == 0 {
@@ -637,14 +637,14 @@ func Run(start Starter) error {
 			}
 		}
 	}
-	step("context: for both handler-carrying entries (OnData and SendData), the host's custom parameter returned through the handler exactly as it went in, on every call")
+	step("context: for both handler-carrying entries (OnClientData and SendData), the host's custom parameter returned through the handler exactly as it went in, on every call")
 
 	// The ordered end already retired both ids: each flow's
 	// SendData empty call ended it and destroyed its
 	// resources, so the ids answer as unknown to both data
 	// entries now.
 	for _, id := range ids {
-		if err := node.OnData(id, []byte("GET /notes HTTP/1.1\r\n\r\n"), biz.onPlaintext, &flowCtx{}); err == nil {
+		if err := node.OnClientData(id, []byte("GET /notes HTTP/1.1\r\n\r\n"), biz.onPlaintext, &flowCtx{}); err == nil {
 			return fmt.Errorf("client %d accepted data after its ordered end (SendData's empty call): its resources were not cleared", id)
 		}
 		if err := node.SendData(id, []byte("HTTP/1.1 200 OK\r\n\r\n"), collect, &sendCtx{}); err == nil {
@@ -653,9 +653,9 @@ func Run(start Starter) error {
 	}
 	step("ordered end: after SendData's empty call, the same ids accept nothing from either data entry and answer as unknown; their resources are cleared")
 
-	// --- OnConnect refuses a session that does not exist. ---
-	if _, err := node.OnConnect("no-such-session"); err == nil {
-		return fmt.Errorf("OnConnect accepted an unknown session id")
+	// --- OnClientConnect refuses a session that does not exist. ---
+	if _, err := node.OnClientConnect("no-such-session"); err == nil {
+		return fmt.Errorf("OnClientConnect accepted an unknown session id")
 	}
 	step("onconnect: an unknown session id is refused and no client id is minted for it")
 
@@ -698,7 +698,7 @@ func Run(start Starter) error {
 		return err
 	}
 	step(fmt.Sprintf("streaming: flow %d round-tripped in the streaming form (X-Envelope-Stream: 1); its first frame's plaintext reached the handler, and its first sealed response frame came back, before the request stream's final frame was sent", streamID))
-	if err := node.OnData(streamID, []byte("x"), biz.onPlaintext, &flowCtx{}); err == nil {
+	if err := node.OnClientData(streamID, []byte("x"), biz.onPlaintext, &flowCtx{}); err == nil {
 		return fmt.Errorf("the streaming flow's id accepted data after its ordered end")
 	}
 	step("ordered end: the streaming flow's id is likewise retired by SendData's empty call")
@@ -738,7 +738,7 @@ func Run(start Starter) error {
 	}
 	step(fmt.Sprintf("replay: one sealed request submitted twice (flows %d and %d) is refused the second time (409) by the session layer's sequence window, keyed by the session as in the first form; the function layer tracked no sequence of its own", firstID, secondID))
 
-	// --- The disconnect end: OnClose on an in-flight flow. ---
+	// --- The disconnect end: OnClientClose on an in-flight flow. ---
 	if err := disconnectLeg(node, biz, sess1); err != nil {
 		return err
 	}
@@ -761,10 +761,10 @@ func Run(start Starter) error {
 	if err := node.Close(); err != nil {
 		return fmt.Errorf("close: %w", err)
 	}
-	if _, err := node.OnConnect(sess1.id); err == nil {
+	if _, err := node.OnClientConnect(sess1.id); err == nil {
 		return fmt.Errorf("the node opened a flow after Close")
 	}
-	if _, err := node.ClientAuth([]byte(`{}`)); err == nil {
+	if _, err := node.OnClientAuth([]byte(`{}`)); err == nil {
 		return fmt.Errorf("the node ran an authentication after Close")
 	}
 	if err := node.Close(); err == nil {
@@ -800,7 +800,7 @@ func newLogin(stub *chainstub.Stub) (*appclient.PubkeyLogin, error) {
 // request stream's final frame is sent at all. The completed
 // exchange is verified end to end, and the leg returns the
 // flow's client id.
-func streamLeg(node embedapi.API, biz *business, sess *session) (uint64, error) {
+func streamLeg(node initapi.API, biz *business, sess *session) (uint64, error) {
 	seq := sess.seqs.Next()
 	var sealed bytes.Buffer
 	sw, err := appgw.SealRequestStream(&sealed, sess.key, seq, http.MethodPost, "/notes")
@@ -816,21 +816,21 @@ func streamLeg(node embedapi.API, biz *business, sess *session) (uint64, error) 
 	}
 	finalPart := append([]byte(nil), sealed.Bytes()[len(firstPart):]...)
 
-	id, err := node.OnConnect(sess.id)
+	id, err := node.OnClientConnect(sess.id)
 	if err != nil {
-		return 0, fmt.Errorf("streaming leg, OnConnect: %w", err)
+		return 0, fmt.Errorf("streaming leg, OnClientConnect: %w", err)
 	}
 	if id == 0 {
-		return 0, fmt.Errorf("streaming leg, OnConnect minted no client id")
+		return 0, fmt.Errorf("streaming leg, OnClientConnect minted no client id")
 	}
 	fc := &flowCtx{}
 	total := len(firstPart) + len(finalPart)
 	head := fmt.Sprintf("POST /notes HTTP/1.1\r\nHost: embed\r\nX-Session-Id: %s\r\n%s: 1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n",
 		sess.id, appgw.StreamHeader, total)
-	if err := node.OnData(id, []byte(head), biz.onPlaintext, fc); err != nil {
+	if err := node.OnClientData(id, []byte(head), biz.onPlaintext, fc); err != nil {
 		return 0, fmt.Errorf("streaming leg, head: %w", err)
 	}
-	if err := node.OnData(id, firstPart, biz.onPlaintext, fc); err != nil {
+	if err := node.OnClientData(id, firstPart, biz.onPlaintext, fc); err != nil {
 		return 0, fmt.Errorf("streaming leg, first frame: %w", err)
 	}
 	// The first frame's plaintext must have reached the
@@ -853,10 +853,10 @@ func streamLeg(node embedapi.API, biz *business, sess *session) (uint64, error) 
 	}
 	// The request stream ends; the handler's final delivery
 	// produces the business's answer.
-	if err := node.OnData(id, finalPart, biz.onPlaintext, fc); err != nil {
+	if err := node.OnClientData(id, finalPart, biz.onPlaintext, fc); err != nil {
 		return 0, fmt.Errorf("streaming leg, final frame: %w", err)
 	}
-	if err := node.OnData(id, nil, biz.onPlaintext, fc); err != nil {
+	if err := node.OnClientData(id, nil, biz.onPlaintext, fc); err != nil {
 		return 0, fmt.Errorf("streaming leg, request end: %w", err)
 	}
 	if !fc.responded || fc.respStatus != http.StatusCreated {
@@ -886,7 +886,7 @@ func streamLeg(node embedapi.API, biz *business, sess *session) (uint64, error) 
 	// The context objects returned untouched on this leg too.
 	for _, seen := range fc.ctxSeen {
 		if seen != any(fc) {
-			return 0, fmt.Errorf("streaming leg, the OnData handler received a foreign context")
+			return 0, fmt.Errorf("streaming leg, the OnClientData handler received a foreign context")
 		}
 	}
 	for _, seen := range sc.ctxSeen {
@@ -899,10 +899,10 @@ func streamLeg(node embedapi.API, biz *business, sess *session) (uint64, error) 
 
 // disconnectLeg opens a streaming flow, sends its head and
 // first frame so the flow is genuinely in flight, then
-// reports the client's disconnect through OnClose and checks
+// reports the client's disconnect through OnClientClose and checks
 // the destruction: the id accepts nothing from either data
 // entry afterwards.
-func disconnectLeg(node embedapi.API, biz *business, sess *session) error {
+func disconnectLeg(node initapi.API, biz *business, sess *session) error {
 	seq := sess.seqs.Next()
 	var sealed bytes.Buffer
 	sw, err := appgw.SealRequestStream(&sealed, sess.key, seq, http.MethodPost, "/notes")
@@ -917,33 +917,33 @@ func disconnectLeg(node embedapi.API, biz *business, sess *session) error {
 	// completes, which is what makes the flow in flight when
 	// the disconnect lands. (sw is deliberately not closed.)
 
-	id, err := node.OnConnect(sess.id)
+	id, err := node.OnClientConnect(sess.id)
 	if err != nil {
-		return fmt.Errorf("disconnect leg, OnConnect: %w", err)
+		return fmt.Errorf("disconnect leg, OnClientConnect: %w", err)
 	}
 	if id == 0 {
-		return fmt.Errorf("disconnect leg, OnConnect minted no client id")
+		return fmt.Errorf("disconnect leg, OnClientConnect minted no client id")
 	}
 	fc := &flowCtx{}
 	head := fmt.Sprintf("POST /notes HTTP/1.1\r\nHost: embed\r\nX-Session-Id: %s\r\n%s: 1\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n",
 		sess.id, appgw.StreamHeader, len(part)+64)
-	if err := node.OnData(id, []byte(head), biz.onPlaintext, fc); err != nil {
+	if err := node.OnClientData(id, []byte(head), biz.onPlaintext, fc); err != nil {
 		return fmt.Errorf("disconnect leg, head: %w", err)
 	}
-	if err := node.OnData(id, part, biz.onPlaintext, fc); err != nil {
+	if err := node.OnClientData(id, part, biz.onPlaintext, fc); err != nil {
 		return fmt.Errorf("disconnect leg, first frame: %w", err)
 	}
 	if fc.deliveries != 1 {
 		return fmt.Errorf("disconnect leg, the in-flight handler saw %d deliveries, want the first frame's", fc.deliveries)
 	}
 	// The client disconnects, as the host notices it: the one
-	// trigger OnClose exists for.
-	node.OnClose(id)
-	if err := node.OnData(id, []byte("x"), biz.onPlaintext, fc); err == nil {
-		return fmt.Errorf("client %d accepted data after OnClose destroyed it", id)
+	// trigger OnClientClose exists for.
+	node.OnClientClose(id)
+	if err := node.OnClientData(id, []byte("x"), biz.onPlaintext, fc); err == nil {
+		return fmt.Errorf("client %d accepted data after OnClientClose destroyed it", id)
 	}
 	if err := node.SendData(id, []byte("HTTP/1.1 200 OK\r\n\r\n"), collect, &sendCtx{}); err == nil {
-		return fmt.Errorf("client %d accepted a response after OnClose destroyed it", id)
+		return fmt.Errorf("client %d accepted a response after OnClientClose destroyed it", id)
 	}
 	return nil
 }
@@ -956,19 +956,19 @@ func disconnectLeg(node embedapi.API, biz *business, sess *session) error {
 // both handler types exist with their context first, and no
 // signature anywhere in the contract names a key or a
 // binding. (A session id does cross, as a plain string the
-// client itself named, at OnConnect; what never crosses is
+// client itself named, at OnClientConnect; what never crosses is
 // the binding behind it and any key.)
 func auditSurface() error {
-	apiType := reflect.TypeOf((*embedapi.API)(nil)).Elem()
-	wantAPI := []string{"ClientAuth", "ClientChallenge", "Close", "OnClose", "OnConnect", "OnData", "SendData"}
+	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
+	wantAPI := []string{"Close", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	if got := methodNames(apiType); !reflect.DeepEqual(got, wantAPI) {
 		return fmt.Errorf("the returned set is %v, want exactly %v", got, wantAPI)
 	}
-	newType := reflect.TypeOf(embedapi.NewFunc(nil))
-	if newType.NumIn() != 1 || newType.In(0) != reflect.TypeOf(embedapi.Config{}) {
-		return fmt.Errorf("the bootstrap takes %v, want exactly the configuration (no callback set is given at the bootstrap)", newType)
+	initType := reflect.TypeOf(initapi.InitFunc(nil))
+	if initType.NumIn() != 1 || initType.In(0) != reflect.TypeOf(initapi.Config{}) {
+		return fmt.Errorf("the bootstrap takes %v, want exactly the configuration (no callback set is given at the bootstrap)", initType)
 	}
-	cfgType := reflect.TypeOf(embedapi.Config{})
+	cfgType := reflect.TypeOf(initapi.Config{})
 	wantFields := []string{"ContractAddr", "DataDir", "RegistryRPC", "SessionTTLSeconds"}
 	var gotFields []string
 	for i := 0; i < cfgType.NumField(); i++ {
@@ -978,7 +978,7 @@ func auditSurface() error {
 	if !reflect.DeepEqual(gotFields, wantFields) {
 		return fmt.Errorf("the configuration fields are %v, want exactly %v", gotFields, wantFields)
 	}
-	for _, ht := range []reflect.Type{reflect.TypeOf(embedapi.OnDataHandler(nil)), reflect.TypeOf(embedapi.SendDataHandler(nil))} {
+	for _, ht := range []reflect.Type{reflect.TypeOf(initapi.OnClientDataHandler(nil)), reflect.TypeOf(initapi.SendDataHandler(nil))} {
 		if ht.NumIn() == 0 || ht.In(0) != reflect.TypeOf((*any)(nil)).Elem() {
 			return fmt.Errorf("the handler type %v does not lead with the host's context parameter", ht)
 		}
@@ -992,7 +992,7 @@ func auditSurface() error {
 			}
 		}
 	}
-	fmt.Println("embed-host: surface audit: the returned set is exactly {ClientChallenge, ClientAuth, OnConnect, OnData, SendData, OnClose, Close}; the bootstrap takes the configuration alone; both handler types lead with the host's context; no entry's signature names a key or a binding")
+	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, Close}; the bootstrap takes the configuration alone; both handler types lead with the host's context; no entry's signature names a key or a binding")
 	return nil
 }
 

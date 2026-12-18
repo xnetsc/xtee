@@ -1,7 +1,7 @@
 // Command embed-host-importgo is the embedded-form host
 // example for the import route: it imports the framework
-// package (internal/hostembed) in its own source, calls its
-// bootstrap (hostembed.EmbedNew) directly, and runs the
+// package (internal/libnode) in its own source, calls its
+// bootstrap (libnode.Init) directly, and runs the
 // shared scenario (examples/embed-host/driver) against the
 // node the bootstrap returns.
 //
@@ -19,14 +19,14 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
 	"github.com/rqlite/rqlite/v10/examples/embed-host/driver"
-	"github.com/rqlite/rqlite/v10/internal/hostembed"
+	"github.com/rqlite/rqlite/v10/initapi"
+	"github.com/rqlite/rqlite/v10/internal/libnode"
 )
 
 func main() {
-	starter := func(cfg embedapi.Config) (embedapi.API, error) {
-		return hostembed.EmbedNew(cfg)
+	starter := func(cfg initapi.Config) (initapi.API, error) {
+		return libnode.Init(cfg)
 	}
 	if err := driver.Run(starter); err != nil {
 		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)

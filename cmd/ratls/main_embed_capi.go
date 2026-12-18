@@ -8,15 +8,15 @@
 //	go build -tags "ratls_embed ratls_embed_capi" -buildmode=c-shared -o ratls-embed.so ./cmd/ratls
 //
 // An embedding main program (the host) loads the result with
-// dlopen, resolves the one symbol the embedapi contract's C
-// form names (RatlsEmbedNew), and calls it once: the call
+// dlopen, resolves the one symbol the initapi contract's C
+// form names (RatlsInit), and calls it once: the call
 // returns the complete host-callable interface set as a
-// RatlsEmbedAPI table, and everything the host may ever call
+// RatlsAPI table, and everything the host may ever call
 // is in that table — the host fetches nothing else from the
 // library. The framework in this form is the plugin: it opens
 // no client-facing listener, loads no business library and
 // calls no start entry point. The business logic is the
-// host's own code, reached through the on_data entry's
+// host's own code, reached through the on_client_data entry's
 // handler parameter; nothing of it is compiled in here.
 //
 // The C table's entries are plain functions with no instance
@@ -26,11 +26,11 @@
 package main
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../embedapi
+#cgo CFLAGS: -I${SRCDIR}/../../initapi
 
 #include <stdlib.h>
 #include <string.h>
-#include "ratls_embed.h"
+#include "ratls_init.h"
 
 // The refusal bodies are the gateway's fixed answer texts, so
 // each has a constant string the host sends verbatim and does
@@ -43,51 +43,51 @@ static const char *refusalTextBadEnvelopeStream(void) { return "bad envelope str
 static const char *refusalTextSequenceCheckFailed(void) { return "sequence check failed\n"; }
 static const char *refusalTextSequenceUsed(void) { return "request sequence already used in this session\n"; }
 
-static void callOnDataHandler(RatlsEmbedOnDataHandler fn, void *context, const char *method, const char *target, const char *headers, const void *body, size_t body_len, int final) {
+static void callOnClientDataHandler(RatlsOnClientDataHandler fn, void *context, const char *method, const char *target, const char *headers, const void *body, size_t body_len, int final) {
 	fn(context, method, target, headers, body, body_len, final);
 }
-static void callSendDataHandler(RatlsEmbedSendDataHandler fn, void *context, const void *data, size_t len) {
+static void callSendDataHandler(RatlsSendDataHandler fn, void *context, const void *data, size_t len) {
 	fn(context, data, len);
 }
 
-static int shimChallenge(const void *req, size_t len, char **resp, char **err) {
-	extern int ratlsEmbedChallenge(void *, size_t, char **, char **);
-	return ratlsEmbedChallenge((void *)req, len, resp, err);
+static int shimOnClientChallenge(const void *req, size_t len, char **resp, char **err) {
+	extern int ratlsOnClientChallenge(void *, size_t, char **, char **);
+	return ratlsOnClientChallenge((void *)req, len, resp, err);
 }
-static int shimAuth(const void *req, size_t len, char **resp, char **err) {
-	extern int ratlsEmbedAuth(void *, size_t, char **, char **);
-	return ratlsEmbedAuth((void *)req, len, resp, err);
+static int shimOnClientAuth(const void *req, size_t len, char **resp, char **err) {
+	extern int ratlsOnClientAuth(void *, size_t, char **, char **);
+	return ratlsOnClientAuth((void *)req, len, resp, err);
 }
-static uint64_t shimOnConnect(const char *session_id) {
-	extern uint64_t ratlsEmbedOnConnect(char *);
-	return ratlsEmbedOnConnect((char *)session_id);
+static uint64_t shimOnClientConnect(const char *session_id) {
+	extern uint64_t ratlsOnClientConnect(char *);
+	return ratlsOnClientConnect((char *)session_id);
 }
-static int shimOnData(uint64_t client_id, const void *data, size_t len, RatlsEmbedOnDataHandler handler, void *context, const char **refusal_out) {
-	extern int ratlsEmbedOnData(uint64_t, void *, size_t, RatlsEmbedOnDataHandler, void *, char **);
-	return ratlsEmbedOnData(client_id, (void *)data, len, handler, context, (char **)refusal_out);
+static int shimOnClientData(uint64_t client_id, const void *data, size_t len, RatlsOnClientDataHandler handler, void *context, const char **refusal_out) {
+	extern int ratlsOnClientData(uint64_t, void *, size_t, RatlsOnClientDataHandler, void *, char **);
+	return ratlsOnClientData(client_id, (void *)data, len, handler, context, (char **)refusal_out);
 }
-static int shimSendData(uint64_t client_id, const void *data, size_t len, RatlsEmbedSendDataHandler handler, void *context) {
-	extern int ratlsEmbedSendData(uint64_t, void *, size_t, RatlsEmbedSendDataHandler, void *);
-	return ratlsEmbedSendData(client_id, (void *)data, len, handler, context);
+static int shimSendData(uint64_t client_id, const void *data, size_t len, RatlsSendDataHandler handler, void *context) {
+	extern int ratlsSendData(uint64_t, void *, size_t, RatlsSendDataHandler, void *);
+	return ratlsSendData(client_id, (void *)data, len, handler, context);
 }
-static int shimOnClose(uint64_t client_id) {
-	extern int ratlsEmbedOnClose(uint64_t);
-	return ratlsEmbedOnClose(client_id);
+static int shimOnClientClose(uint64_t client_id) {
+	extern int ratlsOnClientClose(uint64_t);
+	return ratlsOnClientClose(client_id);
 }
 static int shimClose(void) {
-	extern int ratlsEmbedClose(void);
-	return ratlsEmbedClose();
+	extern int ratlsClose(void);
+	return ratlsClose();
 }
 
-static const RatlsEmbedAPI *ratlsEmbedMakeAPI(void) {
-	static RatlsEmbedAPI api;
+static const RatlsAPI *ratlsMakeAPI(void) {
+	static RatlsAPI api;
 	api.version = 1;
-	api.client_challenge = shimChallenge;
-	api.client_auth = shimAuth;
-	api.on_connect = shimOnConnect;
-	api.on_data = shimOnData;
+	api.on_client_challenge = shimOnClientChallenge;
+	api.on_client_auth = shimOnClientAuth;
+	api.on_client_connect = shimOnClientConnect;
+	api.on_client_data = shimOnClientData;
 	api.send_data = shimSendData;
-	api.on_close = shimOnClose;
+	api.on_client_close = shimOnClientClose;
 	api.close = shimClose;
 	return &api;
 }
@@ -102,13 +102,13 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
-	"github.com/rqlite/rqlite/v10/internal/hostembed"
+	"github.com/rqlite/rqlite/v10/initapi"
+	"github.com/rqlite/rqlite/v10/internal/libnode"
 )
 
-// embedState is the one live embedded node of this process.
-var embedState struct {
-	api embedapi.API
+// initState is the one live embedded node of this process.
+var initState struct {
+	api initapi.API
 }
 
 func setErr(errOut **C.char, err error) {
@@ -117,25 +117,25 @@ func setErr(errOut **C.char, err error) {
 	}
 }
 
-//export RatlsEmbedNew
-func RatlsEmbedNew(configJSON *C.char, apiOut **C.RatlsEmbedAPI, errOut **C.char) C.int {
+//export RatlsInit
+func RatlsInit(configJSON *C.char, apiOut **C.RatlsAPI, errOut **C.char) C.int {
 	if configJSON == nil {
 		setErr(errOut, fmt.Errorf("embedded form: no configuration was given"))
 		return 1
 	}
-	var cfg embedapi.Config
+	var cfg initapi.Config
 	if err := json.Unmarshal([]byte(C.GoString(configJSON)), &cfg); err != nil {
 		setErr(errOut, fmt.Errorf("embedded form: the configuration is not the contract's JSON object: %w", err))
 		return 1
 	}
-	api, err := hostembed.EmbedNew(cfg)
+	api, err := libnode.Init(cfg)
 	if err != nil {
 		setErr(errOut, err)
 		return 1
 	}
-	embedState.api = api
+	initState.api = api
 	if apiOut != nil {
-		*apiOut = C.ratlsEmbedMakeAPI()
+		*apiOut = C.ratlsMakeAPI()
 	}
 	return 0
 }
@@ -156,49 +156,49 @@ func authResult(resp []byte, respOut **C.char, errOut **C.char, err error) C.int
 	return 0
 }
 
-//export ratlsEmbedChallenge
-func ratlsEmbedChallenge(data unsafe.Pointer, length C.size_t, respOut **C.char, errOut **C.char) C.int {
-	if embedState.api == nil {
+//export ratlsOnClientChallenge
+func ratlsOnClientChallenge(data unsafe.Pointer, length C.size_t, respOut **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
 		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
 		return 1
 	}
-	resp, err := embedState.api.ClientChallenge(goBytes(data, length))
+	resp, err := initState.api.OnClientChallenge(goBytes(data, length))
 	return authResult(resp, respOut, errOut, err)
 }
 
-//export ratlsEmbedAuth
-func ratlsEmbedAuth(data unsafe.Pointer, length C.size_t, respOut **C.char, errOut **C.char) C.int {
-	if embedState.api == nil {
+//export ratlsOnClientAuth
+func ratlsOnClientAuth(data unsafe.Pointer, length C.size_t, respOut **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
 		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
 		return 1
 	}
-	resp, err := embedState.api.ClientAuth(goBytes(data, length))
+	resp, err := initState.api.OnClientAuth(goBytes(data, length))
 	return authResult(resp, respOut, errOut, err)
 }
 
-//export ratlsEmbedOnConnect
-func ratlsEmbedOnConnect(sessionID *C.char) C.uint64_t {
-	if embedState.api == nil || sessionID == nil {
+//export ratlsOnClientConnect
+func ratlsOnClientConnect(sessionID *C.char) C.uint64_t {
+	if initState.api == nil || sessionID == nil {
 		return 0
 	}
-	id, err := embedState.api.OnConnect(C.GoString(sessionID))
+	id, err := initState.api.OnClientConnect(C.GoString(sessionID))
 	if err != nil {
 		return 0
 	}
 	return C.uint64_t(id)
 }
 
-//export ratlsEmbedOnData
-func ratlsEmbedOnData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t, handler C.RatlsEmbedOnDataHandler, context unsafe.Pointer, refusalOut **C.char) C.int {
-	if embedState.api == nil {
+//export ratlsOnClientData
+func ratlsOnClientData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t, handler C.RatlsOnClientDataHandler, context unsafe.Pointer, refusalOut **C.char) C.int {
+	if initState.api == nil {
 		return -1
 	}
 	h := func(ctxAny any, method, target string, header http.Header, body []byte, final bool) {
-		callOnDataHandler(handler, context, method, target, header, body, final)
+		callOnClientDataHandler(handler, context, method, target, header, body, final)
 	}
-	err := embedState.api.OnData(uint64(clientID), goBytes(data, length), h, nil)
+	err := initState.api.OnClientData(uint64(clientID), goBytes(data, length), h, nil)
 	if err != nil {
-		var refusal *embedapi.Refusal
+		var refusal *initapi.Refusal
 		if errors.As(err, &refusal) {
 			if refusalOut != nil {
 				*refusalOut = refusalText(refusal.Body)
@@ -210,38 +210,38 @@ func ratlsEmbedOnData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t,
 	return 0
 }
 
-//export ratlsEmbedSendData
-func ratlsEmbedSendData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t, handler C.RatlsEmbedSendDataHandler, context unsafe.Pointer) C.int {
-	if embedState.api == nil {
+//export ratlsSendData
+func ratlsSendData(clientID C.uint64_t, data unsafe.Pointer, length C.size_t, handler C.RatlsSendDataHandler, context unsafe.Pointer) C.int {
+	if initState.api == nil {
 		return -1
 	}
 	h := func(ctxAny any, sealed []byte) {
 		callSendDataHandler(handler, context, sealed)
 	}
-	if err := embedState.api.SendData(uint64(clientID), goBytes(data, length), h, nil); err != nil {
+	if err := initState.api.SendData(uint64(clientID), goBytes(data, length), h, nil); err != nil {
 		return -1
 	}
 	return 0
 }
 
-//export ratlsEmbedOnClose
-func ratlsEmbedOnClose(clientID C.uint64_t) C.int {
-	if embedState.api == nil {
+//export ratlsOnClientClose
+func ratlsOnClientClose(clientID C.uint64_t) C.int {
+	if initState.api == nil {
 		return 1
 	}
-	embedState.api.OnClose(uint64(clientID))
+	initState.api.OnClientClose(uint64(clientID))
 	return 0
 }
 
-//export ratlsEmbedClose
-func ratlsEmbedClose() C.int {
-	if embedState.api == nil {
+//export ratlsClose
+func ratlsClose() C.int {
+	if initState.api == nil {
 		return 1
 	}
-	if err := embedState.api.Close(); err != nil {
+	if err := initState.api.Close(); err != nil {
 		return 1
 	}
-	embedState.api = nil
+	initState.api = nil
 	return 0
 }
 
@@ -273,12 +273,12 @@ func refusalText(body string) *C.char {
 	return C.refusalTextBadEnvelope()
 }
 
-// callOnDataHandler invokes the host's C on-data handler with
+// callOnClientDataHandler invokes the host's C on-data handler with
 // the delivery the framework produced: the host's own context
 // pointer, the method and target as C strings, the header as
 // a serialised block (or NULL after the first delivery), the
 // body bytes, and the final flag.
-func callOnDataHandler(handler C.RatlsEmbedOnDataHandler, context unsafe.Pointer, method, target string, header http.Header, body []byte, final bool) {
+func callOnClientDataHandler(handler C.RatlsOnClientDataHandler, context unsafe.Pointer, method, target string, header http.Header, body []byte, final bool) {
 	if handler == nil {
 		return
 	}
@@ -305,13 +305,13 @@ func callOnDataHandler(handler C.RatlsEmbedOnDataHandler, context unsafe.Pointer
 	if final {
 		finalInt = 1
 	}
-	C.callOnDataHandler(handler, context, cMethod, cTarget, cHeaders, bodyPtr, C.size_t(len(body)), finalInt)
+	C.callOnClientDataHandler(handler, context, cMethod, cTarget, cHeaders, bodyPtr, C.size_t(len(body)), finalInt)
 }
 
 // callSendDataHandler invokes the host's C send-data handler
 // with the sealed bytes the framework produced and the host's
 // own context pointer.
-func callSendDataHandler(handler C.RatlsEmbedSendDataHandler, context unsafe.Pointer, sealed []byte) {
+func callSendDataHandler(handler C.RatlsSendDataHandler, context unsafe.Pointer, sealed []byte) {
 	if handler == nil {
 		return
 	}

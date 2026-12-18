@@ -70,7 +70,7 @@ COPY . .
 # of its own; after the download, the stage builds offline in
 # module mode. It must not build in vendor mode, for the
 # reason the combined node's build records: a Go plugin
-# resolves the contract package (embedapi) through its own
+# resolves the contract package (initapi) through its own
 # module's replace directive, and plugin.Open's build-identity
 # check requires the host and the library to have resolved it
 # to the same source. In module mode both sides do.

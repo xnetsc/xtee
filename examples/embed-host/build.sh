@@ -18,7 +18,7 @@
 #
 # The third route builds no library at all: the import
 # route's host example (examples/embed-host/importgo)
-# imports the framework package (internal/hostembed) in its
+# imports the framework package (internal/libnode) in its
 # own source and calls its bootstrap directly, so the
 # framework is compiled into that host binary by the host's
 # own build, in the host's single Go runtime. Its payload is

@@ -13,8 +13,8 @@ import (
 	"os"
 	"plugin"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
 	"github.com/rqlite/rqlite/v10/examples/embed-host/driver"
+	"github.com/rqlite/rqlite/v10/initapi"
 )
 
 func main() {
@@ -27,23 +27,23 @@ func main() {
 		fmt.Fprintln(os.Stderr, "embed-host: opening the library:", err)
 		os.Exit(1)
 	}
-	sym, err := p.Lookup(embedapi.NewSymbol)
+	sym, err := p.Lookup(initapi.InitSymbol)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "embed-host: resolving the bootstrap symbol:", err)
 		os.Exit(1)
 	}
-	var newFn embedapi.NewFunc
+	var initFn initapi.InitFunc
 	switch v := sym.(type) {
-	case embedapi.NewFunc:
-		newFn = v
-	case *embedapi.NewFunc:
-		newFn = *v
+	case initapi.InitFunc:
+		initFn = v
+	case *initapi.InitFunc:
+		initFn = *v
 	default:
-		fmt.Fprintf(os.Stderr, "embed-host: the bootstrap symbol has type %T, want the contract's NewFunc\n", sym)
+		fmt.Fprintf(os.Stderr, "embed-host: the bootstrap symbol has type %T, want the contract's InitFunc\n", sym)
 		os.Exit(1)
 	}
-	starter := func(cfg embedapi.Config) (embedapi.API, error) {
-		return newFn(cfg)
+	starter := func(cfg initapi.Config) (initapi.API, error) {
+		return initFn(cfg)
 	}
 	if err := driver.Run(starter); err != nil {
 		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)

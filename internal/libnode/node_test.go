@@ -1,4 +1,4 @@
-package hostembed
+package libnode
 
 // In-process tests of the embedded form (the plugin
 // interface's second form): the full lifecycle through the
@@ -24,19 +24,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
 	"github.com/rqlite/rqlite/v10/examples/embed-host/driver"
+	"github.com/rqlite/rqlite/v10/initapi"
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
 
-// TestEmbedDriverScenario runs the host examples' whole
+// TestDriverScenario runs the host examples' whole
 // scenario in-process: authentication, message and streaming
 // traffic, refusals, both ends of a flow, the surface audit
-// and Close, against a node EmbedNew assembles here.
-func TestEmbedDriverScenario(t *testing.T) {
-	starter := func(cfg embedapi.Config) (embedapi.API, error) {
-		return EmbedNew(cfg)
+// and Close, against a node Init assembles here.
+func TestDriverScenario(t *testing.T) {
+	starter := func(cfg initapi.Config) (initapi.API, error) {
+		return Init(cfg)
 	}
 	if err := driver.Run(starter); err != nil {
 		t.Fatalf("the embedded scenario failed in-process: %v", err)
@@ -46,20 +46,20 @@ func TestEmbedDriverScenario(t *testing.T) {
 // embedTestNode brings one node up with a throwaway data
 // directory and returns it with its concrete type, for the
 // tests that observe internals.
-func embedTestNode(t *testing.T) *embedNode {
+func embedTestNode(t *testing.T) *node {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "ratls-embed-test-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	api, err := EmbedNew(embedapi.Config{DataDir: dir})
+	api, err := Init(initapi.Config{DataDir: dir})
 	if err != nil {
-		t.Fatalf("EmbedNew: %v", err)
+		t.Fatalf("Init: %v", err)
 	}
-	n, ok := api.(*embedNode)
+	n, ok := api.(*node)
 	if !ok {
-		t.Fatalf("EmbedNew returned %T, want *embedNode", api)
+		t.Fatalf("Init returned %T, want *node", api)
 	}
 	t.Cleanup(func() { _ = n.Close() })
 	return n
@@ -68,7 +68,7 @@ func embedTestNode(t *testing.T) *embedNode {
 // embedTestSession creates a session directly in the node's
 // session layer (the login path that produces one is covered
 // by the scenario test) and returns it with its key.
-func embedTestSession(t *testing.T, n *embedNode) (*appgw.Session, []byte) {
+func embedTestSession(t *testing.T, n *node) (*appgw.Session, []byte) {
 	t.Helper()
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -88,7 +88,7 @@ func rawDataRequest(sessionID string, body []byte) []byte {
 	return buf.Bytes()
 }
 
-// delivery records what a test OnData handler received.
+// delivery records what a test OnClientData handler received.
 type delivery struct {
 	ctxOK     bool
 	method    string
@@ -99,17 +99,17 @@ type delivery struct {
 	delivered int
 }
 
-// TestEmbedContextRoundTrip verifies the context rule for
+// TestContextRoundTrip verifies the context rule for
 // each handler-carrying entry on its own: the exact object
 // the caller passed comes back through the handler, for
-// OnData and for SendData alike.
-func TestEmbedContextRoundTrip(t *testing.T) {
+// OnClientData and for SendData alike.
+func TestContextRoundTrip(t *testing.T) {
 	n := embedTestNode(t)
 	sess, key := embedTestSession(t, n)
 
-	id, err := n.OnConnect(sess.ID)
+	id, err := n.OnClientConnect(sess.ID)
 	if err != nil {
-		t.Fatalf("OnConnect: %v", err)
+		t.Fatalf("OnClientConnect: %v", err)
 	}
 	sealed, err := appclient.SealRequest(key, 1, http.MethodPost, "/notes", []byte(`{"body":"ctx"}`))
 	if err != nil {
@@ -129,20 +129,20 @@ func TestEmbedContextRoundTrip(t *testing.T) {
 	}
 	raw := rawDataRequest(sess.ID, sealed)
 	headEnd := bytes.Index(raw, []byte("\r\n\r\n")) + 4
-	if err := n.OnData(id, raw[:headEnd], onHandler, onCtx); err != nil {
-		t.Fatalf("OnData head: %v", err)
+	if err := n.OnClientData(id, raw[:headEnd], onHandler, onCtx); err != nil {
+		t.Fatalf("OnClientData head: %v", err)
 	}
-	if err := n.OnData(id, raw[headEnd:], onHandler, onCtx); err != nil {
-		t.Fatalf("OnData body: %v", err)
+	if err := n.OnClientData(id, raw[headEnd:], onHandler, onCtx); err != nil {
+		t.Fatalf("OnClientData body: %v", err)
 	}
-	if err := n.OnData(id, nil, onHandler, onCtx); err != nil {
-		t.Fatalf("OnData end: %v", err)
+	if err := n.OnClientData(id, nil, onHandler, onCtx); err != nil {
+		t.Fatalf("OnClientData end: %v", err)
 	}
 	if d.delivered != 1 || !d.final || !d.ctxOK {
-		t.Fatalf("the OnData delivery = %+v, want one final delivery with the passed context", d)
+		t.Fatalf("the OnClientData delivery = %+v, want one final delivery with the passed context", d)
 	}
 	if d.method != http.MethodPost || d.target != "/notes" || d.userID != "user-1" || string(d.body) != `{"body":"ctx"}` {
-		t.Fatalf("the OnData delivery = %+v, want POST /notes for user-1 with the decrypted body", d)
+		t.Fatalf("the OnClientData delivery = %+v, want POST /notes for user-1 with the decrypted body", d)
 	}
 
 	sendCtx := &struct{ tag string }{"send-data"}
@@ -181,17 +181,17 @@ func TestEmbedContextRoundTrip(t *testing.T) {
 	}
 }
 
-// TestEmbedOnCloseDestroysFlow checks the disconnect end: a
-// streaming flow in flight is destroyed by OnClose — out of
+// TestOnClientCloseDestroysFlow checks the disconnect end: a
+// streaming flow in flight is destroyed by OnClientClose — out of
 // the registry, its reader goroutine gone, its id unknown to
 // both data entries — while its session lives on.
-func TestEmbedOnCloseDestroysFlow(t *testing.T) {
+func TestOnClientCloseDestroysFlow(t *testing.T) {
 	n := embedTestNode(t)
 	sess, key := embedTestSession(t, n)
 
-	id, err := n.OnConnect(sess.ID)
+	id, err := n.OnClientConnect(sess.ID)
 	if err != nil {
-		t.Fatalf("OnConnect: %v", err)
+		t.Fatalf("OnClientConnect: %v", err)
 	}
 	var sealed bytes.Buffer
 	sw, err := appgw.SealRequestStream(&sealed, key, 7, http.MethodPost, "/notes")
@@ -208,11 +208,11 @@ func TestEmbedOnCloseDestroysFlow(t *testing.T) {
 	handler := func(ctx any, method, target string, header http.Header, body []byte, final bool) {
 		delivered++
 	}
-	if err := n.OnData(id, []byte(head), handler, nil); err != nil {
-		t.Fatalf("OnData head: %v", err)
+	if err := n.OnClientData(id, []byte(head), handler, nil); err != nil {
+		t.Fatalf("OnClientData head: %v", err)
 	}
-	if err := n.OnData(id, part, handler, nil); err != nil {
-		t.Fatalf("OnData frame: %v", err)
+	if err := n.OnClientData(id, part, handler, nil); err != nil {
+		t.Fatalf("OnClientData frame: %v", err)
 	}
 	if delivered != 1 {
 		t.Fatalf("the in-flight handler saw %d deliveries, want the first frame's", delivered)
@@ -224,13 +224,13 @@ func TestEmbedOnCloseDestroysFlow(t *testing.T) {
 		t.Fatalf("the in-flight flow is not in the registry")
 	}
 
-	n.OnClose(id)
+	n.OnClientClose(id)
 
 	n.mu.Lock()
 	left := len(n.flows)
 	n.mu.Unlock()
 	if left != 0 {
-		t.Fatalf("after OnClose the node still holds %d flows, want 0 (the id's resources are destroyed)", left)
+		t.Fatalf("after OnClientClose the node still holds %d flows, want 0 (the id's resources are destroyed)", left)
 	}
 	// The flow's stream reader goroutine must be gone: its
 	// wait group drains once the pipe breaks.
@@ -244,27 +244,27 @@ func TestEmbedOnCloseDestroysFlow(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatalf("the destroyed flow's stream reader goroutine is still running")
 	}
-	if err := n.OnData(id, []byte("x"), handler, nil); err == nil {
-		t.Fatalf("OnData accepted the destroyed id")
+	if err := n.OnClientData(id, []byte("x"), handler, nil); err == nil {
+		t.Fatalf("OnClientData accepted the destroyed id")
 	}
 	if err := n.SendData(id, []byte("HTTP/1.1 200 OK\r\n\r\n"), func(any, []byte) {}, nil); err == nil {
 		t.Fatalf("SendData accepted the destroyed id")
 	}
 	// The session itself survives: a new flow opens on it.
-	id2, err := n.OnConnect(sess.ID)
+	id2, err := n.OnClientConnect(sess.ID)
 	if err != nil || id2 == 0 || id2 == id {
-		t.Fatalf("OnConnect on the surviving session = %d, %v; want a fresh id", id2, err)
+		t.Fatalf("OnClientConnect on the surviving session = %d, %v; want a fresh id", id2, err)
 	}
-	n.OnClose(id2)
+	n.OnClientClose(id2)
 }
 
-// TestEmbedSurfaceAudit pins the contract's shape: the
+// TestSurfaceAudit pins the contract's shape: the
 // returned set, the bootstrap's lone configuration parameter,
 // the handler types' leading context, and the C header's
 // mirror of all three.
-func TestEmbedSurfaceAudit(t *testing.T) {
-	apiType := reflect.TypeOf((*embedapi.API)(nil)).Elem()
-	want := []string{"ClientAuth", "ClientChallenge", "Close", "OnClose", "OnConnect", "OnData", "SendData"}
+func TestSurfaceAudit(t *testing.T) {
+	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
+	want := []string{"Close", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	var got []string
 	for i := 0; i < apiType.NumMethod(); i++ {
 		got = append(got, apiType.Method(i).Name)
@@ -272,21 +272,21 @@ func TestEmbedSurfaceAudit(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("the returned set is %v, want exactly %v", got, want)
 	}
-	newType := reflect.TypeOf(embedapi.NewFunc(nil))
-	if newType.NumIn() != 1 || newType.In(0) != reflect.TypeOf(embedapi.Config{}) {
-		t.Fatalf("the bootstrap type is %v, want func(Config) (API, error)", newType)
+	initType := reflect.TypeOf(initapi.InitFunc(nil))
+	if initType.NumIn() != 1 || initType.In(0) != reflect.TypeOf(initapi.Config{}) {
+		t.Fatalf("the bootstrap type is %v, want func(Config) (API, error)", initType)
 	}
-	for _, ht := range []reflect.Type{reflect.TypeOf(embedapi.OnDataHandler(nil)), reflect.TypeOf(embedapi.SendDataHandler(nil))} {
+	for _, ht := range []reflect.Type{reflect.TypeOf(initapi.OnClientDataHandler(nil)), reflect.TypeOf(initapi.SendDataHandler(nil))} {
 		if ht.NumIn() == 0 || ht.In(0).Kind() != reflect.Interface {
 			t.Fatalf("the handler type %v does not lead with the context parameter", ht)
 		}
 	}
 
-	// The C header mirrors the set: its RatlsEmbedAPI fields
+	// The C header mirrors the set: its RatlsAPI fields
 	// are exactly the seven entries plus the version, and it
 	// declares no host callback struct at all (every callback
 	// arrives as a call's handler parameter there too).
-	raw, err := os.ReadFile("../../embedapi/ratls_embed.h")
+	raw, err := os.ReadFile("../../initapi/ratls_init.h")
 	if err != nil {
 		t.Fatalf("read the C header: %v", err)
 	}
@@ -294,10 +294,10 @@ func TestEmbedSurfaceAudit(t *testing.T) {
 	if strings.Contains(text, "RatlsEmbedHost") {
 		t.Fatalf("the C header still declares a host callback struct; the bootstrap takes no callback set")
 	}
-	start := strings.Index(text, "typedef struct RatlsEmbedAPI")
-	end := strings.Index(text, "} RatlsEmbedAPI;")
+	start := strings.Index(text, "typedef struct RatlsAPI")
+	end := strings.Index(text, "} RatlsAPI;")
 	if start < 0 || end < 0 || end < start {
-		t.Fatalf("the C header's RatlsEmbedAPI struct was not found")
+		t.Fatalf("the C header's RatlsAPI struct was not found")
 	}
 	region := text[start:end]
 	if !strings.Contains(region, "uint32_t version;") {
@@ -307,7 +307,7 @@ func TestEmbedSurfaceAudit(t *testing.T) {
 	for _, m := range regexp.MustCompile(`\(\*([a-z_]+)\)`).FindAllStringSubmatch(region, -1) {
 		fields = append(fields, m[1])
 	}
-	wantFields := []string{"client_challenge", "client_auth", "on_connect", "on_data", "send_data", "on_close", "close"}
+	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "close"}
 	if !reflect.DeepEqual(fields, wantFields) {
 		t.Fatalf("the C header's returned set is %v, want exactly %v", fields, wantFields)
 	}

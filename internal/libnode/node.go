@@ -1,15 +1,15 @@
-package hostembed
+package libnode
 
 // The framework's embedded form: the plugin interface's second
 // form, in which the framework itself is the plugin. An
 // external main program (the host) reaches the one bootstrap
-// of the embedapi contract and calls it once: it loads the
+// of the initapi contract and calls it once: it loads the
 // framework library (one of the cmd/ratls builds under the
 // ratls_embed tags) and resolves the symbol, or it imports
 // this package in its own source (the import route) and names
-// the bootstrap directly. EmbedNew below is what that call
+// the bootstrap directly. Init below is what that call
 // reaches. Everything the
-// host may ever call comes back in the returned embedapi.API
+// host may ever call comes back in the returned initapi.API
 // value; there is no other host-callable entry, and all
 // deinitialisation is that value's Close.
 //
@@ -20,7 +20,7 @@ package hostembed
 // handler it passes with the call that produced it. There is
 // no business library to load and no start entry point to
 // call: the business logic is the host's own code, reached
-// through the OnData handler parameter. The node's database is
+// through the OnClientData handler parameter. The node's database is
 // assembled exactly as the combined node assembles it — a
 // store the library opens and serves to its own gateway over a
 // Unix socket inside the data directory — and its connections
@@ -28,8 +28,8 @@ package hostembed
 //
 // The data stage is the first form's gateway data path with
 // the socket replaced by the function layer, step for step.
-// OnData does the gateway's verification work in full: the
-// session (named at OnConnect) is the flow's, the envelope is
+// OnClientData does the gateway's verification work in full: the
+// session (named at OnClientConnect) is the flow's, the envelope is
 // verified against the request and opened with the session's
 // key, the envelope layer's own sequence mechanism judges
 // replay, and the plaintext — header and body, nothing else
@@ -51,9 +51,9 @@ package hostembed
 // a successful login produces — a session, created and stored
 // by the gateway and bound there to the authenticated identity
 // — is named inside that response. The client id exists only
-// inside a data flow: OnConnect mints it when the host brings
-// the flow's session id, OnData and SendData are addressed by
-// it, SendData's empty call and OnClose each destroy
+// inside a data flow: OnClientConnect mints it when the host brings
+// the flow's session id, OnClientData and SendData are addressed by
+// it, SendData's empty call and OnClientClose each destroy
 // everything it carries, and its end retires it — the first
 // form's forwarding layer's own lifetime for the ids it mints
 // (one forwarded request each).
@@ -107,18 +107,18 @@ import (
 	"github.com/rqlite/rqlite/v10/store"
 	"github.com/rqlite/rqlite/v10/tcp"
 
-	"github.com/rqlite/rqlite/v10/embedapi"
+	"github.com/rqlite/rqlite/v10/initapi"
 )
 
-// embedSigner is the embedded library's /auth signing identity:
+// signer is the embedded library's /auth signing identity:
 // an ML-DSA-65 key and a self-signed certificate over it, held
 // in memory only. It satisfies appgw.AuthSigner.
-type embedSigner struct {
+type signer struct {
 	priv *mldsa.PrivateKey
 	der  []byte
 }
 
-func newEmbedSigner() (*embedSigner, error) {
+func newSigner() (*signer, error) {
 	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		return nil, err
@@ -133,12 +133,12 @@ func newEmbedSigner() (*embedSigner, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &embedSigner{priv: priv, der: der}, nil
+	return &signer{priv: priv, der: der}, nil
 }
 
-func (s *embedSigner) CertificateDER() []byte { return s.der }
+func (s *signer) CertificateDER() []byte { return s.der }
 
-func (s *embedSigner) Sign(digest []byte) ([]byte, error) {
+func (s *signer) Sign(digest []byte) ([]byte, error) {
 	return s.priv.Sign(rand.Reader, digest, nil)
 }
 
@@ -146,30 +146,30 @@ func (s *embedSigner) Sign(digest []byte) ([]byte, error) {
 // slot in the embedded form. The gateway assembled here serves
 // the authentication paths only (through runAuth below); its
 // data path is never invoked, because the data stage of this
-// form is the OnData and SendData entries, not the gateway. If
+// form is the OnClientData and SendData entries, not the gateway. If
 // a data request ever reached it, the transport refuses by
 // name rather than pretending a business logic exists behind
 // it.
 type refuseRoundTripper struct{}
 
 func (refuseRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
-	return nil, fmt.Errorf("the embedded form serves data through its OnData and SendData entries, not through the gateway")
+	return nil, fmt.Errorf("the embedded form serves data through its OnClientData and SendData entries, not through the gateway")
 }
 
-// embedActive enforces the one-instance rule: the node's
+// nodeActive enforces the one-instance rule: the node's
 // services are assembled per process here exactly as the first
 // form runs one node per process, so a process holds at most
 // one live embedded node.
-var embedActive atomic.Bool
+var nodeActive atomic.Bool
 
-// embedNode is one live embedded node: the value EmbedNew
-// returns (as embedapi.API) and the state its entries serve.
-type embedNode struct {
+// node is one live embedded node: the value Init
+// returns (as initapi.API) and the state its entries serve.
+type node struct {
 	authHandler http.Handler
 	sessions    *appgw.CachedSessions
 
 	mu     sync.Mutex
-	flows  map[uint64]*embedFlow
+	flows  map[uint64]*flow
 	closed bool
 
 	nextID atomic.Uint64
@@ -184,25 +184,25 @@ type embedNode struct {
 	socketPath  string
 }
 
-// EmbedNew assembles an embedded node and returns its complete
+// Init assembles an embedded node and returns its complete
 // host-callable interface set. A non-nil error means nothing
 // was left running.
-func EmbedNew(cfg embedapi.Config) (embedapi.API, error) {
+func Init(cfg initapi.Config) (initapi.API, error) {
 	if cfg.DataDir == "" {
 		return nil, fmt.Errorf("embedded form: the configuration names no data directory (dataDir)")
 	}
 	if (cfg.RegistryRPC == "") != (cfg.ContractAddr == "") {
 		return nil, fmt.Errorf("embedded form: registryRpc and contractAddr name the login key registration source together, or neither does")
 	}
-	if !embedActive.CompareAndSwap(false, true) {
+	if !nodeActive.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("embedded form: a node is already running in this process (one node per process, as in the first form)")
 	}
-	n := &embedNode{flows: make(map[uint64]*embedFlow)}
+	n := &node{flows: make(map[uint64]*flow)}
 	ok := false
 	defer func() {
 		if !ok {
 			n.shutdown()
-			embedActive.Store(false)
+			nodeActive.Store(false)
 		}
 	}()
 	if err := n.assemble(cfg); err != nil {
@@ -213,14 +213,14 @@ func EmbedNew(cfg embedapi.Config) (embedapi.API, error) {
 	return n, nil
 }
 
-// assemble builds the node under EmbedNew: identity, the
+// assemble builds the node under Init: identity, the
 // database assembly, the session schema, and the
 // authentication gateway, in the combined node's own order.
-func (n *embedNode) assemble(cfg embedapi.Config) error {
+func (n *node) assemble(cfg initapi.Config) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
 		return fmt.Errorf("embedded form: create the data directory: %w", err)
 	}
-	signer, err := newEmbedSigner()
+	signer, err := newSigner()
 	if err != nil {
 		return fmt.Errorf("embedded form: generate the signing identity: %w", err)
 	}
@@ -230,7 +230,7 @@ func (n *embedNode) assemble(cfg embedapi.Config) error {
 	// HTTP service on a Unix socket inside the data directory
 	// and the gateway as its only client. Every connection
 	// here is the library's own.
-	nodeID, err := embedNodeID(cfg.DataDir)
+	nodeID, err := nodeID(cfg.DataDir)
 	if err != nil {
 		return err
 	}
@@ -466,11 +466,11 @@ func schemaNotReady(err error) bool {
 		strings.Contains(s, "context deadline exceeded")
 }
 
-// embedNodeID resolves the node's identity the way the
+// nodeID resolves the node's identity the way the
 // database half resolves its own: a random value generated
 // once and kept in the data directory, read back on later
 // starts. It is never configured and never leaves the node.
-func embedNodeID(dataDir string) (string, error) {
+func nodeID(dataDir string) (string, error) {
 	path := filepath.Join(dataDir, "embed-node-id")
 	if b, err := os.ReadFile(path); err == nil {
 		if id := strings.TrimSpace(string(b)); id != "" {
@@ -488,13 +488,13 @@ func embedNodeID(dataDir string) (string, error) {
 	return id, nil
 }
 
-// ClientChallenge implements embedapi.API.
-func (n *embedNode) ClientChallenge(request []byte) ([]byte, error) {
+// OnClientChallenge implements initapi.API.
+func (n *node) OnClientChallenge(request []byte) ([]byte, error) {
 	return n.runAuth("/auth/challenge", request)
 }
 
-// ClientAuth implements embedapi.API.
-func (n *embedNode) ClientAuth(request []byte) ([]byte, error) {
+// OnClientAuth implements initapi.API.
+func (n *node) OnClientAuth(request []byte) ([]byte, error) {
 	return n.runAuth("/auth", request)
 }
 
@@ -505,7 +505,7 @@ func (n *embedNode) ClientAuth(request []byte) ([]byte, error) {
 // endpoint, the given bytes are its body. Authentication
 // failures are the response's own status, inside the stream;
 // the error return is only for the edge's own refusals.
-func (n *embedNode) runAuth(path string, body []byte) ([]byte, error) {
+func (n *node) runAuth(path string, body []byte) ([]byte, error) {
 	n.mu.Lock()
 	closed := n.closed
 	n.mu.Unlock()
@@ -584,12 +584,12 @@ func writeResponseHead(buf *bytes.Buffer, status int, header http.Header) {
 	buf.WriteString("\r\n")
 }
 
-// OnConnect implements embedapi.API: it judges the session the
+// OnClientConnect implements initapi.API: it judges the session the
 // host names and mints the new flow's client id. No data moves
 // through this entry; the flow's request follows through
-// OnData and its response through SendData, both addressed by
+// OnClientData and its response through SendData, both addressed by
 // the returned id.
-func (n *embedNode) OnConnect(sessionID string) (uint64, error) {
+func (n *node) OnClientConnect(sessionID string) (uint64, error) {
 	n.mu.Lock()
 	closed := n.closed
 	n.mu.Unlock()
@@ -603,7 +603,7 @@ func (n *embedNode) OnConnect(sessionID string) (uint64, error) {
 	if sess == nil {
 		return 0, fmt.Errorf("embedded form: the session a data flow names is unknown or expired; no client id was minted")
 	}
-	f := &embedFlow{id: n.nextID.Add(1), node: n, sess: sess}
+	f := &flow{id: n.nextID.Add(1), node: n, sess: sess}
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
@@ -614,20 +614,20 @@ func (n *embedNode) OnConnect(sessionID string) (uint64, error) {
 	return f.id, nil
 }
 
-// OnData implements embedapi.API.
-func (n *embedNode) OnData(clientID uint64, data []byte, handler embedapi.OnDataHandler, ctx any) error {
+// OnClientData implements initapi.API.
+func (n *node) OnClientData(clientID uint64, data []byte, handler initapi.OnClientDataHandler, ctx any) error {
 	f, err := n.flow(clientID)
 	if err != nil {
 		return err
 	}
 	if handler == nil {
-		return fmt.Errorf("embedded form: OnData for client %d carries no handler; the plaintext has no opening to leave through", clientID)
+		return fmt.Errorf("embedded form: OnClientData for client %d carries no handler; the plaintext has no opening to leave through", clientID)
 	}
-	return f.onData(data, handler, ctx)
+	return f.onClientData(data, handler, ctx)
 }
 
-// SendData implements embedapi.API.
-func (n *embedNode) SendData(clientID uint64, data []byte, handler embedapi.SendDataHandler, ctx any) error {
+// SendData implements initapi.API.
+func (n *node) SendData(clientID uint64, data []byte, handler initapi.SendDataHandler, ctx any) error {
 	f, err := n.flow(clientID)
 	if err != nil {
 		return err
@@ -638,7 +638,7 @@ func (n *embedNode) SendData(clientID uint64, data []byte, handler embedapi.Send
 	return f.sendData(data, handler, ctx)
 }
 
-// OnClose implements embedapi.API, called on one trigger only:
+// OnClientClose implements initapi.API, called on one trigger only:
 // the client behind the flow disconnected, as the host noticed
 // it. The flow is taken out of the node's registry and killed,
 // which destroys everything the client id carries and retires
@@ -646,7 +646,7 @@ func (n *embedNode) SendData(clientID uint64, data []byte, handler embedapi.Send
 // flow that ends in order never comes here: it ends through
 // SendData's empty call, whose finish destroys the id's
 // resources by the same path.
-func (n *embedNode) OnClose(clientID uint64) {
+func (n *node) OnClientClose(clientID uint64) {
 	n.mu.Lock()
 	f := n.flows[clientID]
 	if f != nil {
@@ -659,7 +659,7 @@ func (n *embedNode) OnClose(clientID uint64) {
 }
 
 // flow looks up a live flow by client id.
-func (n *embedNode) flow(clientID uint64) (*embedFlow, error) {
+func (n *node) flow(clientID uint64) (*flow, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	f := n.flows[clientID]
@@ -671,43 +671,43 @@ func (n *embedNode) flow(clientID uint64) (*embedFlow, error) {
 
 // dropLocked retires the flow from within its own call path
 // (f.mu already held): out of the node's registry, then
-// killed. Node-level callers (OnClose, Close) do the same two
+// killed. Node-level callers (OnClientClose, Close) do the same two
 // steps without f.mu in hand, through kill.
-func (f *embedFlow) dropLocked() {
+func (f *flow) dropLocked() {
 	f.node.mu.Lock()
 	delete(f.node.flows, f.id)
 	f.node.mu.Unlock()
 	f.killLocked()
 }
 
-// Close implements embedapi.API: the whole deinitialisation.
-func (n *embedNode) Close() error {
+// Close implements initapi.API: the whole deinitialisation.
+func (n *node) Close() error {
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
 		return fmt.Errorf("embedded form: the node is already closed")
 	}
 	n.closed = true
-	flows := make([]*embedFlow, 0, len(n.flows))
+	flows := make([]*flow, 0, len(n.flows))
 	for _, f := range n.flows {
 		flows = append(flows, f)
 	}
-	n.flows = make(map[uint64]*embedFlow)
+	n.flows = make(map[uint64]*flow)
 	n.mu.Unlock()
 	for _, f := range flows {
 		f.kill()
 	}
 	n.shutdown()
-	embedActive.Store(false)
+	nodeActive.Store(false)
 	log.Printf("embedded form: node closed; every flow, binding and service is retired")
 	return nil
 }
 
 // shutdown stops the node's services in reverse order of
-// assembly. It is Close's second half and EmbedNew's unwind on
+// assembly. It is Close's second half and Init's unwind on
 // a failed assembly; every step tolerates a part that never
 // started.
-func (n *embedNode) shutdown() {
+func (n *node) shutdown() {
 	if n.sweepCancel != nil {
 		n.sweepCancel()
 	}
@@ -728,16 +728,16 @@ func (n *embedNode) shutdown() {
 	}
 }
 
-// embedFlow is one data flow: one client request and its
-// response, from the OnConnect that minted its client id to
-// the SendData empty call (or the OnClose report) that
-// destroys it. The session it serves is the one OnConnect
+// flow is one data flow: one client request and its
+// response, from the OnClientConnect that minted its client id to
+// the SendData empty call (or the OnClientClose report) that
+// destroys it. The session it serves is the one OnClientConnect
 // named and judged, snapshotted here at the flow's start: its
 // key, its user and its provider are the flow's whole
 // authority, and none of them ever leaves through a handler.
-type embedFlow struct {
+type flow struct {
 	id   uint64
-	node *embedNode
+	node *node
 	sess *appgw.Session
 
 	mu   sync.Mutex
@@ -759,7 +759,7 @@ type embedFlow struct {
 
 	// The streaming request side: a pipe feeding the stream
 	// reader, whose goroutine verifies frames and queues
-	// their plaintext as events for the OnData calls to hand
+	// their plaintext as events for the OnClientData calls to hand
 	// to their handlers.
 	pipeW    *io.PipeWriter
 	pipeR    *io.PipeReader
@@ -795,14 +795,14 @@ type streamEvent struct {
 	seq      uint64
 	data     []byte
 	final    bool
-	refusal  *embedapi.Refusal
+	refusal  *initapi.Refusal
 }
 
-// onData feeds one piece of the flow's request stream, or, for
+// onClientData feeds one piece of the flow's request stream, or, for
 // an empty piece, ends the stream's input. A Refusal among the
 // results destroys the flow: a refused request is the flow's
 // end, as it is at the gateway.
-func (f *embedFlow) onData(data []byte, handler embedapi.OnDataHandler, ctx any) error {
+func (f *flow) onClientData(data []byte, handler initapi.OnClientDataHandler, ctx any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.dead {
@@ -810,7 +810,7 @@ func (f *embedFlow) onData(data []byte, handler embedapi.OnDataHandler, ctx any)
 	}
 	if len(data) == 0 {
 		err := f.endInput(handler, ctx)
-		if _, ok := err.(*embedapi.Refusal); ok {
+		if _, ok := err.(*initapi.Refusal); ok {
 			f.dropLocked()
 		}
 		return err
@@ -861,7 +861,7 @@ func (f *embedFlow) onData(data []byte, handler embedapi.OnDataHandler, ctx any)
 		return f.drainEvents(handler, ctx, false)
 	}
 	err := f.feedMessage(data, handler, ctx)
-	if _, ok := err.(*embedapi.Refusal); ok {
+	if _, ok := err.(*initapi.Refusal); ok {
 		f.dropLocked()
 	}
 	return err
@@ -871,7 +871,7 @@ func (f *embedFlow) onData(data []byte, handler embedapi.OnDataHandler, ctx any)
 // fields the envelope and session mechanisms require, and sets
 // the flow's request side up. Nothing else in the head is read
 // or judged.
-func (f *embedFlow) beginRequest(head []byte, handler embedapi.OnDataHandler, ctx any) error {
+func (f *flow) beginRequest(head []byte, handler initapi.OnClientDataHandler, ctx any) error {
 	method, target, headers, err := parseRequestHead(head)
 	if err != nil {
 		return err
@@ -905,7 +905,7 @@ func (f *embedFlow) beginRequest(head []byte, handler embedapi.OnDataHandler, ct
 		if h := headers.Get(appgw.EnvelopeHeader); h != "" {
 			body, err := base64.StdEncoding.DecodeString(h)
 			if err != nil {
-				return &embedapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope header\n"}
+				return &initapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope header\n"}
 			}
 			return f.completeMessage(body, handler, ctx)
 		}
@@ -919,7 +919,7 @@ func (f *embedFlow) beginRequest(head []byte, handler embedapi.OnDataHandler, ct
 	// given.
 	if decl := headers.Get(appgw.StreamHeader); decl != "" {
 		if decl != "1" {
-			return &embedapi.Refusal{Status: http.StatusBadRequest, Body: "bad stream declaration\n"}
+			return &initapi.Refusal{Status: http.StatusBadRequest, Body: "bad stream declaration\n"}
 		}
 		f.stream = true
 		f.pipeR, f.pipeW = io.Pipe()
@@ -930,13 +930,13 @@ func (f *embedFlow) beginRequest(head []byte, handler embedapi.OnDataHandler, ct
 	return nil
 }
 
-// handlerHeader builds the plaintext header the OnData handler
+// handlerHeader builds the plaintext header the OnClientData handler
 // receives, the way the first form's gateway builds the
 // business request's header: the client's headers as received,
 // minus the framework's own protocol fields, with the
 // authenticated user, provider and session set from the
 // session record.
-func (f *embedFlow) handlerHeader(headers http.Header) http.Header {
+func (f *flow) handlerHeader(headers http.Header) http.Header {
 	h := make(http.Header)
 	for k, vs := range headers {
 		switch http.CanonicalHeaderKey(k) {
@@ -956,7 +956,7 @@ func (f *embedFlow) handlerHeader(headers http.Header) http.Header {
 // feedMessage accumulates one piece of a message-form request
 // body and completes the request when its declared extent is
 // fulfilled.
-func (f *embedFlow) feedMessage(data []byte, handler embedapi.OnDataHandler, ctx any) error {
+func (f *flow) feedMessage(data []byte, handler initapi.OnClientDataHandler, ctx any) error {
 	f.bodyBuf = append(f.bodyBuf, data...)
 	if int64(len(f.bodyBuf)) < f.contentLength {
 		return nil
@@ -974,17 +974,17 @@ func (f *embedFlow) feedMessage(data []byte, handler embedapi.OnDataHandler, ctx
 // gateway's message path, step for step (decode, open against
 // the request's method and target, the envelope layer's
 // sequence judgement, delivery).
-func (f *embedFlow) completeMessage(body []byte, handler embedapi.OnDataHandler, ctx any) error {
+func (f *flow) completeMessage(body []byte, handler initapi.OnClientDataHandler, ctx any) error {
 	if len(body) > 16<<20 {
-		return &embedapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope\n"}
+		return &initapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope\n"}
 	}
 	env, err := appgw.DecodeEnvelope(body)
 	if err != nil {
-		return &embedapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope\n"}
+		return &initapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope\n"}
 	}
 	plaintext, err := appgw.OpenRequest(f.sess.Key, env, f.method, f.target)
 	if err != nil {
-		return &embedapi.Refusal{Status: http.StatusBadRequest, Body: "decrypt failed\n"}
+		return &initapi.Refusal{Status: http.StatusBadRequest, Body: "decrypt failed\n"}
 	}
 	if refusal := f.judgeSequence(env.Seq); refusal != nil {
 		return refusal
@@ -1010,15 +1010,15 @@ func (f *embedFlow) completeMessage(body []byte, handler embedapi.OnDataHandler,
 // own verification, so a frame out of order does not open.
 // The function layer adds no sequence of its own over the
 // calls.
-func (f *embedFlow) judgeSequence(seq uint64) *embedapi.Refusal {
+func (f *flow) judgeSequence(seq uint64) *initapi.Refusal {
 	accepted, err := f.node.sessions.RecordSequence(context.Background(), f.sess.ID, seq)
 	if err != nil {
 		log.Printf("embedded form: recording request sequence %d for session %s failed: %v; refusing the request", seq, f.sess.ID, err)
-		return &embedapi.Refusal{Status: http.StatusInternalServerError, Body: "sequence check failed\n"}
+		return &initapi.Refusal{Status: http.StatusInternalServerError, Body: "sequence check failed\n"}
 	}
 	if !accepted {
 		log.Printf("embedded form: rejected replayed request sequence %d for session %s", seq, f.sess.ID)
-		return &embedapi.Refusal{Status: http.StatusConflict, Body: "request sequence already used in this session\n"}
+		return &initapi.Refusal{Status: http.StatusConflict, Body: "request sequence already used in this session\n"}
 	}
 	return nil
 }
@@ -1028,9 +1028,9 @@ func (f *embedFlow) judgeSequence(seq uint64) *embedapi.Refusal {
 // header frame against the request), runs the sequence
 // judgement before any plaintext moves, then verifies frame
 // by frame and queues each frame's plaintext as an event. It
-// never touches a handler: the OnData calls drain the events
+// never touches a handler: the OnClientData calls drain the events
 // and make the deliveries with their own handler and context.
-func (f *embedFlow) runStreamReader() {
+func (f *flow) runStreamReader() {
 	// The pipe ends are captured once: a kill nils the flow's
 	// fields, and this goroutine must not read them again.
 	pipeR := f.pipeR
@@ -1044,7 +1044,7 @@ func (f *embedFlow) runStreamReader() {
 	defer func() { _ = pipeR.CloseWithError(io.ErrClosedPipe) }()
 	seq, sr, err := appgw.OpenRequestStream(pipeR, f.sess.Key, f.method, f.target)
 	if err != nil {
-		f.events <- streamEvent{refusal: &embedapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope stream\n"}}
+		f.events <- streamEvent{refusal: &initapi.Refusal{Status: http.StatusBadRequest, Body: "bad envelope stream\n"}}
 		return
 	}
 	if refusal := f.judgeSequence(seq); refusal != nil {
@@ -1056,7 +1056,7 @@ func (f *embedFlow) runStreamReader() {
 		data, final, err := sr.ReadFrame()
 		if err != nil {
 			if err != io.EOF {
-				f.events <- streamEvent{refusal: &embedapi.Refusal{Status: http.StatusBadRequest, Body: "decrypt failed\n"}}
+				f.events <- streamEvent{refusal: &initapi.Refusal{Status: http.StatusBadRequest, Body: "decrypt failed\n"}}
 			}
 			return
 		}
@@ -1068,7 +1068,7 @@ func (f *embedFlow) runStreamReader() {
 }
 
 // accountStreamBytes tracks the stream's wire framing over
-// the bytes an OnData call is about to feed, so the drain
+// the bytes an OnClientData call is about to feed, so the drain
 // below knows exactly how many events the fed bytes must
 // produce: the stream is an eight-byte preamble (whose
 // completion yields the acceptance event) followed by frames
@@ -1078,7 +1078,7 @@ func (f *embedFlow) runStreamReader() {
 // the stream layer's frame bound breaks the accounting: the
 // reader goroutine refuses such a stream itself, and its
 // refusal event is what the drain then waits for.
-func (f *embedFlow) accountStreamBytes(data []byte) {
+func (f *flow) accountStreamBytes(data []byte) {
 	if f.streamBroken {
 		return
 	}
@@ -1114,11 +1114,11 @@ func (f *embedFlow) accountStreamBytes(data []byte) {
 // to this call's handler, in order: it waits until every
 // expected event has been delivered (the reader goroutine
 // produces exactly one per preamble and per frame), so when
-// an OnData call returns, the plaintext of every complete
+// an OnClientData call returns, the plaintext of every complete
 // frame it carried has reached the handler. With wait set
 // (the input has ended) it drains until the reader goroutine
 // is done instead.
-func (f *embedFlow) drainEvents(handler embedapi.OnDataHandler, ctx any, wait bool) error {
+func (f *flow) drainEvents(handler initapi.OnClientDataHandler, ctx any, wait bool) error {
 	for {
 		if !wait && f.streamDrained >= f.streamExpected {
 			return nil
@@ -1145,7 +1145,7 @@ func (f *embedFlow) drainEvents(handler embedapi.OnDataHandler, ctx any, wait bo
 // the flow's sequence, a frame's plaintext goes to the
 // handler, and a refusal ends the flow with the refusal as
 // the call's result.
-func (f *embedFlow) deliverEvent(ev streamEvent, handler embedapi.OnDataHandler, ctx any) error {
+func (f *flow) deliverEvent(ev streamEvent, handler initapi.OnClientDataHandler, ctx any) error {
 	switch {
 	case ev.refusal != nil:
 		f.dropLocked()
@@ -1172,15 +1172,15 @@ func (f *embedFlow) deliverEvent(ev streamEvent, handler embedapi.OnDataHandler,
 // header). Kept behind the flow's own small lock-free flag:
 // deliveries happen under f.mu, and the flag is only touched
 // there.
-func (f *embedFlow) deliveredFrames() bool { return f.framesDelivered }
-func (f *embedFlow) markDelivered()        { f.framesDelivered = true }
+func (f *flow) deliveredFrames() bool { return f.framesDelivered }
+func (f *flow) markDelivered()        { f.framesDelivered = true }
 
 // endInput completes the request from what arrived: for the
 // message form, whatever envelope bytes accumulated are
 // judged as they stand; for the streaming form, the pipe is
 // closed and the remaining events are drained with this call's
 // handler.
-func (f *embedFlow) endInput(handler embedapi.OnDataHandler, ctx any) error {
+func (f *flow) endInput(handler initapi.OnClientDataHandler, ctx any) error {
 	if f.inputEnded {
 		return fmt.Errorf("embedded form: client %d's request input was already ended", f.id)
 	}
@@ -1205,7 +1205,7 @@ func (f *embedFlow) endInput(handler embedapi.OnDataHandler, ctx any) error {
 // stream, or, for an empty piece, completes the response,
 // hands the sealed result through this call's handler, and
 // destroys the client id.
-func (f *embedFlow) sendData(data []byte, handler embedapi.SendDataHandler, ctx any) error {
+func (f *flow) sendData(data []byte, handler initapi.SendDataHandler, ctx any) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.dead {
@@ -1287,7 +1287,7 @@ func (f *embedFlow) sendData(data []byte, handler embedapi.SendDataHandler, ctx 
 // finishResponse completes the response at SendData's empty
 // call: the sealed result goes through this call's handler,
 // and the client id is destroyed with everything it carried.
-func (f *embedFlow) finishResponse(handler embedapi.SendDataHandler, ctx any) error {
+func (f *flow) finishResponse(handler initapi.SendDataHandler, ctx any) error {
 	if !f.respHeadDone {
 		f.dropLocked()
 		return fmt.Errorf("embedded form: client %d ended its response before sending any of it; the client id is destroyed", f.id)
@@ -1327,7 +1327,7 @@ func (f *embedFlow) finishResponse(handler embedapi.SendDataHandler, ctx any) er
 // call's context. The current pair is set on the flow before
 // each write, and calls for one flow are sequential.
 type handlerSink struct {
-	handler embedapi.SendDataHandler
+	handler initapi.SendDataHandler
 	ctx     any
 }
 
@@ -1342,12 +1342,12 @@ func (s *handlerSink) Write(p []byte) (int, error) {
 }
 
 // kill destroys everything the client id carries, from
-// outside the flow's own call path (OnClose, the node's
+// outside the flow's own call path (OnClientClose, the node's
 // Close): the flow is marked dead, its stream pipe is broken
 // on both sides (which ends the reader goroutine and any
 // blocked feed), and its buffers are dropped. No handler is
 // called for a killed flow.
-func (f *embedFlow) kill() {
+func (f *flow) kill() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.killLocked()
@@ -1355,7 +1355,7 @@ func (f *embedFlow) kill() {
 
 // killLocked is kill for the flow's own call path, which
 // already holds f.mu.
-func (f *embedFlow) killLocked() {
+func (f *flow) killLocked() {
 	f.dead = true
 	if f.pipeW != nil {
 		_ = f.pipeW.CloseWithError(io.ErrClosedPipe)
