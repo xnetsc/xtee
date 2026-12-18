@@ -57,12 +57,12 @@ func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID
 type Server struct {
 	Verifier *OAuthVerifier
 	Sessions SessionRepository
-	// LoginKeys is the source of the public-key login
-	// registrations (see LoginKeySource). It must be set for
-	// public-key login to be served; without it the method is
-	// disabled and a public-key login attempt fails closed,
-	// exactly as an OAuth provider with no configuration
-	// verifies nothing.
+	// LoginKeys is the source of the login key registrations
+	// (see LoginKeySource): the public-key login's keys and a
+	// JWT login's issuer keys both stand in it. It must be set
+	// for either login to be served; without it both fail
+	// closed, exactly as an OAuth provider with no
+	// configuration verifies nothing.
 	LoginKeys LoginKeySource
 	// Now supplies the current time for the public-key login
 	// challenge expiry: the host wires it to the coordinated
@@ -278,8 +278,25 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "auth signing is not configured", http.StatusInternalServerError)
 		return
 	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	// A login body has two shapes, told apart by the body's own
+	// form, never by a declared marker: a JSON object is the
+	// field form (an authRequest, for either login method);
+	// anything else is taken as a JWT presentation, a JWS
+	// compact serialization of a token an external issuer
+	// signed (handleJWTAuth). A body that parses as neither is
+	// a bad request.
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		s.handleJWTAuth(w, r, trimmed)
+		return
+	}
 	var req authRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.Unmarshal(trimmed, &req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
@@ -385,18 +402,24 @@ type challengeResponse struct {
 	ExpiresAt int64  `json:"expiresAt"`
 }
 
-// handleAuthChallenge issues the one-time challenge a public-key
-// login signs: a fresh random value, held in this gateway's
-// memory, valid for loginChallengeTTL and consumed by being
-// presented. The challenge carries no authority by itself — it
-// only makes the login signature fresh — so issuing one
-// requires no credential and names no identity.
+// handleAuthChallenge issues the one-time challenge of the
+// challenge-based logins: a fresh random value, held in this
+// gateway's memory, valid for loginChallengeTTL and consumed by
+// being presented. A public-key login signs it directly; a JWT
+// login's client carries it to the token's issuer, which signs
+// it into the token's nonce claim. The challenge carries no
+// authority by itself — it only makes the login fresh — so
+// issuing one requires no credential and names no identity.
 func (s *Server) handleAuthChallenge(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	if s.LoginKeys == nil {
+		// No login that consumes challenges is enabled: the
+		// challenge-based logins (public-key login directly,
+		// JWT login through its issuer) both read the login
+		// key registrations this source serves.
 		http.Error(w, "public-key login is not enabled", http.StatusNotFound)
 		return
 	}

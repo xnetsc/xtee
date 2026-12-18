@@ -293,7 +293,7 @@ func NewMLDSA65PubkeyLogin(key *mldsa.PrivateKey) *PubkeyLogin {
 // appgw.LoginUserID of the login public key and ownKemKey the
 // encapsulation key submitted here.
 func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string, login *PubkeyLogin, kemType string, encapsulationKey []byte) (*AuthResponse, error) {
-	challenge, err := fetchLoginChallenge(ctx, client, baseURL)
+	challenge, err := FetchLoginChallenge(ctx, client, baseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -312,14 +312,42 @@ func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth", strings.NewReader(string(reqBody)))
+	return submitAuth(ctx, client, baseURL, "application/json", "public-key login", reqBody)
+}
+
+// AuthenticateJWT performs login by an externally issued JWT
+// against the gateway at baseURL: it presents the token itself
+// as the /auth body, the shape the gateway recognises as this
+// form. The token is one the client obtained from its issuer
+// before this call, in the flow the gateway's challenge orders:
+// the client first took a one-time challenge from the gateway
+// (FetchLoginChallenge), carried it to the issuer as the nonce
+// of its login there, and the issuer signed the challenge into
+// the token's nonce claim; the token also carries the declared
+// session key-negotiation type and the encapsulation key of
+// that type as its kemType and kemKey claims. This function
+// builds and signs nothing: the token arrives whole from the
+// issuer, and presenting it is all that remains. The caller
+// verifies the response with AuthResponse.Verify before using
+// the session, with the expected user id the token's subject
+// and ownKemKey the encapsulation key the token carries.
+func AuthenticateJWT(ctx context.Context, client *http.Client, baseURL string, token string) (*AuthResponse, error) {
+	return submitAuth(ctx, client, baseURL, "application/jwt", "JWT login", []byte(token))
+}
+
+// submitAuth posts one login presentation to the gateway's
+// /auth and returns the host's response: the tail every login
+// presentation ends in, whatever form it took. Errors carry
+// the presentation's own name (what the caller attempted).
+func submitAuth(ctx context.Context, client *http.Client, baseURL string, contentType string, form string, body []byte) (*AuthResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth", strings.NewReader(string(body)))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("public-key login: %w", err)
+		return nil, fmt.Errorf("%s: %w", form, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -327,18 +355,21 @@ func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string
 		return nil, err
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("public-key login: %s: %s", resp.Status, strings.TrimSpace(string(raw)))
+		return nil, fmt.Errorf("%s: %s: %s", form, resp.Status, strings.TrimSpace(string(raw)))
 	}
 	var out AuthResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("public-key login response: %w", err)
+		return nil, fmt.Errorf("%s response: %w", form, err)
 	}
 	return &out, nil
 }
 
-// fetchLoginChallenge asks the gateway for the one-time
-// challenge a public-key login signs.
-func fetchLoginChallenge(ctx context.Context, client *http.Client, baseURL string) (string, error) {
+// FetchLoginChallenge asks the gateway for a one-time login
+// challenge. A public-key login signs it directly; a JWT
+// login's client carries it to the token's issuer as the nonce
+// of its login there, and the issuer signs it into the token's
+// nonce claim.
+func FetchLoginChallenge(ctx context.Context, client *http.Client, baseURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/challenge", strings.NewReader("{}"))
 	if err != nil {
 		return "", err
