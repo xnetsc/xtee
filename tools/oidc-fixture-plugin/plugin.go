@@ -101,6 +101,15 @@ func chain(api pluginapi.Framework) (string, error) {
 	if stsURL == "" || kmsURL == "" {
 		return "", fmt.Errorf("RATLS_TEST_STS_URL / RATLS_TEST_KMS_URL not set")
 	}
+	// The registration's handed-back ARNs are this plugin's
+	// own configuration (the host never carries them: it only
+	// signs). The harness supplies them as the operator
+	// supplies them to any plugin: in its environment.
+	providerARN := os.Getenv("RATLS_TEST_PROVIDER_ARN")
+	roleARN := os.Getenv("RATLS_TEST_ROLE_ARN")
+	if providerARN == "" || roleARN == "" {
+		return "", fmt.Errorf("RATLS_TEST_PROVIDER_ARN / RATLS_TEST_ROLE_ARN not set: the provider and role ARNs from the RAM registration are the plugin's own configuration")
+	}
 
 	post := func(base string, form url.Values) (map[string]any, error) {
 		res, err := api.HTTPRequest("POST", base, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(form.Encode()))
@@ -121,8 +130,8 @@ func chain(api pluginapi.Framework) (string, error) {
 		"Action":          {"AssumeRoleWithOIDC"},
 		"Version":         {"2015-04-01"},
 		"Format":          {"JSON"},
-		"OIDCProviderArn": {st.ProviderARN},
-		"RoleArn":         {st.RoleARN},
+		"OIDCProviderArn": {providerARN},
+		"RoleArn":         {roleARN},
 		"RoleSessionName": {"ratls-node"},
 		"DurationSeconds": {"3600"},
 		"OIDCToken":       {token},

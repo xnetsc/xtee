@@ -192,14 +192,14 @@ typedef struct RatlsFrameworkAPI {
    * error saying so. */
 
   /* The suite's status: whether the signing capability is
-   * configured and ready, which cloud the issuer is
-   * registered with, and the registered values registration
-   * handed back (the provider and role ARNs), surfaced for
-   * the business logic's own exchange. On success
-   * *result_json_out holds {"configured":bool,"ready":bool,
-   * "cloud":"aliyun","issuer":"...","kid":"...",
-   * "provider_arn":"...","role_arn":"...","detail":"..."}
-   * (fields that do not apply are omitted), freed with
+   * configured and ready, and which cloud the issuer is
+   * registered with. (The cloud-assigned provider and role
+   * ARNs are not part of it: they belong to the business
+   * logic's own configuration, never to the host, which
+   * only signs.) On success *result_json_out holds
+   * {"configured":bool,"ready":bool,"cloud":"aliyun",
+   * "issuer":"...","kid":"...","detail":"..."} (fields
+   * that do not apply are omitted), freed with
    * free_string. */
   int (*jwt_status)(char **result_json_out, char **err_out);
 

@@ -59,14 +59,12 @@ func jwtStatusTyped() (*pluginapi.JWTStatus, error) {
 		return nil, err
 	}
 	return &pluginapi.JWTStatus{
-		Configured:  st.Configured,
-		Ready:       st.Ready,
-		Cloud:       st.Cloud,
-		Issuer:      st.Issuer,
-		KID:         st.KID,
-		ProviderARN: st.ProviderARN,
-		RoleARN:     st.RoleARN,
-		Detail:      st.Detail,
+		Configured: st.Configured,
+		Ready:      st.Ready,
+		Cloud:      st.Cloud,
+		Issuer:     st.Issuer,
+		KID:        st.KID,
+		Detail:     st.Detail,
 	}, nil
 }
 

@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -12,12 +11,8 @@ import (
 // both clouds' sections present, the key reported as not
 // created, the documents pending.
 func TestRender(t *testing.T) {
-	dir := t.TempDir()
 	t.Setenv("RATLS_OIDC_KMS", "1")
 	t.Setenv("RATLS_OIDC_ISSUER_URL", "https://issuer.example.test/oidc")
-	t.Setenv("RATLS_OIDC_CLIENT_ID", "ratls-node-client")
-	t.Setenv("RATLS_OIDC_SUBJECT", "ratls-node-cluster")
-	t.Setenv("RATLS_OIDC_PUBLISH_DIR", filepath.Join(dir, "publish"))
 
 	doc, err := render()
 	if err != nil {

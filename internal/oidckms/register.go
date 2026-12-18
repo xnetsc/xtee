@@ -153,8 +153,8 @@ func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) regist
 		GeneratedFrom:   generatedFrom,
 		Issuer: regIssuer{
 			IssuerURL:            cfg.IssuerURL,
-			ClientID:             cfg.ClientID,
-			Subject:              cfg.Subject,
+			ClientID:             ClientID,
+			Subject:              Subject,
 			SigningAlgorithm:     signingAlgorithm,
 			TokenLifetimeSeconds: int(tokenLifetime.Seconds()),
 			DiscoveryURL:         cfg.IssuerURL + discoverySuffix,
@@ -162,7 +162,7 @@ func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) regist
 		},
 		SigningKey: regSigningKey{Algorithm: signingAlgorithm},
 	}
-	set.Surfaces = fmt.Sprintf("This %s set is one render with three surfaces, all byte-identical: the node's registration endpoint (path %s on its own listener) returns it as the %q section of one JSON document; the node prints it at every startup as its own block; and the file %s in the publish directory (RATLS_OIDC_PUBLISH_DIR, the node's local allowed area for this feature) holds the same bytes.", cloud, registrationSuffix, cloud, file)
+	set.Surfaces = fmt.Sprintf("This %s set is one render with three surfaces, all byte-identical: the node's registration endpoint (path %s on its own listener) returns it as the %q section of one JSON document; the node prints it at every startup as its own block; and the file %s in the publish directory (a fixed directory in the node's data area) holds the same bytes.", cloud, registrationSuffix, cloud, file)
 	if ks.Exists {
 		set.SigningKey.Status = "created; the cluster's nodes all sign with this one key and serve the same JWKS"
 		set.SigningKey.KID = ks.KID
@@ -211,13 +211,13 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 				"Effect": "Allow",
 				"Action": "sts:AssumeRoleWithOIDC",
 				"Principal": map[string]any{
-					"Federated": []string{providerARNFor(cfg)},
+					"Federated": []string{"acs:ram::<account-id>:oidc-provider/ratls-node"},
 				},
 				"Condition": map[string]any{
 					"StringEquals": map[string]any{
 						"oidc:iss": cfg.IssuerURL,
-						"oidc:aud": cfg.ClientID,
-						"oidc:sub": cfg.Subject,
+						"oidc:aud": ClientID,
+						"oidc:sub": Subject,
 					},
 				},
 			},
@@ -229,7 +229,7 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 		"fields": map[string]any{
 			"OIDCProviderName":    "ratls-node",
 			"IssuerUrl":           cfg.IssuerURL,
-			"ClientIds":           []string{cfg.ClientID},
+			"ClientIds":           []string{ClientID},
 			"Fingerprints":        "taken at registration time from the chain the issuer endpoint serves; see this set's fingerprints section for the source and the method",
 			"IssuanceLimitTime":   1,
 			"issuance_limit_note": "hours; the provider rejects tokens issued longer ago than this. The node's tokens live 5 minutes, so 1 hour is ample; the form's default is 12.",
@@ -267,14 +267,14 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 		{
 			Value:       "OIDC provider ARN (acs:ram::<account-id>:oidc-provider/ratls-node)",
 			ProducedBy:  "the CreateOIDCProvider response (the Arn field), or the provider's detail page in the RAM console",
-			WhereItGoes: "node configuration RATLS_OIDC_PROVIDER_ARN, so the node surfaces it to the business plugin through the JWT suite's status answer and this information, and the trust policy above names the real principal; the plugin passes it to AssumeRoleWithOIDC itself",
-			Status:      configuredOrNot(cfg.ProviderARN),
+			WhereItGoes: "the business plugin's own configuration: the plugin passes it to AssumeRoleWithOIDC itself, and the trust policy above names it as the principal once the placeholder account ID is replaced with the real one. It never goes into the node's configuration: the host only signs and never uses it",
+			Status:      "handled on the plugin's side",
 		},
 		{
 			Value:       "RAM role ARN (acs:ram::<account-id>:role/ratls-node-kms)",
 			ProducedBy:  "the CreateRole response (the Role.Arn field), or the role's detail page in the RAM console",
-			WhereItGoes: "node configuration RATLS_OIDC_ROLE_ARN, surfaced to the business plugin exactly as the provider ARN is; the plugin passes it to AssumeRoleWithOIDC itself",
-			Status:      configuredOrNot(cfg.RoleARN),
+			WhereItGoes: "the business plugin's own configuration, exactly as the provider ARN: the plugin passes it to AssumeRoleWithOIDC itself. It never goes into the node's configuration: the host only signs and never uses it",
+			Status:      "handled on the plugin's side",
 		},
 		{
 			Value:       "production key ID, only when the key is created by hand instead of by the plugin",
@@ -301,9 +301,8 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 		{3, "Create the role and attach the policy", "Create the role with this set's trust policy (it names the provider ARN from step 2 and pins iss, aud and sub to this issuer's values), then create the permission policy from this set and attach it to the role. Note the role ARN the response hands back."},
 		{4, "Create the KMS application access point", "In the KMS console create the application access point for the KMS instance the deployment uses, with a network access rule that admits the deployment's nodes: the business plugin reaches the KMS instance endpoint from its own network when it uses keys. The access point's name and the instance go into the business plugin's own configuration. This is the one part of the whole flow whose values come from the deployment layout rather than from this information."},
 		{5, "Optional: create the production key by hand", "Skip this step to let the business plugin create the key itself in step 7. To have the plugin adopt an existing key instead, create it (KMS CreateKey), note its KeyId, and put it in the plugin's own configuration."},
-		{6, "Write the handed-back values into the node configuration", "Set RATLS_OIDC_PROVIDER_ARN (step 2) and RATLS_OIDC_ROLE_ARN (step 3), then restart the node. Nothing else changes. On the restart this information prints again, with the values shown as configured, and the node surfaces both ARNs to the business plugin through the JWT suite's status answer."},
-		{7, "The business plugin does the rest itself", "The plugin reads the provider and role ARNs from the node's JWT suite status, asks the suite for a freshly signed token, and spends it through the framework's generic HTTP callback: AssumeRoleWithOIDC for STS credentials, then CreateKey (unless step 5 adopted one) and CreateClientKey, keeping the once-returned PrivateKeyData on its own side. The node's part ended at signing: it holds no cloud credential and makes no cloud call."},
-		{8, "Key rotation, when it comes", "Rotation is publish-first: the leader adds the new key to the state, the enlarged JWKS lands in the publish directory and is announced in the log; re-place the JWKS document (step 1) at the same URL; the node verifies the new key is live there and only then signs with it; the old key stays in the JWKS until its tokens have expired, then leaves it, and the JWKS is re-placed once more. The issuer address, the provider registration and the fingerprints do not change in a rotation."},
+		{6, "Write the handed-back values into the business plugin's configuration", "Put the provider ARN (step 2) and the role ARN (step 3) into the business plugin's own configuration; the plugin passes both to AssumeRoleWithOIDC itself. Nothing is written into the node's configuration and no restart is involved: the host only signs and never uses these values."},
+		{7, "The business plugin does the rest itself", "The plugin reads the provider and role ARNs from its own configuration, asks the suite for a freshly signed token, and spends it through the framework's generic HTTP callback: AssumeRoleWithOIDC for STS credentials, then CreateKey (unless step 5 adopted one) and CreateClientKey, keeping the once-returned PrivateKeyData on its own side. The node's part ended at signing: it holds no cloud credential and makes no cloud call."},
 	}
 	return &set, nil
 }
@@ -324,8 +323,8 @@ func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFro
 				},
 				"Condition": map[string]any{
 					"StringEquals": map[string]any{
-						providerHostPath + ":aud": cfg.ClientID,
-						providerHostPath + ":sub": cfg.Subject,
+						providerHostPath + ":aud": ClientID,
+						providerHostPath + ":sub": Subject,
 					},
 				},
 			},
@@ -342,7 +341,7 @@ func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFro
 		"api":          "IAM CreateOpenIDConnectProvider",
 		"fields": map[string]any{
 			"Url":            cfg.IssuerURL,
-			"ClientIDList":   []string{cfg.ClientID},
+			"ClientIDList":   []string{ClientID},
 			"ThumbprintList": "taken at registration time from the chain the issuer endpoint serves; see this set's fingerprints section for the source and the method",
 		},
 	}
@@ -376,23 +375,8 @@ func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFro
 		{2, "Create the OpenID Connect provider", "Use this set's registration fields exactly as given (console path or IAM CreateOpenIDConnectProvider). Note the provider ARN the response hands back."},
 		{3, "Create the role", "Create the role with this set's trust policy, with <account-id> replaced and the provider ARN from step 2 as its principal; the policy pins aud and sub to this issuer's values. Attach the permissions the AWS-side use needs."},
 		{4, "Exchange, when an AWS-side consumer needs credentials", "The consumer (the business plugin) asks the node for a token through the JWT interface suite (each node signs locally with the cluster key; tokens live 5 minutes) and calls STS AssumeRoleWithWebIdentity itself, through the framework's generic HTTP callback, with the role ARN from step 3 and the token; AWS verifies the signature against the published JWKS and the claims against the trust policy."},
-		{5, "Key rotation, when it comes", "As in the aliyun set: publish the enlarged JWKS first (step 1), the node activates the new key only after verifying it is live, and the old key leaves the JWKS after the overlap; the provider registration and the thumbprint do not change in a rotation."},
 	}
 	return &set, nil
-}
-
-func providerARNFor(cfg *Config) string {
-	if cfg.ProviderARN != "" {
-		return cfg.ProviderARN
-	}
-	return "acs:ram::<account-id>:oidc-provider/ratls-node"
-}
-
-func configuredOrNot(v string) string {
-	if v == "" {
-		return "not configured yet; the value appears here once it is written into the configuration"
-	}
-	return "configured: " + v
 }
 
 // issuerHostPath returns the issuer URL without its scheme:

@@ -11,11 +11,8 @@ func envOf(m map[string]string) func(string) string {
 
 func fullEnv() map[string]string {
 	return map[string]string{
-		"RATLS_OIDC_KMS":         "1",
-		"RATLS_OIDC_ISSUER_URL":  "https://issuer.example.test/oidc",
-		"RATLS_OIDC_CLIENT_ID":   "ratls-node-client",
-		"RATLS_OIDC_SUBJECT":     "ratls-node-cluster",
-		"RATLS_OIDC_PUBLISH_DIR": "/data/publish",
+		"RATLS_OIDC_KMS":        "1",
+		"RATLS_OIDC_ISSUER_URL": "https://issuer.example.test/oidc",
 	}
 }
 
@@ -37,21 +34,19 @@ func TestConfigComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.IssuerURL != "https://issuer.example.test/oidc" || cfg.ClientID != "ratls-node-client" ||
-		cfg.Subject != "ratls-node-cluster" || cfg.PublishDir != "/data/publish" {
+	if cfg.IssuerURL != "https://issuer.example.test/oidc" {
 		t.Fatalf("cfg = %+v", cfg)
 	}
-	// The feedback ARNs are optional: the node runs without
-	// them and surfaces them once configured.
-	if cfg.ProviderARN != "" || cfg.RoleARN != "" {
-		t.Fatalf("feedback ARNs should default empty: %+v", cfg)
+	// The client ID and subject are the node's fixed values,
+	// not configuration.
+	if ClientID != "ratls-node-client" || Subject != "ratls-node-cluster" {
+		t.Fatalf("fixed values = %q / %q", ClientID, Subject)
 	}
 }
 
 func TestConfigMissingRequired(t *testing.T) {
 	for _, drop := range []string{
-		"RATLS_OIDC_ISSUER_URL", "RATLS_OIDC_CLIENT_ID", "RATLS_OIDC_SUBJECT",
-		"RATLS_OIDC_PUBLISH_DIR",
+		"RATLS_OIDC_ISSUER_URL",
 	} {
 		env := fullEnv()
 		delete(env, drop)
@@ -70,9 +65,6 @@ func TestConfigValidation(t *testing.T) {
 		{"http issuer", func(m map[string]string) { m["RATLS_OIDC_ISSUER_URL"] = "http://issuer.example.test/oidc" }},
 		{"issuer with port", func(m map[string]string) { m["RATLS_OIDC_ISSUER_URL"] = "https://issuer.example.test:8443/oidc" }},
 		{"issuer with query", func(m map[string]string) { m["RATLS_OIDC_ISSUER_URL"] = "https://issuer.example.test/oidc?x=1" }},
-		{"client id leading special", func(m map[string]string) { m["RATLS_OIDC_CLIENT_ID"] = "-lead" }},
-		{"client id bad char", func(m map[string]string) { m["RATLS_OIDC_CLIENT_ID"] = "has space" }},
-		{"subject with space", func(m map[string]string) { m["RATLS_OIDC_SUBJECT"] = "two words" }},
 		{"bad switch value", func(m map[string]string) { m["RATLS_OIDC_KMS"] = "yes" }},
 	}
 	for _, tc := range cases {

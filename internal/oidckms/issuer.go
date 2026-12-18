@@ -31,14 +31,6 @@ const signingAlgorithm = "RS256"
 // (see the package comment).
 const tokenLifetime = 5 * time.Minute
 
-// retireMargin is how long a replaced signing key stays in the
-// published set after its successor starts signing: every
-// token the old key signed has expired (five minutes) and
-// verifiers' JWKS caches have had a conservative hour to pick
-// up the enlarged set. It is an operational overlap, not a
-// cloud requirement.
-const retireMargin = time.Hour
-
 // Path suffixes under the issuer base. The discovery document
 // and the JWKS are published artifacts (see PublishArtifacts);
 // the same suffixes, served from the static hosting, are where
@@ -71,62 +63,22 @@ const (
 )
 
 // issuerState is the cluster's issuer state document, stored
-// as the issuer_key value of the state row: the set of signing
-// keys and which of them currently signs. A key is in the
-// published set (and so in the JWKS) from its PublishedAt until
-// its RetiredAt. Rotation is three transitions over this
-// document, each leader-initiated: a new key is published
-// (appended, not yet signing), then activated once the
-// enlarged JWKS is verified live at the issuer address, then
-// the old key is retired after the overlap. At every instant
-// the JWKS and the signing key are rendered from this one
-// document, so they can never disagree.
+// as the issuer_key value of the state row: the one signing
+// key. The key's lifecycle is creation only (user ruling,
+// 2026-12-17): the leader generates it once, it is stored
+// here as replicated state, and the cluster signs with it
+// from then on; there is no rotation. The JWKS and the
+// signing key are both rendered from this one document, so
+// they can never disagree.
 type issuerState struct {
-	Version    int         `json:"version"`
-	SigningKID string      `json:"signing_kid"`
-	Keys       []issuerKey `json:"keys"`
+	Version int       `json:"version"`
+	Key     issuerKey `json:"key"`
 }
 
 type issuerKey struct {
-	KID         string `json:"kid"`
-	PrivateKey  string `json:"private_key"` // base64 (standard) PKCS#8 DER
-	PublishedAt int64  `json:"published_at"`
-	ActivatedAt int64  `json:"activated_at,omitempty"`
-	RetiredAt   int64  `json:"retired_at,omitempty"`
-}
-
-func (st *issuerState) key(kid string) *issuerKey {
-	for i := range st.Keys {
-		if st.Keys[i].KID == kid {
-			return &st.Keys[i]
-		}
-	}
-	return nil
-}
-
-// pendingKey returns the published-but-not-yet-signing key of
-// an in-flight rotation, if any.
-func (st *issuerState) pendingKey() *issuerKey {
-	for i := range st.Keys {
-		k := &st.Keys[i]
-		if k.RetiredAt == 0 && k.ActivatedAt == 0 {
-			return k
-		}
-	}
-	return nil
-}
-
-// publishedKeys returns the keys the JWKS carries, in state
-// order (oldest first), which is also the order they were
-// published in.
-func (st *issuerState) publishedKeys() []issuerKey {
-	var out []issuerKey
-	for _, k := range st.Keys {
-		if k.RetiredAt == 0 {
-			out = append(out, k)
-		}
-	}
-	return out
+	KID        string `json:"kid"`
+	PrivateKey string `json:"private_key"` // base64 (standard) PKCS#8 DER
+	CreatedAt  int64  `json:"created_at"`
 }
 
 // Issuer is the node's OIDC issuer: a live view over the
@@ -140,14 +92,13 @@ type Issuer struct {
 	store *Store
 
 	// Now supplies the current time: the host wires it to the
-	// coordinated clock, so token times and rotation times are
+	// coordinated clock, so token times are
 	// judged on coordinated time like everything else the node
 	// serves.
 	Now func() time.Time
 
-	mu      sync.Mutex
-	lastRaw string
-	parsed  map[string]*rsa.PrivateKey
+	mu     sync.Mutex
+	parsed map[string]*rsa.PrivateKey
 }
 
 func NewIssuer(cfg *Config, store *Store) *Issuer {
@@ -217,14 +168,14 @@ func (iss *Issuer) KeyState(ctx context.Context) (KeyState, error) {
 	if err != nil {
 		return KeyState{}, err
 	}
-	if st == nil || st.SigningKID == "" {
+	if st == nil {
 		return KeyState{}, nil
 	}
-	return KeyState{Exists: true, KID: st.SigningKID}, nil
+	return KeyState{Exists: true, KID: st.Key.KID}, nil
 }
 
-// newKey generates a fresh RSA-2048 signing key and its state
-// entry, unpublished and inactive; the caller places it.
+// newKey generates the RSA-2048 signing key and its state
+// entry; the caller stores it.
 func (iss *Issuer) newKey() (*issuerKey, *rsa.PrivateKey, error) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -240,18 +191,18 @@ func (iss *Issuer) newKey() (*issuerKey, *rsa.PrivateKey, error) {
 	}, key, nil
 }
 
-// CreateInitialKey creates the cluster's first issuer key and
-// stores it through the store's conditional write, adopting
-// whatever stands afterwards. Leader-gated by its only caller.
-func (iss *Issuer) CreateInitialKey(ctx context.Context) (string, error) {
+// CreateKey creates the cluster's issuer key and stores it
+// through the store's conditional write, adopting whatever
+// stands afterwards. Leader-gated by its only caller. It is
+// the key's one creation: the stored key is the signing key
+// for the issuer's whole life.
+func (iss *Issuer) CreateKey(ctx context.Context) (string, error) {
 	entry, _, err := iss.newKey()
 	if err != nil {
 		return "", err
 	}
-	now := iss.now().Unix()
-	entry.PublishedAt = now
-	entry.ActivatedAt = now
-	st := &issuerState{Version: 1, SigningKID: entry.KID, Keys: []issuerKey{*entry}}
+	entry.CreatedAt = iss.now().Unix()
+	st := &issuerState{Version: 1, Key: *entry}
 	enc, err := encodeIssuerState(st)
 	if err != nil {
 		return "", err
@@ -264,7 +215,7 @@ func (iss *Issuer) CreateInitialKey(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return adopted.SigningKID, nil
+	return adopted.Key.KID, nil
 }
 
 func decodeIssuerState(enc string) (*issuerState, error) {
@@ -273,122 +224,6 @@ func decodeIssuerState(enc string) (*issuerState, error) {
 		return nil, fmt.Errorf("decode the stored issuer state: %w", err)
 	}
 	return &st, nil
-}
-
-// BeginRotation appends a new published-but-not-signing key to
-// the standing state and returns its kid. A rotation already in
-// flight is not doubled: the pending key's kid is returned.
-func (iss *Issuer) BeginRotation(ctx context.Context) (string, error) {
-	st, err := iss.loadState(ctx)
-	if err != nil {
-		return "", err
-	}
-	if st == nil {
-		return "", fmt.Errorf("no issuer key exists yet; rotation has nothing to rotate from")
-	}
-	if p := st.pendingKey(); p != nil {
-		return p.KID, nil
-	}
-	entry, _, err := iss.newKey()
-	if err != nil {
-		return "", err
-	}
-	entry.PublishedAt = iss.now().Unix()
-	st.Keys = append(st.Keys, *entry)
-	enc, err := encodeIssuerState(st)
-	if err != nil {
-		return "", err
-	}
-	if _, err := iss.store.UpdateIssuerState(ctx, enc); err != nil {
-		return "", err
-	}
-	return entry.KID, nil
-}
-
-// ActivatePending makes the pending key the signing key. The
-// caller (provisioning) has already verified the pending key
-// is live in the JWKS at the issuer address; this transition
-// only records the switch.
-func (iss *Issuer) ActivatePending(ctx context.Context) (string, error) {
-	st, err := iss.loadState(ctx)
-	if err != nil {
-		return "", err
-	}
-	if st == nil {
-		return "", fmt.Errorf("no issuer key exists yet")
-	}
-	p := st.pendingKey()
-	if p == nil {
-		return "", fmt.Errorf("no pending key to activate")
-	}
-	p.ActivatedAt = iss.now().Unix()
-	st.SigningKID = p.KID
-	enc, err := encodeIssuerState(st)
-	if err != nil {
-		return "", err
-	}
-	if _, err := iss.store.UpdateIssuerState(ctx, enc); err != nil {
-		return "", err
-	}
-	return p.KID, nil
-}
-
-// RetireDueKeys retires every published key that no longer
-// signs and whose successor has signed for longer than the
-// token lifetime plus the retirement margin: by then every
-// token it issued has expired. It returns the retired kids.
-func (iss *Issuer) RetireDueKeys(ctx context.Context) ([]string, error) {
-	st, err := iss.loadState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if st == nil {
-		return nil, nil
-	}
-	signing := st.key(st.SigningKID)
-	if signing == nil || signing.ActivatedAt == 0 {
-		return nil, nil
-	}
-	cutoff := signing.ActivatedAt + int64((tokenLifetime+retireMargin)/time.Second)
-	now := iss.now().Unix()
-	if now < cutoff {
-		return nil, nil
-	}
-	var retired []string
-	for i := range st.Keys {
-		k := &st.Keys[i]
-		if k.RetiredAt == 0 && k.KID != st.SigningKID && k.ActivatedAt != 0 {
-			k.RetiredAt = now
-			retired = append(retired, k.KID)
-		}
-	}
-	if len(retired) == 0 {
-		return nil, nil
-	}
-	enc, err := encodeIssuerState(st)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := iss.store.UpdateIssuerState(ctx, enc); err != nil {
-		return nil, err
-	}
-	return retired, nil
-}
-
-// PendingKID returns the kid of the rotation's pending key, or
-// "" when no rotation is in flight.
-func (iss *Issuer) PendingKID(ctx context.Context) (string, error) {
-	st, err := iss.loadState(ctx)
-	if err != nil {
-		return "", err
-	}
-	if st == nil {
-		return "", nil
-	}
-	if p := st.pendingKey(); p != nil {
-		return p.KID, nil
-	}
-	return "", nil
 }
 
 // jwkThumbprint computes a key's kid as the RFC 7638 JWK
@@ -426,26 +261,23 @@ type discoveryDoc struct {
 	ClaimsSupported                  []string `json:"claims_supported"`
 }
 
-// renderJWKS renders the JWKS document for the published key
-// set of a state, deterministically: the same state renders
-// the same bytes on every node.
+// renderJWKS renders the JWKS document for the state's
+// signing key, deterministically: the same state renders the
+// same bytes on every node.
 func (iss *Issuer) renderJWKS(st *issuerState) ([]byte, error) {
-	doc := jwksDoc{}
-	for _, k := range st.publishedKeys() {
-		key, err := iss.privateKey(&k)
-		if err != nil {
-			return nil, err
-		}
-		pub := &key.PublicKey
-		doc.Keys = append(doc.Keys, jwk{
-			Kty: "RSA",
-			Use: "sig",
-			Kid: k.KID,
-			Alg: signingAlgorithm,
-			N:   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
-			E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
-		})
+	key, err := iss.privateKey(&st.Key)
+	if err != nil {
+		return nil, err
 	}
+	pub := &key.PublicKey
+	doc := jwksDoc{Keys: []jwk{{
+		Kty: "RSA",
+		Use: "sig",
+		Kid: st.Key.KID,
+		Alg: signingAlgorithm,
+		N:   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+		E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
+	}}}
 	return json.Marshal(doc)
 }
 
@@ -471,7 +303,7 @@ func (iss *Issuer) Documents(ctx context.Context) (discovery, jwks []byte, err e
 	if err != nil {
 		return nil, nil, err
 	}
-	if st == nil || len(st.publishedKeys()) == 0 {
+	if st == nil {
 		return nil, nil, nil
 	}
 	jwks, err = iss.renderJWKS(st)
@@ -485,11 +317,11 @@ func (iss *Issuer) Documents(ctx context.Context) (discovery, jwks []byte, err e
 	return discovery, jwks, nil
 }
 
-const registrationGeneratedFrom = "Rendered live by the node from its current configuration, the TLS chain served at the issuer address, and the cluster's standing issuer state, on every rendering."
+const registrationGeneratedFrom = "Rendered live by the node from its current configuration and the cluster's standing issuer state, on every rendering."
 
 // Registration renders the registration information document
-// (both clouds' sections) from the live configuration, chain,
-// key state and documents.
+// (both clouds' sections) from the live configuration, key
+// state and documents.
 func (iss *Issuer) Registration(ctx context.Context) ([]byte, error) {
 	ks, err := iss.KeyState(ctx)
 	if err != nil {
@@ -528,13 +360,10 @@ func (iss *Issuer) Mint(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if st == nil || st.SigningKID == "" {
+	if st == nil {
 		return "", fmt.Errorf("the issuer signing key has not been created yet; the leader creates it in provisioning")
 	}
-	entry := st.key(st.SigningKID)
-	if entry == nil {
-		return "", fmt.Errorf("the stored issuer state names signing key %s, which is not in its key set", st.SigningKID)
-	}
+	entry := &st.Key
 	key, err := iss.privateKey(entry)
 	if err != nil {
 		return "", err
@@ -547,8 +376,8 @@ func (iss *Issuer) Mint(ctx context.Context) (string, error) {
 	header := map[string]any{"alg": signingAlgorithm, "kid": entry.KID, "typ": "JWT"}
 	claims := map[string]any{
 		"iss": iss.cfg.IssuerURL,
-		"sub": iss.cfg.Subject,
-		"aud": iss.cfg.ClientID,
+		"sub": Subject,
+		"aud": ClientID,
 		"iat": now.Unix(),
 		"exp": now.Add(tokenLifetime).Unix(),
 		"jti": hex.EncodeToString(jti[:]),

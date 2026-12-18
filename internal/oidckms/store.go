@@ -111,33 +111,6 @@ func (s *Store) CreateIssuerKey(ctx context.Context, encoded string) (string, er
 	return st.IssuerKey, nil
 }
 
-// UpdateIssuerState replaces the stored issuer state document
-// and returns the value that stands afterwards. It is the
-// write behind the key-rotation transitions, which are
-// read-modify-write steps the leader performs on the standing
-// state: each transition is derived from a fresh Load, is
-// idempotent against the state it produces, and the caller
-// re-reads and re-derives on its next pass, so a leadership
-// change mid-rotation can lose at most the in-flight
-// transition, never corrupt the set: the JWKS and the signing
-// key are always rendered from the one standing document.
-func (s *Store) UpdateIssuerState(ctx context.Context, encoded string) (string, error) {
-	if err := s.ensureRow(ctx); err != nil {
-		return "", err
-	}
-	err := s.DB.Execute(ctx,
-		`UPDATE oidc_kms_state SET issuer_key = ?, updated_at = ? WHERE id = 1`,
-		encoded, s.now().Unix())
-	if err != nil {
-		return "", err
-	}
-	st, err := s.Load(ctx)
-	if err != nil {
-		return "", err
-	}
-	return st.IssuerKey, nil
-}
-
 // IsLeader reports whether the node that owns the given
 // database client currently leads the cluster, judged from the
 // database service's own status: the store's leader node ID

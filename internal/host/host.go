@@ -113,6 +113,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -238,6 +239,16 @@ func ConfigFromEnv() (*Config, error) {
 	oidcCfg, err := oidckms.ConfigFromEnv()
 	if err != nil {
 		return nil, err
+	}
+	if oidcCfg != nil {
+		// The publish directory is fixed inside the node's
+		// data area (user ruling, 2026-12-17), the area the
+		// configuration cache path already names; it is not
+		// separately configured.
+		if c.ConfigCachePath == "" {
+			return nil, fmt.Errorf("RATLS_HOST_CONFIG_CACHE is not set: the OIDC issuer's publish directory is fixed inside the node's data area, which that path names; set it, or switch RATLS_OIDC_KMS off to run without the feature")
+		}
+		oidcCfg.PublishDir = filepath.Join(filepath.Dir(c.ConfigCachePath), oidckms.PublishDirName)
 	}
 	c.OIDCKMS = oidcCfg
 	if v := os.Getenv("RATLS_CHAIN_ID"); v != "" {

@@ -307,11 +307,15 @@ static void run_chain(uint64_t client_id) {
 	char *status = NULL, *err = NULL;
 	if (fw->jwt_status(&status, &err) != 0) { respond(client_id, "ERROR: jwt_status"); return; }
 	char *kid = json_get(status, "kid");
-	char *parn = json_get(status, "provider_arn");
-	char *rarn = json_get(status, "role_arn");
 	char *issuer = json_get(status, "issuer");
 	fw->free_string(status);
-	if (!kid || !parn || !rarn) { respond(client_id, "ERROR: status lacks fields"); return; }
+	if (!kid) { respond(client_id, "ERROR: status lacks fields"); return; }
+	/* The handed-back ARNs are the fixture's own
+	 * configuration, as they are any plugin's: the host
+	 * never carries them. */
+	const char *parn = getenv("RATLS_TEST_PROVIDER_ARN");
+	const char *rarn = getenv("RATLS_TEST_ROLE_ARN");
+	if (!parn || !rarn) { respond(client_id, "ERROR: fixture ARNs unconfigured"); return; }
 
 	char *token = NULL;
 	if (fw->jwt_issue("aliyun", NULL, &token, &err) != 0) { respond(client_id, "ERROR: jwt_issue"); return; }

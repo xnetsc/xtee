@@ -37,22 +37,19 @@ func NewService(cfg *Config, issuer *Issuer) *Service {
 }
 
 // Status is the suite's status answer: whether the feature is
-// configured and ready, which cloud the issuer is registered
-// with, and the registered values a plugin needs to run its
-// own exchange (the provider and role ARNs the operator fed
-// back after registration, surfaced here and in the issuer
-// information). It is the JSON shape both bindings return for
-// the status entry (the C form as text, the Go form as this
-// struct).
+// configured and ready. (The cloud-assigned provider and
+// role ARNs are not part of it: they are the business
+// plugin's own configuration, never the host's — the host
+// only signs and never uses them.) It is the JSON shape
+// both bindings return for the status entry (the C form as
+// text, the Go form as this struct).
 type Status struct {
-	Configured  bool   `json:"configured"`
-	Ready       bool   `json:"ready"`
-	Cloud       string `json:"cloud"`
-	Issuer      string `json:"issuer"`
-	KID         string `json:"kid,omitempty"`
-	ProviderARN string `json:"provider_arn,omitempty"`
-	RoleARN     string `json:"role_arn,omitempty"`
-	Detail      string `json:"detail,omitempty"`
+	Configured bool   `json:"configured"`
+	Ready      bool   `json:"ready"`
+	Cloud      string `json:"cloud"`
+	Issuer     string `json:"issuer"`
+	KID        string `json:"kid,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 // Status reports the standing state, read live: configured is
@@ -61,11 +58,9 @@ type Status struct {
 // exists, so tokens can be issued and verified.
 func (s *Service) Status(ctx context.Context) (*Status, error) {
 	st := &Status{
-		Configured:  true,
-		Cloud:       "aliyun",
-		Issuer:      s.cfg.IssuerURL,
-		ProviderARN: s.cfg.ProviderARN,
-		RoleARN:     s.cfg.RoleARN,
+		Configured: true,
+		Cloud:      "aliyun",
+		Issuer:     s.cfg.IssuerURL,
 	}
 	ks, err := s.issuer.KeyState(ctx)
 	if err != nil {
@@ -96,8 +91,8 @@ func (s *Service) Issue(ctx context.Context, cloud, audience string) (string, er
 	default:
 		return "", fmt.Errorf("unknown cloud %q: this issuer is registered with aliyun and aws", cloud)
 	}
-	if audience != "" && audience != s.cfg.ClientID {
-		return "", fmt.Errorf("audience %q is not the registered client ID %q: tokens are minted for the registered audience only, because the role trust policies pin it", audience, s.cfg.ClientID)
+	if audience != "" && audience != ClientID {
+		return "", fmt.Errorf("audience %q is not the node's client ID %q: tokens are minted for that audience only, because the role trust policies pin it", audience, ClientID)
 	}
 	return s.issuer.Mint(ctx)
 }

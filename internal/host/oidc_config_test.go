@@ -30,11 +30,9 @@ func TestOIDCKMSConfigFromEnv(t *testing.T) {
 	}
 
 	full := map[string]string{
-		"RATLS_OIDC_KMS":         "1",
-		"RATLS_OIDC_ISSUER_URL":  "https://issuer.example.test/oidc",
-		"RATLS_OIDC_CLIENT_ID":   "ratls-node-client",
-		"RATLS_OIDC_SUBJECT":     "ratls-node-cluster",
-		"RATLS_OIDC_PUBLISH_DIR": "/data/publish",
+		"RATLS_OIDC_KMS":          "1",
+		"RATLS_OIDC_ISSUER_URL":   "https://issuer.example.test/oidc",
+		"RATLS_HOST_CONFIG_CACHE": "/data/db/ratls-config.json",
 	}
 	setEnv(full)
 	cfg, err = ConfigFromEnv()
@@ -44,7 +42,7 @@ func TestOIDCKMSConfigFromEnv(t *testing.T) {
 	if cfg.OIDCKMS == nil {
 		t.Fatal("OIDCKMS is nil with the switch on and complete")
 	}
-	if cfg.OIDCKMS.IssuerURL != "https://issuer.example.test/oidc" || cfg.OIDCKMS.PublishDir != "/data/publish" {
+	if cfg.OIDCKMS.IssuerURL != "https://issuer.example.test/oidc" || cfg.OIDCKMS.PublishDir != "/data/db/oidc-publish" {
 		t.Fatalf("OIDCKMS = %+v", cfg.OIDCKMS)
 	}
 

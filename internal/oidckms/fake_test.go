@@ -31,9 +31,6 @@ func (f *fakeDB) Execute(_ context.Context, sql string, params ...any) error {
 			f.issuerKey = params[0].(string)
 		}
 		return nil
-	case strings.Contains(sql, "SET issuer_key = ?"):
-		f.issuerKey = params[0].(string)
-		return nil
 	default:
 		return errUnexpectedSQL(sql)
 	}
@@ -64,12 +61,8 @@ func (e sqlError) Error() string      { return "fakeDB: unexpected SQL: " + stri
 // at the given publish directory.
 func testConfig(publishDir string) *Config {
 	return &Config{
-		IssuerURL:   "https://issuer.example.test/oidc",
-		ClientID:    "ratls-node-client",
-		Subject:     "ratls-node-cluster",
-		ProviderARN: "acs:ram::123456789012:oidc-provider/ratls-node",
-		RoleARN:     "acs:ram::123456789012:role/ratls-node-kms",
-		PublishDir:  publishDir,
+		IssuerURL:  "https://issuer.example.test/oidc",
+		PublishDir: publishDir,
 	}
 }
 

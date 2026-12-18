@@ -42,13 +42,12 @@
 //
 // Persistence discipline (user ruling, 2026-12-17): creating new
 // persistent data in this feature is leader-initiated, exactly
-// as Raft writes are. The signing key's first generation and
-// its rotation transitions happen only on the node that
-// currently leads; the conditional store writes below
-// additionally guarantee that even a leadership race produces
-// exactly one stored key set, the loser adopting the winner's.
-// Reading state and signing tokens are local operations on
-// every node.
+// as Raft writes are. The signing key's generation happens
+// only on the node that currently leads; the conditional
+// store write below additionally guarantees that even a
+// leadership race produces exactly one stored key, the loser
+// adopting the winner's. Reading state and signing tokens
+// are local operations on every node.
 //
 // The design values are the intersection of Alibaba Cloud RAM's
 // and AWS IAM's OIDC federation requirements, each axis at its
@@ -92,58 +91,57 @@ import (
 	"strings"
 )
 
-// Config is the feature's configuration, read from the
-// environment channel the host already uses for its optional
-// features (the RATLS_PUBKEY_LOGIN switch is the model). The
-// feature is absent unless the switch is on; when it is on,
-// every required value must be present and valid, because a
-// half-configured credential chain would otherwise fail later
-// and further from its cause.
+// The feature's fixed values. The client ID and the subject
+// are alignment strings: the clouds impose no constraint on
+// their values beyond their forms, and both sides of the
+// federation must merely carry the same ones, so the node
+// fixes them itself and prints them in the registration
+// information for the operator to copy into the cloud
+// registrations (user ruling, 2026-12-17). They are not
+// configuration, and no environment variable names them.
+const (
+	// ClientID is the audience: the aud claim of every token
+	// and the client ID registered with the providers.
+	ClientID = "ratls-node-client"
+	// Subject is the sub claim of every token: the stable
+	// cluster identity the role trust policies pin.
+	Subject = "ratls-node-cluster"
+)
+
+// PublishDirName is the fixed name of the publish directory
+// inside the node's data area: the directory the node writes
+// the two publishable issuer artifacts into — the discovery
+// document and the JWKS, rendered from the cluster's current
+// issuer state. The deployment copies them to the static
+// hosting at the issuer address whenever they change; the
+// node's registration information and runbook say exactly
+// where they go. The location is fixed, not configured
+// (user ruling, 2026-12-17): the host joins this name to its
+// data area and sets the result as Config.PublishDir.
+const PublishDirName = "oidc-publish"
+
+// Config is the feature's configuration. The environment
+// surface is exactly two values (user rulings, 2026-12-17):
+// the RATLS_OIDC_KMS switch and the issuer URL, both reaching
+// the process as environment passthrough, never baked into a
+// measured manifest, because neither is security material.
+// Everything else the feature needs is either fixed by the
+// node (the client ID and subject above), fixed by place
+// (the publish directory), the cluster's own state (the
+// signing key, generated once by the leader; there is no
+// rotation), or the business plugin's own
+// business (the cloud-assigned ARNs the registration hands
+// back go to the plugin's configuration, never to the host:
+// the host only signs and never uses them).
 type Config struct {
 	// IssuerURL is the issuer identifier: the iss claim of every
 	// token, the base the discovery document and JWKS are served
 	// under, and the value registered in RAM and IAM.
 	IssuerURL string
-	// ClientID is the audience: the aud claim of every token and
-	// the client ID registered with the providers.
-	ClientID string
-	// Subject is the sub claim of every token: the stable
-	// cluster identity the role trust policies pin.
-	Subject string
-	// ProviderARN is the Alibaba RAM ARN of the registered OIDC
-	// identity provider. It is assigned by RAM when the provider
-	// is created, so it is a feedback value, not an
-	// operator-chosen one: the registration information states
-	// where it comes from and that it goes here. The host never
-	// spends it — the business plugin does, in its own
-	// AssumeRoleWithOIDC call — the node carries it so the
-	// value is surfaced to the plugin through the JWT suite's
-	// status answer and the issuer information, and so the
-	// rendered trust policy names the real principal once it is
-	// known. The node runs with it still empty.
-	ProviderARN string
-	// RoleARN is the Alibaba RAM role the tokens assume: also a
-	// feedback value, assigned by RAM when the role is created,
-	// carried and surfaced exactly as ProviderARN is.
-	RoleARN string
-	// PublishDir is the directory the node writes the two
-	// publishable issuer artifacts into — the discovery document
-	// and the JWKS, rendered from the cluster's current issuer
-	// state. The deployment copies them to the static hosting
-	// at the issuer address whenever they change; the node's
-	// registration information and runbook say exactly where
-	// they go.
+	// PublishDir is the publish directory's full path, set by
+	// the host from its data area and PublishDirName; it is
+	// never read from the environment.
 	PublishDir string
-	// RotateKey is the operator's rotation directive: when set
-	// at a start, the leader begins a signing-key rotation on
-	// that start (a new key joins the published set; signing
-	// switches to it only after the new JWKS is verified live
-	// at the issuer address, and the old key leaves the set
-	// after its tokens have all expired). It is a start-time
-	// directive in the environment, like every other operator
-	// input this product takes; leaving it set is harmless, a
-	// rotation already in flight is not doubled.
-	RotateKey bool
 }
 
 // ConfigFromEnv reads the feature configuration from the
@@ -168,43 +166,13 @@ func parseConfig(getenv func(string) string) (*Config, error) {
 		return nil, nil
 	}
 	c := &Config{
-		IssuerURL:   strings.TrimSuffix(getenv("RATLS_OIDC_ISSUER_URL"), "/"),
-		ClientID:    getenv("RATLS_OIDC_CLIENT_ID"),
-		Subject:     getenv("RATLS_OIDC_SUBJECT"),
-		ProviderARN: getenv("RATLS_OIDC_PROVIDER_ARN"),
-		RoleARN:     getenv("RATLS_OIDC_ROLE_ARN"),
-		PublishDir:  getenv("RATLS_OIDC_PUBLISH_DIR"),
+		IssuerURL: strings.TrimSuffix(getenv("RATLS_OIDC_ISSUER_URL"), "/"),
 	}
-	if v := getenv("RATLS_OIDC_ROTATE_KEY"); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return nil, fmt.Errorf("RATLS_OIDC_ROTATE_KEY: %w", err)
-		}
-		c.RotateKey = b
-	}
-	required := []struct {
-		name  string
-		value string
-		what  string
-	}{
-		{"RATLS_OIDC_ISSUER_URL", c.IssuerURL, "the issuer URL: the iss of every token this node signs and the address RAM and IAM register and fetch discovery and JWKS from"},
-		{"RATLS_OIDC_CLIENT_ID", c.ClientID, "the client ID: the aud of every token and the client ID registered with the providers"},
-		{"RATLS_OIDC_SUBJECT", c.Subject, "the subject: the sub of every token, the stable identity the role trust policies pin"},
-		{"RATLS_OIDC_PUBLISH_DIR", c.PublishDir, "the directory the node writes the publishable discovery document and JWKS into, for the deployment to place on the static hosting at the issuer address"},
-	}
-	for _, r := range required {
-		if r.value == "" {
-			return nil, fmt.Errorf("%s is not set: RATLS_OIDC_KMS is on, and %s is required for the credential chain; set it, or switch RATLS_OIDC_KMS off to run without the feature", r.name, r.what)
-		}
+	if c.IssuerURL == "" {
+		return nil, fmt.Errorf("RATLS_OIDC_ISSUER_URL is not set: RATLS_OIDC_KMS is on, and the issuer URL (the iss of every token this node signs and the address RAM and IAM register and fetch discovery and JWKS from) is required for the credential chain; set it, or switch RATLS_OIDC_KMS off to run without the feature")
 	}
 	if err := validateIssuerURL(c.IssuerURL); err != nil {
 		return nil, fmt.Errorf("RATLS_OIDC_ISSUER_URL: %w", err)
-	}
-	if err := validateClientID(c.ClientID); err != nil {
-		return nil, fmt.Errorf("RATLS_OIDC_CLIENT_ID: %w", err)
-	}
-	if len(c.Subject) > 128 || strings.ContainsAny(c.Subject, " \t\r\n") {
-		return nil, fmt.Errorf("RATLS_OIDC_SUBJECT: the subject must be a single token of at most 128 characters without whitespace, got %q", c.Subject)
 	}
 	return c, nil
 }
@@ -238,29 +206,6 @@ func validateIssuerURL(raw string) error {
 	}
 	if p := u.Port(); p != "" {
 		return fmt.Errorf("the issuer URL must not carry an explicit port (got %s): IAM's provider URL rules say the URL should not contain a port number, so the issuer must be served on the https default port", p)
-	}
-	return nil
-}
-
-// validateClientID enforces Alibaba's client ID format, the
-// stricter of the two clouds' (IAM sets no format, only a 255
-// character cap): at most 128 characters, letters, digits and
-// the specials . - _ : /, not starting with a special.
-func validateClientID(id string) error {
-	if len(id) > 128 {
-		return fmt.Errorf("the client ID is %d characters; RAM caps a client ID at 128", len(id))
-	}
-	const specials = ".-_:/"
-	for i, r := range id {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case strings.ContainsRune(specials, r):
-			if i == 0 {
-				return fmt.Errorf("the client ID must not start with the special character %q (RAM's format rule)", r)
-			}
-		default:
-			return fmt.Errorf("the client ID contains %q; RAM allows letters, digits and the specials . - _ : / only", r)
-		}
 	}
 	return nil
 }

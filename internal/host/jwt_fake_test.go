@@ -55,9 +55,6 @@ func (f *jwtFakeDB) Execute(_ context.Context, sql string, params ...any) error 
 			f.issuerKey = params[0].(string)
 		}
 		return nil
-	case strings.Contains(sql, "SET issuer_key = ?"):
-		f.issuerKey = params[0].(string)
-		return nil
 	default:
 		return fmt.Errorf("jwtFakeDB: unexpected SQL: %s", sql)
 	}
@@ -154,7 +151,7 @@ type jwtFakeCloud struct {
 }
 
 func newJWTFakeCloud(t *testing.T, hosting *jwtHosting, cfg *oidckms.Config) *jwtFakeCloud {
-	c := &jwtFakeCloud{hosting: hosting, issuerURL: cfg.IssuerURL, clientID: cfg.ClientID, subject: cfg.Subject, creds: map[string]string{}}
+	c := &jwtFakeCloud{hosting: hosting, issuerURL: cfg.IssuerURL, clientID: oidckms.ClientID, subject: oidckms.Subject, creds: map[string]string{}}
 	c.srv = httptest.NewServer(http.HandlerFunc(c.handle))
 	t.Cleanup(c.srv.Close)
 	return c
@@ -444,19 +441,15 @@ func setupJWT(t *testing.T) *jwtTestSetup {
 	dir := t.TempDir()
 	hosting := newJWTHosting(t)
 	cfg := &oidckms.Config{
-		IssuerURL:   hosting.srv.URL + "/oidc",
-		ClientID:    "ratls-node-client",
-		Subject:     "ratls-node-cluster",
-		ProviderARN: "acs:ram::123456789012:oidc-provider/ratls-node",
-		RoleARN:     "acs:ram::123456789012:role/ratls-node-kms",
-		PublishDir:  filepath.Join(dir, "publish"),
+		IssuerURL:  hosting.srv.URL + "/oidc",
+		PublishDir: filepath.Join(dir, "publish"),
 	}
 	store := &oidckms.Store{DB: &jwtFakeDB{}}
 	if err := store.EnsureSchema(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	issuer := oidckms.NewIssuer(cfg, store)
-	if _, err := issuer.CreateInitialKey(context.Background()); err != nil {
+	if _, err := issuer.CreateKey(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := issuer.PublishArtifacts(context.Background()); err != nil {
@@ -469,6 +462,12 @@ func setupJWT(t *testing.T) *jwtTestSetup {
 	frameworkServices.db = nil
 	t.Cleanup(func() { frameworkServices.jwt = nil })
 	t.Setenv("RATLS_TEST_CLOUD_URL", cloud.srv.URL)
+	// The registration's handed-back ARNs are the fixture's
+	// own configuration now (the host never carries them):
+	// the harness hands them to the fixture as its operator
+	// would.
+	t.Setenv("RATLS_TEST_PROVIDER_ARN", "acs:ram::123456789012:oidc-provider/ratls-node")
+	t.Setenv("RATLS_TEST_ROLE_ARN", "acs:ram::123456789012:role/ratls-node-kms")
 	t.Setenv("RATLS_TEST_AAP", "fixture-aap")
 	return &jwtTestSetup{cfg: cfg, issuer: issuer, hosting: hosting, cloud: cloud}
 }

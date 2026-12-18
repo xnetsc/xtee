@@ -44,7 +44,7 @@ func newTestRig(t *testing.T) *testRig {
 	rig.km = NewKeyManager(cfg, rig.issuer)
 	rig.km.IsLeader = func(context.Context) (bool, error) { return rig.leader, nil }
 	rig.km.Logf = func(string, ...any) {}
-	rig.verifier = &tokenVerifier{hosting: rig.hosting, issuerURL: cfg.IssuerURL, clientID: cfg.ClientID, subject: cfg.Subject}
+	rig.verifier = &tokenVerifier{hosting: rig.hosting, issuerURL: cfg.IssuerURL, clientID: ClientID, subject: Subject}
 	return rig
 }
 
@@ -162,27 +162,13 @@ func TestTokenNegativeCases(t *testing.T) {
 		t.Fatal("an expired token verified")
 	}
 
-	// Wrong audience: same key, a configuration naming another
-	// client ID.
-	other := *rig.cfg
-	other.ClientID = "someone-else"
-	issOther := NewIssuer(&other, rig.store)
-	issOther.Now = rig.issuer.Now
-	tokOtherAud, err := issOther.Mint(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rig.verifier.verify(tokOtherAud); err == nil {
-		t.Fatal("a token for another audience verified")
-	}
-
 	// Wrong key: a second cluster with its own key mints a
 	// token the first cluster's JWKS does not carry.
 	db2 := &fakeDB{}
 	store2 := testStore(db2)
 	iss2 := NewIssuer(rig.cfg, store2)
 	iss2.Now = rig.issuer.Now
-	if _, err := iss2.CreateInitialKey(ctx); err != nil {
+	if _, err := iss2.CreateKey(ctx); err != nil {
 		t.Fatal(err)
 	}
 	tokWrongKey, err := iss2.Mint(ctx)
@@ -191,81 +177,6 @@ func TestTokenNegativeCases(t *testing.T) {
 	}
 	if err := rig.verifier.verify(tokWrongKey); err == nil {
 		t.Fatal("a token signed by an unpublished key verified")
-	}
-}
-
-func TestRotationSequence(t *testing.T) {
-	rig := newTestRig(t)
-	rig.createKey(t)
-	ctx := context.Background()
-	oldKID := mustKID(t, rig)
-	rig.cfg.RotateKey = true
-
-	// Begin: the new key joins the JWKS; signing stays old.
-	if err := rig.km.Step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	pending, err := rig.issuer.PendingKID(ctx)
-	if err != nil || pending == "" {
-		t.Fatalf("pending = %q, %v", pending, err)
-	}
-	if got := mustKID(t, rig); got != oldKID {
-		t.Fatalf("signing switched to %s before publication", got)
-	}
-	if _, err := rig.issuer.PublishArtifacts(ctx); err != nil {
-		t.Fatal(err)
-	}
-	_, jwks, err := rig.issuer.Documents(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(jwks), pending) || !strings.Contains(string(jwks), oldKID) {
-		t.Fatal("the enlarged JWKS does not carry both keys")
-	}
-
-	// Activation is refused while the published JWKS (still the
-	// old one at the hosting) lacks the pending key.
-	if err := rig.km.Step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := mustKID(t, rig); got != oldKID {
-		t.Fatal("signing switched before the new key was live in the published JWKS")
-	}
-
-	// Publish the enlarged JWKS; activation follows, and new
-	// tokens verify against the published set.
-	rig.hosting.publishFromDir(t, rig.cfg.PublishDir)
-	if err := rig.km.Step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := mustKID(t, rig); got != pending {
-		t.Fatalf("signing key = %s, want the rotated %s", got, pending)
-	}
-	tok, err := rig.issuer.Mint(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rig.verifier.verify(tok); err != nil {
-		t.Fatalf("post-rotation token does not verify: %v", err)
-	}
-
-	// After the overlap, the old key retires and leaves the
-	// JWKS. (The rotation directive is cleared first: leaving
-	// it set would direct a further rotation, by design.)
-	rig.cfg.RotateKey = false
-	rig.now = rig.now.Add(tokenLifetime + retireMargin + time.Minute)
-	if err := rig.km.Step(ctx); err != nil {
-		t.Fatal(err)
-	}
-	_, jwks, err = rig.issuer.Documents(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(jwks), oldKID) {
-		t.Fatal("the retired key is still in the JWKS")
-	}
-	if !strings.Contains(string(jwks), pending) {
-		t.Fatal("the current key left the JWKS")
 	}
 }
 
@@ -327,11 +238,11 @@ func TestRegistrationCompleteness(t *testing.T) {
 	// Trust policies pin iss, aud and sub; both clouds' forms
 	// and the whole follow-on flow are present.
 	for _, want := range []string{
-		cfg.IssuerURL, cfg.ClientID, cfg.Subject,
+		cfg.IssuerURL, ClientID, Subject,
 		"sts:AssumeRoleWithOIDC", "oidc:iss", "oidc:aud", "oidc:sub",
 		"kms:CreateClientKey", "kms:CreateKey", "kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey",
 		"sts:AssumeRoleWithWebIdentity",
-		"RATLS_OIDC_PROVIDER_ARN", "RATLS_OIDC_ROLE_ARN",
+		"the business plugin's own configuration",
 		AliyunDiscoveryFile, AliyunJWKSFile, AWSDiscoveryFile, AWSJWKSFile,
 		cfg.IssuerURL + "/.well-known/openid-configuration",
 		cfg.IssuerURL + "/.well-known/jwks.json",
@@ -476,4 +387,111 @@ func TestThreeSurfaceByteIdentity(t *testing.T) {
 func readAll(resp *http.Response) ([]byte, error) {
 	defer resp.Body.Close()
 	return io.ReadAll(resp.Body)
+}
+
+// TestMaterialFollowsStateFreshly pins the two output rules
+// (user rulings, 2026-12-17): the registration render — the
+// startup print's and the registration endpoint's one source —
+// is generated from the standing state on every read, never
+// from a cached render or a cached key state; and generation
+// plus publication put the current material on screen (the
+// render) and in the publish directory, including after the
+// state is wiped and the leader generates a new key, when the
+// new key's material replaces the old everywhere.
+func TestMaterialFollowsStateFreshly(t *testing.T) {
+	dir := t.TempDir()
+	publish := filepath.Join(dir, "publish")
+	cfg := testConfig(publish)
+	ctx := context.Background()
+	leader := func(context.Context) (bool, error) { return true, nil }
+
+	newSide := func() (*Issuer, *KeyManager) {
+		iss := NewIssuer(cfg, testStore(&fakeDB{}))
+		km := NewKeyManager(cfg, iss)
+		km.IsLeader = leader
+		km.Logf = func(string, ...any) {}
+		return iss, km
+	}
+	kidOf := func(iss *Issuer) string {
+		ks, err := iss.KeyState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ks.KID
+	}
+	jwksFile := func() string {
+		b, err := os.ReadFile(filepath.Join(publish, AliyunJWKSFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	iss1, km1 := newSide()
+	doc, err := iss1.Registration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "not created yet") {
+		t.Fatal("a render before generation does not report the key as not created")
+	}
+	if err := km1.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	kid1 := kidOf(iss1)
+	if kid1 == "" {
+		t.Fatal("the leader pass created no key")
+	}
+	if _, err := iss1.PublishArtifacts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	doc, err = iss1.Registration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), kid1) || !strings.Contains(jwksFile(), kid1) {
+		t.Fatal("after generation, the render or the published JWKS lacks the new kid")
+	}
+
+	// Wipe the state: a fresh side over an empty store and
+	// the same publish directory. The first render reports
+	// not created and names no old kid (nothing is cached);
+	// generation creates a different key; after publication
+	// the render and the files carry the new kid and the old
+	// kid is gone from both.
+	iss2, km2 := newSide()
+	doc, err = iss2.Registration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), "not created yet") || strings.Contains(string(doc), kid1) {
+		t.Fatal("after a state wipe, the render is not freshly from the empty state")
+	}
+	if err := km2.Step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	kid2 := kidOf(iss2)
+	if kid2 == "" || kid2 == kid1 {
+		t.Fatalf("after a state wipe, kid = %q, want a new key different from %q", kid2, kid1)
+	}
+	if _, err := iss2.PublishArtifacts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	doc, err = iss2.Registration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(doc), kid2) || strings.Contains(string(doc), kid1) {
+		t.Fatal("after regeneration, the render does not carry exactly the new kid")
+	}
+	if got := jwksFile(); !strings.Contains(got, kid2) || strings.Contains(got, kid1) {
+		t.Fatal("after regeneration, the published JWKS does not carry exactly the new kid")
+	}
+	reg, err := os.ReadFile(filepath.Join(publish, AliyunRegistrationFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(reg), kid2) || strings.Contains(string(reg), kid1) {
+		t.Fatal("after regeneration, the published registration file does not carry exactly the new kid")
+	}
 }

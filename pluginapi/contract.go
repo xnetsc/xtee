@@ -297,16 +297,17 @@ const (
 )
 
 // JWTStatus is the status answer of the JWT interface suite:
-// the Go form of the JSON object jwt_status returns.
+// the Go form of the JSON object jwt_status returns. (The
+// cloud-assigned provider and role ARNs are not part of it:
+// they belong to the business plugin's own configuration,
+// never to the host, which only signs.)
 type JWTStatus struct {
-	Configured  bool   `json:"configured"`
-	Ready       bool   `json:"ready"`
-	Cloud       string `json:"cloud"`
-	Issuer      string `json:"issuer"`
-	KID         string `json:"kid,omitempty"`
-	ProviderARN string `json:"provider_arn,omitempty"`
-	RoleARN     string `json:"role_arn,omitempty"`
-	Detail      string `json:"detail,omitempty"`
+	Configured bool   `json:"configured"`
+	Ready      bool   `json:"ready"`
+	Cloud      string `json:"cloud"`
+	Issuer     string `json:"issuer"`
+	KID        string `json:"kid,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 // QueryResult is the result of DBQuery: the Go form of the JSON

@@ -28,10 +28,6 @@ func TestServiceSuite(t *testing.T) {
 	if !st.Configured || !st.Ready || st.Cloud != "aliyun" || st.KID != mustKID(t, rig) {
 		t.Fatalf("status = %+v", st)
 	}
-	if st.ProviderARN != rig.cfg.ProviderARN || st.RoleARN != rig.cfg.RoleARN {
-		t.Fatalf("status does not surface the registered ARNs: %+v", st)
-	}
-
 	// Issue for both clouds and the default audience; the
 	// token decodes to the registered claims and verifies
 	// under the published JWKS (holder-side).
@@ -56,7 +52,7 @@ func TestServiceSuite(t *testing.T) {
 		if err := json.Unmarshal(claimsRaw, &claims); err != nil {
 			t.Fatal(err)
 		}
-		if claims.Iss != rig.cfg.IssuerURL || claims.Aud != rig.cfg.ClientID || claims.Sub != rig.cfg.Subject {
+		if claims.Iss != rig.cfg.IssuerURL || claims.Aud != ClientID || claims.Sub != Subject {
 			t.Fatalf("claims = %+v", claims)
 		}
 		if err := rig.verifier.verify(tok); err != nil {
@@ -67,7 +63,7 @@ func TestServiceSuite(t *testing.T) {
 	if _, err := svc.Issue(ctx, "gcp", ""); err == nil {
 		t.Fatal("issue for an unknown cloud was not refused")
 	}
-	if _, err := svc.Issue(ctx, "", "someone-else"); err == nil || !strings.Contains(err.Error(), "registered") {
+	if _, err := svc.Issue(ctx, "", "someone-else"); err == nil || !strings.Contains(err.Error(), "not the node's client ID") {
 		t.Fatalf("issue for an unregistered audience: %v", err)
 	}
 
