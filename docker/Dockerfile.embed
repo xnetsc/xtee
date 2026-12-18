@@ -1,0 +1,212 @@
+# Deployment packaging for the plugin interface's second form
+# (the embedded form): the embedding host program and the
+# framework library it loads, in one enclave whose entrypoint
+# is the host program. This file is the embedded form's own
+# packaging; the combined node's Dockerfile is a separate file
+# and neither refers to the other.
+# Build from the repository root:
+#
+#   docker build -f docker/Dockerfile.embed --target embed -t ratls-embed:latest .
+#
+# docker/build-embed.sh builds everything, including the
+# measurement artifacts.
+
+# ---------------------------------------------------------------------------
+# Go build: the payload pair, the embedding host program and
+# the framework library it loads, in the one build route the
+# mechanism declaration names (EMBED_MECHANISM, passed by
+# docker/build-embed.sh from the deployment configuration):
+#
+#   capi      the library is built with -buildmode=c-shared
+#             (cmd/ratls-embed-capi) and the host example
+#             (examples/embed-host/capi) loads it with dlopen
+#   goplugin  the library is built with -buildmode=plugin
+#             (cmd/ratls-embed-goplugin) and the host example
+#             (examples/embed-host/goplugin) loads it with
+#             plugin.Open
+#
+# The pair is staged under the uniform names the manifest
+# template names, /app/embed-host and /app/ratls-embed.so,
+# whichever route produced them: the enclave's layout does
+# not depend on the route, only the binaries' contents do.
+# ---------------------------------------------------------------------------
+FROM docker.io/library/golang:1.27-bookworm AS go-build
+# The archive hosts are swapped for a fast mirror before the
+# first apt-get: same suites and paths, only the host changes
+# (mirrors.aliyun.com serves the debian and debian-security
+# trees under the same paths deb.debian.org and
+# security.debian.org use).
+RUN set -e; for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+      if [ -f "$f" ]; then \
+        sed -i -e 's|http://deb.debian.org|http://mirrors.aliyun.com|g' \
+               -e 's|http://security.debian.org|http://mirrors.aliyun.com|g' "$f"; \
+      fi; \
+    done
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+# The host's CA bundle, staged by docker/build-embed.sh next
+# to the patched Gramine tree: a build machine behind a
+# TLS-intercepting egress proxy trusts that proxy through its
+# own CA store, and the fetches inside this build must verify
+# through the same bundle (the gramine-base stage installs it
+# the same way).
+COPY docker/.ca/ca-certificates.crt /usr/local/share/ca-certificates/host-egress-ca.crt
+RUN update-ca-certificates
+WORKDIR /src
+COPY . .
+# The module graph is downloaded inside this build, so the
+# machine running docker/build-embed.sh needs no Go toolchain
+# of its own; after the download, the stage builds offline in
+# module mode. It must not build in vendor mode, for the
+# reason the combined node's build records: a Go plugin
+# resolves the contract package (embedapi) through its own
+# module's replace directive, and plugin.Open's build-identity
+# check requires the host and the library to have resolved it
+# to the same source. In module mode both sides do.
+# The download goes through a fast module proxy; after it,
+# GOPROXY is switched off below and the stage builds offline.
+ENV GOPROXY=https://goproxy.cn,direct
+RUN go mod download
+ENV GOPROXY=off GOFLAGS=-mod=mod
+ARG EMBED_MECHANISM=capi
+RUN if [ "$EMBED_MECHANISM" = "capi" ]; then \
+      go build -buildmode=c-shared -o /out/ratls-embed.so ./cmd/ratls-embed-capi \
+      && go build -o /out/embed-host ./examples/embed-host/capi; \
+    elif [ "$EMBED_MECHANISM" = "goplugin" ]; then \
+      go build -buildmode=plugin -o /out/ratls-embed.so ./cmd/ratls-embed-goplugin \
+      && go build -o /out/embed-host ./examples/embed-host/goplugin; \
+    else \
+      echo "unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin)" >&2; exit 1; \
+    fi
+
+# ---------------------------------------------------------------------------
+# Gramine base: the same base the combined node's packaging
+# builds (the patched Gramine release asset over an Ubuntu
+# base with its tooling). The two forms' images share the
+# base's construction; each Dockerfile carries its own copy
+# of the stage because a Dockerfile cannot import another.
+# ---------------------------------------------------------------------------
+FROM docker.io/library/ubuntu:24.04 AS gramine-base
+RUN set -e; for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do \
+      if [ -f "$f" ]; then \
+        sed -i -e 's|http://archive.ubuntu.com|http://mirrors.aliyun.com|g' \
+               -e 's|http://security.ubuntu.com|http://mirrors.aliyun.com|g' "$f"; \
+      fi; \
+    done
+COPY docker/.ca/ca-certificates.crt /usr/local/share/ca-certificates/host-egress-ca.crt
+RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-certificates lsb-release libcurl4 libprotobuf-c1 python3 python3-click python3-cryptography python3-jinja2 python3-pyelftools python3-tomli python3-tomli-w python3-voluptuous \
+ && update-ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+COPY docker/.gramine/ /
+
+# ---------------------------------------------------------------------------
+# Embedded-form image: the payload pair under /app, the
+# rendered manifest, and the entrypoint that runs the pair
+# under Gramine. The SGX platform libraries the enclave
+# loader itself needs are installed (the untrusted runtime).
+#
+# The AESM service ships inside the image, as it does in the
+# combined node's: the enclave loader reaches it through its
+# socket when the enclave loads, whether or not the payload
+# ever requests a quote (measured on SGX hardware: without
+# the service reachable, load_enclave fails before the
+# payload starts). The entrypoint starts it inside the
+# container before the loader. A run machine provides the
+# SGX devices only; no host AESM service is expected. The
+# DCAP quote provider library ships too, with the QCNL
+# configuration baked to the Intel PCS endpoint exactly as
+# the node's stage bakes it, so the service's quote plugins
+# load against a complete configuration.
+# ---------------------------------------------------------------------------
+FROM gramine-base AS embed
+RUN mkdir -p /etc/apt/keyrings \
+ && curl -fsSL https://download.01.org/intel-sgx/sgx_repo/ubuntu/intel-sgx-deb.key | gpg --dearmor -o /etc/apt/keyrings/intel-sgx.gpg \
+ && echo "deb [signed-by=/etc/apt/keyrings/intel-sgx.gpg] https://download.01.org/intel-sgx/sgx_repo/ubuntu noble main" > /etc/apt/sources.list.d/intel-sgx.list \
+ && apt-get update && apt-get install -y --no-install-recommends \
+      libsgx-urts libsgx-enclave-common \
+      sgx-aesm-service libsgx-aesm-pce-plugin libsgx-aesm-ecdsa-plugin libsgx-aesm-quote-ex-plugin \
+      libsgx-dcap-default-qpl \
+ && rm -rf /var/lib/apt/lists/*
+RUN sed -i -E 's|"pccs_url": "[^"]*"|"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"|' /etc/sgx_default_qcnl.conf \
+ && grep -q '"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"' /etc/sgx_default_qcnl.conf \
+ && cp /etc/sgx_default_qcnl.conf /etc/sgx_default_qpl.conf
+ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
+ARG REGISTRY_RPC=http://127.0.0.1:8545
+ARG EMBED_MECHANISM=capi
+ARG DEBUG=
+ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC \
+    EMBED_MECHANISM=$EMBED_MECHANISM DEBUG=$DEBUG
+WORKDIR /app
+COPY --from=go-build /out/embed-host /app/embed-host
+COPY --from=go-build /out/ratls-embed.so /app/ratls-embed.so
+COPY docker/manifests/embed.manifest.template /app/embed.manifest.template
+COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
+COPY docker/run-embed.sh /app/run.sh
+# The CA root bundle at /etc/ssl/certs/ca-certificates.crt
+# comes from the base image's ca-certificates package; the
+# trusted-file generator takes it as a named required input,
+# so a build without it fails there, naming the file.
+RUN chmod +x /app/run.sh && mkdir -p /data \
+ && python3 /tmp/gen-trusted-files.py \
+      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
+      --app-dir /app \
+      --program embed-host \
+      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
+      > /tmp/trusted_files.txt \
+ && cp /tmp/trusted_files.txt /app/trusted-files.txt \
+ && gramine-manifest \
+      -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
+      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
+      -Darch_libdir=/lib/x86_64-linux-gnu \
+      /app/embed.manifest.template /app/embed.manifest
+RUN --mount=type=secret,id=enclave_key \
+    if [ -f /run/secrets/enclave_key ]; then \
+      gramine-sgx-sign --manifest /app/embed.manifest --key /run/secrets/enclave_key \
+        --output /app/embed.manifest.sgx; \
+    fi
+ENTRYPOINT ["/app/run.sh"]
+
+# ---------------------------------------------------------------------------
+# Artifacts: the signed SGX manifest and this form's one
+# measurement. Extracted by docker/build-embed.sh.
+# ---------------------------------------------------------------------------
+FROM gramine-base AS artifacts-build
+ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
+ARG REGISTRY_RPC=http://127.0.0.1:8545
+ARG EMBED_MECHANISM=capi
+ARG DEBUG=
+ENV DEBUG=$DEBUG
+WORKDIR /work
+COPY --from=go-build /out/embed-host /work/embed/embed-host
+COPY --from=go-build /out/ratls-embed.so /work/embed/ratls-embed.so
+# The manifest template names the binaries by their runtime
+# paths under /app (see sgx.trusted_files in the template), so
+# the same files must also exist at those paths in this
+# stage, or gramine-manifest cannot hash them when expanding
+# trusted files.
+COPY --from=go-build /out/embed-host /app/embed-host
+COPY --from=go-build /out/ratls-embed.so /app/ratls-embed.so
+COPY docker/manifests/ /work/manifests/
+COPY docker/measure.py /work/measure.py
+COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
+RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
+ && cp /run/secrets/enclave_key /work/enclave-key.pem \
+ && cd /work/embed \
+ && python3 /tmp/gen-trusted-files.py \
+      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
+      --app-dir /app \
+      --program embed-host \
+      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
+      > /tmp/trusted_files.txt \
+ && gramine-manifest \
+      -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
+      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
+      -Darch_libdir=/lib/x86_64-linux-gnu \
+      /work/manifests/embed.manifest.template embed.manifest \
+ && gramine-sgx-sign --manifest embed.manifest --key /work/enclave-key.pem --output embed.manifest.sgx \
+ && cp /work/embed/embed.manifest.sgx /work/embed/embed.sig /work/out/ \
+ && python3 /work/measure.py /work/embed/embed.sig > /work/out/measurements.json \
+ && cat /work/out/measurements.json
+
+FROM scratch AS artifacts
+COPY --from=artifacts-build /work/out/ /

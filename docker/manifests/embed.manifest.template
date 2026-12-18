@@ -1,0 +1,148 @@
+# Gramine manifest template for the plugin interface's second
+# form (the embedded form): one enclave running exactly one
+# process, the embedding host program, which loads the
+# framework library beside it and drives it through the
+# bootstrap the library exports. The main executable is the
+# host program, not a framework binary: whose code the
+# enclave runs is the host's, and the framework is present as
+# the library the host loads.
+#
+# Filesystem layout, per the deployment rules:
+#   - program files are integrity-protected by the manifest
+#     (sgx.trusted_files below): the host program, the
+#     framework library, and their full DT_NEEDED closure as
+#     the enclave's loader resolves it. The measurement
+#     therefore covers both sides of this form at once: the
+#     host program the deployment ships and the framework
+#     library it loads. Neither side can be replaced without
+#     changing the measurement.
+#   - the CA root bundle the framework's TLS verification
+#     reads is mounted at its canonical path and is
+#     integrity-protected the same way: it is a trust anchor,
+#     so it is measured, never passed through (contrast the
+#     resolver configuration below, which is deployment
+#     property and unmeasured),
+#   - the only writable path is /data, an encrypted mount
+#     holding the node's data (its database files, its
+#     database socket and its node identity), sealed with
+#     the MRENCLAVE key. The host hands a directory under it
+#     to the bootstrap as the node's data area. Scratch
+#     space lives there too (TMPDIR below): this mount is
+#     the enclave's only writable one.
+#   - there are no other writable or encrypted paths, and no
+#     /qcnl mount: nothing in this form publishes a value
+#     out of the enclave to a container entrypoint, because
+#     there is no boot layer separate from the host program
+#     itself.
+#
+# Deployment configuration reaches the host program through
+# this manifest's own channels, the same channels the first
+# form uses: the loader.argv below carries the framework
+# library's path (the host example's one argument), and the
+# loader.env entries carry the chain values the host hands
+# to the bootstrap as the node's configuration (the
+# registry RPC endpoint and the registry contract address).
+# The data area needs no value: it is the /data mount, and
+# the host names a directory under it. Which host program
+# and which library may be run is decided by what the
+# deployment stages into /app, protected by this manifest.
+# Rendered with gramine-manifest; defines: registry_rpc,
+# contract_addr, trusted_files (the exact trusted-file
+# entries for this image, generated at build time by
+# docker/gen-trusted-files.py: the host program and the
+# framework library, their full DT_NEEDED closure as the
+# enclave's loader resolves it, and the CA root bundle, the
+# one file the runtime opens beyond that closure; nothing
+# else). When rendered with DIRECT=1 in the environment and
+# DATA_KEY_MODE=plain, /data is a plain mount for
+# direct-mode runs. When rendered with DEBUG=1 in the
+# environment, the enclave is signed in debug mode (a
+# test-build option; the delivered build never sets it).
+
+libos.entrypoint = "/app/embed-host"
+loader.log_level = "error"
+
+# Gramine's flock returns ENOSYS unless this is set, and bbolt
+# (the database's storage engine, which the framework runs
+# in-process in this form exactly as in the first form)
+# cannot open its file without flock; with it, flock is
+# emulated inside the enclave.
+sys.experimental__enable_flock = true
+
+loader.argv = [
+  "embed-host",
+  "/app/ratls-embed.so",
+]
+
+loader.env.HOME = "/data"
+# The enclave's only writable mount is /data, so the host
+# program's scratch directory is there: temporary files the
+# host or the framework create land on the encrypted mount,
+# never on a host-visible path.
+loader.env.TMPDIR = "/data"
+# The node's chain configuration, carried for the host
+# program to hand to the bootstrap (the embedded Config's
+# registry RPC endpoint and registry contract address).
+# Both values are baked in and measured, exactly as the
+# first form bakes its bootstrap configuration into its
+# manifest; configuration adopted later is a matter between
+# the host program and the framework, inside the enclave.
+loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
+loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/lib64", uri = "file:/lib64" },
+  { path = "/usr/lib", uri = "file:/usr/lib" },
+  { path = "/app", uri = "file:/app" },
+  { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:/etc/ssl/certs/ca-certificates.crt" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/data", uri = "file:/data" },
+{% else %}
+  { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
+]
+
+sgx.trusted_files = [
+{{ trusted_files }}
+]
+
+# The container runtime's resolver configuration must be
+# readable inside the enclave: it is mounted above, and SGX
+# additionally requires every openable file to be listed here
+# or in trusted_files. Without this entry the file cannot be
+# opened and name resolution silently falls back to default
+# nameservers. The file is passed through unmeasured on
+# purpose: which resolver the deployment uses is a property
+# of the runtime environment, not of the measured set.
+sgx.allowed_files = [
+  "file:/etc/resolv.conf",
+{% if env.get('DIRECT') == '1' %}
+  # In direct mode the LibOS applies these lists too: without
+  # the entry below the host program can neither create its
+  # scratch directory nor write the node's data under the
+  # plain data mount (in SGX mode the data mount is the
+  # encrypted one and needs no entry).
+  "file:/data/",
+{% endif %}
+]
+
+# The CA root bundle mounted above is deliberately not in
+# allowed_files: it is in the generated trusted_files, with
+# its hash, because it decides which certificate authorities
+# the framework's TLS verification of the chain and identity
+# endpoints trusts. A bundle the host could replace without
+# changing the measurement would let the host substitute the
+# verification results, so the bundle is part of the measured
+# set and any change to it changes the measurement.
+
+sgx.enclave_size = "1024G"
+sgx.max_threads = 32
+sgx.edmm_enable = true
+sgx.remote_attestation = "dcap"
+sgx.use_exinfo = true
+{% if env.get('DEBUG') == '1' %}
+sgx.debug = true
+{% endif %}

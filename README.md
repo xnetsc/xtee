@@ -40,7 +40,7 @@ The framework host is the node's gateway to the application clients. It authenti
 | `pluginapi` | the plugin contracts between host and business library: the C interface header and the Go contract module |
 | `examples/business-plugin-go` | reference business library: an independent Go project, one logic in both build forms |
 | `contracts` | the registry contract and its Hardhat tests |
-| `docker` | image packaging: Dockerfile, build and finalize scripts, manifest, start scripts |
+| `docker` | image packaging for both forms: the combined node's Dockerfile, build and finalize scripts, manifest and start scripts, and the embedded form's own parallel set (Dockerfile.embed, build-embed, finalize-embed, start-embed and start-embed-direct, and its own manifest template under `docker/manifests`) |
 | `scripts` | end to end tests and performance tests |
 | `tools` | test and benchmark helpers, and the operator tools of a deployment: `contract-calls` renders the unsigned contract payloads during the build, `contract-deploy` deploys the contract and broadcasts its setup calls with the operator's key |
 

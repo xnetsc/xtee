@@ -67,6 +67,7 @@ _testmain.go
 vendor/
 node_modules/
 docker/dist/
+docker/dist-embed/
 docker/.ca/
 docker/.gramine/
 contracts/artifacts/

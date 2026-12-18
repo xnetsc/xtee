@@ -1,0 +1,1210 @@
+#!/bin/bash
+# ratls-embed-host -- the host-native entry program for the
+# embedded (library) form of the ratls framework: it runs an
+# embedding host program, with the framework loaded into it
+# as a library, directly on an SGX host, with no container.
+# It is part of the host environment, not of the application
+# payload: deploy/host-embed/ratls-embed-host.sh installs it
+# (with the manifest template it renders) at a fixed location
+# and links it into PATH, and the deployment system (Spug)
+# only pushes the program binaries and calls this entry by
+# its bare name.
+#
+# In this form the payload is a pair: the embedding host
+# program (the enclave's entrypoint; the example host program
+# in examples/embed-host is the reference instance) and the
+# framework library ratls-embed.so it loads. The measurement
+# covers both, together with their dependency closure.
+#
+# What the entry owns (the deployment system does none of
+# this: it transfers files and runs one command that must
+# return):
+#   * the payload's run location: the deployment system drops
+#     the binaries wherever it is configured to (its drop
+#     point is only a staging input, named by start's source
+#     argument or its SPUG_DST_DIR); the entry copies them
+#     into the environment's fixed run location and watches
+#     that location, deciding by content hash whether the
+#     payload changed. The hash, the records, the render and
+#     the enclave all anchor on the run location;
+#   * rendering the installed manifest template against the
+#     current payload and signing it with the host's operator
+#     signing key;
+#   * starting, stopping and supervising the enclave (the
+#     gramine-sgx loader process);
+#   * takeover: a new instance started while an old one is
+#     recorded alive treats its own launch as a deployment
+#     takeover (that is what a push followed by a launch
+#     means), replaces the old instance, and never lets two
+#     supervisors or two enclaves coexist.
+#   * boot autostart: the first time a supervisor runs, it
+#     registers a systemd unit for its own supervise command
+#     (see register_boot_autostart), so a host reboot brings
+#     the supervisor, and with it the deployment, back
+#     without any further command. Registration happens at
+#     that moment and not before: until a deployment has been
+#     started once there is nothing to bring back, and the
+#     environment preparation installs no unit and starts no
+#     process.
+#
+# Commands:
+#   start      the deployment entry point:
+#              start [SOURCE_DIR] takes over any live recorded
+#              instance, makes sure a supervisor runs the
+#              current payload, prints the resulting enclave
+#              measurement as a delimited block (a
+#              "MEASUREMENT=0x..." line and a "TIME=..." line
+#              between separator lines) once the deployment
+#              is up, and returns. The supervisor keeps
+#              running, detached. SOURCE_DIR is the payload's
+#              drop point; without it the entry uses
+#              SPUG_DST_DIR, then the recorded source, then
+#              the run location itself.
+#   supervise  the supervisor loop in the foreground (this is
+#              what start detaches; run it directly only for
+#              debugging).
+#   check      one synchronous reconciliation pass and exit:
+#              when a supervisor is recorded alive it owns the
+#              deployment and check only reports; otherwise
+#              check renders, signs and starts as needed,
+#              prints the measurement block when it
+#              (re)started the deployment, and exits (a
+#              deployment started by check has no supervisor
+#              until start or supervise runs).
+#   rollback   restore the most recent snapshot (taken before
+#              the last payload replacement: the whole runnable
+#              set, payload, rendered artifacts, data and the
+#              manifest's allowed files) and start the
+#              deployment from it directly, with no re-render.
+#              Rollback detaches the run location from the
+#              recorded drop point: the restored set stays
+#              until the next start names a source again.
+#   stop       stop the supervisor and the enclave and clear
+#              the process records (the payload hash and
+#              measurement records are kept as history).
+#   status     print the recorded state and what is alive.
+#
+# Configuration: values passed with the call itself (the
+# start command's environment) win over
+# /etc/ratls-embed-host/config.env (written by the
+# preparation script, then operator-owned), which is read
+# when it exists; the process environment supplies the rest.
+# The deployment system passes the bootstrap configuration
+# set with the call; this form's set is the registry RPC
+# endpoint and the contract address, the two values the
+# framework library's bootstrap takes. The configuration
+# keys are the deployment set listed in
+# deploy/host-embed/README.md, which also documents the
+# layout.
+
+set -u
+
+# ---------------------------------------------------------------------------
+# Locations and configuration
+# ---------------------------------------------------------------------------
+case $0 in
+  */*) SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0") ;;
+  *)   SELF_PATH=$(readlink -f "$(command -v "$0" 2>/dev/null)" 2>/dev/null || printf '%s' "$0") ;;
+esac
+SELF_DIR=$(dirname "$SELF_PATH")
+
+# The installed form is <install>/bin/ratls-embed-host with
+# the assets in <install>/lib; run from a repository checkout,
+# the assets sit next to this script (and the trusted-file
+# generator in docker/). Both forms are located here, once.
+if [ -n "${RATLS_EMBED_HOST_LIB_DIR:-}" ]; then
+  LIB_DIR=$RATLS_EMBED_HOST_LIB_DIR
+elif [ -f "$SELF_DIR/../lib/embed.manifest.template" ]; then
+  LIB_DIR=$(cd "$SELF_DIR/../lib" && pwd)
+elif [ -f "$SELF_DIR/embed.manifest.template" ]; then
+  LIB_DIR=$SELF_DIR
+else
+  LIB_DIR=$SELF_DIR
+fi
+TEMPLATE=${RATLS_EMBED_HOST_TEMPLATE:-$LIB_DIR/embed.manifest.template}
+if [ -f "$LIB_DIR/gen-trusted-files.py" ]; then
+  GEN_TRUSTED=$LIB_DIR/gen-trusted-files.py
+elif [ -f "$SELF_DIR/../../docker/gen-trusted-files.py" ]; then
+  GEN_TRUSTED=$SELF_DIR/../../docker/gen-trusted-files.py
+else
+  GEN_TRUSTED=$LIB_DIR/gen-trusted-files.py
+fi
+
+CONFIG_FILE=${RATLS_EMBED_HOST_CONFIG:-/etc/ratls-embed-host/config.env}
+# Call-time values win over the configuration file for the
+# deployment set: the deployment system passes the bootstrap
+# configuration with the start command (in its environment),
+# and the file is the host's standing default for whatever a
+# call does not carry. Snapshot the call's values first, read
+# the file, then put the call's values back.
+CALLTIME_KEYS="REGISTRY_RPC CONTRACT_ADDR"
+declare -A CALLTIME_ENV=()
+for k in $CALLTIME_KEYS; do
+  if [ -n "${!k:-}" ]; then CALLTIME_ENV[$k]=${!k}; fi
+done
+if [ -f "$CONFIG_FILE" ]; then
+  # The config file is operator-owned shell assignments in the
+  # .env key style; it is read, never written, by this entry.
+  set -a
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+  set +a
+fi
+for k in "${!CALLTIME_ENV[@]}"; do
+  export "$k=${CALLTIME_ENV[$k]}"
+done
+
+APP_DIR=${APP_DIR:-/app}
+STATE_DIR=${STATE_DIR:-/var/lib/ratls-embed-host}
+DATA_DIR=${DATA_DIR:-/data}
+SIGN_KEY=${SIGN_KEY:-/etc/ratls-embed-host/enclave-key.pem}
+CHECK_INTERVAL=${CHECK_INTERVAL:-5}
+START_SETTLE_SECONDS=${START_SETTLE_SECONDS:-5}
+START_TIMEOUT=${START_TIMEOUT:-180}
+CA_BUNDLE=${CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+ARCH_LIBDIR=${ARCH_LIBDIR:-/lib/x86_64-linux-gnu}
+
+RUN_DIR=$STATE_DIR/run
+SUP_LOG=$STATE_DIR/supervisor.log
+EMBED_LOG=$RUN_DIR/embed.log
+F_SUP_PID=$STATE_DIR/supervisor.pid
+F_SUP_ID=$STATE_DIR/supervisor.id
+F_SUP_START=$STATE_DIR/supervisor.start
+F_ENC_PID=$STATE_DIR/enclave.pid
+F_ENC_START=$STATE_DIR/enclave.start
+F_CLAIM=$STATE_DIR/claim
+F_HASH=$STATE_DIR/payload.hash
+F_MEAS=$STATE_DIR/measurement
+F_MEAS_TIME=$STATE_DIR/measurement.time
+F_SOURCE=$STATE_DIR/source
+F_STARTED=$STATE_DIR/enclave.started
+F_CONFIG=$STATE_DIR/config.inforce
+SNAP_DIR=$STATE_DIR/snapshot
+
+# This form has no defaulted configuration: its two
+# bootstrap values are per-deployment facts with no product
+# default, and a render without them is refused by name (see
+# render_and_sign). The measurement block reports exactly the
+# values the render used.
+
+log() {
+  printf '%s ratls-embed-host: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" >&2
+}
+
+die() {
+  log "error: $*"
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Process records. A recorded pid is only ever signalled when
+# its /proc start time still matches the recorded one, so a
+# recycled pid is never mistaken for our process. The entry
+# signals only pids from its own state records, nobody else's.
+# ---------------------------------------------------------------------------
+proc_start() {
+  # print the start-time field (22) of /proc/<pid>/stat
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  stat=${stat##*) }
+  set -- $stat
+  # after the comm field, $1 is field 3 (state); field 22 is $20
+  printf '%s' "${20:-}"
+}
+
+pid_alive() {
+  # pid_alive <pid> [start]
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -n "${2:-}" ]; then
+    [ "$(proc_start "$1")" = "$2" ] || return 1
+  fi
+  return 0
+}
+
+read_rec() {
+  # read_rec <file>: print contents, empty when absent
+  [ -f "$1" ] && tr -d ' \t\r\n' < "$1" || true
+}
+
+write_rec() {
+  # write_rec <file> <value>: atomic record write
+  local tmp="$1.tmp.$$"
+  printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
+}
+
+supervisor_alive() {
+  pid_alive "$(read_rec "$F_SUP_PID")" "$(read_rec "$F_SUP_START")"
+}
+
+enclave_alive() {
+  pid_alive "$(read_rec "$F_ENC_PID")" "$(read_rec "$F_ENC_START")"
+}
+
+new_token() {
+  printf '%s.%s.%s' "$(date +%s)" "$$" "${RANDOM:-0}"
+}
+
+# ---------------------------------------------------------------------------
+# Payload hash: the change criterion. The hash covers a
+# payload directory's regular files, each named by its
+# relative path and hashed, the sorted list hashed again.
+# Identical content hashes identically, whatever directory
+# holds it.
+# ---------------------------------------------------------------------------
+dir_file_hashes() {
+  # dir_file_hashes <dir>: the sha256sum lines of the
+  # directory's regular files, in sorted relative-path
+  # order: the exact stream payload_hash hashes.
+  local target
+  target=$(readlink -f "$1" 2>/dev/null) || return 1
+  [ -d "$target" ] || return 1
+  ( cd "$target" && \
+    find . -type f -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' f; do sha256sum "$f"; done )
+}
+
+payload_hash() {
+  # payload_hash [dir]: content hash of a payload directory
+  # (default the run location).
+  dir_file_hashes "${1:-$APP_DIR}" | sha256sum | cut -d' ' -f1
+}
+
+resolve_source() {
+  # resolve_source [argument]: where the payload is dropped.
+  # The explicit argument wins, then the deployment system's
+  # injected SPUG_DST_DIR, then the recorded source, and
+  # finally the run location itself (no staging step at all).
+  if [ -n "${1:-}" ]; then printf '%s' "$1"; return 0; fi
+  if [ -n "${SPUG_DST_DIR:-}" ]; then printf '%s' "$SPUG_DST_DIR"; return 0; fi
+  local rec
+  rec=$(read_rec "$F_SOURCE")
+  if [ -n "$rec" ]; then printf '%s' "$rec"; return 0; fi
+  printf '%s' "$APP_DIR"
+}
+
+prospective_hash() {
+  # prospective_hash <drop>: the payload hash the run
+  # location would have if the drop were overlaid onto it
+  # now (files the drop carries replace their same-path
+  # counterparts, files it does not carry stay), computed
+  # without touching the run location.
+  local drop=$1
+  [ -d "$drop" ] || return 1
+  { dir_file_hashes "$APP_DIR" && dir_file_hashes "$drop"; } | \
+  awk '{ rel=$0; sub(/^[0-9a-f]+  \.\//, "", rel); h[rel]=$1 }
+       END { for (rel in h) print h[rel] "  ./" rel }' | \
+  LC_ALL=C sort -k 2 | sha256sum | cut -d' ' -f1
+}
+
+drop_state() {
+  # drop_state <dir>: validate a drop directory and print
+  # its own payload hash. The drop must be a directory, must
+  # carry at least one file (an empty drop carries nothing
+  # to overlay and is refused), and must be stable across
+  # two reads (a drop still being transferred is not used
+  # half way).
+  local dir=$1 resolved count h1 h2
+  resolved=$(readlink -f "$dir" 2>/dev/null || printf '%s' "$dir")
+  [ -d "$resolved" ] || { log "error: the payload source $dir is not a directory"; return 1; }
+  count=$(find "$resolved" -type f | wc -l)
+  [ "$count" -gt 0 ] || { log "error: the payload source $dir is empty; an empty drop carries nothing to overlay"; return 1; }
+  h1=$(payload_hash "$resolved") || { log "error: cannot hash the payload source $dir"; return 1; }
+  h2=$(payload_hash "$resolved") || return 1
+  [ "$h1" = "$h2" ] || { log "the payload source $dir is still changing; waiting for it to settle"; return 1; }
+  printf '%s' "$h1"
+}
+
+overlay_dir() {
+  # overlay_dir <from> <onto>: copy every regular file of
+  # the source tree over the destination tree, replacing
+  # same-path files and leaving the rest in place.
+  local from=$1 onto=$2 f
+  ( cd "$from" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    mkdir -p "$onto/$(dirname "$f")"
+    cp -a "$from/$f" "$onto/$f" || exit 1
+  done
+}
+
+copy_tree() {
+  # copy_tree <from> <onto>: copy a tree's regular files
+  # and symlinks (special files, such as the node's Unix
+  # socket in the data directory, are not content and are
+  # skipped: the node recreates them).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$from" && find . \( -type f -o -type l \) -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    mkdir -p "$onto/$(dirname "$f")"
+    cp -a "$from/$f" "$onto/$f" || exit 1
+  done
+}
+
+restore_tree() {
+  # restore_tree <snapshot-dir> <target>: make the target
+  # tree's regular files exactly the snapshot's (copy over,
+  # remove what the snapshot does not carry).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$onto" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    [ -f "$from/$f" ] || rm -f "$onto/$f"
+  done
+  copy_tree "$from" "$onto"
+}
+
+# ---------------------------------------------------------------------------
+# The snapshot: before a replacement replaces the running
+# set, the whole outgoing set is preserved as one snapshot
+# that can be run as it stands: the run location's payload,
+# the rendered artifacts (manifest, signed manifest, .sig,
+# .pagelist when the stack produces one), the node's data
+# directory, and the host files and directories the rendered
+# manifest's allowed_files point at. The snapshot is built
+# in full at the quiescent point (the old enclave stopped),
+# verified against its checklist, and only then does the
+# replacement proceed: all or nothing. A failed snapshot
+# aborts the update with the old set untouched.
+# ---------------------------------------------------------------------------
+allowed_targets() {
+  # allowed_targets: print the host paths the rendered
+  # manifest's sgx.allowed_files entries name (file: URIs).
+  [ -f "$RUN_DIR/embed.manifest" ] || return 1
+  awk '/^sgx\.allowed_files = \[/{inb=1; next} inb && /^\]/{inb=0} inb{print}' \
+    "$RUN_DIR/embed.manifest" | sed -n 's/.*"file:\([^"]*\)".*/\1/p'
+}
+
+snapshot_take() {
+  # snapshot_take: preserve the current runnable set (the
+  # one the records name) as $SNAP_DIR, replacing any older
+  # snapshot. Callers guarantee the enclave is stopped and
+  # the run location still holds exactly the recorded set.
+  local tmp=$STATE_DIR/snapshot.tmp.$$ a i target
+  rm -rf "$tmp"
+  mkdir -p "$tmp/payload" "$tmp/artifacts" "$tmp/data" "$tmp/allowed"
+  copy_tree "$APP_DIR" "$tmp/payload" || { rm -rf "$tmp"; return 1; }
+  [ -f "$RUN_DIR/embed.manifest.sgx" ] && [ -f "$RUN_DIR/embed.manifest" ] || {
+    log "error: snapshot: there is no rendered and signed manifest in $RUN_DIR; no coherent set to preserve"
+    rm -rf "$tmp"; return 1
+  }
+  for a in embed.manifest embed.manifest.sgx embed.sig embed.pagelist; do
+    if [ -f "$RUN_DIR/$a" ]; then
+      cp -a "$RUN_DIR/$a" "$tmp/artifacts/" || { rm -rf "$tmp"; return 1; }
+    fi
+  done
+  copy_tree "$DATA_DIR" "$tmp/data" || { rm -rf "$tmp"; return 1; }
+  : > "$tmp/allowed.list"
+  i=0
+  while IFS= read -r target; do
+    [ -n "$target" ] || continue
+    i=$((i + 1))
+    printf '%s\t%s\n' "$i" "$target" >> "$tmp/allowed.list"
+    if [ -d "$target" ]; then
+      mkdir -p "$tmp/allowed/$i"
+      copy_tree "$target" "$tmp/allowed/$i" || { rm -rf "$tmp"; return 1; }
+    elif [ -e "$target" ]; then
+      cp -a "$target" "$tmp/allowed/$i" || { rm -rf "$tmp"; return 1; }
+    else
+      log "error: snapshot: the allowed target $target does not exist; the snapshot would be incomplete"
+      rm -rf "$tmp"; return 1
+    fi
+  done <<EOF_ALLOWED
+$(allowed_targets)
+EOF_ALLOWED
+  {
+    printf 'PAYLOAD_HASH=%s\n' "$(read_rec "$F_HASH")"
+    printf 'MEASUREMENT=%s\n' "$(read_rec "$F_MEAS")"
+    printf 'TIME=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$tmp/meta"
+  if [ -f "$F_CONFIG" ]; then cp -a "$F_CONFIG" "$tmp/config"; fi
+  ( cd "$tmp" && find . -type f ! -name checklist.sha256 -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' f; do sha256sum "$f"; done ) > "$tmp/checklist.sha256"
+  if ! ( cd "$tmp" && sha256sum -c --quiet checklist.sha256 ); then
+    log "error: snapshot: the preserved set failed its checklist verification; discarding it"
+    rm -rf "$tmp"; return 1
+  fi
+  rm -rf "$SNAP_DIR"
+  mv "$tmp" "$SNAP_DIR"
+  log "snapshot: preserved the outgoing set (payload hash $(read_rec "$F_HASH"), measurement $(read_rec "$F_MEAS")) in $SNAP_DIR"
+  return 0
+}
+
+install_staged() {
+  # install_staged <dir>: replace the run location's
+  # contents with the staged set, by a rename swap where
+  # the filesystem allows it, else by an in-place content
+  # replacement. The caller has already snapshotted the
+  # outgoing set when the rename path is not taken.
+  local staged=$1 old=$STATE_DIR/appdir.outgoing
+  rm -rf "$old"
+  if mv "$APP_DIR" "$old" 2>/dev/null && mv "$staged" "$APP_DIR" 2>/dev/null; then
+    rm -rf "$old"
+    return 0
+  fi
+  if [ ! -d "$APP_DIR" ] && [ -d "$old" ]; then mv "$old" "$APP_DIR"; fi
+  [ -d "$staged" ] || return 1
+  restore_tree "$staged" "$APP_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# Render and sign. The manifest is rendered from the installed
+# template against the payload as it currently stands, with
+# the deployment configuration set the finalize step uses
+# (same names, same defines as the container build), and
+# signed with the host's operator key. The rendered and
+# signed files live in the state run directory, never in the
+# payload directory: the payload is the deployment system's,
+# the render is the environment's.
+# ---------------------------------------------------------------------------
+runtime_dir() {
+  local ld
+  ld=$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' 2>/dev/null | head -n 1)
+  [ -n "$ld" ] || return 1
+  dirname "$ld"
+}
+
+measurement_of() {
+  # MRENCLAVE from a .sig file: offset 960 in the 1808-byte
+  # SIGSTRUCT, the same extraction docker/measure.py performs.
+  python3 - "$1" <<'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+if len(data) != 1808:
+    raise SystemExit(f"{sys.argv[1]}: expected 1808 bytes, got {len(data)}")
+print("0x" + data[960:992].hex())
+PYEOF
+}
+
+print_measurement_block() {
+  # The measurement report: a delimited block on the caller's
+  # stdout, so in a deployment system's release log it stands
+  # out at a glance and carries back what the enclave runs
+  # with: the measurement, the time it was produced, and the
+  # bootstrap configuration in force for the running render
+  # (the values the render used, defaults included). The same
+  # values are the state records $F_MEAS, $F_MEAS_TIME and
+  # $F_CONFIG.
+  printf '%s\n' '============================================================'
+  printf 'MEASUREMENT=%s\n' "$(read_rec "$F_MEAS")"
+  printf 'TIME=%s\n' "$(read_rec "$F_MEAS_TIME")"
+  if [ -f "$F_CONFIG" ]; then cat "$F_CONFIG"; fi
+  printf '%s\n' '============================================================'
+}
+
+render_and_sign() {
+  # render_and_sign: render the installed template against
+  # the current payload and configuration, and sign it.
+  # Fails (returns 1) with the reason logged when the payload
+  # or the configuration is incomplete.
+  [ -f "$APP_DIR/embed-host" ] || { log "error: the payload in $APP_DIR has no embed-host (the embedding host program); the payload is incomplete"; return 1; }
+  [ -f "$APP_DIR/ratls-embed.so" ] || { log "error: the payload in $APP_DIR has no ratls-embed.so (the framework library); the payload is incomplete"; return 1; }
+  local missing=""
+  [ -n "${REGISTRY_RPC:-}" ] || missing="$missing REGISTRY_RPC"
+  [ -n "${CONTRACT_ADDR:-}" ] || missing="$missing CONTRACT_ADDR"
+  [ -n "$missing" ] && { log "error: the deployment configuration is incomplete; missing:$missing (pass them with the start call or set them in $CONFIG_FILE)"; return 1; }
+  [ -f "$TEMPLATE" ] || { log "error: the manifest template $TEMPLATE is not installed"; return 1; }
+  [ -f "$SIGN_KEY" ] || { log "error: the enclave signing key $SIGN_KEY is missing; run the environment preparation (ratls-embed-host.sh) first"; return 1; }
+  local rt trusted
+  rt=$(runtime_dir) || { log "error: no Gramine runtime (ld-linux under a gramine/runtime directory) found under /usr; run the environment preparation first"; return 1; }
+  trusted=$(python3 "$GEN_TRUSTED" --runtime-dir "$rt" --app-dir "$APP_DIR" --program embed-host --ca-bundle "$CA_BUNDLE") || {
+    log "error: computing the trusted files for the payload in $APP_DIR failed (see above)"
+    return 1
+  }
+  mkdir -p "$RUN_DIR"
+  gramine-manifest \
+    -Dregistry_rpc="$REGISTRY_RPC" \
+    -Dcontract_addr="$CONTRACT_ADDR" \
+    -Dtrusted_files="$trusted" \
+    -Darch_libdir="$ARCH_LIBDIR" \
+    "$TEMPLATE" "$RUN_DIR/embed.manifest" || {
+    log "error: rendering the manifest from $TEMPLATE failed (see above)"; return 1
+  }
+  gramine-sgx-sign --manifest "$RUN_DIR/embed.manifest" --key "$SIGN_KEY" --output "$RUN_DIR/embed.manifest.sgx" >/dev/null 2>&1 || {
+    log "error: signing the rendered manifest with $SIGN_KEY failed"; return 1
+  }
+  {
+    printf 'REGISTRY_RPC=%s\n' "${REGISTRY_RPC}"
+    printf 'CONTRACT_ADDR=%s\n' "${CONTRACT_ADDR}"
+  } > "$F_CONFIG"
+  write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
+  write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  log "rendered and signed; measurement $(read_rec "$F_MEAS")"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Enclave start and stop. The enclave is the gramine-sgx
+# loader process for the signed manifest in the run directory;
+# it is started detached in its own session so its process
+# group can be signalled as a unit, and its output goes to the
+# run directory's node.log.
+# ---------------------------------------------------------------------------
+start_enclave() {
+  # start_enclave: launch the enclave from the current
+  # render. The caller (ensure_cycle) guarantees the render
+  # exists and the configuration is complete.
+  local missing=""
+  [ -n "${REGISTRY_RPC:-}" ] || missing="$missing REGISTRY_RPC"
+  [ -n "${CONTRACT_ADDR:-}" ] || missing="$missing CONTRACT_ADDR"
+  if [ -n "$missing" ]; then
+    log "error: the deployment configuration is incomplete; missing:$missing (pass them with the start call or set them in $CONFIG_FILE)"
+    return 1
+  fi
+  local pid
+  ( cd "$RUN_DIR" && setsid gramine-sgx embed > "$EMBED_LOG" 2>&1 < /dev/null & echo $! > "$RUN_DIR/.loader.pid" )
+  sleep 0.2
+  pid=$(cat "$RUN_DIR/.loader.pid" 2>/dev/null); rm -f "$RUN_DIR/.loader.pid"
+  [ -n "$pid" ] || { log "error: could not launch the enclave loader; see $EMBED_LOG"; return 1; }
+  write_rec "$F_ENC_PID" "$pid"
+  write_rec "$F_ENC_START" "$(proc_start "$pid")"
+  write_rec "$F_STARTED" "${SUP_TOKEN:-manual}"
+  log "enclave started (loader pid $pid); the host program's own output is in $EMBED_LOG"
+  sleep "$START_SETTLE_SECONDS"
+  if ! enclave_alive; then
+    log "error: the enclave exited during startup; the tail of its output:"
+    tail -n 30 "$EMBED_LOG" >&2 2>/dev/null || true
+    rm -f "$F_ENC_PID" "$F_ENC_START"
+    return 1
+  fi
+  # The deployment is up when the enclave process stands:
+  # what the host program does from there is its own
+  # business, reported in its own output. The watch below
+  # only fails the start when the process dies while coming
+  # up.
+  local waited=0
+  while [ "$waited" -lt "$START_TIMEOUT" ]; do
+    enclave_alive || break
+    grep -q 'embed' "$EMBED_LOG" 2>/dev/null && break
+    sleep 1; waited=$((waited + 1))
+  done
+  if ! enclave_alive; then
+    log "error: the enclave died while coming up; the tail of its output:"
+    tail -n 30 "$EMBED_LOG" >&2 2>/dev/null || true
+    rm -f "$F_ENC_PID" "$F_ENC_START"
+    return 1
+  fi
+  return 0
+}
+
+# stop_pid_group <pid> <start>: TERM the process group, wait,
+# escalate to KILL; succeeds only when the process is gone.
+stop_pid_group() {
+  local pid=$1 start=${2:-} waited
+  pid_alive "$pid" "$start" || return 0
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  waited=0
+  while [ "$waited" -lt 50 ]; do
+    pid_alive "$pid" "$start" || return 0
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  waited=0
+  while [ "$waited" -lt 25 ]; do
+    pid_alive "$pid" "$start" || return 0
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  pid_alive "$pid" "$start" && return 1
+  return 0
+}
+
+stop_enclave() {
+  local pid start
+  pid=$(read_rec "$F_ENC_PID")
+  start=$(read_rec "$F_ENC_START")
+  [ -n "$pid" ] || return 0
+  if stop_pid_group "$pid" "$start"; then
+    rm -f "$F_ENC_PID" "$F_ENC_START"
+    return 0
+  fi
+  log "error: the recorded enclave process $pid did not exit"
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Applying a payload change. The replacement set is staged
+# (the run location overlaid with the drop) and hash-verified
+# before anything is touched, while the old node keeps
+# serving. Only then is the old enclave stopped, the whole
+# outgoing set snapshotted at that quiescent point, the
+# staged set installed, rendered, signed and started. A
+# failure before the snapshot leaves the old node serving; a
+# failure after it leaves the outgoing set preserved in the
+# snapshot for a human-triggered rollback, and says so.
+# ---------------------------------------------------------------------------
+apply_change() {
+  # apply_change <drop> <prospective-hash> <running|stopped>
+  local src=$1 want=$2 mode=$3 staged=$STATE_DIR/staging sh
+  rm -rf "$staged"
+  mkdir -p "$staged"
+  copy_tree "$APP_DIR" "$staged" || { rm -rf "$staged"; log "error: staging the current payload failed; nothing was changed"; return 1; }
+  overlay_dir "$src" "$staged" || { rm -rf "$staged"; log "error: overlaying the drop $src onto the staged payload failed; nothing was changed"; return 1; }
+  sh=$(payload_hash "$staged") || { rm -rf "$staged"; return 1; }
+  if [ "$sh" != "$want" ]; then
+    rm -rf "$staged"
+    log "error: the staged payload hashes to $sh, not the expected $want; nothing was changed"
+    return 1
+  fi
+  if [ ! -f "$staged/embed-host" ] || [ ! -f "$staged/ratls-embed.so" ]; then
+    rm -rf "$staged"
+    log "error: the replacement set does not hold both embed-host and ratls-embed.so; refusing to install it, nothing was changed"
+    return 1
+  fi
+  if [ "$mode" = running ]; then
+    stop_enclave || { rm -rf "$staged"; return 1; }
+  fi
+  if [ -n "$(read_rec "$F_HASH")" ] && [ "$(payload_hash)" = "$(read_rec "$F_HASH")" ]; then
+    if ! snapshot_take; then
+      rm -rf "$staged"
+      log "error: the update is aborted with the old set untouched; the snapshot could not be taken"
+      if [ "$mode" = running ]; then start_enclave || true; fi
+      return 1
+    fi
+  fi
+  install_staged "$staged" || {
+    rm -rf "$staged"
+    log "error: installing the staged payload failed; the outgoing set is preserved in $SNAP_DIR (ratls-embed-host rollback)"
+    return 1
+  }
+  rm -rf "$staged"
+  render_and_sign || { log "error: rendering the replacement set failed; the outgoing set is preserved in $SNAP_DIR (ratls-embed-host rollback)"; return 1; }
+  start_enclave || { log "error: starting the replacement set failed; the outgoing set is preserved in $SNAP_DIR (ratls-embed-host rollback)"; return 1; }
+  OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+  OWN_ENC_START=$(read_rec "$F_ENC_START")
+  write_rec "$F_HASH" "$want"
+  write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
+  write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_rec "$F_STARTED" "${SUP_TOKEN:-check}"
+  log "the deployment is running the payload with hash $want, measurement $(read_rec "$F_MEAS")"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# One reconciliation pass: make the enclave match the current
+# payload. The hash decides: the prospective hash (the run
+# location overlaid with the drop, computed without touching
+# it) against the recorded one.
+# ---------------------------------------------------------------------------
+ensure_cycle() {
+  local src recorded current prospective
+  src=${SOURCE_DIR:-$APP_DIR}
+  recorded=$(read_rec "$F_HASH")
+  current=$(payload_hash) || { log "error: cannot hash the payload in $APP_DIR"; return 1; }
+  if [ "$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")" = "$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "$APP_DIR")" ]; then
+    prospective=$current
+  else
+    drop_state "$src" >/dev/null || return 1
+    prospective=$(prospective_hash "$src") || { log "error: cannot compute the post-overlay payload hash for the source $src"; return 1; }
+  fi
+  if enclave_alive; then
+    if [ "$prospective" = "$recorded" ]; then
+      # The running enclave already runs the recorded
+      # payload: publish that this instance confirms it, so a
+      # start waiting on this supervisor (including one that
+      # adopted a supervisor-less enclave) can complete, and
+      # remember the enclave as this instance's own for the
+      # supervisor exit path.
+      OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+      OWN_ENC_START=$(read_rec "$F_ENC_START")
+      write_rec "$F_STARTED" "${SUP_TOKEN:-check}"
+      return 0
+    fi
+    log "the payload changed (recorded ${recorded:-none}, post-overlay $prospective); replacing it"
+    apply_change "$src" "$prospective" running || return 1
+    return 0
+  fi
+  # Nothing is running.
+  if [ "$prospective" != "$current" ]; then
+    apply_change "$src" "$prospective" stopped || return 1
+    return 0
+  fi
+  if [ "$current" != "$recorded" ] || [ ! -f "$RUN_DIR/embed.manifest.sgx" ]; then
+    # The run location already holds a set that was never
+    # started (an earlier attempt died after installing it):
+    # render and start it. There is no coherent older set on
+    # disk to snapshot.
+    render_and_sign || return 1
+  fi
+  start_enclave || return 1
+  OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+  OWN_ENC_START=$(read_rec "$F_ENC_START")
+  write_rec "$F_HASH" "$current"
+  write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
+  write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_rec "$F_STARTED" "${SUP_TOKEN:-check}"
+  log "the deployment is running the payload with hash $current, measurement $(read_rec "$F_MEAS")"
+  return 0
+}
+
+# Stop the enclave only if the records still name the process
+# captured earlier: after a takeover the records may already
+# belong to the new owner, whose enclave is not ours to stop.
+stop_enclave_rec() {
+  local pid=$1 start=$2
+  [ "$(read_rec "$F_ENC_PID")" = "$pid" ] || return 0
+  [ "$(read_rec "$F_ENC_START")" = "$start" ] || return 0
+  stop_pid_group "$pid" "$start" || return 1
+  if [ "$(read_rec "$F_ENC_PID")" = "$pid" ]; then
+    rm -f "$F_ENC_PID" "$F_ENC_START"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# The supervisor loop. The supervisor owns the enclave. It
+# exits when it is stopped (SIGTERM/SIGINT) or when the claim
+# record names a newer instance: a superseded supervisor
+# stops its enclave and leaves, it never fights the takeover.
+# ---------------------------------------------------------------------------
+SUP_TOKEN=""
+STOP=0
+OWN_ENC_PID=""
+OWN_ENC_START=""
+
+# ---------------------------------------------------------------------------
+# Boot autostart: the first supervisor to run registers a
+# systemd unit that runs this entry's supervise command, so
+# a host reboot brings the supervisor (and with it the
+# node) back on its own. Registration is the supervisor's
+# own act, at its first launch: the preparation of the host
+# installs no unit and starts no process of this deployment,
+# and a host that has never started a node has nothing to
+# bring back. Idempotent: a unit already carrying exactly
+# this content is left alone. Best effort by design: a
+# registration failure is logged and the supervisor runs on;
+# the node it protects matters more than its own return.
+# ---------------------------------------------------------------------------
+BOOT_UNIT=${RATLS_EMBED_HOST_BOOT_UNIT:-/etc/systemd/system/ratls-embed.service}
+
+register_boot_autostart() {
+  local unit_content
+  unit_content="[Unit]
+Description=ratls embedded form (host mode, entry supervisor)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$SELF_PATH supervise
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"
+  if [ -f "$BOOT_UNIT" ] && [ "$(cat "$BOOT_UNIT" 2>/dev/null)" = "$unit_content" ] && \
+     [ -L "/etc/systemd/system/multi-user.target.wants/ratls-embed.service" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$BOOT_UNIT")" || { log "boot autostart: cannot create $(dirname "$BOOT_UNIT"); the supervisor runs without a boot registration"; return 0; }
+  printf '%s' "$unit_content" > "$BOOT_UNIT" || { log "boot autostart: cannot write $BOOT_UNIT; the supervisor runs without a boot registration"; return 0; }
+  if command -v systemctl >/dev/null 2>&1 && systemctl enable ratls-embed.service >/dev/null 2>&1; then
+    log "boot autostart registered: $BOOT_UNIT (enabled with systemctl)"
+  else
+    mkdir -p /etc/systemd/system/multi-user.target.wants 2>/dev/null
+    ln -sfn "$BOOT_UNIT" /etc/systemd/system/multi-user.target.wants/ratls-embed.service 2>/dev/null || true
+    log "boot autostart registered: $BOOT_UNIT (enablement laid down as the multi-user.target.wants symlink; systemctl was not usable here)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+cmd_supervise() {
+  local token="" source=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token) token=$2; shift 2 ;;
+      --source) source=$2; shift 2 ;;
+      *) log "error: supervise: unknown argument $1"; exit 2 ;;
+    esac
+  done
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  if [ -z "$token" ]; then
+    token=$(new_token)
+    write_rec "$F_CLAIM" "$token"
+  else
+    local claim
+    claim=$(read_rec "$F_CLAIM")
+    if [ -n "$claim" ] && [ "$claim" != "$token" ]; then
+      log "instance $token was superseded by $claim before it started; exiting"
+      exit 0
+    fi
+    [ -n "$claim" ] || write_rec "$F_CLAIM" "$token"
+  fi
+  SUP_TOKEN=$token
+  SOURCE_DIR=$(resolve_source "$source")
+  write_rec "$F_SOURCE" "$SOURCE_DIR"
+  write_rec "$F_SUP_PID" "$$"
+  write_rec "$F_SUP_ID" "$token"
+  write_rec "$F_SUP_START" "$(proc_start "$$")"
+  rm -f "$F_STARTED"
+  log "supervisor $token running (pid $$), source $SOURCE_DIR, run location $APP_DIR, state $STATE_DIR"
+  register_boot_autostart
+  trap 'STOP=1' TERM INT
+  while [ "$STOP" = "0" ]; do
+    if [ "$(read_rec "$F_CLAIM")" != "$token" ]; then
+      log "the claim record names a newer instance; this supervisor exits"
+      break
+    fi
+    ensure_cycle || log "the reconciliation pass failed; retrying next cycle"
+    # interruptible sleep, one second at a time
+    local slept=0
+    while [ "$STOP" = "0" ] && [ "$slept" -lt "$CHECK_INTERVAL" ]; do
+      [ "$(read_rec "$F_CLAIM")" != "$token" ] && break
+      sleep 1
+      slept=$((slept + 1))
+    done
+  done
+  trap - TERM INT
+  # Exit path: stop the enclave this supervisor itself owns
+  # (the one it started or confirmed; a successor may already
+  # have relaunched one of its own, which is not ours to
+  # stop), and clear only our own records.
+  local enc_pid enc_start
+  enc_pid=${OWN_ENC_PID:-}
+  enc_start=${OWN_ENC_START:-}
+  if [ -z "$enc_pid" ]; then
+    enc_pid=$(read_rec "$F_ENC_PID")
+    enc_start=$(read_rec "$F_ENC_START")
+  fi
+  if [ -n "$enc_pid" ]; then
+    stop_enclave_rec "$enc_pid" "$enc_start" || \
+      log "error: the enclave process $enc_pid did not exit during supervisor shutdown"
+  fi
+  if [ "$(read_rec "$F_SUP_ID")" = "$token" ]; then
+    rm -f "$F_SUP_PID" "$F_SUP_ID" "$F_SUP_START"
+  fi
+  if [ "$(read_rec "$F_CLAIM")" = "$token" ]; then
+    rm -f "$F_CLAIM"
+  fi
+  log "supervisor $token exited"
+}
+
+# ---------------------------------------------------------------------------
+# start: the deployment entry point. The launch first
+# computes the post-overlay hash of the run location against
+# the source, without applying anything; the hash decides
+# what kind of launch this is:
+#   * the recorded payload, already running and supervised:
+#     the launch verifies the state and exits, the recorded
+#     supervisor keeps its role (no re-render, no restart);
+#   * the recorded payload, running without a supervisor: the
+#     new supervisor adopts the enclave as it stands;
+#   * the recorded payload, not running: the new supervisor
+#     relaunches it from the existing render;
+#   * a changed payload: a takeover. Claim the state, stop
+#     the old supervisor and its enclave, and only start the
+#     new enclave once both are confirmed gone. If they will
+#     not stop, start fails loudly and no second enclave is
+#     started.
+# ---------------------------------------------------------------------------
+wait_for_started() {
+  # wait_for_started <token>: success once the supervisor has
+  # published this token in the started record with the
+  # enclave alive (freshly started, or adopted and confirmed).
+  local token=$1 waited=0
+  while [ "$waited" -lt "$START_TIMEOUT" ]; do
+    if [ "$(read_rec "$F_STARTED")" = "$token" ] && enclave_alive; then
+      print_measurement_block
+      log "the deployment is up; measurement $(read_rec "$F_MEAS") (also recorded in $F_MEAS)"
+      return 0
+    fi
+    # The supervisor is only declared exited once the process
+    # record names THIS instance (the supervisor id record
+    # carries the token) and the process is gone: before that
+    # it is still starting, and a record still naming the
+    # previous instance proves nothing.
+    if [ "$(read_rec "$F_SUP_ID")" = "$token" ] && ! supervisor_alive; then
+      log "error: the supervisor exited before the deployment came up; the supervisor log tail:"
+      tail -n 20 "$SUP_LOG" >&2 2>/dev/null || true
+      return 1
+    fi
+    if [ "$waited" -gt 20 ] && [ "$(read_rec "$F_SUP_ID")" != "$token" ]; then
+      log "error: the supervisor never wrote its process record; the supervisor log tail:"
+      tail -n 20 "$SUP_LOG" >&2 2>/dev/null || true
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  log "error: the deployment did not come up within $START_TIMEOUT seconds; the supervisor keeps reconciling in the background (see $SUP_LOG and $EMBED_LOG)"
+  tail -n 20 "$SUP_LOG" >&2 2>/dev/null || true
+  return 1
+}
+
+# stop_recorded_instance: stop the recorded supervisor and
+# enclave (the supervisor by SIGTERM first, so it can stop
+# its own enclave, then directly); succeeds only when both
+# are gone. The caller writes its claim first where a claim
+# is in play, so the old supervisor also sees itself
+# superseded. Used by start's takeover and by rollback.
+stop_recorded_instance() {
+  local sup sup_start enc enc_start waited
+  sup=$(read_rec "$F_SUP_PID"); sup_start=$(read_rec "$F_SUP_START")
+  enc=$(read_rec "$F_ENC_PID"); enc_start=$(read_rec "$F_ENC_START")
+  if pid_alive "$sup" "$sup_start"; then
+    kill -TERM "$sup" 2>/dev/null || true
+    waited=0
+    while pid_alive "$sup" "$sup_start" && [ "$waited" -lt 100 ]; do
+      sleep 0.2; waited=$((waited + 1))
+    done
+    if pid_alive "$sup" "$sup_start"; then
+      kill -KILL "$sup" 2>/dev/null || true
+      sleep 1
+    fi
+    pid_alive "$sup" "$sup_start" && return 1
+  fi
+  if pid_alive "$enc" "$enc_start"; then
+    stop_pid_group "$enc" "$enc_start" || return 1
+    if [ "$(read_rec "$F_ENC_PID")" = "$enc" ]; then
+      rm -f "$F_ENC_PID" "$F_ENC_START"
+    fi
+  fi
+  return 0
+}
+
+cmd_start() {
+  # start [SOURCE_DIR]: the payload's drop point (see
+  # resolve_source for the fallbacks when it is omitted).
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  local token old_sup old_sup_start old_enc old_enc_start source
+  source=$(resolve_source "${1:-}")
+  token=$(new_token)
+  old_sup=$(read_rec "$F_SUP_PID"); old_sup_start=$(read_rec "$F_SUP_START")
+  old_enc=$(read_rec "$F_ENC_PID"); old_enc_start=$(read_rec "$F_ENC_START")
+  # The decision phase: compute the post-overlay payload
+  # hash before any process is touched, without applying
+  # anything. An unusable drop fails this launch and leaves
+  # a running instance exactly as it was.
+  SOURCE_DIR=$source
+  local h recorded
+  if [ "$(readlink -f "$source" 2>/dev/null || printf '%s' "$source")" = "$(readlink -f "$APP_DIR" 2>/dev/null || printf '%s' "$APP_DIR")" ]; then
+    h=$(payload_hash) || die "cannot hash the payload in the run location $APP_DIR"
+  else
+    drop_state "$source" >/dev/null || die "the payload drop at $source is not usable (see above); any running instance was left untouched"
+    h=$(prospective_hash "$source") || die "cannot compute the payload hash for the drop at $source; any running instance was left untouched"
+  fi
+  recorded=$(read_rec "$F_HASH")
+  if [ -n "$recorded" ] && [ "$h" = "$recorded" ] && enclave_alive; then
+    if supervisor_alive; then
+      print_measurement_block
+      log "the recorded payload is already running under supervisor $old_sup; verified, nothing to do"
+      return 0
+    fi
+    log "the enclave (pid $old_enc) runs the recorded payload without a supervisor; the new supervisor adopts it as it stands"
+    write_rec "$F_CLAIM" "$token"
+    setsid nohup "$SELF_PATH" supervise --token "$token" --source "$source" >> "$SUP_LOG" 2>&1 < /dev/null &
+    log "adopting supervisor $token launched (launcher pid $!); waiting for it to confirm the enclave"
+    wait_for_started "$token"
+    return $?
+  fi
+  if supervisor_alive || enclave_alive; then
+    log "a recorded instance is alive (supervisor ${old_sup:-none}, enclave ${old_enc:-none}); this launch takes over"
+  fi
+  # The claim is the takeover signal: the old supervisor sees
+  # a claim that is not its own and exits by itself; SIGTERM
+  # hurries it. Both old processes must be gone before the new
+  # supervisor starts anything.
+  write_rec "$F_CLAIM" "$token"
+  stop_recorded_instance || \
+    die "the previous instance (supervisor ${old_sup:-none}, enclave ${old_enc:-none}) did not exit; refusing to start a second instance"
+  # Detach the new supervisor: the caller's command returns,
+  # the supervisor is the service from here.
+  setsid nohup "$SELF_PATH" supervise --token "$token" --source "$source" >> "$SUP_LOG" 2>&1 < /dev/null &
+  local sup_launcher=$!
+  log "supervisor $token launched (launcher pid $sup_launcher); waiting for the deployment to come up"
+  wait_for_started "$token"
+  return $?
+}
+
+# ---------------------------------------------------------------------------
+# check: one synchronous pass. A live supervisor owns the
+# node, so check only reports then; without one, check runs a
+# single reconciliation pass in the foreground.
+# ---------------------------------------------------------------------------
+cmd_check() {
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  if supervisor_alive; then
+    log "a supervisor (pid $(read_rec "$F_SUP_PID")) owns the deployment; nothing for check to do"
+    cmd_status
+    return 0
+  fi
+  SOURCE_DIR=$(resolve_source "${1:-}")
+  write_rec "$F_SOURCE" "$SOURCE_DIR"
+  local before
+  before=$(read_rec "$F_ENC_PID")
+  if ensure_cycle; then
+    if [ "$(read_rec "$F_ENC_PID")" != "$before" ] || [ -n "$before" ]; then
+      print_measurement_block
+    fi
+    return 0
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# rollback: restore the most recent snapshot (the whole
+# runnable set preserved before the last replacement) and
+# start the node from it directly, with no re-render. The
+# snapshot is verified against its checklist first; an
+# incomplete one is refused, never restored onto. Rollback
+# is a human decision: nothing in this entry ever performs
+# it on its own, and a failed start of a new set leaves the
+# snapshot untouched for exactly this command.
+# ---------------------------------------------------------------------------
+cmd_rollback() {
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  local snap=$SNAP_DIR
+  [ -d "$snap" ] || die "there is no snapshot to roll back to (a snapshot is taken before a payload replacement)"
+  [ -f "$snap/artifacts/embed.manifest.sgx" ] && [ -f "$snap/meta" ] || \
+    die "the snapshot in $snap is incomplete (no signed manifest or no records); refusing to roll back onto it"
+  ( cd "$snap" && sha256sum -c --quiet checklist.sha256 ) || \
+    die "the snapshot in $snap failed its checklist verification; refusing to roll back onto it"
+  local token
+  token=$(new_token)
+  write_rec "$F_CLAIM" "$token"
+  stop_recorded_instance || die "the running instance did not exit; the snapshot was not restored"
+  log "rolling back to the snapshot of $(sed -n 's/^TIME=//p' "$snap/meta") (payload hash $(sed -n 's/^PAYLOAD_HASH=//p' "$snap/meta"), measurement $(sed -n 's/^MEASUREMENT=//p' "$snap/meta"))"
+  restore_tree "$snap/payload" "$APP_DIR" || die "restoring the snapshot's payload into $APP_DIR failed"
+  local a
+  for a in embed.manifest embed.manifest.sgx embed.sig embed.pagelist; do
+    if [ -f "$snap/artifacts/$a" ]; then
+      cp -a "$snap/artifacts/$a" "$RUN_DIR/$a" || die "restoring the snapshot's artifact $a failed"
+    else
+      rm -f "$RUN_DIR/$a"
+    fi
+  done
+  restore_tree "$snap/data" "$DATA_DIR" || die "restoring the snapshot's data into $DATA_DIR failed"
+  local idx target
+  while IFS="$(printf '\t')" read -r idx target; do
+    [ -n "${idx:-}" ] || continue
+    if [ -d "$snap/allowed/$idx" ]; then
+      restore_tree "$snap/allowed/$idx" "$target" || die "restoring the snapshot's allowed directory $target failed"
+    else
+      mkdir -p "$(dirname "$target")"
+      cp -a "$snap/allowed/$idx" "$target" || die "restoring the snapshot's allowed file $target failed"
+    fi
+  done < "$snap/allowed.list"
+  write_rec "$F_HASH" "$(sed -n 's/^PAYLOAD_HASH=//p' "$snap/meta")"
+  write_rec "$F_MEAS" "$(sed -n 's/^MEASUREMENT=//p' "$snap/meta")"
+  write_rec "$F_MEAS_TIME" "$(sed -n 's/^TIME=//p' "$snap/meta")"
+  if [ -f "$snap/config" ]; then cp -a "$snap/config" "$F_CONFIG"; fi
+  # The restored set is detached from the recorded drop
+  # point: the supervisor reconciles against the run
+  # location itself, so the drop that was rolled away from
+  # is not re-applied. The next start with a source takes
+  # over from here.
+  write_rec "$F_SOURCE" "$APP_DIR"
+  setsid nohup "$SELF_PATH" supervise --token "$token" --source "$APP_DIR" >> "$SUP_LOG" 2>&1 < /dev/null &
+  log "rollback supervisor $token launched (launcher pid $!); waiting for the deployment to come up on the restored set"
+  wait_for_started "$token"
+  return $?
+}
+
+# ---------------------------------------------------------------------------
+# stop and status
+# ---------------------------------------------------------------------------
+cmd_stop() {
+  mkdir -p "$STATE_DIR"
+  local sup sup_start enc enc_start
+  sup=$(read_rec "$F_SUP_PID"); sup_start=$(read_rec "$F_SUP_START")
+  enc=$(read_rec "$F_ENC_PID"); enc_start=$(read_rec "$F_ENC_START")
+  if pid_alive "$sup" "$sup_start"; then
+    kill -TERM "$sup" 2>/dev/null || true
+    local waited=0
+    while pid_alive "$sup" "$sup_start" && [ "$waited" -lt 100 ]; do
+      sleep 0.2; waited=$((waited + 1))
+    done
+    if pid_alive "$sup" "$sup_start"; then
+      kill -KILL "$sup" 2>/dev/null || true
+      sleep 1
+    fi
+    pid_alive "$sup" "$sup_start" && die "the supervisor (pid $sup) did not exit"
+  fi
+  if pid_alive "$enc" "$enc_start"; then
+    stop_pid_group "$enc" "$enc_start" || die "the enclave (pid $enc) did not exit"
+  fi
+  rm -f "$F_SUP_PID" "$F_SUP_ID" "$F_SUP_START" "$F_ENC_PID" "$F_ENC_START" "$F_CLAIM" "$F_STARTED"
+  log "stopped; the payload hash and measurement records are kept in $STATE_DIR"
+}
+
+cmd_status() {
+  local sup enc h recorded
+  sup=$(read_rec "$F_SUP_PID")
+  enc=$(read_rec "$F_ENC_PID")
+  recorded=$(read_rec "$F_HASH")
+  h=$(payload_hash 2>/dev/null || echo unavailable)
+  printf 'source dir:    %s\n' "$(read_rec "$F_SOURCE")"
+  printf 'run location:  %s (resolved: %s)\n' "$APP_DIR" "$(readlink -f "$APP_DIR" 2>/dev/null || echo missing)"
+  printf 'state dir:     %s\n' "$STATE_DIR"
+  if supervisor_alive; then
+    printf 'supervisor:    running (pid %s, instance %s)\n' "$sup" "$(read_rec "$F_SUP_ID")"
+  else
+    printf 'supervisor:    not running\n'
+  fi
+  if enclave_alive; then
+    printf 'enclave:       running (loader pid %s)\n' "$enc"
+  else
+    printf 'enclave:       not running\n'
+  fi
+  printf 'payload hash:  recorded %s\n               current  %s\n' "${recorded:-none}" "$h"
+  printf 'measurement:   %s (recorded %s)\n' "$(read_rec "$F_MEAS")" "$(read_rec "$F_MEAS_TIME")"
+  if [ -f "$SNAP_DIR/meta" ]; then
+    printf 'snapshot:      payload hash %s, measurement %s (taken %s)\n' \
+      "$(sed -n 's/^PAYLOAD_HASH=//p' "$SNAP_DIR/meta")" \
+      "$(sed -n 's/^MEASUREMENT=//p' "$SNAP_DIR/meta")" \
+      "$(sed -n 's/^TIME=//p' "$SNAP_DIR/meta")"
+  else
+    printf 'snapshot:      none\n'
+  fi
+  enclave_alive
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: ratls-embed-host <command>
+
+  start      take over any live recorded instance, start the
+             supervisor detached, print the measurement block
+             (MEASUREMENT=0x... and TIME=... between separator
+             lines) once the deployment is up, and return (the
+             deployment system's post-deploy command).
+             start [SOURCE_DIR] names the payload's drop
+             point; without it, SPUG_DST_DIR, then the
+             recorded source, then the run location itself
+  supervise  run the supervisor loop in the foreground
+             [--token T] [--source DIR] (what start detaches)
+  check      one synchronous reconciliation pass and exit
+             ([SOURCE_DIR] as in start)
+  rollback   restore the most recent snapshot (the whole
+             runnable set preserved before the last payload
+             replacement) and start the deployment from it
+             directly, with no re-render
+  stop       stop the supervisor and the enclave
+  status     print the recorded state (exit 0 when the
+             enclave is up, 1 otherwise)
+
+Configuration is by environment, read from
+/etc/ratls-embed-host/config.env when present; see
+deploy/host-embed/README.md.
+EOF
+}
+
+main() {
+  local cmd=${1:-}
+  case "$cmd" in
+    start) shift; cmd_start "$@" ;;
+    supervise) shift; cmd_supervise "$@" ;;
+    check) shift; cmd_check "$@" ;;
+    rollback) shift; cmd_rollback "$@" ;;
+    stop) shift; cmd_stop "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    -h|--help|help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"
