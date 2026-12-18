@@ -1,9 +1,9 @@
 diff --git a/libos/include/libos_page_cache.h b/libos/include/libos_page_cache.h
 new file mode 100644
-index 00000000..7eecb5e8
+index 00000000..c7516509
 --- /dev/null
 +++ b/libos/include/libos_page_cache.h
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,108 @@
 +/* SPDX-License-Identifier: LGPL-3.0-or-later */
 +/* Copyright (C) 2026 xnetsc */
 +
@@ -38,9 +38,10 @@ index 00000000..7eecb5e8
 + * - EVICTED: uncommitted, content lives only in the backing; a new fault on it must
 + *   refill from the backing, never hand out a zero page.
 + *
-+ * Residence is demand-driven: the SGX PAL commits a zero page on a fault and then calls
-+ * back into `page_cache_fill_page` (via the PAL lazy-page fill upcall) to replace the
-+ * zeros with the real contents. Resident pages are capped (`libos.page_cache_pages`
++ * Residence is demand-driven: on a fault the SGX PAL calls back into
++ * `page_cache_fill_page` (via the PAL lazy-page fill upcall) to produce the page's
++ * real contents in a bounce page, and publishes them into the faulting page
++ * atomically. Resident pages are capped (`libos.page_cache_pages`
 + * manifest key) and evicted least-recently-used first; eviction is an uncommit, using
 + * the PAL's EDMM page removal.
 + *
@@ -55,14 +56,17 @@ index 00000000..7eecb5e8
 +bool page_cache_enabled(void);
 +
 +/*
-+ * Fill the just-committed page at `page_addr` (page-aligned) of the file mapping
-+ * described by `vma_info` with the contents of the backing file. Called from the PAL
-+ * lazy-page fill upcall. Returns 0 on success, or a negative error to fail the fault
-+ * (in particular when the page lies beyond the current end of file, which the caller
-+ * chain turns into SIGBUS, like Linux).
++ * Produce the contents of the page at `page_addr` (page-aligned) of the file mapping
++ * described by `vma_info` in the PAL-owned bounce page at `fill_addr`; the PAL then
++ * publishes them into `page_addr`. Called from the PAL lazy-page fill upcall.
++ * Returns 0 on success, or a negative error to fail the fault (in particular when
++ * the page lies beyond the current end of file, which the caller chain turns into
++ * SIGBUS, like Linux). When `page_was_present` is set, the PAL committed nothing
++ * for this fault (the page was already present with the cache's contents in place),
++ * so only the cache bookkeeping runs and `fill_addr` is 0.
 + */
 +int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_info,
-+                         uintptr_t page_addr);
++                         uintptr_t page_addr, uintptr_t fill_addr, bool page_was_present);
 +
 +/*
 + * Cache-backed replacements for `generic_emulated_mmap`/`generic_emulated_msync`,
@@ -159,7 +163,7 @@ index 52569fd1..f57a26dc 100644
              info.si_signo = SIGSEGV;
              info.si_code = SEGV_ACCERR;
 diff --git a/libos/src/bookkeep/libos_vma.c b/libos/src/bookkeep/libos_vma.c
-index 77b37be6..4263f2a1 100644
+index 77b37be6..fceb67d3 100644
 --- a/libos/src/bookkeep/libos_vma.c
 +++ b/libos/src/bookkeep/libos_vma.c
 @@ -20,6 +20,7 @@
@@ -179,15 +183,16 @@ index 77b37be6..4263f2a1 100644
  }
  
  /* TODO: split flags into internal (Gramine) and Linux; also to consider: completely remove Linux
-@@ -594,6 +595,7 @@ static int _bkeep_initial_vma(struct libos_vma* new_vma) {
+@@ -594,6 +595,8 @@ static int _bkeep_initial_vma(struct libos_vma* new_vma) {
  static int pal_mem_bkeep_alloc(size_t size, uintptr_t* out_addr);
  static int pal_mem_bkeep_free(uintptr_t addr, size_t size);
  static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot_flags);
-+static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr);
++static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr, uintptr_t fill_addr,
++                                        bool page_was_present);
  
  #define ASLR_BITS 12
  /* This variable is written to only once, during initialization, so it does not need to
-@@ -603,6 +605,7 @@ static void* g_aslr_addr_top = NULL;
+@@ -603,6 +606,7 @@ static void* g_aslr_addr_top = NULL;
  int init_vma(void) {
      PalSetMemoryBookkeepingUpcalls(pal_mem_bkeep_alloc, pal_mem_bkeep_free,
                                     pal_mem_bkeep_get_vma_info);
@@ -195,7 +200,7 @@ index 77b37be6..4263f2a1 100644
  
      size_t initial_ranges_count = 0;
      for (size_t i = 0; i < g_pal_public_state->initial_mem_ranges_len; i++) {
-@@ -1207,6 +1210,23 @@ out:
+@@ -1207,6 +1211,23 @@ out:
      return ret;
  }
  
@@ -219,23 +224,24 @@ index 77b37be6..4263f2a1 100644
  static int pal_mem_bkeep_alloc(size_t size, uintptr_t* out_addr) {
      void* addr;
      int ret = bkeep_mmap_any(size, PROT_READ | PROT_WRITE,
-@@ -1242,6 +1262,11 @@ static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot
+@@ -1242,6 +1263,11 @@ static int pal_mem_bkeep_get_vma_info(uintptr_t addr, pal_prot_flags_t* out_prot
      }
  
      *out_prot_flags = LINUX_PROT_TO_PAL(vma_info.prot, vma_info.flags);
 +    if (vma_info.flags & VMA_PAGECACHE) {
-+        /* Page-cache-managed mapping: after the PAL commits the faulting page, it must
-+         * invoke the fill upcall so the page gets the backing file's contents. */
++        /* Page-cache-managed mapping: the PAL must invoke the fill upcall so the
++         * page gets the backing file's contents before it is published. */
 +        *out_prot_flags |= PAL_PROT_FILL_ON_FAULT;
 +    }
  
      ret = 0;
  out:
-@@ -1252,6 +1277,28 @@ out:
+@@ -1252,6 +1278,30 @@ out:
      return ret;
  }
  
-+static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr) {
++static int pal_mem_bkeep_fill_lazy_page(uintptr_t addr, uintptr_t fill_addr,
++                                        bool page_was_present) {
 +    struct libos_vma_info vma_info = {0};
 +    int ret = lookup_vma((void*)addr, &vma_info);
 +    if (ret < 0)
@@ -249,7 +255,8 @@ index 77b37be6..4263f2a1 100644
 +        goto out;
 +    }
 +
-+    ret = page_cache_fill_page(vma_info.file, &vma_info, (uintptr_t)ALLOC_ALIGN_DOWN_PTR(addr));
++    ret = page_cache_fill_page(vma_info.file, &vma_info, (uintptr_t)ALLOC_ALIGN_DOWN_PTR(addr),
++                               fill_addr, page_was_present);
 +out:
 +    if (vma_info.file) {
 +        put_handle(vma_info.file);
@@ -260,7 +267,7 @@ index 77b37be6..4263f2a1 100644
  static void dump_vma(struct libos_vma_info* vma_info, struct libos_vma* vma) {
      vma_info->addr         = (void*)vma->begin;
      vma_info->length       = vma->end - vma->begin;
-@@ -1548,7 +1595,7 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
+@@ -1548,7 +1598,7 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
      struct libos_handle* hdl = arg;
      assert(hdl && hdl->inode); /* guaranteed to have inode because invoked from `write` callback */
  
@@ -269,7 +276,7 @@ index 77b37be6..4263f2a1 100644
          return false;
  
      assert(vma->file); /* check above filtered out non-file-backed mappings */
-@@ -1662,7 +1709,10 @@ static bool vma_update_valid_end(struct libos_vma* vma, void* _args) {
+@@ -1662,7 +1712,10 @@ static bool vma_update_valid_end(struct libos_vma* vma, void* _args) {
      /* guaranteed to have inode because invoked from `write` or `truncate` callback */
      assert(args->hdl && args->hdl->inode);
  
@@ -281,7 +288,7 @@ index 77b37be6..4263f2a1 100644
          return false;
  
      assert(vma->file); /* check above filtered out non-file-backed mappings */
-@@ -1815,6 +1865,11 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
+@@ -1815,6 +1868,11 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
      if (__atomic_load_n(&hdl->inode->num_mmapped, __ATOMIC_ACQUIRE) == 0)
          return;
  
@@ -363,10 +370,10 @@ index 24f976b1..43300732 100644
  
 diff --git a/libos/src/fs/libos_page_cache.c b/libos/src/fs/libos_page_cache.c
 new file mode 100644
-index 00000000..a7472c1a
+index 00000000..1403df6c
 --- /dev/null
 +++ b/libos/src/fs/libos_page_cache.c
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,605 @@
 +/* SPDX-License-Identifier: LGPL-3.0-or-later */
 +/* Copyright (C) 2026 xnetsc */
 +
@@ -614,13 +621,17 @@ index 00000000..a7472c1a
 +}
 +
 +/* Evict least-recently-used resident pages until the resident count is below the cap.
-+ * `keep` (the entry being filled) is never evicted. Best effort: if nothing is
++ * `keep` (the entry being filled) and `sibling` (the resident entry this fill is
++ * about to copy its contents from, if any) are never evicted: evicting the sibling
++ * would return its page to the lazy state, and the copy below would fault on it
++ * inside the fill, where the fault cannot be serviced. Best effort: if nothing is
 + * evictable, the caller proceeds over the cap rather than failing. */
-+static void make_room_locked(struct page_cache_entry* keep) {
++static void make_room_locked(struct page_cache_entry* keep,
++                             struct page_cache_entry* sibling) {
 +    while (g_page_cache_resident_count >= g_page_cache_cap_pages) {
 +        struct page_cache_entry* victim = g_page_cache_lru_tail;
 +        while (victim && (victim->state == PAGE_CACHE_EVICTED || victim->pinned ||
-+                          victim == keep))
++                          victim == keep || victim == sibling))
 +            victim = victim->lru_prev;
 +        if (!victim)
 +            return;
@@ -630,7 +641,7 @@ index 00000000..a7472c1a
 +}
 +
 +int page_cache_fill_page(struct libos_handle* file, struct libos_vma_info* vma_info,
-+                         uintptr_t page_addr) {
++                         uintptr_t page_addr, uintptr_t fill_addr, bool page_was_present) {
 +    struct libos_inode* inode = file->inode;
 +    if (!inode || !inode->data)
 +        return -EACCES;
@@ -659,10 +670,22 @@ index 00000000..a7472c1a
 +    }
 +    bool becomes_resident = true;
 +    if (entry && entry->state != PAGE_CACHE_EVICTED) {
-+        /* The page was already filled, but the host removed the enclave page behind our
-+         * back and the PAL committed a fresh zero page. A clean page can simply be
-+         * refilled from the backing; a dirty page's only copy is gone, so the fault must
-+         * fail rather than hand out zeros. */
++        if (page_was_present) {
++            /* The PAL committed nothing for this fault: the page is present with the
++             * cache's contents in place (an earlier fill completed and published
++             * it). Only the bookkeeping follows the mapping that faulted now; in
++             * particular the page is not refilled, so anything the mapping stored
++             * through it stays. */
++            entry->prot = vma_info->prot;
++            entry->pinned = !!(vma_info->flags & MAP_PRIVATE);
++            lru_touch_locked(entry);
++            spinlock_unlock(&g_page_cache_lock);
++            return 0;
++        }
++        /* The page was already filled, but the host removed the enclave page behind
++         * our back and this fault is filling it again. A clean page can simply be
++         * refilled from the backing; a dirty page's only copy is gone, so the fault
++         * must fail rather than hand out zeros. */
 +        if (entry->state == PAGE_CACHE_RESIDENT_DIRTY) {
 +            spinlock_unlock(&g_page_cache_lock);
 +            return -EIO;
@@ -690,7 +713,7 @@ index 00000000..a7472c1a
 +            }
 +            it = it->lru_next;
 +        }
-+        make_room_locked(entry);
++        make_room_locked(entry, sibling);
 +    }
 +
 +    if (!entry) {
@@ -715,7 +738,7 @@ index 00000000..a7472c1a
 +
 +    int ret;
 +    if (sibling) {
-+        memcpy((void*)page_addr, (void*)sibling->addr, PAGE_SIZE);
++        memcpy((void*)fill_addr, (void*)sibling->addr, PAGE_SIZE);
 +        entry->state = sibling->state;
 +        ret = 0;
 +    } else {
@@ -723,12 +746,12 @@ index 00000000..a7472c1a
 +        if (file_offset + to_read > (uint64_t)file_size)
 +            to_read = (size_t)(file_size - file_offset);
 +        size_t count = 0;
-+        ret = encrypted_file_read(enc, (void*)page_addr, to_read, (file_off_t)file_offset,
++        ret = encrypted_file_read(enc, (void*)fill_addr, to_read, (file_off_t)file_offset,
 +                                  &count);
 +        if (ret == 0 && count < to_read)
 +            ret = -EIO;
 +        if (ret == 0 && to_read < PAGE_SIZE)
-+            memset((void*)(page_addr + to_read), 0, PAGE_SIZE - to_read);
++            memset((void*)(fill_addr + to_read), 0, PAGE_SIZE - to_read);
 +        if (ret == 0) {
 +            /* A writable shared mapping may be stored through at any time without a
 +             * fault, so its pages are conservatively dirty from the start: they are
@@ -1027,7 +1050,7 @@ index ad366f70..9af6cd5c 100644
          ret = bkeep_munmap((void*)begin, end - begin, /*is_internal=*/false, &tmp_vma);
          if (ret < 0) {
 diff --git a/pal/include/pal/pal.h b/pal/include/pal/pal.h
-index df82714e..f0391e73 100644
+index df82714e..2e23334d 100644
 --- a/pal/include/pal/pal.h
 +++ b/pal/include/pal/pal.h
 @@ -199,6 +199,15 @@ typedef uint32_t pal_prot_flags_t; /* bitfield */
@@ -1037,38 +1060,57 @@ index df82714e..f0391e73 100644
 +/* Internal handshake bit between LibOS and the SGX PAL, not a protection: when the memory
 + * bookkeeping `get_vma_info` upcall returns this bit in the protection flags of a lazily
 + * allocated VMA, the PAL must invoke the lazy-page fill upcall (see
-+ * `PalSetLazyPageFillUpcall`) on the page right after committing it, so that LibOS can fill
-+ * it with file contents instead of leaving it zeroed. The PAL strips this bit before using
-+ * the flags; it is deliberately outside `PAL_PROT_MASK` and must never be passed to
-+ * `PalVirtualMemoryAlloc`/`PalVirtualMemoryProtect`. */
++ * `PalSetLazyPageFillUpcall`) for the page, so that LibOS can supply the file contents
++ * the page must be published with instead of leaving it zeroed. The PAL strips this bit
++ * before using the flags; it is deliberately outside `PAL_PROT_MASK` and must never be
++ * passed to `PalVirtualMemoryAlloc`/`PalVirtualMemoryProtect`. */
 +#define PAL_PROT_FILL_ON_FAULT 0x20
 +
  struct pal_initial_mem_range {
      uintptr_t start;
      uintptr_t end;
-@@ -261,6 +270,32 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
+@@ -261,6 +270,51 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
                                      int (*get_vma_info)(uintptr_t addr,
                                                          pal_prot_flags_t* out_prot_flags));
  
 +/*!
 + * \\brief Set the upcall invoked on lazily committed pages that need filling
 + *
-+ * \\param fill_lazy_page  Function to call with the address of a just-committed page whose
-+ *                        VMA was reported with `PAL_PROT_FILL_ON_FAULT`. It must fill the
-+ *                        page with the contents the VMA is backed by and return 0, or
-+ *                        return a negative PAL error to fail the fault (in which case the
-+ *                        fault is propagated instead of being resolved with a zero page).
++ * \\param fill_lazy_page  Function to call with the address of a page whose VMA was
++ *                        reported with `PAL_PROT_FILL_ON_FAULT`, the address of a
++ *                        PAL-owned bounce page, and a flag telling whether the page
++ *                        was already present. When the flag is clear, the faulting
++ *                        page is not yet accepted and cannot be observed by any
++ *                        thread; the function must write the contents the VMA is
++ *                        backed by into the bounce page (bytes it does not write
++ *                        must be zero) and return 0, upon which the PAL publishes
++ *                        the bounce page into the faulting page with the page's
++ *                        final permissions in a single step (`EACCEPTCOPY`), or
++ *                        return a negative PAL error to fail the fault (in which
++ *                        case the fault is propagated instead of being resolved
++ *                        with a zero page). When the flag is set, the PAL committed
++ *                        nothing for this fault: the page was already present,
++ *                        which (under the PAL's fill lock) means an earlier fill
++ *                        completed and the page still holds its filled contents,
++ *                        so the upcall only confirms that state and returns 0; the
++ *                        bounce address is 0 in that case and must not be touched.
 + *
-+ * Only the SGX PAL uses this upcall, and only on VMAs whose bookkeeping info carries
-+ * `PAL_PROT_FILL_ON_FAULT`; on all other VMAs and hosts the lazy-commit path is unchanged.
++ * The SGX PAL invokes this upcall under a fill lock that serializes the fills of a
++ * page, so a second fault on the same page observes either the not-yet-published
++ * page (and faults again) or the fully published one, never a page whose contents
++ * are still being prepared. Only the SGX PAL uses this upcall, and only on VMAs
++ * whose bookkeeping info carries `PAL_PROT_FILL_ON_FAULT`; on all other VMAs and
++ * hosts the lazy-commit path is unchanged.
 + */
-+void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr));
++void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fill_addr,
++                                                    bool page_was_present));
 +
 +/*!
 + * \\brief Whether this PAL can fill lazily committed pages via the fill upcall
 + *
 + * True only on the SGX PAL with EDMM enabled: there, a fault on a lazily allocated
-+ * page is intercepted by the PAL, the page is committed, and the fill upcall runs.
++ * page is intercepted by the PAL, the fill upcall runs, and the page is published
++ * with the filled contents.
 + * On every other host (and on SGX1) lazily allocated pages are completed by the host
 + * kernel or are not lazy at all, the fill upcall never runs, and callers must not
 + * rely on it. LibOS uses this as the gate for its page cache: with a false answer,
@@ -1080,101 +1122,331 @@ index df82714e..f0391e73 100644
   * PROCESS CREATION
   */
 diff --git a/pal/include/pal_internal.h b/pal/include/pal_internal.h
-index a8695e54..7d0ed335 100644
+index a8695e54..6b7e263d 100644
 --- a/pal/include/pal_internal.h
 +++ b/pal/include/pal_internal.h
-@@ -315,6 +315,9 @@ const char* pal_event_name(enum pal_event event);
+@@ -315,6 +315,10 @@ const char* pal_event_name(enum pal_event event);
  #include "uthash.h"
  
  extern int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_flags);
-+extern int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr);
++extern int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr, uintptr_t fill_addr,
++                                                bool page_was_present);
 +
 +bool _PalLazyPageFillSupported(void);
  
  void _PalGetLazyCommitPages(uintptr_t addr, size_t size, uint8_t* bitvector);
  int _PalFreeThenLazyReallocCommittedPages(void* addr, uint64_t size);
+diff --git a/pal/src/host/linux-sgx/enclave_edmm.c b/pal/src/host/linux-sgx/enclave_edmm.c
+index 74179aa5..194d400d 100644
+--- a/pal/src/host/linux-sgx/enclave_edmm.c
++++ b/pal/src/host/linux-sgx/enclave_edmm.c
+@@ -52,6 +52,47 @@ static void sgx_emodpe(uint64_t addr, uint64_t prot) {
+     /* `EMODPE` does not return errors, it can only fault. */
+ }
+ 
++/* Copies the committed page at `src_addr` into the pending (EAUG'ed, not yet accepted)
++ * page at `dst_addr`, giving the destination the permissions `prot` in the same step
++ * (`ENCLU[EACCEPTCOPY]`). Until this instruction runs, the destination page cannot be
++ * accessed by any enclave thread (every access faults), so its contents are never
++ * observable in a partially prepared state. */
++static int sgx_eacceptcopy(uint64_t dst_addr, uint64_t src_addr, uint64_t prot) {
++    alignas(64) sgx_arch_sec_info_t secinfo = {
++        .flags = (SGX_PAGE_TYPE_REG << SGX_SECINFO_FLAGS_TYPE_SHIFT) | prot,
++    };
++    /* Same error convention as `sgx_eaccept`. */
++    return -enclu(EACCEPTCOPY, (uint64_t)&secinfo, dst_addr, src_addr);
++}
++
++/*
++ * Publishes the contents of the committed page at `src_addr` into the lazily allocated
++ * page at `addr` (which the host kernel has added in the pending state, but which has
++ * not been accepted yet) with protection `prot`. Used by the lazy-page fill path: the
++ * fill upcall prepares the page's contents in a bounce page, and this function makes
++ * them visible at `addr` atomically together with the page's final permissions.
++ */
++int sgx_edmm_accept_copy_page(uintptr_t addr, uintptr_t src_addr, pal_prot_flags_t prot) {
++    uint64_t prot_flags = PAL_TO_SGX_PROT(prot);
++
++    if (prot_flags & SGX_SECINFO_FLAGS_W) {
++        /* HW limitation (same as in `sgx_edmm_add_pages`). */
++        prot_flags |= SGX_SECINFO_FLAGS_R;
++    }
++
++    /* No permission extension step is needed before the copy (unlike the
++     * accept flow in `sgx_edmm_add_pages`): EACCEPTCOPY takes the page's final
++     * permissions from its SECINFO directly, including execute. Extending the
++     * pending page first (EMODPE) would move it out of the pending state this
++     * instruction requires its destination to be in. */
++    int ret = sgx_eacceptcopy(addr, src_addr, prot_flags);
++    if (ret < 0) {
++        log_error("failed to publish filled page at address %#lx: %d", addr, ret);
++        return ret;
++    }
++    return 0;
++}
++
+ int sgx_edmm_add_pages(uint64_t addr, size_t count, uint64_t prot) {
+     int ret;
+ 
+@@ -321,6 +362,12 @@ static int unset_enclave_lazy_commit_pages_callback(uintptr_t start_addr, size_t
+     return 0;
+ }
+ 
++static int set_enclave_lazy_commit_pages_callback(uintptr_t start_addr, size_t page_count,
++                                                  void* unused __attribute__((unused))) {
++    set_enclave_lazy_commit_pages(start_addr, page_count);
++    return 0;
++}
++
+ static void copy_bitvector_with_offset(uint8_t* dest_bitvector, const uint8_t* src_bitvector,
+                                        size_t src_offset_bits, size_t size_bits) {
+     assert(dest_bitvector != NULL);
+@@ -489,6 +536,39 @@ int uncommit_then_lazy_realloc_pages(uintptr_t start_addr, size_t page_count) {
+                       /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
+ }
+ 
++/* Marks lazily allocated pages as committed in the tracker without touching their
++ * contents or permissions (for pages published by `sgx_edmm_accept_copy_page`, whose
++ * acceptance did not go through the commit callbacks above). */
++int mark_lazy_pages_committed(uintptr_t start_addr, size_t page_count) {
++    assert(g_enclave_lazy_commit_page_tracker);
++    assert(completely_within_tracked_range(start_addr, page_count));
++
++    int ret = maybe_alloc_bitvector_pages_eagerly(start_addr, page_count);
++    if (ret < 0)
++        return ret;
++
++    return walk_pages(start_addr, page_count, /*walk_set_pages=*/true,
++                      unset_enclave_lazy_commit_pages_callback, /*arg=*/NULL,
++                      /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
++}
++
++/* Marks lazily allocated pages as not committed in the tracker without touching the
++ * pages themselves (the counterpart of `mark_lazy_pages_committed`). Used to return a
++ * page whose fill failed to the lazy state: the next fault on the page takes the
++ * fill path again. */
++int mark_lazy_pages_uncommitted(uintptr_t start_addr, size_t page_count) {
++    assert(g_enclave_lazy_commit_page_tracker);
++    assert(completely_within_tracked_range(start_addr, page_count));
++
++    int ret = maybe_alloc_bitvector_pages_eagerly(start_addr, page_count);
++    if (ret < 0)
++        return ret;
++
++    return walk_pages(start_addr, page_count, /*walk_set_pages=*/false,
++                      set_enclave_lazy_commit_pages_callback, /*arg=*/NULL,
++                      /*callback_mismatch=*/NULL, /*arg_mismatch=*/NULL);
++}
++
+ int maybe_commit_pages(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot) {
+     int ret;
+     uint64_t prot_flags = PAL_TO_SGX_PROT(prot);
 diff --git a/pal/src/host/linux-sgx/pal_exception.c b/pal/src/host/linux-sgx/pal_exception.c
-index 845b6752..098cbefe 100644
+index 845b6752..7cf8db21 100644
 --- a/pal/src/host/linux-sgx/pal_exception.c
 +++ b/pal/src/host/linux-sgx/pal_exception.c
-@@ -525,7 +525,11 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
+@@ -9,6 +9,7 @@
+  * This file contains APIs to set up signal handlers.
+  */
+ 
++#include <stdalign.h>
+ #include <stddef.h> /* needed by <linux/signal.h> for size_t */
+ #include <linux/signal.h>
+ 
+@@ -19,6 +20,24 @@
+ #include "pal_internal.h"
+ #include "pal_linux.h"
+ #include "pal_sgx.h"
++#include "spinlock.h"
++
++/*
++ * Serializes the fills of lazily allocated pages that LibOS fills on first touch
++ * (`PAL_PROT_FILL_ON_FAULT`), see the fill branch in `_PalExceptionHandler()`
++ * below: a second handler touching the same page must wait until the first fill
++ * is published (or rolled back) rather than interleave its own fill.
++ */
++static spinlock_t g_edmm_fill_lock = INIT_SPINLOCK_UNLOCKED;
++
++/*
++ * Bounce page for lazy-page fills: the fill upcall writes the faulting page's
++ * contents into this page, and the PAL then copies it into the still-pending
++ * faulting page with `EACCEPTCOPY`, publishing contents and final permissions in
++ * one step. A single page suffices because fills are serialized under
++ * `g_edmm_fill_lock`.
++ */
++alignas(PAGE_SIZE) static uint8_t g_fill_bounce_page[PAGE_SIZE];
+ 
+ #define ADDR_IN_PAL(addr) ((void*)(addr) > TEXT_START && (void*)(addr) < TEXT_END)
+ 
+@@ -272,6 +291,14 @@ static bool is_eaccept_instr(sgx_cpu_context_t* uc) {
+ }
+ #endif
+ 
++static bool is_eacceptcopy_instr(sgx_cpu_context_t* uc) {
++    /* instruction must be ENCLU and leaf must be EACCEPTCOPY */
++    uint8_t* instr = (uint8_t*)uc->rip;
++    if (instr[0] == 0x0f && instr[1] == 0x01 && instr[2] == 0xd7 && uc->rax == EACCEPTCOPY)
++        return true;
++    return false;
++}
++
+ /* perform exception handling inside the enclave */
+ void _PalExceptionHandler(uint32_t trusted_exit_info_,
+                           uint32_t untrusted_external_event, sgx_cpu_context_t* uc,
+@@ -506,6 +533,27 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
+ 
+         assert(ctx.err);
+ 
++        if (ADDR_IN_PAL(uc->rip) && is_eacceptcopy_instr(uc)) {
++            /*
++             * The faulting instruction is this PAL's own EACCEPTCOPY publishing
++             * a filled page (the fill path below is its only caller), and the
++             * copy faulted: the target page's pending state changed between
++             * the host adding it for the original fault and the copy, a state
++             * race of the same family as the EACCEPT one described below, which
++             * occurs when several threads fault on the same page. The fault is
++             * not an application access to the page: the copy's error code
++             * carries the write bit because the copy writes its target, so the
++             * access checks below would misread the fault as a write to the
++             * page's mapping and propagate it as an application fault with an
++             * in-PAL context. The copy's wrapper returns an SGX error code to
++             * its caller, so resume the instruction with one and let the fill
++             * path take its failure path for this page.
++             */
++            ctx.rax = SGX_PAGE_NOT_MODIFIABLE;
++            ctx.rip += 3; /* length of the ENCLU instruction */
++            goto out;
++        }
++
+ #ifndef LINUX_KERNEL_SGX_EDMM_DATA_RACES_PATCHED
+         if (!(ctx.err & ERRCD_P) && is_eaccept_instr(uc)) {
+             /*
+@@ -525,7 +573,11 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
          pal_prot_flags_t prot_flags;
  
          if (g_mem_bkeep_get_vma_info_upcall(addr, &prot_flags) == 0) {
 -            prot_flags &= ~PAL_PROT_LAZYALLOC;
 +            /* LibOS may mark a lazily allocated VMA as backed by file contents: the page then
-+             * has to be filled by LibOS right after it is committed (see the fill upcall
-+             * below). The bit is an internal handshake, not a protection. */
++             * has to be filled by LibOS before it is published (see the fill upcall
++             * below). The bits are an internal handshake, not protections. */
 +            bool needs_fill = !!(prot_flags & PAL_PROT_FILL_ON_FAULT);
 +            prot_flags &= ~(PAL_PROT_LAZYALLOC | PAL_PROT_FILL_ON_FAULT);
  
              if (((ctx.err & ERRCD_W) && !(prot_flags & PAL_PROT_WRITE)) ||
                  ((ctx.err & ERRCD_I) && !(prot_flags & PAL_PROT_EXEC)) ||
-@@ -547,11 +551,66 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
+@@ -547,11 +599,111 @@ void _PalExceptionHandler(uint32_t trusted_exit_info_,
               * This avoids a potential security issue where a malicious host could trick us into
               * committing the page twice (which would effectively allow the host to replace a
               * lazily-allocated page with 0s) by removing the page and forcing a page fault. */
 -            int ret = commit_lazy_alloc_pages(ALLOC_ALIGN_DOWN_PTR(addr), /*count=*/1, prot_flags);
+-            if (ret < 0) {
+-                log_error("failed to lazily allocate page at 0x%lx: %s", addr, pal_strerror(ret));
+-                _PalProcessExit(1);
 +            uintptr_t page_addr = ALLOC_ALIGN_DOWN_PTR(addr);
 +
-+            /* Remember whether the page is still uncommitted (its lazy-commit tracker bit
-+             * set): if the fill below fails, a page committed by this very fault must go
-+             * back to the lazy state, so that a later access faults and retries the fill
-+             * instead of reading the zero page committed here. */
-+            uint8_t lazy_bits = 0;
-+            if (needs_fill)
-+                get_lazy_commit_pages_bitvector_slice(page_addr, /*page_count=*/1, &lazy_bits);
-+            bool was_lazy = needs_fill && (lazy_bits & 0x1);
-+
-+            int ret = commit_lazy_alloc_pages(page_addr, /*count=*/1, prot_flags);
-             if (ret < 0) {
-                 log_error("failed to lazily allocate page at 0x%lx: %s", addr, pal_strerror(ret));
-                 _PalProcessExit(1);
-             }
-+            if (needs_fill) {
-+                /* The just-committed page is zeroed; let LibOS fill it with the contents the
-+                 * VMA is backed by. The fill copies into the page, so the page must be
-+                 * writable while it runs even if the VMA itself is read-only; the VMA
-+                 * protection is restored before resuming, so a user store to a read-only
-+                 * mapping still faults. If filling fails (e.g. the page lies beyond the
-+                 * current end of the backing file), the fault must fail: propagate it
-+                 * instead of silently handing out a zero page. */
-+                assert(g_mem_bkeep_fill_lazy_page_upcall);
-+                bool widen = !(prot_flags & PAL_PROT_WRITE);
-+                if (widen) {
-+                    ret = set_committed_pages_permissions(page_addr, /*page_count=*/1,
-+                                                          prot_flags | PAL_PROT_WRITE);
-+                    if (ret < 0) {
-+                        log_error("failed to make page at 0x%lx writable for filling: %s",
-+                                  addr, pal_strerror(ret));
-+                        _PalProcessExit(1);
-+                    }
-+                }
-+                ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr);
-+                if (widen) {
-+                    int ret2 = set_committed_pages_permissions(page_addr, /*page_count=*/1,
-+                                                               prot_flags);
-+                    if (ret2 < 0) {
-+                        log_error("failed to restore page permissions at 0x%lx: %s", addr,
-+                                  pal_strerror(ret2));
-+                        _PalProcessExit(1);
-+                    }
-+                }
++            if (!needs_fill) {
++                int ret = commit_lazy_alloc_pages(page_addr, /*count=*/1, prot_flags);
 +                if (ret < 0) {
-+                    if (was_lazy) {
-+                        /* The fill failed: return the page committed above to the lazy
-+                         * state (see the comment at `was_lazy`). */
-+                        int ret2 = uncommit_then_lazy_realloc_pages(page_addr,
-+                                                                    /*page_count=*/1);
-+                        if (ret2 < 0) {
-+                            log_error("failed to return page at 0x%lx to the lazy state: %s",
-+                                      addr, pal_strerror(ret2));
-+                            _PalProcessExit(1);
-+                        }
++                    log_error("failed to lazily allocate page at 0x%lx: %s", addr,
++                              pal_strerror(ret));
++                    _PalProcessExit(1);
++                }
++                goto out;
++            }
++
++            /*
++             * Fill path. The faulting page is still pending (added by the host
++             * kernel on this fault, not yet accepted), so no thread can observe
++             * it: accesses to it fault again instead of consuming placeholder
++             * contents. The whole sequence therefore runs under the fill lock:
++             * re-read the page's commit state, let the fill upcall write the
++             * page's contents into the bounce page, and publish them into the
++             * faulting page together with its final permissions in one step
++             * (`sgx_edmm_accept_copy_page`).
++             *
++             * If filling fails (e.g. the page lies beyond the current end of the
++             * backing file), the fault must fail: the fault is propagated, so
++             * the access is reported to the program instead of completing, and
++             * the page is returned to the lazy state (see the failure path
++             * below), so a later access faults and retries the fill against
++             * the then-current state of the backing file.
++             */
++            assert(g_mem_bkeep_fill_lazy_page_upcall);
++            spinlock_lock(&g_edmm_fill_lock);
++
++            int fill_attempts = 0;
++fill_attempt:
++            /* Re-read the page's commit state under the fill lock: another
++             * handler may have published the page while this handler waited for
++             * the lock. A page that is already committed at this point has its
++             * contents in place (a fill is published before the lock is
++             * released), so nothing is filled here and the fill upcall is
++             * invoked with `page_was_present` to let LibOS confirm that state. */
++            uint8_t lazy_bits = 0;
++            get_lazy_commit_pages_bitvector_slice(page_addr, /*page_count=*/1, &lazy_bits);
++            bool page_was_present = !(lazy_bits & 0x1);
++
++            int ret = 0;
++            int pub_ret = 0;
++            if (page_was_present) {
++                ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr, /*fill_addr=*/0,
++                                                        /*page_was_present=*/true);
++            } else {
++                memset(g_fill_bounce_page, 0, PAGE_SIZE);
++                ret = g_mem_bkeep_fill_lazy_page_upcall(page_addr,
++                                                        (uintptr_t)g_fill_bounce_page,
++                                                        /*page_was_present=*/false);
++                if (ret == 0) {
++                    pub_ret = sgx_edmm_accept_copy_page(page_addr,
++                                                        (uintptr_t)g_fill_bounce_page,
++                                                        prot_flags);
++                    ret = pub_ret;
++                }
++                if (ret == 0) {
++                    int ret2 = mark_lazy_pages_committed(page_addr, /*page_count=*/1);
++                    if (ret2 < 0) {
++                        spinlock_unlock(&g_edmm_fill_lock);
++                        log_error("failed to mark filled page at 0x%lx as committed: %s",
++                                  addr, pal_strerror(ret2));
++                        _PalProcessExit(1);
 +                    }
-+                    goto propagate_memfault;
 +                }
 +            }
++            if (ret < 0 && !page_was_present) {
++                /* The fill (or its publication) failed: return the page to
++                 * the lazy state (the page's lazy-commit tracker bit is set
++                 * again; the page itself is not touched). The return must
++                 * stay inside the fill lock like every other operation on a
++                 * fill page's state: outside the lock it would race a
++                 * concurrent fill or eviction of the same page, whose own
++                 * page operations would then run against a page whose state
++                 * changes under them. */
++                int ret2 = mark_lazy_pages_uncommitted(page_addr, /*count=*/1);
++                if (ret2 < 0) {
++                    spinlock_unlock(&g_edmm_fill_lock);
++                    log_error("failed to return page at 0x%lx to the lazy state "
++                              "after a failed fill: %s", addr, pal_strerror(ret2));
++                    _PalProcessExit(1);
++                }
++                /* A publication failure is the EACCEPTCOPY state race
++                 * described at the top of this handler: several threads
++                 * faulted on the same page and the page's pending state
++                 * changed under the copy, so the fill is retried against the
++                 * settled state a bounded number of times before the fault
++                 * is failed. One form of the race is not settled by the
++                 * retry: a delivery that runs only after another handler
++                 * published the page and an eviction removed it again finds
++                 * no destination to publish into on any attempt, and the
++                 * access fails. A fill failure reported by the upcall itself
++                 * (the backing cannot supply the page) is not retried: it
++                 * would fail identically, and the fault must fail at once. */
++                if (pub_ret < 0 && ++fill_attempts < 3)
++                    goto fill_attempt;
+             }
++            spinlock_unlock(&g_edmm_fill_lock);
++
++            if (ret < 0)
++                goto propagate_memfault;
              goto out;
          } else if (ADDR_IN_PAL(uc->rip)) {
              /* inside PAL, and we failed to get the VMA info of the faulting address or we hit a
@@ -1196,6 +1468,35 @@ index 9ee161f9..6dcd229c 100644
  int _PalSystemTimeQuery(uint64_t* out_usec) {
      int ret;
  
+diff --git a/pal/src/host/linux-sgx/pal_sgx.h b/pal/src/host/linux-sgx/pal_sgx.h
+index a205f3b8..36806ddb 100644
+--- a/pal/src/host/linux-sgx/pal_sgx.h
++++ b/pal/src/host/linux-sgx/pal_sgx.h
+@@ -38,6 +38,9 @@ void get_lazy_commit_pages_bitvector_slice(uintptr_t start_addr, size_t page_cou
+                                            uint8_t* bitvector);
+ int uncommit_pages(uintptr_t start_addr, size_t page_count);
+ int uncommit_then_lazy_realloc_pages(uintptr_t start_addr, size_t page_count);
++int mark_lazy_pages_committed(uintptr_t start_addr, size_t page_count);
++int mark_lazy_pages_uncommitted(uintptr_t start_addr, size_t page_count);
++int sgx_edmm_accept_copy_page(uintptr_t addr, uintptr_t src_addr, pal_prot_flags_t prot);
+ int maybe_commit_pages(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot);
+ int commit_lazy_alloc_pages(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot);
+ int set_committed_pages_permissions(uintptr_t start_addr, size_t page_count, pal_prot_flags_t prot);
+diff --git a/pal/src/host/linux-sgx/sgx_arch.h b/pal/src/host/linux-sgx/sgx_arch.h
+index 5dd3a69d..07d8fee9 100644
+--- a/pal/src/host/linux-sgx/sgx_arch.h
++++ b/pal/src/host/linux-sgx/sgx_arch.h
+@@ -422,6 +422,10 @@ static inline int enclu(uint32_t eax, uint64_t rbx, uint64_t rcx, uint64_t rdx)
+ #define EMODPE      6
+ #define EACCEPTCOPY 7
+ 
++/* SGX error code (Intel SDM vol. 3): the page's state does not permit the
++ * requested operation on it. */
++#define SGX_PAGE_NOT_MODIFIABLE 0x4000
++
+ #define SGX_LAUNCH_KEY         0
+ #define SGX_PROVISION_KEY      1
+ #define SGX_PROVISION_SEAL_KEY 2
 diff --git a/pal/src/host/linux/pal_misc.c b/pal/src/host/linux/pal_misc.c
 index 44da9ccd..3f47ef4d 100644
 --- a/pal/src/host/linux/pal_misc.c
@@ -1229,22 +1530,24 @@ index 839bcd9a..eeeabeee 100644
      return PAL_ERROR_NOTIMPLEMENTED;
  }
 diff --git a/pal/src/pal_memory.c b/pal/src/pal_memory.c
-index 76f7af85..9399f99d 100644
+index 76f7af85..285b9dda 100644
 --- a/pal/src/pal_memory.c
 +++ b/pal/src/pal_memory.c
-@@ -61,6 +61,7 @@ int PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot) {
+@@ -61,6 +61,8 @@ int PalVirtualMemoryProtect(void* addr, size_t size, pal_prot_flags_t prot) {
  static int (*g_mem_bkeep_alloc_upcall)(size_t size, uintptr_t* out_addr) = NULL;
  static int (*g_mem_bkeep_free_upcall)(uintptr_t addr, size_t size) = NULL;
  int (*g_mem_bkeep_get_vma_info_upcall)(uintptr_t addr, pal_prot_flags_t* out_prot_flags) = NULL;
-+int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr) = NULL;
++int (*g_mem_bkeep_fill_lazy_page_upcall)(uintptr_t addr, uintptr_t fill_addr,
++                                         bool page_was_present) = NULL;
  
  static bool g_initial_mem_disabled = false;
  static uintptr_t g_last_alloc_addr = UINTPTR_MAX;
-@@ -79,6 +80,13 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
+@@ -79,6 +81,14 @@ void PalSetMemoryBookkeepingUpcalls(int (*alloc)(size_t size, uintptr_t* out_add
      g_mem_bkeep_get_vma_info_upcall = get_vma_info;
  }
  
-+void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr)) {
++void PalSetLazyPageFillUpcall(int (*fill_lazy_page)(uintptr_t addr, uintptr_t fill_addr,
++                                                    bool page_was_present)) {
 +    if (!FIRST_TIME()) {
 +        BUG();
 +    }
