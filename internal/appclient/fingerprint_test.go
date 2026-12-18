@@ -2,8 +2,7 @@ package appclient_test
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/pem"
 	"net/http"
@@ -16,7 +15,6 @@ import (
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/appclient"
-	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 )
@@ -29,13 +27,13 @@ var fpPolicy = &ratls.TCBPolicy{
 }
 
 // fpFixture is a software attestation authority, its collateral
-// endpoint, and the client key material the /auth responses
-// issued under it are bound to.
+// endpoint, and the negotiation key bytes the /auth responses
+// issued under it carry and bind their quote to.
 type fpFixture struct {
 	auth    *ratls.SoftAuthority
 	rootPEM []byte
 	collat  string
-	kemKey  []byte
+	negKey  []byte
 }
 
 func newFPFixture(t *testing.T) *fpFixture {
@@ -69,46 +67,36 @@ func newFPFixture(t *testing.T) *fpFixture {
 		auth:    auth,
 		rootPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: auth.RootCert.Raw}),
 		collat:  srv.URL,
-		kemKey:  []byte("client encapsulation key for the fingerprint cache tests"),
+		negKey:  []byte("negotiation key for the fingerprint cache tests"),
 	}
 }
 
-// response issues a host identity whose measurement is set by
-// seed and returns its signed /auth response and the
-// measurement the response is verified against.
+// response issues a quote source whose measurement is set by
+// seed and returns its /auth response — the bare quote binding
+// the fixture's negotiation key — and the measurement the
+// response is verified against.
 func (f *fpFixture) response(t *testing.T, seed byte) (*appclient.AuthResponse, [32]byte) {
 	t.Helper()
 	src, err := f.auth.IssueNodeEx([32]byte{seed}, [32]byte{9}, platformSpec(16))
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := ratls.GenerateIdentity(src, [32]byte{})
+	quote, err := src.GetQuote(sha512.Sum512(f.negKey))
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, err := id.Leaf()
-	if err != nil {
-		t.Fatal(err)
-	}
-	kemHash := sha256.Sum256(f.kemKey)
 	resp := &appclient.AuthResponse{
-		SessionID:       "session-1",
-		KemCiphertext:   base64.StdEncoding.EncodeToString([]byte("kem ciphertext")),
-		ExpiresAt:       4102444800,
-		UserID:          "user-1",
-		HostCertificate: base64.StdEncoding.EncodeToString(leaf.Raw),
+		SessionID:      "session-1",
+		NegotiationKey: base64.StdEncoding.EncodeToString(f.negKey),
+		ExpiresAt:      4102444800,
+		UserID:         "user-1",
+		Attestation:    base64.StdEncoding.EncodeToString(quote),
 	}
-	digest := appgw.AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID, kemHash[:])
-	sig, err := id.PrivateKey.Sign(rand.Reader, digest, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Signature = base64.StdEncoding.EncodeToString(sig)
-	return resp, id.Measurement
+	return resp, [32]byte{seed}
 }
 
 func (f *fpFixture) verify(cache *appclient.FingerprintCache, resp *appclient.AuthResponse) error {
-	return cache.Verify(context.Background(), resp, f.rootPEM, f.collat, "user-1", f.kemKey, fpPolicy)
+	return cache.Verify(context.Background(), resp, f.rootPEM, f.collat, "user-1", fpPolicy)
 }
 
 // countingRegistry counts the measurement-list reads made
@@ -123,8 +111,8 @@ func (c *countingRegistry) NodeMeasurements(ctx context.Context) ([][32]byte, er
 	return c.inner.NodeMeasurements(ctx)
 }
 
-func (c *countingRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
-	return c.inner.UpgradeTarget(ctx)
+func (c *countingRegistry) UpgradePairs(ctx context.Context) (map[[32]byte][32]byte, error) {
+	return c.inner.UpgradePairs(ctx)
 }
 
 // fpClock is a manual clock for the cache's expiry decisions.
@@ -154,7 +142,7 @@ func TestFingerprintCacheHitSkipsRegistry(t *testing.T) {
 	fx := newFPFixture(t)
 	resp, m := fx.response(t, 1)
 	mem := &registry.MemoryRegistry{}
-	mem.Set(newFPSet(m), [32]byte{}, false)
+	mem.Set(newFPSet(m), nil)
 	reg := &countingRegistry{inner: mem}
 	cache := appclient.NewFingerprintCache(reg)
 	cache.TTL = time.Hour
@@ -177,7 +165,7 @@ func TestFingerprintCacheExpiryRefetches(t *testing.T) {
 	resp1, m1 := fx.response(t, 1)
 	resp2, m2 := fx.response(t, 2)
 	mem := &registry.MemoryRegistry{}
-	mem.Set(newFPSet(m1), [32]byte{}, false)
+	mem.Set(newFPSet(m1), nil)
 	reg := &countingRegistry{inner: mem}
 	clock := &fpClock{t: time.Unix(1700000000, 0)}
 	cache := appclient.NewFingerprintCache(reg)
@@ -195,7 +183,7 @@ func TestFingerprintCacheExpiryRefetches(t *testing.T) {
 	}
 
 	clock.advance(2 * time.Minute)
-	mem.Set(newFPSet(m2), [32]byte{}, false)
+	mem.Set(newFPSet(m2), nil)
 	if err := fx.verify(cache, resp2); err != nil {
 		t.Fatalf("verification after expiry against the updated set: %v", err)
 	}
@@ -213,7 +201,7 @@ func TestFingerprintCacheMismatchRefreshesAndRetries(t *testing.T) {
 	resp1, m1 := fx.response(t, 1)
 	resp2, m2 := fx.response(t, 2)
 	mem := &registry.MemoryRegistry{}
-	mem.Set(newFPSet(m1), [32]byte{}, false)
+	mem.Set(newFPSet(m1), nil)
 	reg := &countingRegistry{inner: mem}
 	clock := &fpClock{t: time.Unix(1700000000, 0)}
 	cache := appclient.NewFingerprintCache(reg)
@@ -227,7 +215,7 @@ func TestFingerprintCacheMismatchRefreshesAndRetries(t *testing.T) {
 		t.Fatalf("registry reads = %d, want 1", got)
 	}
 
-	mem.Set(newFPSet(m2), [32]byte{}, false)
+	mem.Set(newFPSet(m2), nil)
 	if err := fx.verify(cache, resp2); err != nil {
 		t.Fatalf("verification after refresh and retry: %v", err)
 	}
@@ -255,7 +243,7 @@ func TestFingerprintCacheMismatchRetryStillFails(t *testing.T) {
 	_, m2 := fx.response(t, 2)
 	resp3, _ := fx.response(t, 3)
 	mem := &registry.MemoryRegistry{}
-	mem.Set(newFPSet(m1), [32]byte{}, false)
+	mem.Set(newFPSet(m1), nil)
 	reg := &countingRegistry{inner: mem}
 	clock := &fpClock{t: time.Unix(1700000000, 0)}
 	cache := appclient.NewFingerprintCache(reg)
@@ -265,7 +253,7 @@ func TestFingerprintCacheMismatchRetryStillFails(t *testing.T) {
 	if err := fx.verify(cache, resp1); err != nil {
 		t.Fatalf("first verification: %v", err)
 	}
-	mem.Set(newFPSet(m2), [32]byte{}, false)
+	mem.Set(newFPSet(m2), nil)
 	err := fx.verify(cache, resp3)
 	if err == nil {
 		t.Fatal("verification of a fingerprint in no set succeeded")

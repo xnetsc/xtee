@@ -119,12 +119,12 @@ func (c *FingerprintCache) setLocked() []string {
 // once more against the fetched set; the result of that second
 // verification is the result. Any other verification failure is
 // returned as it stands.
-func (c *FingerprintCache) Verify(ctx context.Context, r *AuthResponse, extraRootPEM []byte, collateralURL, wantUserID string, ownKemKey []byte, policy *ratls.TCBPolicy) error {
+func (c *FingerprintCache) Verify(ctx context.Context, r *AuthResponse, extraRootPEM []byte, collateralURL, wantUserID string, policy *ratls.TCBPolicy) error {
 	expected, err := c.current(ctx)
 	if err != nil {
 		return err
 	}
-	err = r.Verify(extraRootPEM, collateralURL, expected, wantUserID, ownKemKey, policy)
+	err = r.Verify(extraRootPEM, collateralURL, expected, wantUserID, policy)
 	var mismatch *fingerprintMismatchError
 	if err == nil || !errors.As(err, &mismatch) {
 		return err
@@ -133,5 +133,5 @@ func (c *FingerprintCache) Verify(ctx context.Context, r *AuthResponse, extraRoo
 	if err != nil {
 		return err
 	}
-	return r.Verify(extraRootPEM, collateralURL, expected, wantUserID, ownKemKey, policy)
+	return r.Verify(extraRootPEM, collateralURL, expected, wantUserID, policy)
 }

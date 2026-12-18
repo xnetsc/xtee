@@ -82,11 +82,10 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -98,6 +97,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -107,6 +107,7 @@ import (
 	"github.com/rqlite/rqlite/v10/initapi"
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
 // Starter brings one embedded node up: the host main's half
@@ -473,13 +474,16 @@ type session struct {
 
 // authenticate runs one public-key login over the transport
 // and returns the established session. The response's
-// attestation chain is not walked: the embedded identity of
-// this round is a software identity, so the trust-root
-// conclusion is stubbed exactly as the tree's other tests stub
-// it; everything else about the response is verified for real
-// — the authenticated user id, and the host signature over the
-// canonical digest, which binds the response to this client's
-// own encapsulation key.
+// attestation chain is not walked: the quote in this
+// environment comes from the deployment's software quote
+// source, so the trust-root conclusion is stubbed exactly as
+// the tree's other tests stub it; everything else about the
+// response is verified for real — the authenticated user id,
+// the quote's measurement against the measurement the
+// software source was issued for, and the quote's report
+// data against the SHA-512 hash of the response's negotiation
+// key, which binds the proof to exactly the key material
+// this response carries.
 func authenticate(tr *transport, login *appclient.PubkeyLogin) (*session, error) {
 	ctx := context.Background()
 	client := &http.Client{Transport: tr, Timeout: 60 * time.Second}
@@ -496,32 +500,25 @@ func authenticate(tr *transport, login *appclient.PubkeyLogin) (*session, error)
 	if resp.UserID != wantUser {
 		return nil, fmt.Errorf("the host authenticated user %q, want %q", resp.UserID, wantUser)
 	}
-	certDER, err := base64.StdEncoding.DecodeString(resp.HostCertificate)
+	quoteRaw, err := base64.StdEncoding.DecodeString(resp.Attestation)
 	if err != nil {
 		return nil, err
 	}
-	leaf, err := x509.ParseCertificate(certDER)
+	q, err := ratls.ParseQuote(quoteRaw)
 	if err != nil {
 		return nil, err
 	}
-	pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("the host certificate key is %T, not ML-DSA", leaf.PublicKey)
+	if q.MRENCLAVE != softMeasurement {
+		return nil, fmt.Errorf("the attestation measurement is not the one the software source was issued for")
 	}
-	sig, err := base64.StdEncoding.DecodeString(resp.Signature)
+	negKey, err := base64.StdEncoding.DecodeString(resp.NegotiationKey)
 	if err != nil {
 		return nil, err
 	}
-	kemHash := sha256.Sum256(ek)
-	digest := appgw.AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID, kemHash[:])
-	if err := mldsa.Verify(pub, digest, sig, nil); err != nil {
-		return nil, fmt.Errorf("the auth response signature does not verify: %w", err)
+	if q.ReportData != sha512.Sum512(negKey) {
+		return nil, fmt.Errorf("the attestation report data does not bind the response's negotiation key")
 	}
-	ct, err := base64.StdEncoding.DecodeString(resp.KemCiphertext)
-	if err != nil {
-		return nil, err
-	}
-	shared, err := dk.Decapsulate(ct)
+	shared, err := dk.Decapsulate(negKey)
 	if err != nil {
 		return nil, err
 	}
@@ -575,8 +572,42 @@ func call(tr *transport, sess *session, method, target string, payload []byte) (
 // data mount (/data), emptied the way a fresh deployment's
 // mount starts empty.
 type Deployment struct {
-	srv    *httptest.Server
-	logins []*appclient.PubkeyLogin
+	srv     *httptest.Server
+	logins  []*appclient.PubkeyLogin
+	softDir string
+}
+
+// softMeasurement is the measurement the scenario's software
+// quote authority issues the node's software quote source
+// for. The value is the authority's own issuance, as in the
+// tree's other software-attestation tests: the scenario's
+// client checks the quote carries it, and the trust-root
+// conclusion over the software chain is the stubbed part.
+var softMeasurement = [32]byte{0xE5}
+
+// writeSoftNodeFile creates a software quote authority,
+// issues the node's software quote source file for
+// softMeasurement into a fresh directory, and returns the
+// file's path and the directory (the caller's to remove).
+func writeSoftNodeFile() (string, string, error) {
+	auth, err := ratls.NewSoftAuthority()
+	if err != nil {
+		return "", "", err
+	}
+	nf, err := auth.IssueNodeFile(softMeasurement)
+	if err != nil {
+		return "", "", err
+	}
+	dir, err := os.MkdirTemp("", "embed-host-soft")
+	if err != nil {
+		return "", "", err
+	}
+	p := filepath.Join(dir, "node.json")
+	if err := ratls.WriteSoftNodeFile(p, nf); err != nil {
+		os.RemoveAll(dir)
+		return "", "", err
+	}
+	return p, dir, nil
 }
 
 // PrepareDeployment puts the deployment surroundings in
@@ -610,6 +641,16 @@ func PrepareDeployment() (*Deployment, error) {
 		srv.Close()
 		return nil, err
 	}
+	softPath, softDir, err := writeSoftNodeFile()
+	if err != nil {
+		srv.Close()
+		return nil, err
+	}
+	dep.softDir = softDir
+	if err := os.Setenv("RATLS_SOFT_NODE_FILE", softPath); err != nil {
+		srv.Close()
+		return nil, err
+	}
 	if err := os.RemoveAll("/data"); err != nil {
 		srv.Close()
 		return nil, fmt.Errorf("clearing the data area: %w", err)
@@ -626,6 +667,10 @@ func (d *Deployment) Close() {
 	}
 	os.Unsetenv("RATLS_REGISTRY_RPC")
 	os.Unsetenv("RATLS_CONTRACT_ADDR")
+	os.Unsetenv("RATLS_SOFT_NODE_FILE")
+	if d.softDir != "" {
+		os.RemoveAll(d.softDir)
+	}
 	os.RemoveAll("/data")
 }
 
@@ -690,10 +735,17 @@ func Main(load func() (Starter, error)) int {
 		stub := chainstub.New()
 		srv := httptest.NewServer(stub)
 		defer srv.Close()
+		softPath, softDir, err := writeSoftNodeFile()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+			return 1
+		}
+		defer os.RemoveAll(softDir)
 		env := os.Environ()
 		env = append(env,
 			"RATLS_REGISTRY_RPC="+srv.URL,
 			"RATLS_CONTRACT_ADDR="+chainstub.ContractAddress.Hex(),
+			"RATLS_SOFT_NODE_FILE="+softPath,
 			deployMarkerEnv+"=1",
 		)
 		for _, name := range []string{loginSeed1Env, loginSeed2Env} {

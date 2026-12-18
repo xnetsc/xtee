@@ -117,10 +117,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if err := auth.Verify(nil, *collat, []string{*expect}, userID, ekBytes, policy); err != nil {
+	if err := auth.Verify(nil, *collat, []string{*expect}, userID, policy); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(auth.NegotiationKey)
 	if err != nil {
 		return err
 	}

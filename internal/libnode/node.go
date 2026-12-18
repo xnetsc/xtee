@@ -73,11 +73,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -85,7 +82,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -106,44 +102,13 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"github.com/rqlite/rqlite/v10/internal/plugindata"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/proxy"
 	"github.com/rqlite/rqlite/v10/store"
 	"github.com/rqlite/rqlite/v10/tcp"
 
 	"github.com/rqlite/rqlite/v10/initapi"
 )
-
-// signer is the embedded library's /auth signing identity:
-// an ML-DSA-65 key and a self-signed certificate over it, held
-// in memory only. It satisfies appgw.AuthSigner.
-type signer struct {
-	priv *mldsa.PrivateKey
-	der  []byte
-}
-
-func newSigner() (*signer, error) {
-	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	if err != nil {
-		return nil, err
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "ratls-embed"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(10 * 365 * 24 * time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
-	if err != nil {
-		return nil, err
-	}
-	return &signer{priv: priv, der: der}, nil
-}
-
-func (s *signer) CertificateDER() []byte { return s.der }
-
-func (s *signer) Sign(digest []byte) ([]byte, error) {
-	return s.priv.Sign(rand.Reader, digest, nil)
-}
 
 // refuseRoundTripper fills the gateway's business-transport
 // slot in the embedded form. The gateway assembled here serves
@@ -307,16 +272,12 @@ func Init() (initapi.API, error) {
 	return n, nil
 }
 
-// assemble builds the node under Init: identity, the
-// database assembly, the session schema, and the
-// authentication gateway, in the combined node's own order.
+// assemble builds the node under Init: the database
+// assembly, the session schema, and the authentication
+// gateway, in the combined node's own order.
 func (n *node) assemble(d deployment) error {
 	if err := os.MkdirAll(d.dataDir, 0o755); err != nil {
 		return fmt.Errorf("embedded form: create the data directory: %w", err)
-	}
-	signer, err := newSigner()
-	if err != nil {
-		return fmt.Errorf("embedded form: generate the signing identity: %w", err)
 	}
 
 	// The database assembly: the same store, cluster service,
@@ -413,7 +374,30 @@ func (n *node) assemble(d deployment) error {
 	n.sessions = appgw.NewCachedSessions(sessions)
 	verifier := appgw.NewOAuthVerifier(nil, nil)
 	gw := appgw.NewServer(verifier, n.sessions, refuseRoundTripper{})
-	gw.Signer = signer
+	// The gateway's attestation source, composed exactly as
+	// the first form's boot composes its own: the Gramine
+	// hardware source first, and the software source read
+	// from the deployment's software node file (the first
+	// form's own RATLS_SOFT_NODE_FILE channel) as the
+	// fallback for runs without attestation hardware. Each
+	// /auth answer carries a bare quote from this source,
+	// its report data binding the response's negotiation
+	// key; this form has no identity certificate and no
+	// response signature, as the first form no longer does
+	// either.
+	var soft ratls.QuoteSource
+	if f := os.Getenv("RATLS_SOFT_NODE_FILE"); f != "" {
+		nf, err := ratls.ReadSoftNodeFile(f)
+		if err != nil {
+			return fmt.Errorf("embedded form: read the software node file: %w", err)
+		}
+		src, err := nf.Source()
+		if err != nil {
+			return fmt.Errorf("embedded form: build the software quote source: %w", err)
+		}
+		soft = src
+	}
+	gw.QuoteSource = &ratls.HardwareFirstSource{Hardware: ratls.GramineQuoteSource{}, Software: soft}
 	if d.registryRPC != "" {
 		reg, err := newRPCLoginKeys(d.registryRPC, common.HexToAddress(d.contractAddr))
 		if err != nil {
