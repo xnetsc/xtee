@@ -5,11 +5,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"log"
 	"math/big"
 	"net/http"
@@ -23,37 +26,85 @@ import (
 
 // Login by an externally issued JWT. The business flow: the
 // client first takes a one-time challenge from this gateway,
-// carries the challenge to another server (the issuer) as the
-// nonce of its login there, and receives a JWT in which the
-// issuer has signed the challenge into the token's nonce claim;
-// the client then presents the JWT to /auth, and the gateway
-// logs the client in under the token's subject. The challenge
-// travels inside the token, bound by the issuer's signature: a
-// challenge presented outside the token would bind to nothing,
-// so this form accepts no challenge beside the token.
+// composes the login nonce from the session key-negotiation
+// type it declares, the negotiation key itself and the
+// challenge (ComposeLoginNonce), carries the composed nonce
+// to another server (the issuer) as the nonce of its login
+// there, and receives a JWT in which the issuer has signed
+// the composed nonce into the token's nonce claim; the client
+// then presents the JWT to /auth, and the gateway logs the
+// client in under the token's subject. The nonce travels
+// inside the token, bound by the issuer's signature: a
+// challenge presented outside the token would bind to
+// nothing, so this form accepts no challenge beside the
+// token, and the bare challenge is not the nonce: only the
+// composition is. The negotiation is declared in the nonce
+// and nowhere else: this form has no kemType or kemKey
+// claims, so the type and the key the login negotiates with
+// are exactly what the issuer signed, taken out of the nonce
+// once the signature has verified.
 //
-// The signing key is the issuer's: the issuer holds the
-// private key, and the issuer's public key is what stands
-// registered in the registry contract, under the SHA-256 hash
-// of its canonical bytes, in the same registration a login key
-// stands in (LoginKeySource). The token carries that public
-// key in its jwk header parameter, in JWK form; the gateway
-// reduces the JWK to the key's canonical bytes (the byte form
-// the registration's hash is taken over, per key type), reads
-// the registration under the hash, checks the token's alg
-// against the registered type, and verifies the JWS signature
-// under the key. Only with the signature verified are the
-// claims judged: the nonce names a live challenge of this
-// gateway and is consumed; the token is unexpired; and the
-// session key negotiation the token declares (the kemType and
-// kemKey claims, carrying the same facts the field form
-// carries) stands in the registration's recorded list with the
-// presented key of the declared type. The session is then
+// Every login of this form does two things at once: it
+// authenticates an identity and it negotiates a session,
+// ending in one session record and one session key, exactly
+// as every login has always ended. What a session key is
+// used for is settled by the scene, never by a declaration:
+// on the data path it encrypts, and at this /auth it can also
+// serve as an HMAC key, which is the symmetric signature form
+// below.
+//
+// Two signature forms stand under this one flow. In the
+// asymmetric form the signing key is the issuer's: the issuer
+// holds the private key, and the issuer's public key is what
+// stands registered in the registry contract, under the
+// SHA-256 hash of its canonical bytes, in the same
+// registration a login key stands in (LoginKeySource). The
+// token carries that public key in its jwk header parameter,
+// in JWK form; the gateway reduces the JWK to the key's
+// canonical bytes (the byte form the registration's hash is
+// taken over, per key type), reads the registration under the
+// hash, and judges the registration's consistency by the
+// token's alg: the type the alg names (an EdDSA token's key
+// curve naming which of the two EdDSA types) must be the
+// registered type. The key itself is not classified by its
+// bytes on this path: a key that does not fit the type the
+// alg and the registration agree on fails the signature
+// verification under that type, which is where it is refused.
+// Only with the signature verified are the claims judged: the
+// nonce is taken apart into the negotiation type, the
+// negotiation key and the challenge; the challenge names a
+// live challenge of this gateway and is consumed; the token
+// is unexpired; and the negotiation type stands in the
+// registration's recorded list. The negotiation key is not
+// classified by its bytes on this form: the type the nonce
+// declares is the type it is used as, and a key that does not
+// fit its declared type fails the encapsulation, which is
+// where it is refused. The session is then
 // established by the same completeAuth tail every login method
 // ends in, held under the token's subject, with the token's
 // issuer as its provider name and the verified claim set as
 // its session details: the identity side is an OAuth login's
 // handling of a token's claims, unchanged.
+//
+// In the symmetric form (the HS256, HS384 and HS512
+// algorithms) the signing key is a session key: the key of a
+// session an earlier login negotiated, used as an HMAC key
+// for this one scene. The token's kid header names that
+// session by its session id. The gateway looks the session up
+// by the id and verifies the HMAC under its key: an id naming
+// no live session — unknown, or expired, the store deleting
+// and reporting it as missing — is refused before any
+// signature is judged, and no contract record is read on this
+// path. With the signature verified, the login proceeds
+// exactly as the asymmetric form's does, the claims judged by
+// the shared tail (finishJWTLogin) and a new session
+// negotiated out of the nonce: the new session's key is the
+// next link, able to sign the next token in its turn. The
+// chain's head is a session a public-key-signed JWT's login
+// negotiated: the first session key that can sign a token is
+// one such a login produced, and once a session has expired
+// its key signs nothing, so a fresh start is to be had only
+// from a public-key-signed JWT's login again.
 
 // jwkPublicKey is the JWK (RFC 7517) of an issuer's public
 // key, the form the jwk header parameter of a login token
@@ -350,11 +401,44 @@ func verifyJWSPKCS1v15(pubKey, signingInput, signature []byte, hash crypto.Hash,
 	return nil
 }
 
+// hsAlgHash names the hash an HS algorithm of the JWT form
+// uses: HS256, HS384 and HS512 are HMAC with SHA-256, SHA-384
+// and SHA-512 (RFC 7518). The second result is false for every
+// other alg: the alg alone decides which of the two signature
+// forms a token takes, the symmetric form being exactly these
+// three.
+func hsAlgHash(alg string) (func() hash.Hash, bool) {
+	switch alg {
+	case "HS256":
+		return sha256.New, true
+	case "HS384":
+		return sha512.New384, true
+	case "HS512":
+		return sha512.New, true
+	}
+	return nil, false
+}
+
+// verifyHSLoginToken verifies a symmetric-form login token's
+// signature: HMAC under the session key the token's kid
+// named, over the token's signing input, compared in constant
+// time.
+func verifyHSLoginToken(alg string, key, signingInput, signature []byte) error {
+	newHash, _ := hsAlgHash(alg)
+	mac := hmac.New(newHash, key)
+	mac.Write(signingInput)
+	if !hmac.Equal(mac.Sum(nil), signature) {
+		return fmt.Errorf("HMAC signature does not verify")
+	}
+	return nil
+}
+
 // loginToken is a presented login token reduced to its parts:
 // the header's alg and issuer key, the claim set, and the
 // signature with the signing input it covers.
 type loginToken struct {
 	alg          string
+	kid          string
 	pubKey       []byte
 	declaredType string
 	claims       map[string]any
@@ -377,6 +461,7 @@ func parseLoginToken(body string) (*loginToken, error) {
 	}
 	var header struct {
 		Alg string          `json:"alg"`
+		Kid string          `json:"kid"`
 		JWK json.RawMessage `json:"jwk"`
 	}
 	if err := json.Unmarshal(headerRaw, &header); err != nil {
@@ -385,16 +470,29 @@ func parseLoginToken(body string) (*loginToken, error) {
 	if header.Alg == "" {
 		return nil, fmt.Errorf("login token header carries no alg")
 	}
-	if len(header.JWK) == 0 {
-		return nil, fmt.Errorf("login token header carries no jwk")
-	}
-	var jwk jwkPublicKey
-	if err := json.Unmarshal(header.JWK, &jwk); err != nil {
-		return nil, fmt.Errorf("login token jwk is not a JWK object: %w", err)
-	}
-	pubKey, form, err := jwk.canonicalKey()
-	if err != nil {
-		return nil, err
+	// The two signature forms name their key in different
+	// header parameters: an asymmetric token carries the
+	// issuer's public key in its jwk, a symmetric (HS) token
+	// names its session in its kid and carries no key
+	// material at all (a session key in a header would be the
+	// key itself, published). A jwk on an HS token is never
+	// read.
+	var pubKey []byte
+	var declaredType string
+	if _, hs := hsAlgHash(header.Alg); !hs {
+		if len(header.JWK) == 0 {
+			return nil, fmt.Errorf("login token header carries no jwk")
+		}
+		var jwk jwkPublicKey
+		if err := json.Unmarshal(header.JWK, &jwk); err != nil {
+			return nil, fmt.Errorf("login token jwk is not a JWK object: %w", err)
+		}
+		var form string
+		pubKey, form, err = jwk.canonicalKey()
+		if err != nil {
+			return nil, err
+		}
+		declaredType = jwsDeclaredKeyType(header.Alg, form)
 	}
 	payloadRaw, err := b64urlDecode(parts[1])
 	if err != nil {
@@ -410,8 +508,9 @@ func parseLoginToken(body string) (*loginToken, error) {
 	}
 	return &loginToken{
 		alg:          header.Alg,
+		kid:          header.Kid,
 		pubKey:       pubKey,
-		declaredType: jwsDeclaredKeyType(header.Alg, form),
+		declaredType: declaredType,
 		claims:       claims,
 		signingInput: parts[0] + "." + parts[1],
 		signature:    signature,
@@ -420,16 +519,17 @@ func parseLoginToken(body string) (*loginToken, error) {
 
 // handleJWTAuth performs login by an externally issued JWT,
 // presented to /auth as the raw token (a JWS compact
-// serialization), the shape handleAuth routes here. The checks
-// run in their fixed order: the issuer key against its
-// registration (the registration stands under the key's hash;
-// the key's actual type is the registered type; the type the
-// token declares by its alg is the registered type), then the
-// signature under that key, and only then the claims (the
-// nonce consumed as the live challenge it names, the token
-// unexpired, the declared negotiation standing in the
-// registration's list with a key of its type). Any check that
-// fails ends the login: no session is created.
+// serialization), the shape handleAuth routes here. The token's
+// alg selects the signature form: one of the HS algorithms
+// takes the symmetric form (handleJWTAuthHS), every other alg
+// the asymmetric form below. The asymmetric checks run in their
+// fixed order: the issuer key against its registration (the
+// registration stands under the key's hash; the type the token
+// declares by its alg is the registered type), then the
+// signature under that key, and only then the claims, judged
+// by the tail both forms share (finishJWTLogin). Any check
+// that fails ends the login: no session is created and no key
+// is kept.
 func (s *Server) handleJWTAuth(w http.ResponseWriter, r *http.Request, body []byte) {
 	authFail := func(err error) {
 		log.Printf("appgw: authentication failed (provider jwt, client %s): %v", r.RemoteAddr, err)
@@ -444,6 +544,10 @@ func (s *Server) handleJWTAuth(w http.ResponseWriter, r *http.Request, body []by
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
+	if _, hs := hsAlgHash(token.alg); hs {
+		s.handleJWTAuthHS(w, r, token, authFail)
+		return
+	}
 	keyHash := sha256.Sum256(token.pubKey)
 	keyType, kemTypes, found, err := s.LoginKeys.LoginKey(r.Context(), keyHash)
 	if err != nil {
@@ -455,15 +559,12 @@ func (s *Server) handleJWTAuth(w http.ResponseWriter, r *http.Request, body []by
 		authFail(fmt.Errorf("no login key is registered under the token key's hash %x", keyHash))
 		return
 	}
-	actualTypes, determinable := classifyLoginKey(token.pubKey)
-	if !determinable {
-		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the token key's type cannot be determined: it matches no supported key type's byte shape", keyHash, keyType))
-		return
-	}
-	if !contains(actualTypes, keyType) {
-		authFail(fmt.Errorf("the registered key type under hash %x is %q, but the token key is actually %s", keyHash, keyType, describeLoginKeyTypes(actualTypes)))
-		return
-	}
+	// The registration's consistency is judged by the alg:
+	// the type the token declares by its alg (the jwk key's
+	// curve naming the member, for EdDSA) must be the
+	// registered type. The key's bytes are not classified on
+	// this path: what does not fit the agreed type fails the
+	// signature verification under it, below.
 	if token.declaredType == "" {
 		authFail(fmt.Errorf("the token's alg %q over its jwk key declares no login key type this gateway can judge", token.alg))
 		return
@@ -476,15 +577,87 @@ func (s *Server) handleJWTAuth(w http.ResponseWriter, r *http.Request, body []by
 		authFail(err)
 		return
 	}
-	// The claims, judged only now that the signature has
-	// verified: everything the token states is the issuer's
-	// statement, and this is where it is believed.
+	s.finishJWTLogin(w, r, token, kemTypes, authFail)
+}
+
+// handleJWTAuthHS performs the symmetric form of JWT login:
+// the token's alg is one of HS256, HS384 and HS512, and its
+// kid header names the session whose key it was signed with,
+// by that session's id. The gateway looks the session up by
+// the id (SessionStore.Get, through the server's session
+// repository) and verifies the HMAC under the session's key:
+// the session key serves as an HMAC key in this scene, as it
+// serves as an encryption key on the data path. An id naming
+// no live session — an unknown id, or an expired session,
+// which the store deletes and reports as missing — is refused
+// before any signature is judged, and no contract record is
+// read on this path: the session record is the whole of the
+// key's authority. With the HMAC verified, the claims are
+// judged by the shared tail (finishJWTLogin) and the login
+// negotiates its new session out of the nonce as any JWT
+// login does, the new session's key continuing the chain.
+func (s *Server) handleJWTAuthHS(w http.ResponseWriter, r *http.Request, token *loginToken, authFail func(error)) {
+	if token.kid == "" {
+		authFail(fmt.Errorf("the login token names no session: an HS token carries the id of the session whose key signed it in its kid header"))
+		return
+	}
+	sess, err := s.Sessions.Get(r.Context(), token.kid)
+	if err != nil {
+		log.Printf("appgw: looking up the session under id %q failed: %v; refusing the login", token.kid, err)
+		http.Error(w, "session lookup failed", http.StatusInternalServerError)
+		return
+	}
+	if sess == nil {
+		authFail(fmt.Errorf("no live session stands under the token's kid %q", token.kid))
+		return
+	}
+	if err := verifyHSLoginToken(token.alg, sess.Key, []byte(token.signingInput), token.signature); err != nil {
+		authFail(err)
+		return
+	}
+	s.finishJWTLogin(w, r, token, nil, authFail)
+}
+
+// finishJWTLogin judges a login token's claims and ends the
+// login, for both signature forms, once the signature has
+// verified under the form's key. Everything the token states
+// is its signer's statement, and this is where it is believed.
+// kemTypes is the negotiation list the nonce's declared type
+// is judged against: the contract registration's list on the
+// asymmetric form; on the symmetric form it is nil and no
+// list judgment is made, for that path reads no contract —
+// the live session whose key verified the token is its
+// authority, and the declared type is judged by the gateway's
+// own support and by the encapsulation. Only now is the
+// nonce taken apart: it yields the negotiation type, the
+// negotiation key and the challenge. The challenge must name
+// a live challenge of this gateway and is consumed by being
+// presented. The negotiation key is not classified by its
+// bytes on this form: the type the nonce declares is the type
+// it is used as, and a key that does not fit its declared
+// type fails the encapsulation, which is where the login is
+// refused. The token must be unexpired and name a subject and
+// an issuer. The session is then established by the same
+// completeAuth tail every login method ends in, held under
+// the token's subject, with the token's issuer as its
+// provider name and the verified claim set as its session
+// details.
+func (s *Server) finishJWTLogin(w http.ResponseWriter, r *http.Request, token *loginToken, kemTypes []string, authFail func(error)) {
 	nonce, ok := claimString(token.claims, "nonce")
 	if !ok || nonce == "" {
 		authFail(fmt.Errorf("the login token carries no nonce claim"))
 		return
 	}
-	rec, ok := s.loginChallenges().take(nonce)
+	kemType, kemBytes, challenge, err := ParseLoginNonce(nonce)
+	if err != nil {
+		authFail(fmt.Errorf("the login token's nonce is not the composed login nonce: %v", err))
+		return
+	}
+	if composed := ComposeLoginNonce(kemType, kemBytes, challenge); composed != nonce {
+		authFail(fmt.Errorf("the login token's nonce is not the canonical composition of its parts"))
+		return
+	}
+	rec, ok := s.loginChallenges().take(challenge)
 	if !ok {
 		authFail(fmt.Errorf("unknown login challenge"))
 		return
@@ -512,32 +685,8 @@ func (s *Server) handleJWTAuth(w http.ResponseWriter, r *http.Request, body []by
 		authFail(fmt.Errorf("the login token carries no issuer"))
 		return
 	}
-	kemType, ok := claimString(token.claims, "kemType")
-	if !ok || kemType == "" {
-		authFail(fmt.Errorf("the login token declares no session key type"))
-		return
-	}
-	if !contains(kemTypes, kemType) {
-		authFail(fmt.Errorf("session key type %q is not in the list registered under hash %x", kemType, keyHash))
-		return
-	}
-	kemKeyClaim, ok := claimString(token.claims, "kemKey")
-	if !ok || kemKeyClaim == "" {
-		authFail(fmt.Errorf("the login token carries no session negotiation key"))
-		return
-	}
-	kemBytes, err := b64urlDecode(kemKeyClaim)
-	if err != nil {
-		authFail(fmt.Errorf("the login token's session negotiation key is not base64url: %v", err))
-		return
-	}
-	actualKemType, determinable := classifyKemKey(kemBytes)
-	if !determinable {
-		authFail(fmt.Errorf("the login token declares session key type %q, but its negotiation key's type cannot be determined: it parses as no supported type", kemType))
-		return
-	}
-	if actualKemType != kemType {
-		authFail(fmt.Errorf("the login token declares session key type %q, but its negotiation key is actually %q", kemType, actualKemType))
+	if kemTypes != nil && !contains(kemTypes, kemType) {
+		authFail(fmt.Errorf("session key type %q is not in the identity's recorded negotiation list", kemType))
 		return
 	}
 	encapsulate, ok := kemEncapsulators[kemType]
@@ -550,9 +699,9 @@ func (s *Server) handleJWTAuth(w http.ResponseWriter, r *http.Request, body []by
 		http.Error(w, "bad kemKey", http.StatusBadRequest)
 		return
 	}
-	// The session records the verified claim set of the token
-	// this login was established on, as an OAuth login records
-	// its ID token's (see SessionDetails).
+	// The session records the verified claim set of the
+	// token this login was established on, as an OAuth
+	// login records its ID token's (see SessionDetails).
 	details := &SessionDetails{OAuth: &OAuthDetails{Claims: token.claims}}
 	s.completeAuth(w, r, subject, issuer, details, kemBytes, shared, ciphertext)
 }

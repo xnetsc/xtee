@@ -196,10 +196,11 @@ func issueToken(t *testing.T, issuer jwtIssuerMaterial, claims map[string]any) s
 }
 
 // goodJWTClaims assembles the claim set of a well-formed login
-// token for challenge, declaring the hybrid negotiation type
-// and carrying a fresh hybrid encapsulation key. It returns
-// the claims and the decapsulation key for the session the
-// login establishes.
+// token for challenge: the nonce is the composed login nonce
+// declaring the hybrid negotiation type and carrying a fresh
+// hybrid encapsulation key (ComposeLoginNonce), the form's
+// only negotiation declaration. It returns the claims and the
+// decapsulation key for the session the login establishes.
 func goodJWTClaims(t *testing.T, challenge string) (map[string]any, *HybridDecapsulationKey) {
 	t.Helper()
 	dk, err := GenerateHybridKey()
@@ -207,13 +208,24 @@ func goodJWTClaims(t *testing.T, challenge string) (map[string]any, *HybridDecap
 		t.Fatal(err)
 	}
 	return map[string]any{
-		"iss":     "https://issuer.example",
-		"sub":     "user-123",
-		"exp":     time.Now().Add(time.Hour).Unix(),
-		"nonce":   challenge,
-		"kemType": KemTypeX25519MLKEM768,
-		"kemKey":  b64urlBytes(dk.EncapsulationKey()),
+		"iss":   "https://issuer.example",
+		"sub":   "user-123",
+		"exp":   time.Now().Add(time.Hour).Unix(),
+		"nonce": ComposeLoginNonce(KemTypeX25519MLKEM768, dk.EncapsulationKey(), challenge),
 	}, dk
+}
+
+// challengeOf takes the challenge back out of a claim set's
+// composed nonce, for tests that rebuild the nonce around the
+// same challenge.
+func challengeOf(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	nonce, _ := claims["nonce"].(string)
+	_, _, challenge, err := ParseLoginNonce(nonce)
+	if err != nil {
+		t.Fatalf("claims nonce does not parse: %v", err)
+	}
+	return challenge
 }
 
 // postToken posts a raw token body to /auth and returns the
@@ -592,12 +604,42 @@ func TestJWTLoginRejections(t *testing.T) {
 		f := newPubkeyFixture(t)
 		issuer := ed25519Issuer(t)
 		f.keys.register(issuer.keyType, issuer.pubKey, []string{KemTypeX25519MLKEM768, KemTypeSecp256r1})
+		// The nonce declares secp256r1 (in the registered
+		// list) but carries the hybrid key: the key is used
+		// as its declared type without classification, and
+		// the encapsulation under that type fails.
+		claims, dk := goodJWTClaims(t, f.challenge(t))
+		claims["nonce"] = ComposeLoginNonce(KemTypeSecp256r1, dk.EncapsulationKey(), challengeOf(t, claims))
+		token := issueToken(t, issuer, claims)
+		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
+		if status != http.StatusBadRequest {
+			t.Fatalf("/auth status = %d, body = %s, want 400", status, raw)
+		}
+	})
+
+	t.Run("nonce is the bare challenge", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		issuer := ed25519Issuer(t)
+		f.keys.register(issuer.keyType, issuer.pubKey, []string{KemTypeX25519MLKEM768})
 		claims, _ := goodJWTClaims(t, f.challenge(t))
-		claims["kemType"] = KemTypeSecp256r1
+		claims["nonce"] = challengeOf(t, claims)
 		token := issueToken(t, issuer, claims)
 		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
 		if status != http.StatusUnauthorized {
-			t.Fatalf("/auth status = %d, body = %s, want 401", status, raw)
+			t.Fatalf("/auth status = %d, body = %s, want 401: the bare challenge is not the nonce, only the composition is", status, raw)
+		}
+	})
+
+	t.Run("nonce composition is incomplete", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		issuer := ed25519Issuer(t)
+		f.keys.register(issuer.keyType, issuer.pubKey, []string{KemTypeX25519MLKEM768})
+		claims, _ := goodJWTClaims(t, f.challenge(t))
+		claims["nonce"] = b64urlBytes([]byte(KemTypeX25519MLKEM768)) + "." + b64urlBytes([]byte("some-key"))
+		token := issueToken(t, issuer, claims)
+		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
+		if status != http.StatusUnauthorized {
+			t.Fatalf("/auth status = %d, body = %s, want 401: a nonce that does not split into its three parts declares nothing", status, raw)
 		}
 	})
 

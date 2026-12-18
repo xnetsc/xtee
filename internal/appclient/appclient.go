@@ -333,16 +333,19 @@ func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string
 // form. The token is one the client obtained from its issuer
 // before this call, in the flow the gateway's challenge orders:
 // the client first took a one-time challenge from the gateway
-// (FetchLoginChallenge), carried it to the issuer as the nonce
-// of its login there, and the issuer signed the challenge into
-// the token's nonce claim; the token also carries the declared
-// session key-negotiation type and the encapsulation key of
-// that type as its kemType and kemKey claims. This function
-// builds and signs nothing: the token arrives whole from the
-// issuer, and presenting it is all that remains. The caller
-// verifies the response with AuthResponse.Verify before using
-// the session, with the expected user id the token's subject
-// and ownKemKey the encapsulation key the token carries.
+// (FetchLoginChallenge), composed the login nonce from the
+// declared session key-negotiation type, the encapsulation
+// key of that type and the challenge
+// (appgw.ComposeLoginNonce), carried the composition to the
+// issuer as the nonce of its login there, and the issuer
+// signed the composition into the token's nonce claim; the
+// token declares its negotiation in the nonce and nowhere
+// else. This function builds and signs nothing: the token
+// arrives whole from the issuer, and presenting it is all
+// that remains. The caller verifies the response with
+// AuthResponse.Verify before using the session, with the
+// expected user id the token's subject and ownKemKey the
+// encapsulation key the nonce carries.
 func AuthenticateJWT(ctx context.Context, client *http.Client, baseURL string, token string) (*AuthResponse, error) {
 	return submitAuth(ctx, client, baseURL, "application/jwt", "JWT login", []byte(token))
 }
@@ -408,9 +411,11 @@ func submitAuth(ctx context.Context, client *http.Client, baseURL string, conten
 
 // FetchLoginChallenge asks the gateway for a one-time login
 // challenge. A public-key login signs it directly; a JWT
-// login's client carries it to the token's issuer as the nonce
-// of its login there, and the issuer signs it into the token's
-// nonce claim.
+// login's client composes the login nonce from it (the
+// declared negotiation type, the negotiation key and the
+// challenge) and carries the composition to the token's
+// issuer as the nonce of its login there, and the issuer
+// signs the composition into the token's nonce claim.
 func FetchLoginChallenge(ctx context.Context, client *http.Client, baseURL string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/auth/challenge", strings.NewReader("{}"))
 	if err != nil {

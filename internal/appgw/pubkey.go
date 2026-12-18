@@ -626,6 +626,65 @@ func classifyKemKey(kemKey []byte) (string, bool) {
 	return "", false
 }
 
+// ComposeLoginNonce composes the nonce a JWT-form login's
+// token carries, from the three facts that form binds into
+// the issuer's signature: the declared session key-negotiation
+// type, the negotiation key itself and the gateway's one-time
+// challenge. The composition's representation is the JWS one:
+// the facts are segments joined by ".", each segment the
+// base64url encoding of its content, three segments in the
+// order named. The client composes this value and carries it
+// to the issuer as the nonce of its login there; the issuer
+// signs it into the token's nonce claim; and the gateway, the
+// token's signature verified, takes the negotiation type, the
+// negotiation key and the challenge back out of it (see
+// jwtauth.go). The JWT form declares its negotiation in no
+// other place: there are no separate claims for the type or
+// the key, so what the issuer signed is the whole of the
+// declaration, and nothing of it can be altered without the
+// signature failing. The challenge alone is never the nonce:
+// the composition binds the challenge to the one negotiation
+// it was issued for. The field form does not use this
+// composition: its signature covers the challenge alone
+// (LoginMessage), and its negotiation type and key stay the
+// loose fields they are, judged there as they always were.
+func ComposeLoginNonce(kemType string, kemKey []byte, challenge string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(kemType)) + "." +
+		base64.RawURLEncoding.EncodeToString(kemKey) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(challenge))
+}
+
+// ParseLoginNonce takes a composed login nonce apart into
+// the three facts ComposeLoginNonce bound into it, by the
+// same JWS-style representation: segments joined by ".",
+// each segment base64url, three segments in the composition's
+// order. A value that is not the composition (a bare
+// challenge, for one) does not parse: the nonce forms are
+// not interchangeable, and a token presenting the bare
+// challenge as its nonce is refused.
+func ParseLoginNonce(nonce string) (kemType string, kemKey []byte, challenge string, err error) {
+	parts := strings.Split(nonce, ".")
+	if len(parts) != 3 {
+		return "", nil, "", fmt.Errorf("the nonce is not a composed login nonce: it has %d segments, want 3", len(parts))
+	}
+	kemTypeRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return "", nil, "", fmt.Errorf("the composed login nonce's negotiation type segment is not base64url: %w", err)
+	}
+	kemKey, err = base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", nil, "", fmt.Errorf("the composed login nonce's negotiation key segment is not base64url: %w", err)
+	}
+	challengeRaw, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return "", nil, "", fmt.Errorf("the composed login nonce's challenge segment is not base64url: %w", err)
+	}
+	if len(kemTypeRaw) == 0 || len(challengeRaw) == 0 {
+		return "", nil, "", fmt.Errorf("the composed login nonce is incomplete")
+	}
+	return string(kemTypeRaw), kemKey, string(challengeRaw), nil
+}
+
 // LoginMessage returns the byte string a login key signs in
 // public-key login: the login domain separator and the
 // challenge, nothing else. The challenge is the gateway's own

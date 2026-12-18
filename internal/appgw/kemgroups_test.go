@@ -248,11 +248,11 @@ func TestPubkeyLoginNegotiationRejections(t *testing.T) {
 // TestJWTLoginNegotiationGroups runs the JWT login form once
 // per sampled group of the menu beyond the hybrid the form
 // already carried: the issuer's registration lists the group,
-// the token declares it and carries a key of it, and the
-// session is established under the agreement's key. The
-// negotiation facts ride in the token exactly as they ride in
-// the field form, and the gateway judges them by the same
-// rules.
+// the token's nonce declares it and carries a key of it, and
+// the session is established under the agreement's key. The
+// negotiation facts ride in the token's nonce, signed by the
+// issuer, and the type the nonce declares is judged against
+// the registration's list.
 func TestJWTLoginNegotiationGroups(t *testing.T) {
 	for _, kemType := range []string{KemTypeSecp384r1, KemTypeX448, KemTypeSecP384r1MLKEM1024, KemTypeFFDHE2048} {
 		t.Run(kemType, func(t *testing.T) {
@@ -261,12 +261,10 @@ func TestJWTLoginNegotiationGroups(t *testing.T) {
 			f.keys.register(issuer.keyType, issuer.pubKey, []string{kemType})
 			dk := generateKemClientKey(t, kemType)
 			claims := map[string]any{
-				"iss":     "https://issuer.example",
-				"sub":     "user-123",
-				"exp":     time.Now().Add(time.Hour).Unix(),
-				"nonce":   f.challenge(t),
-				"kemType": kemType,
-				"kemKey":  b64urlBytes(dk.EncapsulationKey()),
+				"iss":   "https://issuer.example",
+				"sub":   "user-123",
+				"exp":   time.Now().Add(time.Hour).Unix(),
+				"nonce": ComposeLoginNonce(kemType, dk.EncapsulationKey(), f.challenge(t)),
 			}
 			token := issueToken(t, issuer, claims)
 			status, raw := postToken(t, f.ts.URL, token, "application/jwt")
