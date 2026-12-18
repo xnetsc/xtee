@@ -22,31 +22,31 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: embed-host-goplugin <path to ratls-embed.so>")
 		os.Exit(2)
 	}
-	p, err := plugin.Open(os.Args[1])
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "embed-host: opening the library:", err)
-		os.Exit(1)
-	}
-	sym, err := p.Lookup(initapi.InitSymbol)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "embed-host: resolving the bootstrap symbol:", err)
-		os.Exit(1)
-	}
-	var initFn initapi.InitFunc
-	switch v := sym.(type) {
-	case initapi.InitFunc:
-		initFn = v
-	case *initapi.InitFunc:
-		initFn = *v
-	default:
-		fmt.Fprintf(os.Stderr, "embed-host: the bootstrap symbol has type %T, want the contract's InitFunc\n", sym)
-		os.Exit(1)
-	}
-	starter := func(cfg initapi.Config) (initapi.API, error) {
-		return initFn(cfg)
-	}
-	if err := driver.Run(starter); err != nil {
-		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)
-		os.Exit(1)
-	}
+	// driver.Main runs the scenario in a process that starts
+	// with the deployment's values in its environment, as a
+	// real deployment's manifest environment stands from the
+	// process's start; the load below happens in that process.
+	os.Exit(driver.Main(func() (driver.Starter, error) {
+		p, err := plugin.Open(os.Args[1])
+		if err != nil {
+			return nil, fmt.Errorf("opening the library: %w", err)
+		}
+		sym, err := p.Lookup(initapi.InitSymbol)
+		if err != nil {
+			return nil, fmt.Errorf("resolving the bootstrap symbol: %w", err)
+		}
+		var initFn initapi.InitFunc
+		switch v := sym.(type) {
+		case initapi.InitFunc:
+			initFn = v
+		case *initapi.InitFunc:
+			initFn = *v
+		default:
+			return nil, fmt.Errorf("the bootstrap symbol has type %T, want the contract's InitFunc", sym)
+		}
+		starter := func() (initapi.API, error) {
+			return initFn()
+		}
+		return starter, nil
+	}))
 }

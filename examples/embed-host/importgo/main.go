@@ -16,7 +16,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/rqlite/rqlite/v10/examples/embed-host/driver"
@@ -25,11 +24,15 @@ import (
 )
 
 func main() {
-	starter := func(cfg initapi.Config) (initapi.API, error) {
-		return libnode.Init(cfg)
-	}
-	if err := driver.Run(starter); err != nil {
-		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)
-		os.Exit(1)
-	}
+	// driver.Main runs the scenario in a process that starts
+	// with the deployment's values in its environment, as a
+	// real deployment's manifest environment stands from the
+	// process's start; the bootstrap below is called in that
+	// process.
+	os.Exit(driver.Main(func() (driver.Starter, error) {
+		starter := func() (initapi.API, error) {
+			return libnode.Init()
+		}
+		return starter, nil
+	}))
 }

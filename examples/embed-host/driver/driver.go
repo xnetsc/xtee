@@ -56,8 +56,8 @@
 // first form); the ordered end (SendData's empty call)
 // clearing the id's resources; the disconnect end (OnClientClose)
 // destroying an in-flight flow with the session itself
-// surviving; the host-visible surface audit; and Close (the
-// form's finit) with its after-close refusals. Every check
+// surviving; the host-visible surface audit; and Finit with
+// its after-finit refusals. Every check
 // prints a line; the first failure ends the run with the
 // reason.
 package driver
@@ -72,6 +72,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -79,8 +80,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"reflect"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -94,8 +95,11 @@ import (
 // Starter brings one embedded node up: the host main's half
 // of the reaching (dlopen, plugin.Open, or a direct import of
 // the framework package; then the one bootstrap call),
-// parameterised so this scenario is written once.
-type Starter func(cfg initapi.Config) (initapi.API, error)
+// parameterised so this scenario is written once. The
+// bootstrap takes no parameters, here as everywhere: what a
+// deployment would configure is put in place before the call,
+// in the process environment, by Run below.
+type Starter func() (initapi.API, error)
 
 // flowCtx is the host's own per-flow context object for the
 // OnClientData direction: the custom parameter the host passes with
@@ -541,39 +545,176 @@ func call(tr *transport, sess *session, method, target string, payload []byte) (
 	return appclient.OpenResponse(sess.key, seq, raw)
 }
 
-// Run executes the whole scenario against a node the starter
-// brings up. It prints one line per checked fact and returns
-// the first failure it meets.
-func Run(start Starter) error {
-	step := func(name string) { fmt.Printf("embed-host: %s\n", name) }
+// Deployment is the scenario's deployment surroundings: the
+// chain stub's registrations for the scenario's two login
+// keys, and the two login keys themselves. The surroundings
+// are put in place before the bootstrap is called — the
+// example simulates the deployment here, not a host handing
+// parameters across: the bootstrap takes none. The chain
+// values (the registry RPC endpoint and the contract
+// address) stand in the process environment under the first
+// form's own names, the names a deployment's manifest
+// carries, and the data area is the fixed place under the
+// data mount (/data), emptied the way a fresh deployment's
+// mount starts empty.
+type Deployment struct {
+	srv    *httptest.Server
+	logins []*appclient.PubkeyLogin
+}
 
+// PrepareDeployment puts the deployment surroundings in
+// place in this process: it starts the scenario's chain
+// stub, registers the two login keys with it, sets the
+// chain values in the process environment and empties the
+// data area. It serves callers whose framework shares this
+// process's own runtime (the in-process test): a caller
+// that loads the framework as a separate library uses Main
+// instead, which gives the scenario a process that starts
+// with the values already in its environment.
+func PrepareDeployment() (*Deployment, error) {
 	// The deployment's chain, stubbed at its RPC surface: the
 	// registrations for the scenario's two login keys.
 	stub := chainstub.New()
-	chainSrv := httptest.NewServer(stub)
-	defer chainSrv.Close()
+	srv := httptest.NewServer(stub)
+	dep := &Deployment{srv: srv}
+	for i := 0; i < 2; i++ {
+		login, _, err := newLogin(stub)
+		if err != nil {
+			srv.Close()
+			return nil, err
+		}
+		dep.logins = append(dep.logins, login)
+	}
+	if err := os.Setenv("RATLS_REGISTRY_RPC", srv.URL); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	if err := os.Setenv("RATLS_CONTRACT_ADDR", chainstub.ContractAddress.Hex()); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	if err := os.RemoveAll("/data"); err != nil {
+		srv.Close()
+		return nil, fmt.Errorf("clearing the data area: %w", err)
+	}
+	return dep, nil
+}
 
-	loginKey1, err := newLogin(stub)
-	if err != nil {
-		return err
+// Close takes the deployment surroundings down: the chain
+// stub stops (when it runs in this process), the environment
+// values are removed and the data area is emptied again.
+func (d *Deployment) Close() {
+	if d.srv != nil {
+		d.srv.Close()
 	}
-	loginKey2, err := newLogin(stub)
-	if err != nil {
-		return err
+	os.Unsetenv("RATLS_REGISTRY_RPC")
+	os.Unsetenv("RATLS_CONTRACT_ADDR")
+	os.RemoveAll("/data")
+}
+
+// The environment names Main uses to hand the deployment
+// surroundings to the scenario's own child process. They are
+// the example's own scaffolding, not a configuration surface:
+// the two RATLS_ names are the deployment's real values, the
+// EMBED_HOST_ names carry the marker and the login seeds
+// between the example's two halves.
+const (
+	deployMarkerEnv = "EMBED_HOST_DEPLOYMENT"
+	loginSeed1Env   = "EMBED_HOST_LOGIN_SEED_1"
+	loginSeed2Env   = "EMBED_HOST_LOGIN_SEED_2"
+)
+
+// Main is the whole main of a compiled example host: it runs
+// the scenario and returns the process exit code. load is
+// the route's own half — it loads the framework library (or,
+// on the import route, names the package it imported) and
+// returns the Starter; it runs only in the scenario process
+// itself.
+//
+// The scenario process must start with the deployment
+// values already in its environment, as a real deployment's
+// process starts with its manifest's environment: a
+// framework library loaded into a running process reads the
+// environment the process began with, so values a host set
+// after its own start would not reliably reach it. Main
+// therefore runs in two halves. The first half starts the
+// chain stub, generates and registers the scenario's login
+// keys, and runs this same program again as a child process
+// with the deployment values (and the login seeds) in its
+// environment; the child is the scenario process, and the
+// first half waits for it and reports its result. The chain
+// stub stays in the first half: the child reaches it over
+// its RPC surface, as any client would.
+func Main(load func() (Starter, error)) int {
+	if os.Getenv(deployMarkerEnv) == "" {
+		stub := chainstub.New()
+		srv := httptest.NewServer(stub)
+		defer srv.Close()
+		env := os.Environ()
+		env = append(env,
+			"RATLS_REGISTRY_RPC="+srv.URL,
+			"RATLS_CONTRACT_ADDR="+chainstub.ContractAddress.Hex(),
+			deployMarkerEnv+"=1",
+		)
+		for _, name := range []string{loginSeed1Env, loginSeed2Env} {
+			_, seed, err := newLogin(stub)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+				return 1
+			}
+			env = append(env, name+"="+hex.EncodeToString(seed))
+		}
+		if err := os.RemoveAll("/data"); err != nil {
+			fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+			return 1
+		}
+		cmd := exec.Command(os.Args[0], os.Args[1:]...)
+		cmd.Env = env
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				return exitErr.ExitCode()
+			}
+			fmt.Fprintln(os.Stderr, "embed-host: running the scenario process:", err)
+			return 1
+		}
+		return 0
 	}
 
-	dataDir, err := os.MkdirTemp("", "ratls-embed-host-")
+	dep := &Deployment{}
+	for _, name := range []string{loginSeed1Env, loginSeed2Env} {
+		seed, err := hex.DecodeString(os.Getenv(name))
+		if err != nil || len(seed) != ed25519.SeedSize {
+			fmt.Fprintln(os.Stderr, "embed-host: the deployment carries no usable login seed in", name)
+			return 1
+		}
+		dep.logins = append(dep.logins, appclient.NewEd25519PubkeyLogin(ed25519.NewKeyFromSeed(seed)))
+	}
+	defer dep.Close()
+	start, err := load()
 	if err != nil {
-		return err
+		fmt.Fprintln(os.Stderr, "embed-host: loading the framework:", err)
+		return 1
 	}
-	defer os.RemoveAll(dataDir)
+	if err := Run(dep, start); err != nil {
+		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)
+		return 1
+	}
+	return 0
+}
 
-	cfg := initapi.Config{
-		DataDir:      dataDir,
-		RegistryRPC:  chainSrv.URL,
-		ContractAddr: chainstub.ContractAddress.Hex(),
-	}
-	node, err := start(cfg)
+// Run executes the whole scenario against a node the starter
+// brings up, inside the prepared deployment. It prints one
+// line per checked fact and returns the first failure it
+// meets.
+func Run(dep *Deployment, start Starter) error {
+	step := func(name string) { fmt.Printf("embed-host: %s\n", name) }
+
+	loginKey1 := dep.logins[0]
+	loginKey2 := dep.logins[1]
+
+	node, err := start()
 	if err != nil {
 		return fmt.Errorf("the bootstrap refused: %w", err)
 	}
@@ -757,20 +898,20 @@ func Run(start Starter) error {
 		return err
 	}
 
-	// --- Close: the whole deinitialisation. ---
-	if err := node.Close(); err != nil {
-		return fmt.Errorf("close: %w", err)
+	// --- Finit: the whole deinitialisation. ---
+	if err := node.Finit(); err != nil {
+		return fmt.Errorf("finit: %w", err)
 	}
 	if _, err := node.OnClientConnect(sess1.id); err == nil {
-		return fmt.Errorf("the node opened a flow after Close")
+		return fmt.Errorf("the node opened a flow after Finit")
 	}
 	if _, err := node.OnClientAuth([]byte(`{}`)); err == nil {
-		return fmt.Errorf("the node ran an authentication after Close")
+		return fmt.Errorf("the node ran an authentication after Finit")
 	}
-	if err := node.Close(); err == nil {
-		return fmt.Errorf("a second Close was accepted")
+	if err := node.Finit(); err == nil {
+		return fmt.Errorf("a second Finit was accepted")
 	}
-	step("close: the node is deinitialised; later entries and a second close are refused")
+	step("finit: the node is deinitialised; later entries and a second finit are refused")
 
 	fmt.Println("embed-host: PASS")
 	return nil
@@ -779,17 +920,17 @@ func Run(start Starter) error {
 // newLogin generates one login key pair and registers it with
 // the chain stub under the negotiation types the scenario
 // uses.
-func newLogin(stub *chainstub.Stub) (*appclient.PubkeyLogin, error) {
+func newLogin(stub *chainstub.Stub) (*appclient.PubkeyLogin, []byte, error) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	login := appclient.NewEd25519PubkeyLogin(priv)
 	stub.Register(login.PublicKey, chainstub.Registration{
 		KeyType:  login.KeyType,
 		KemTypes: []string{appgw.KemTypeX25519MLKEM768},
 	})
-	return login, nil
+	return login, priv.Seed(), nil
 }
 
 // streamLeg runs the streaming exchange with the interleave
@@ -950,33 +1091,24 @@ func disconnectLeg(node initapi.API, biz *business, sess *session) error {
 
 // auditSurface pins the host-visible surface of the form by
 // reflection over the contract: the returned set is exactly
-// the seven entries, the bootstrap takes the configuration
-// alone (every callback arrives later, as a call's handler
-// parameter), the configuration is exactly its four fields,
-// both handler types exist with their context first, and no
-// signature anywhere in the contract names a key or a
-// binding. (A session id does cross, as a plain string the
-// client itself named, at OnClientConnect; what never crosses is
-// the binding behind it and any key.)
+// the seven entries, the bootstrap takes no parameters at
+// all (every callback arrives later, as a call's handler
+// parameter; the deployment values are the framework's own
+// business and never cross), both handler types exist with
+// their context first, and no signature anywhere in the
+// contract names a key or a binding. (A session id does
+// cross, as a plain string the client itself named, at
+// OnClientConnect; what never crosses is the binding behind it
+// and any key.)
 func auditSurface() error {
 	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
-	wantAPI := []string{"Close", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
+	wantAPI := []string{"Finit", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	if got := methodNames(apiType); !reflect.DeepEqual(got, wantAPI) {
 		return fmt.Errorf("the returned set is %v, want exactly %v", got, wantAPI)
 	}
 	initType := reflect.TypeOf(initapi.InitFunc(nil))
-	if initType.NumIn() != 1 || initType.In(0) != reflect.TypeOf(initapi.Config{}) {
-		return fmt.Errorf("the bootstrap takes %v, want exactly the configuration (no callback set is given at the bootstrap)", initType)
-	}
-	cfgType := reflect.TypeOf(initapi.Config{})
-	wantFields := []string{"ContractAddr", "DataDir", "RegistryRPC", "SessionTTLSeconds"}
-	var gotFields []string
-	for i := 0; i < cfgType.NumField(); i++ {
-		gotFields = append(gotFields, cfgType.Field(i).Name)
-	}
-	sort.Strings(gotFields)
-	if !reflect.DeepEqual(gotFields, wantFields) {
-		return fmt.Errorf("the configuration fields are %v, want exactly %v", gotFields, wantFields)
+	if initType.NumIn() != 0 {
+		return fmt.Errorf("the bootstrap takes %v, want no parameters at all", initType)
 	}
 	for _, ht := range []reflect.Type{reflect.TypeOf(initapi.OnClientDataHandler(nil)), reflect.TypeOf(initapi.SendDataHandler(nil))} {
 		if ht.NumIn() == 0 || ht.In(0) != reflect.TypeOf((*any)(nil)).Elem() {
@@ -992,7 +1124,7 @@ func auditSurface() error {
 			}
 		}
 	}
-	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, Close}; the bootstrap takes the configuration alone; both handler types lead with the host's context; no entry's signature names a key or a binding")
+	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, Finit}; the bootstrap takes no parameters; both handler types lead with the host's context; no entry's signature names a key or a binding")
 	return nil
 }
 

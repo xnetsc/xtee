@@ -74,9 +74,9 @@ static int shimOnClientClose(uint64_t client_id) {
 	extern int ratlsOnClientClose(uint64_t);
 	return ratlsOnClientClose(client_id);
 }
-static int shimClose(void) {
-	extern int ratlsClose(void);
-	return ratlsClose();
+static int shimFinit(void) {
+	extern int ratlsFinit(void);
+	return ratlsFinit();
 }
 
 static const RatlsAPI *ratlsMakeAPI(void) {
@@ -88,14 +88,13 @@ static const RatlsAPI *ratlsMakeAPI(void) {
 	api.on_client_data = shimOnClientData;
 	api.send_data = shimSendData;
 	api.on_client_close = shimOnClientClose;
-	api.close = shimClose;
+	api.finit = shimFinit;
 	return &api;
 }
 */
 import "C"
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -118,17 +117,8 @@ func setErr(errOut **C.char, err error) {
 }
 
 //export RatlsInit
-func RatlsInit(configJSON *C.char, apiOut **C.RatlsAPI, errOut **C.char) C.int {
-	if configJSON == nil {
-		setErr(errOut, fmt.Errorf("embedded form: no configuration was given"))
-		return 1
-	}
-	var cfg initapi.Config
-	if err := json.Unmarshal([]byte(C.GoString(configJSON)), &cfg); err != nil {
-		setErr(errOut, fmt.Errorf("embedded form: the configuration is not the contract's JSON object: %w", err))
-		return 1
-	}
-	api, err := libnode.Init(cfg)
+func RatlsInit(apiOut **C.RatlsAPI, errOut **C.char) C.int {
+	api, err := libnode.Init()
 	if err != nil {
 		setErr(errOut, err)
 		return 1
@@ -233,12 +223,12 @@ func ratlsOnClientClose(clientID C.uint64_t) C.int {
 	return 0
 }
 
-//export ratlsClose
-func ratlsClose() C.int {
+//export ratlsFinit
+func ratlsFinit() C.int {
 	if initState.api == nil {
 		return 1
 	}
-	if err := initState.api.Close(); err != nil {
+	if err := initState.api.Finit(); err != nil {
 		return 1
 	}
 	initState.api = nil

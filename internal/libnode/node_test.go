@@ -33,27 +33,38 @@ import (
 // TestDriverScenario runs the host examples' whole
 // scenario in-process: authentication, message and streaming
 // traffic, refusals, both ends of a flow, the surface audit
-// and Close, against a node Init assembles here.
+// and Finit, against a node Init assembles here.
 func TestDriverScenario(t *testing.T) {
-	starter := func(cfg initapi.Config) (initapi.API, error) {
-		return Init(cfg)
+	dep, err := driver.PrepareDeployment()
+	if err != nil {
+		t.Fatalf("preparing the deployment: %v", err)
 	}
-	if err := driver.Run(starter); err != nil {
+	defer dep.Close()
+	starter := func() (initapi.API, error) {
+		return Init()
+	}
+	if err := driver.Run(dep, starter); err != nil {
 		t.Fatalf("the embedded scenario failed in-process: %v", err)
 	}
 }
 
-// embedTestNode brings one node up with a throwaway data
-// directory and returns it with its concrete type, for the
-// tests that observe internals.
+// embedTestNode brings one node up with a fresh data area
+// and returns it with its concrete type, for the tests that
+// observe internals. The data area is the framework's fixed
+// place (/data, the deployment's data mount): the test
+// empties it before the start, as a fresh deployment's mount
+// starts empty, and pins the chain values of the deployment
+// environment to unset, so no registration source is wired.
 func embedTestNode(t *testing.T) *node {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "ratls-embed-test-")
-	if err != nil {
+	t.Setenv("RATLS_REGISTRY_RPC", "")
+	t.Setenv("RATLS_CONTRACT_ADDR", "")
+	t.Setenv("RATLS_SESSION_TTL_SECONDS", "")
+	if err := os.RemoveAll("/data"); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
-	api, err := Init(initapi.Config{DataDir: dir})
+	t.Cleanup(func() { os.RemoveAll("/data") })
+	api, err := Init()
 	if err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -61,7 +72,7 @@ func embedTestNode(t *testing.T) *node {
 	if !ok {
 		t.Fatalf("Init returned %T, want *node", api)
 	}
-	t.Cleanup(func() { _ = n.Close() })
+	t.Cleanup(func() { _ = n.Finit() })
 	return n
 }
 
@@ -259,12 +270,12 @@ func TestOnClientCloseDestroysFlow(t *testing.T) {
 }
 
 // TestSurfaceAudit pins the contract's shape: the
-// returned set, the bootstrap's lone configuration parameter,
-// the handler types' leading context, and the C header's
-// mirror of all three.
+// returned set, the bootstrap's zero parameters, the handler
+// types' leading context, and the C header's mirror of all
+// three.
 func TestSurfaceAudit(t *testing.T) {
 	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
-	want := []string{"Close", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
+	want := []string{"Finit", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	var got []string
 	for i := 0; i < apiType.NumMethod(); i++ {
 		got = append(got, apiType.Method(i).Name)
@@ -273,8 +284,8 @@ func TestSurfaceAudit(t *testing.T) {
 		t.Fatalf("the returned set is %v, want exactly %v", got, want)
 	}
 	initType := reflect.TypeOf(initapi.InitFunc(nil))
-	if initType.NumIn() != 1 || initType.In(0) != reflect.TypeOf(initapi.Config{}) {
-		t.Fatalf("the bootstrap type is %v, want func(Config) (API, error)", initType)
+	if initType.NumIn() != 0 {
+		t.Fatalf("the bootstrap type is %v, want func() (API, error)", initType)
 	}
 	for _, ht := range []reflect.Type{reflect.TypeOf(initapi.OnClientDataHandler(nil)), reflect.TypeOf(initapi.SendDataHandler(nil))} {
 		if ht.NumIn() == 0 || ht.In(0).Kind() != reflect.Interface {
@@ -307,7 +318,7 @@ func TestSurfaceAudit(t *testing.T) {
 	for _, m := range regexp.MustCompile(`\(\*([a-z_]+)\)`).FindAllStringSubmatch(region, -1) {
 		fields = append(fields, m[1])
 	}
-	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "close"}
+	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "finit"}
 	if !reflect.DeepEqual(fields, wantFields) {
 		t.Fatalf("the C header's returned set is %v, want exactly %v", fields, wantFields)
 	}

@@ -53,8 +53,8 @@ static void *loadLibrary(const char *path) { return dlopen(path, RTLD_NOW | RTLD
 static void *loadSymbol(void *handle, const char *name) { return dlsym(handle, name); }
 static const char *loadError(void) { return dlerror(); }
 
-static int callInit(RatlsInitFunc fn, const char *config_json, const RatlsAPI **api_out, char **err_out) {
-	return fn(config_json, api_out, err_out);
+static int callInit(RatlsInitFunc fn, const RatlsAPI **api_out, char **err_out) {
+	return fn(api_out, err_out);
 }
 static int callAuth(int (*fn)(const void *, size_t, char **, char **), const void *req, size_t len, char **resp, char **err) {
 	return fn(req, len, resp, err);
@@ -69,13 +69,12 @@ static int callSendData(int (*fn)(uint64_t, const void *, size_t, RatlsSendDataH
 	return fn(id, data, len, sendDataTrampoline, context);
 }
 static int callOnClientClose(int (*fn)(uint64_t), uint64_t id) { return fn(id); }
-static int callClose(int (*fn)(void)) { return fn(); }
+static int callFinit(int (*fn)(void)) { return fn(); }
 */
 import "C"
 
 import (
 	"bufio"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/textproto"
@@ -255,9 +254,9 @@ func (n *capiNode) OnClientClose(clientID uint64) {
 	_ = C.callOnClientClose(n.api.on_client_close, C.uint64_t(clientID))
 }
 
-func (n *capiNode) Close() error {
-	if rc := C.callClose(n.api.close); rc != 0 {
-		return fmt.Errorf("embedded form (C route): Close failed (already closed)")
+func (n *capiNode) Finit() error {
+	if rc := C.callFinit(n.api.finit); rc != 0 {
+		return fmt.Errorf("embedded form (C route): Finit failed (already finished)")
 	}
 	return nil
 }
@@ -267,43 +266,39 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: embed-host-capi <path to ratls-embed.so>")
 		os.Exit(2)
 	}
-	cPath := C.CString(os.Args[1])
-	defer C.free(unsafe.Pointer(cPath))
-	handle := C.loadLibrary(cPath)
-	if handle == nil {
-		fmt.Fprintln(os.Stderr, "embed-host: loading the library:", C.GoString(C.loadError()))
-		os.Exit(1)
-	}
-	cName := C.CString(initapi.InitSymbol)
-	defer C.free(unsafe.Pointer(cName))
-	sym := C.loadSymbol(handle, cName)
-	if sym == nil {
-		fmt.Fprintln(os.Stderr, "embed-host: resolving the bootstrap symbol:", C.GoString(C.loadError()))
-		os.Exit(1)
-	}
-	initFn := C.RatlsInitFunc(sym)
+	// driver.Main runs the scenario in a process that starts
+	// with the deployment's values in its environment, as a
+	// real deployment's manifest environment stands from the
+	// process's start; the load below happens in that process,
+	// so the library reads the environment as it should.
+	os.Exit(driver.Main(func() (driver.Starter, error) {
+		cPath := C.CString(os.Args[1])
+		defer C.free(unsafe.Pointer(cPath))
+		handle := C.loadLibrary(cPath)
+		if handle == nil {
+			return nil, fmt.Errorf("loading the library: %s", C.GoString(C.loadError()))
+		}
+		cName := C.CString(initapi.InitSymbol)
+		defer C.free(unsafe.Pointer(cName))
+		sym := C.loadSymbol(handle, cName)
+		if sym == nil {
+			return nil, fmt.Errorf("resolving the bootstrap symbol: %s", C.GoString(C.loadError()))
+		}
+		initFn := C.RatlsInitFunc(sym)
 
-	starter := func(cfg initapi.Config) (initapi.API, error) {
-		raw, err := json.Marshal(cfg)
-		if err != nil {
-			return nil, err
-		}
-		cCfg := C.CString(string(raw))
-		defer C.free(unsafe.Pointer(cCfg))
-		var api *C.RatlsAPI
-		var errOut *C.char
-		if rc := C.callInit(initFn, cCfg, &api, &errOut); rc != 0 {
-			msg := "the bootstrap refused"
-			if errOut != nil {
-				msg = C.GoString(errOut)
-				C.free(unsafe.Pointer(errOut))
+		starter := func() (initapi.API, error) {
+			var api *C.RatlsAPI
+			var errOut *C.char
+			if rc := C.callInit(initFn, &api, &errOut); rc != 0 {
+				msg := "the bootstrap refused"
+				if errOut != nil {
+					msg = C.GoString(errOut)
+					C.free(unsafe.Pointer(errOut))
+				}
+				return nil, fmt.Errorf("embedded form (C route): %s", msg)
 			}
-			return nil, fmt.Errorf("embedded form (C route): %s", msg)
+			return &capiNode{api: api}, nil
 		}
-		return &capiNode{api: api}, nil
-	}
-	if err := driver.Run(starter); err != nil {
-		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)
-		os.Exit(1)
-	}
+		return starter, nil
+	}))
 }

@@ -4,13 +4,13 @@
  * the plugin.
  *
  * The host loads the framework library, resolves the one
- * bootstrap symbol RatlsInit, and calls it once with the
- * deployment configuration (as JSON). Everything else the
- * host may ever call comes back from that call in the
+ * bootstrap symbol RatlsInit, and calls it once, with no
+ * arguments. Everything else the host may ever call comes
+ * back from that call in the
  * returned RatlsAPI. There is no other host-callable
  * entry: nothing is fetched from the library afterwards (no
  * further dlsym), and no entry exists outside the returned
- * set. All deinitialisation is the returned set's close
+ * set. All deinitialisation is the returned set's finit
  * entry. The host gives no callback set at the bootstrap:
  * every callback the framework ever uses arrives later, as a
  * handler parameter of the call that needs it, together with
@@ -22,7 +22,15 @@
  * semantics this header mirrors exactly: the bootstrap is
  * named for what it does, initialising the node — Init in
  * the Go form, RatlsInit here; the teardown is the
- * returned set's close, the standard Go lifecycle name.
+ * returned set's finit, Init's reverse, and like Init it
+ * takes no parameters. The bootstrap itself takes no
+ * parameters either: the node's deployment values are the
+ * framework's own business, resolved by the framework from
+ * the same channels the first form's node resolves its
+ * own — the process environment under the first form's own
+ * names, and the data area at its fixed place under the
+ * deployment's data mount. The host neither supplies those
+ * values nor sees them.
  *
  * In this form the framework opens no client-facing listener,
  * loads no business library, calls no start entry point, and
@@ -225,24 +233,25 @@ typedef struct RatlsAPI {
    * the first form. The return value is ignored. */
   int (*on_client_close)(uint64_t client_id);
 
-  /* The whole deinitialisation: retires every live flow and
-   * binding, stops the node's services and releases its
-   * resources. After this call every entry of this set
-   * fails, this one included (a second call fails). */
-  int (*close)(void);
+  /* The whole deinitialisation, Init's reverse: retires
+   * every live flow and binding, stops the node's services
+   * and releases its resources. After this call every entry
+   * of this set fails, this one included (a second call
+   * fails). Like Init it takes no parameters. */
+  int (*finit)(void);
 } RatlsAPI;
 
 /* The one entry point the host resolves after loading the
- * library. config_json is the deployment configuration as a
- * JSON object with the fields of the Go contract's Config
- * (dataDir, registryRpc, contractAddr, sessionTtlSeconds).
- * On success the entry point stores a pointer to the
- * library's RatlsAPI in *api_out (valid until its close
- * entry is called) and returns 0. On failure it returns
- * non-zero and, when err_out is not NULL, stores in *err_out
- * a message the host frees with free(). */
-typedef int (*RatlsInitFunc)(const char *config_json,
-                                 const RatlsAPI **api_out,
+ * library. It takes no arguments: the node's deployment
+ * values are the framework's own business, resolved inside
+ * from the framework's own channels, and the host neither
+ * supplies them nor sees them. On success the entry point
+ * stores a pointer to the library's RatlsAPI in *api_out
+ * (valid until its finit entry is called) and returns 0.
+ * On failure it returns non-zero and, when err_out is not
+ * NULL, stores in *err_out a message the host frees with
+ * free(). */
+typedef int (*RatlsInitFunc)(const RatlsAPI **api_out,
                                  char **err_out);
 
 #define RATLS_INIT_NAME "RatlsInit"

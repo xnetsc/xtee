@@ -1702,8 +1702,9 @@ write_template() {
 #   - the only writable path is /data, an encrypted mount
 #     holding the node's data (its database files, its
 #     database socket and its node identity), sealed with
-#     the MRENCLAVE key. The host hands a directory under it
-#     to the bootstrap as the node's data area. Scratch
+#     the MRENCLAVE key. The mount itself is the framework's
+#     data area: the bootstrap takes no parameters, so
+#     nothing about it is handed in. Scratch
 #     space lives there too (TMPDIR below): this mount is
 #     the enclave's only writable one.
 #   - there are no other writable or encrypted paths, and no
@@ -1718,11 +1719,14 @@ write_template() {
 # carries the framework library's path (the host example's
 # one argument); on the import route it carries the program
 # name alone, there being no library file to name. The
-# loader.env entries carry the chain values the host hands
-# to the bootstrap as the node's configuration (the
-# registry RPC endpoint and the registry contract address).
-# The data area needs no value: it is the /data mount, and
-# the host names a directory under it. Which host program
+# loader.env entries carry the chain values (the
+# registry RPC endpoint and the registry contract address)
+# under the first form's own environment names; the
+# framework reads them itself, exactly as the first form's
+# node reads its own environment — the bootstrap takes no
+# parameters and the host program hands it nothing.
+# The data area needs no value: it is the /data mount.
+# Which host program
 # and which library may be run is decided by what the
 # deployment stages into /app, protected by this manifest.
 # Rendered with gramine-manifest; defines: registry_rpc,
@@ -1763,9 +1767,10 @@ loader.env.HOME = "/data"
 # host or the framework create land on the encrypted mount,
 # never on a host-visible path.
 loader.env.TMPDIR = "/data"
-# The node's chain configuration, carried for the host
-# program to hand to the bootstrap (the embedded Config's
-# registry RPC endpoint and registry contract address).
+# The node's chain configuration, under the first form's
+# own environment names (its registry RPC endpoint and its
+# registry contract address); the framework reads it itself
+# at the bootstrap, which takes no parameters.
 # Both values are baked in and measured, exactly as the
 # first form bakes its bootstrap configuration into its
 # manifest; configuration adopted later is a matter between

@@ -7,7 +7,7 @@
 // back from that call in the returned API value. There is no
 // other host-callable entry: nothing is fetched from the
 // library afterwards, and no entry exists outside the returned
-// set. All deinitialisation is the returned set's Close.
+// set. All deinitialisation is the returned set's Finit.
 //
 // The two forms of the plugin interface differ at the edge
 // only. In the first form the framework is the executable: it
@@ -100,42 +100,27 @@ import (
 // InitFunc in the library's package main. The bootstrap is
 // named for what it does: it initialises the node and hands
 // back the complete host-callable interface set. The
-// teardown is the returned set's Close, the standard Go
-// lifecycle name (io.Closer).
+// teardown is the returned set's Finit, Init's reverse, and
+// like Init it takes no parameters.
 const InitSymbol = "RatlsInit"
 
-// InitFunc is the bootstrap's type: the host calls it once with
-// the deployment configuration, and receives the complete
-// host-callable interface set. The host gives nothing else at
-// the bootstrap — every callback the framework ever uses
-// arrives later, as a handler parameter of the call that
-// needs it. A non-nil error refuses the start: nothing was
-// initialised and no API value exists.
-type InitFunc func(cfg Config) (API, error)
-
-// Config is the embedded node's deployment configuration, the
-// values the manifest and environment carry in the first form,
-// handed across at the bootstrap instead. It is plain data,
-// identical in both contract forms (the C form passes it as a
-// JSON object with these field names).
-type Config struct {
-	// DataDir is the node's data area: its database files,
-	// its database socket and its node identity live under
-	// it. It is required.
-	DataDir string `json:"dataDir"`
-	// RegistryRPC is the JSON-RPC URL of the chain the login
-	// key registrations are read from, and ContractAddr is
-	// the registry contract's address. Together they enable
-	// public-key login, read through the same contract
-	// channel the first form's gateway uses. Both empty
-	// leaves the method unconfigured, and login attempts
-	// then fail closed.
-	RegistryRPC  string `json:"registryRpc"`
-	ContractAddr string `json:"contractAddr"`
-	// SessionTTLSeconds is the session lifetime; zero takes
-	// the first form's default of 86400.
-	SessionTTLSeconds int `json:"sessionTtlSeconds"`
-}
+// InitFunc is the bootstrap's type: the host calls it once,
+// with no arguments, and receives the complete host-callable
+// interface set. The bootstrap takes no parameters because
+// the node's deployment values are the framework's own
+// business, not the host's: the data area is the fixed place
+// the deployment's data mount provides, and the remaining
+// values (the registry chain RPC endpoint, the registry
+// contract address, the session lifetime) are resolved by
+// the framework itself from the same channels the first
+// form's node resolves its own — the process environment
+// under the first form's own names, with the first form's
+// defaults. The host neither supplies those values nor sees
+// them. Every callback the framework ever uses arrives later,
+// as a handler parameter of the call that needs it. A
+// non-nil error refuses the start: nothing was initialised
+// and no API value exists.
+type InitFunc func() (API, error)
 
 // OnClientDataHandler is the callback an OnClientData call carries: the
 // framework calls it to hand the host the decrypted plaintext
@@ -325,11 +310,11 @@ type API interface {
 	// session.
 	OnClientClose(clientID uint64)
 
-	// Close is the whole deinitialisation (the user's
-	// finit): it retires every live flow and binding, stops
-	// the node's services and releases its resources, in the
-	// reverse of the bootstrap's assembly. After Close,
-	// every entry of this set fails, and Close itself fails
-	// on a second call.
-	Close() error
+	// Finit is the whole deinitialisation, Init's reverse:
+	// it retires every live flow and binding, stops the
+	// node's services and releases its resources, in the
+	// reverse of the bootstrap's assembly. After Finit,
+	// every entry of this set fails, and Finit itself fails
+	// on a second call. Like Init it takes no parameters.
+	Finit() error
 }

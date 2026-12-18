@@ -11,7 +11,7 @@ package libnode
 // reaches. Everything the
 // host may ever call comes back in the returned initapi.API
 // value; there is no other host-callable entry, and all
-// deinitialisation is that value's Close.
+// deinitialisation is that value's Finit.
 //
 // The embedded form differs from Run's form at the edge only.
 // There is no client-facing listener and nothing is sent
@@ -174,7 +174,7 @@ type node struct {
 
 	nextID atomic.Uint64
 
-	// The node's own services, closed by Close in reverse
+	// The node's own services, closed by Finit in reverse
 	// order of assembly.
 	sweepCancel context.CancelFunc
 	httpSvc     *httpd.Service
@@ -184,15 +184,65 @@ type node struct {
 	socketPath  string
 }
 
-// Init assembles an embedded node and returns its complete
-// host-callable interface set. A non-nil error means nothing
-// was left running.
-func Init(cfg initapi.Config) (initapi.API, error) {
-	if cfg.DataDir == "" {
-		return nil, fmt.Errorf("embedded form: the configuration names no data directory (dataDir)")
+// deployment is the node's deployment configuration as the
+// framework itself resolves it. It is not part of the
+// contract: the host neither supplies these values nor sees
+// them. Each value comes from the same channel the first
+// form's node takes its own from:
+//
+//   - the data area is a fixed place, the deployment's data
+//     mount itself (/data): the first form's data area is
+//     likewise fixed by its manifest, never handed in at
+//     runtime;
+//   - the registry chain RPC endpoint and the registry
+//     contract address are read from the process environment
+//     under the first form's own names (RATLS_REGISTRY_RPC,
+//     RATLS_CONTRACT_ADDR), the names the deployment's
+//     manifest carries in both forms;
+//   - the session lifetime is read from the process
+//     environment under the first form's own name
+//     (RATLS_SESSION_TTL_SECONDS), with the first form's
+//     default of 86400 seconds.
+type deployment struct {
+	dataDir      string
+	registryRPC  string
+	contractAddr string
+	sessionTTL   time.Duration
+}
+
+// resolveDeployment reads the node's deployment configuration
+// from the framework's own channels, in the first form's own
+// terms (its environment names, its default, its refusal of a
+// malformed value by name).
+func resolveDeployment() (deployment, error) {
+	d := deployment{
+		dataDir:      "/data",
+		registryRPC:  os.Getenv("RATLS_REGISTRY_RPC"),
+		contractAddr: os.Getenv("RATLS_CONTRACT_ADDR"),
+		sessionTTL:   24 * time.Hour,
 	}
-	if (cfg.RegistryRPC == "") != (cfg.ContractAddr == "") {
-		return nil, fmt.Errorf("embedded form: registryRpc and contractAddr name the login key registration source together, or neither does")
+	if v := os.Getenv("RATLS_SESSION_TTL_SECONDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return deployment{}, fmt.Errorf("RATLS_SESSION_TTL_SECONDS: %w", err)
+		}
+		d.sessionTTL = time.Duration(n) * time.Second
+	}
+	if (d.registryRPC == "") != (d.contractAddr == "") {
+		return deployment{}, fmt.Errorf("embedded form: RATLS_REGISTRY_RPC and RATLS_CONTRACT_ADDR name the login key registration source together, or neither does")
+	}
+	return d, nil
+}
+
+// Init assembles an embedded node and returns its complete
+// host-callable interface set. It takes no parameters: the
+// deployment configuration is the framework's own business,
+// resolved by resolveDeployment from the framework's own
+// channels. A non-nil error means nothing was left running.
+func Init() (initapi.API, error) {
+	d, err := resolveDeployment()
+	if err != nil {
+		return nil, err
 	}
 	if !nodeActive.CompareAndSwap(false, true) {
 		return nil, fmt.Errorf("embedded form: a node is already running in this process (one node per process, as in the first form)")
@@ -205,19 +255,19 @@ func Init(cfg initapi.Config) (initapi.API, error) {
 			nodeActive.Store(false)
 		}
 	}()
-	if err := n.assemble(cfg); err != nil {
+	if err := n.assemble(d); err != nil {
 		return nil, err
 	}
 	ok = true
-	log.Printf("embedded form: node running (data directory %s); the host drives it through the returned interface set", cfg.DataDir)
+	log.Printf("embedded form: node running (data directory %s); the host drives it through the returned interface set", d.dataDir)
 	return n, nil
 }
 
 // assemble builds the node under Init: identity, the
 // database assembly, the session schema, and the
 // authentication gateway, in the combined node's own order.
-func (n *node) assemble(cfg initapi.Config) error {
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+func (n *node) assemble(d deployment) error {
+	if err := os.MkdirAll(d.dataDir, 0o755); err != nil {
 		return fmt.Errorf("embedded form: create the data directory: %w", err)
 	}
 	signer, err := newSigner()
@@ -230,7 +280,7 @@ func (n *node) assemble(cfg initapi.Config) error {
 	// HTTP service on a Unix socket inside the data directory
 	// and the gateway as its only client. Every connection
 	// here is the library's own.
-	nodeID, err := nodeID(cfg.DataDir)
+	nodeID, err := nodeID(d.dataDir)
 	if err != nil {
 		return err
 	}
@@ -247,7 +297,7 @@ func (n *node) assemble(cfg initapi.Config) error {
 	raftTn := tcp.NewLayer(mux.Listen(cluster.MuxRaftHeader), tcp.NewDialer(cluster.MuxRaftHeader, nil))
 	str := store.New(&store.Config{
 		DBConf: store.NewDBConfig(),
-		Dir:    cfg.DataDir,
+		Dir:    d.dataDir,
 		ID:     nodeID,
 	}, raftTn)
 	str.HeartbeatTimeout = 2 * time.Second
@@ -267,7 +317,7 @@ func (n *node) assemble(cfg initapi.Config) error {
 	}
 	clstrClient := cluster.NewClient(tcp.NewDialer(cluster.MuxClusterHeader, nil), 30*time.Second)
 	pxy := proxy.New(str, clstrClient)
-	n.socketPath = filepath.Join(cfg.DataDir, "db.sock")
+	n.socketPath = filepath.Join(d.dataDir, "db.sock")
 	httpSvc := httpd.New("localhost:0", str, clstrClient, pxy, nil)
 	httpSvc.UnixSocketPath = n.socketPath
 	n.httpSvc = httpSvc
@@ -281,11 +331,7 @@ func (n *node) assemble(cfg initapi.Config) error {
 	// The sessions over the node's own database, exactly as
 	// Run wires them.
 	dbClient := appgw.NewUnixDBClient(n.socketPath)
-	ttl := 24 * time.Hour
-	if cfg.SessionTTLSeconds > 0 {
-		ttl = time.Duration(cfg.SessionTTLSeconds) * time.Second
-	}
-	sessions := &appgw.SessionStore{DB: dbClient, TTL: ttl}
+	sessions := &appgw.SessionStore{DB: dbClient, TTL: d.sessionTTL}
 	ctx := context.Background()
 	for {
 		err := sessions.EnsureSchema(ctx)
@@ -324,8 +370,8 @@ func (n *node) assemble(cfg initapi.Config) error {
 	verifier := appgw.NewOAuthVerifier(nil, nil)
 	gw := appgw.NewServer(verifier, n.sessions, refuseRoundTripper{})
 	gw.Signer = signer
-	if cfg.RegistryRPC != "" {
-		reg, err := newRPCLoginKeys(cfg.RegistryRPC, common.HexToAddress(cfg.ContractAddr))
+	if d.registryRPC != "" {
+		reg, err := newRPCLoginKeys(d.registryRPC, common.HexToAddress(d.contractAddr))
 		if err != nil {
 			return fmt.Errorf("embedded form: connect the login key registration source: %w", err)
 		}
@@ -671,7 +717,7 @@ func (n *node) flow(clientID uint64) (*flow, error) {
 
 // dropLocked retires the flow from within its own call path
 // (f.mu already held): out of the node's registry, then
-// killed. Node-level callers (OnClientClose, Close) do the same two
+// killed. Node-level callers (OnClientClose, Finit) do the same two
 // steps without f.mu in hand, through kill.
 func (f *flow) dropLocked() {
 	f.node.mu.Lock()
@@ -680,8 +726,8 @@ func (f *flow) dropLocked() {
 	f.killLocked()
 }
 
-// Close implements initapi.API: the whole deinitialisation.
-func (n *node) Close() error {
+// Finit implements initapi.API: the whole deinitialisation.
+func (n *node) Finit() error {
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
@@ -704,7 +750,7 @@ func (n *node) Close() error {
 }
 
 // shutdown stops the node's services in reverse order of
-// assembly. It is Close's second half and Init's unwind on
+// assembly. It is Finit's second half and Init's unwind on
 // a failed assembly; every step tolerates a part that never
 // started.
 func (n *node) shutdown() {
@@ -1343,7 +1389,7 @@ func (s *handlerSink) Write(p []byte) (int, error) {
 
 // kill destroys everything the client id carries, from
 // outside the flow's own call path (OnClientClose, the node's
-// Close): the flow is marked dead, its stream pipe is broken
+// Finit): the flow is marked dead, its stream pipe is broken
 // on both sides (which ends the reader goroutine and any
 // blocked feed), and its buffers are dropped. No handler is
 // called for a killed flow.

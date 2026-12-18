@@ -51,12 +51,15 @@ and a value passed with one of the deployment system's calls
 call. A start that lacks either value is refused, naming what
 is missing. The two values reach the framework library
 through the rendered manifest's environment, the same
-channel the first form's manifest uses; the host program
-reads them there and hands them to the library's bootstrap.
-No other configuration exists in this form: the data
-directory is `/data`, the run location is `/app`, and the
-library takes its remaining parameters from the host
-program's bootstrap call.
+channel the first form's manifest uses; the library reads
+them there itself, under the first form's own names — the
+bootstrap takes no parameters, and the host program hands
+it nothing. No other configuration exists in this form:
+the data directory is `/data`, the run location is `/app`,
+and the library's remaining values come from its own
+channels, the first form's own (the session lifetime from
+the process environment under the first form's name, with
+the first form's default).
 
 ## Layout
 
