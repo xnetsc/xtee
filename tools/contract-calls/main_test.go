@@ -383,6 +383,50 @@ func TestLoginKeyCalls(t *testing.T) {
 	}
 }
 
+// TestLoginKeyCallsSecp256k1 checks that the login-keys
+// document accepts the secp256k1 login key types and the ECDH
+// negotiation types verbatim: the contract records type names
+// as the strings it is given, so the tool's own validation
+// (non-empty names, non-empty lists) is the only gate, and the
+// decoded call must carry the names exactly as input.
+func TestLoginKeyCallsSecp256k1(t *testing.T) {
+	var h1, h2 [32]byte
+	for i := range h1 {
+		h1[i] = byte(0xa0 + i)
+		h2[i] = byte(0xc0 + i)
+	}
+	hexOf := func(h [32]byte) string { return "0x" + common.Bytes2Hex(h[:]) }
+	keys := []loginKeyInput{
+		{PubKeyHash: hexOf(h1), KeyType: "ecdsa_secp256k1_sha256", KemTypes: []string{"secp256k1", "X25519MLKEM768"}},
+		{PubKeyHash: hexOf(h2), KeyType: "ecdsa_secp256k1_personal_sign", KemTypes: []string{"secp256r1"}},
+	}
+	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	doc, err := loginKeyCalls(addr, big.NewInt(31337), keys, nil)
+	if err != nil {
+		t.Fatalf("loginKeyCalls: %v", err)
+	}
+	out := roundTrip(t, doc)
+	if len(out.Calls) != 1 {
+		t.Fatalf("calls = %d, want 1", len(out.Calls))
+	}
+	parsed, err := parseABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	method, args := decodeCall(t, parsed, out.Calls[0].Data)
+	if method.Name != "setLoginKeys" {
+		t.Fatalf("decoded method = %s", method.Name)
+	}
+	decodedTypes, ok := args[1].([]string)
+	if !ok || !reflect.DeepEqual(decodedTypes, []string{"ecdsa_secp256k1_sha256", "ecdsa_secp256k1_personal_sign"}) {
+		t.Errorf("decoded key types = %v", args[1])
+	}
+	decodedKems, ok := args[2].([][]string)
+	if !ok || !reflect.DeepEqual(decodedKems, [][]string{{"secp256k1", "X25519MLKEM768"}, {"secp256r1"}}) {
+		t.Errorf("decoded kem types = %v", args[2])
+	}
+}
+
 func TestLoginKeyCallsValidation(t *testing.T) {
 	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
 	chainID := big.NewInt(1)

@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/cloudflare/circl/sign/ed448"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
@@ -64,6 +66,22 @@ func (g *stubPubkeyGateway) handler(t *testing.T) http.Handler {
 		})
 	})
 	return mux
+}
+
+// spkiPoint reads the subject public key bytes out of a DER
+// SubjectPublicKeyInfo, the canonical form of the secp256k1
+// login keys. The standard library's x509 parser knows no
+// secp256k1 keys, so the stub gateway walks the DER itself, as
+// the real gateway does by its own parser.
+func spkiPoint(der []byte) []byte {
+	var spki struct {
+		Algorithm        pkix.AlgorithmIdentifier
+		SubjectPublicKey asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(der, &spki); err != nil {
+		return nil
+	}
+	return spki.SubjectPublicKey.Bytes
 }
 
 // parseRSASPki reads an RSA public key out of its DER
@@ -127,6 +145,55 @@ func TestAuthenticatePubkey(t *testing.T) {
 				}
 				digest := sha256.Sum256(message)
 				return ecdsa.VerifyASN1(&ecdsa.PublicKey{Curve: elliptic.P256(), X: x, Y: y}, digest[:], sig)
+			},
+		},
+		appgw.LoginKeyTypeECDSAK1: {
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				priv, err := secp256k1.GeneratePrivateKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				login, err := appclient.NewECDSASecp256k1PubkeyLogin(priv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return login
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				pub, err := secp256k1.ParsePubKey(spkiPoint(pubKey))
+				if err != nil {
+					return false
+				}
+				parsed, err := k1ecdsa.ParseDERSignature(sig)
+				if err != nil {
+					return false
+				}
+				digest := sha256.Sum256(message)
+				return parsed.Verify(digest[:], pub)
+			},
+		},
+		appgw.LoginKeyTypeECDSAK1Eth: {
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				priv, err := secp256k1.GeneratePrivateKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				login, err := appclient.NewECDSASecp256k1PersonalSignPubkeyLogin(priv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return login
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				if len(sig) != 65 {
+					return false
+				}
+				compact := append([]byte{sig[64]}, sig[:64]...)
+				recovered, _, err := k1ecdsa.RecoverCompact(compact, appgw.EthPersonalSignDigest(message))
+				if err != nil {
+					return false
+				}
+				return string(recovered.SerializeUncompressed()) == string(spkiPoint(pubKey))
 			},
 		},
 		appgw.LoginKeyTypeMLDSA65: {
@@ -277,6 +344,47 @@ func TestAuthenticatePubkey(t *testing.T) {
 			gotKem, _ := base64.StdEncoding.DecodeString(gw.got["kemKey"].(string))
 			if string(gotKem) != string(kemBytes) {
 				t.Fatal("request kemKey differs from the submitted encapsulation key")
+			}
+		})
+	}
+}
+
+// TestAuthenticatePubkeyECDHNegotiation runs public-key login
+// once per ECDH negotiation group: the client generates the
+// group's key through appgw (where the hybrid's key generation
+// also lives), declares the group and submits its encapsulation
+// key, and the request carries both unchanged.
+func TestAuthenticatePubkeyECDHNegotiation(t *testing.T) {
+	for _, kemType := range []string{appgw.KemTypeSecp256r1, appgw.KemTypeSecp256k1} {
+		t.Run(kemType, func(t *testing.T) {
+			_, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			login := appclient.NewEd25519PubkeyLogin(priv)
+			dk, err := appgw.GenerateECDHKey(kemType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := &stubPubkeyGateway{challenge: "the-challenge", verify: func(pubKey, message, sig []byte) bool {
+				return ed25519.Verify(ed25519.PublicKey(pubKey), message, sig)
+			}}
+			ts := httptest.NewServer(gw.handler(t))
+			defer ts.Close()
+
+			resp, err := appclient.AuthenticatePubkey(context.Background(), ts.Client(), ts.URL, login, kemType, dk.EncapsulationKey())
+			if err != nil {
+				t.Fatalf("AuthenticatePubkey: %v", err)
+			}
+			if resp.SessionID != "sess-1" {
+				t.Fatalf("session id = %q, want sess-1", resp.SessionID)
+			}
+			if gw.got["kemType"] != kemType {
+				t.Fatalf("request kemType = %v, want %s", gw.got["kemType"], kemType)
+			}
+			gotKem, _ := base64.StdEncoding.DecodeString(gw.got["kemKey"].(string))
+			if string(gotKem) != string(dk.EncapsulationKey()) {
+				t.Fatal("request kemKey differs from the generated encapsulation key")
 			}
 		})
 	}

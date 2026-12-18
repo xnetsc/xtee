@@ -59,7 +59,15 @@ import (
 // contract registration, the login request and the gateway's
 // checks and error reports all share. The wired set is the
 // signature schemes of the TLS 1.3 handshake, each an algorithm
-// of a published standard. Deliberately not wired: the
+// of a published standard, with one exception, made by the
+// user's explicit ruling (2026-12-17) for this curve alone:
+// secp256k1, which has no TLS 1.3 signature scheme, is wired in
+// two forms, the plain ECDSA form under SHA-256
+// (ecdsa_secp256k1_sha256, composed as the menu's other ECDSA
+// names are composed) and the Ethereum personal_sign form of
+// EIP-191 (ecdsa_secp256k1_personal_sign); both names are
+// standard names, and the exception opens no other curve and
+// no other form (see secp256k1.go). Deliberately not wired: the
 // rsa_pkcs1_* schemes (TLS 1.3 does not permit PKCS#1 v1.5 for
 // handshake signatures), the brainpool schemes (no Go standard
 // library implementation exists), and mldsa44 and mldsa87 (not
@@ -73,6 +81,8 @@ const (
 	LoginKeyTypeECDSAP256     = "ecdsa_secp256r1_sha256"
 	LoginKeyTypeECDSAP384     = "ecdsa_secp384r1_sha384"
 	LoginKeyTypeECDSAP521     = "ecdsa_secp521r1_sha512"
+	LoginKeyTypeECDSAK1       = "ecdsa_secp256k1_sha256"
+	LoginKeyTypeECDSAK1Eth    = "ecdsa_secp256k1_personal_sign"
 	LoginKeyTypeRSAPSSRSAE256 = "rsa_pss_rsae_sha256"
 	LoginKeyTypeRSAPSSRSAE384 = "rsa_pss_rsae_sha384"
 	LoginKeyTypeRSAPSSRSAE512 = "rsa_pss_rsae_sha512"
@@ -87,12 +97,21 @@ const (
 // registration's recorded list, the login request's declaration
 // of the type it used, and the gateway's checks all use these
 // names. Adding a type is adding one encapsulator and one
-// classifier shape below. The one type wired is the hybrid of
-// RFC 10024, the post-quantum key agreement TLS 1.3
-// standardises; the pure ML-KEM groups stand in the TLS
-// registry only on a draft and are not used.
+// classifier shape below. The hybrid of RFC 10024 is the
+// post-quantum key agreement TLS 1.3 standardises, and the one
+// type the OAuth flow uses; the pure ML-KEM groups stand in the
+// TLS registry only on a draft and are not used. Beside it, two
+// ECDH groups are wired for public-key login registrations
+// (user ruling 2026-12-17: the negotiation side carries both
+// curves too): secp256r1, a TLS 1.3 group, and secp256k1, a
+// registered group name (RFC 8422) that is the negotiation half
+// of the same single secp256k1 exception as the login signature
+// forms. Their wire form and shared secret shape are in
+// ecdh.go.
 const (
 	KemTypeX25519MLKEM768 = "X25519MLKEM768"
+	KemTypeSecp256r1      = "secp256r1"
+	KemTypeSecp256k1      = "secp256k1"
 )
 
 // pubkeyProvider is the provider name a public-key login carries
@@ -155,6 +174,8 @@ var loginKeyVerifiers = map[string]loginKeyVerifier{
 	LoginKeyTypeECDSAP256:     ecdsaLoginVerifier(elliptic.P256(), sha256Digest),
 	LoginKeyTypeECDSAP384:     ecdsaLoginVerifier(elliptic.P384(), sha384Digest),
 	LoginKeyTypeECDSAP521:     ecdsaLoginVerifier(elliptic.P521(), sha512Digest),
+	LoginKeyTypeECDSAK1:       verifySecp256k1Login,
+	LoginKeyTypeECDSAK1Eth:    verifySecp256k1PersonalSignLogin,
 	LoginKeyTypeRSAPSSRSAE256: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA256, sha256Digest),
 	LoginKeyTypeRSAPSSRSAE384: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA384, sha384Digest),
 	LoginKeyTypeRSAPSSRSAE512: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA512, sha512Digest),
@@ -405,14 +426,16 @@ func rsaFamilyName(family string) string {
 // Ed448, the uncompressed point that lies on the curve for
 // ECDSA (its length naming the curve), the DER
 // SubjectPublicKeyInfo for RSA (its algorithm naming the
-// family), and the ML-DSA-65 encoding length with an encoding
-// that parses for ML-DSA. Most shapes name exactly one type;
-// an RSA shape names its family's three hash variants, among
-// which the registered type must stand — the signature,
-// verified under that type, is what tells them apart. The
-// second result is false when the bytes match no supported
-// shape: such a key has no determinable type, and a login
-// presenting it is refused rather than guessed at.
+// family), the DER SubjectPublicKeyInfo carrying the secp256k1
+// curve parameters for secp256k1, and the ML-DSA-65 encoding
+// length with an encoding that parses for ML-DSA. Most shapes
+// name exactly one type; an RSA shape names its family's three
+// hash variants, and a secp256k1 shape names the key's two
+// signature forms, among which the registered type must stand:
+// the signature, verified under that type, is what tells them
+// apart. The second result is false when the bytes match no
+// supported shape: such a key has no determinable type, and a
+// login presenting it is refused rather than guessed at.
 func classifyLoginKey(pubKey []byte) ([]string, bool) {
 	switch {
 	case len(pubKey) == ed25519.PublicKeySize:
@@ -431,6 +454,9 @@ func classifyLoginKey(pubKey []byte) ([]string, bool) {
 			return []string{LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512}, true
 		}
 		return []string{LoginKeyTypeRSAPSSRSAE256, LoginKeyTypeRSAPSSRSAE384, LoginKeyTypeRSAPSSRSAE512}, true
+	}
+	if _, err := parseSecp256k1LoginKey(pubKey); err == nil {
+		return []string{LoginKeyTypeECDSAK1, LoginKeyTypeECDSAK1Eth}, true
 	}
 	if len(pubKey) == mldsa.MLDSA65().PublicKeySize() {
 		if _, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pubKey); err == nil {
@@ -468,6 +494,8 @@ type kemEncapsulator func(kemKey []byte) (shared, ciphertext []byte, err error)
 
 var kemEncapsulators = map[string]kemEncapsulator{
 	KemTypeX25519MLKEM768: encapsulateX25519MLKEM768,
+	KemTypeSecp256r1:      encapsulateSecp256r1,
+	KemTypeSecp256k1:      encapsulateSecp256k1,
 }
 
 func encapsulateX25519MLKEM768(kemKey []byte) (shared, ciphertext []byte, err error) {
@@ -479,11 +507,19 @@ func encapsulateX25519MLKEM768(kemKey []byte) (shared, ciphertext []byte, err er
 // rule as classifyLoginKey: the bytes must parse as the type's
 // encapsulation key. A bare ML-KEM-768 encapsulation key does
 // not parse as the hybrid's combined key (it lacks the X25519
-// half) and is refused here. The second result is false when
-// they parse as no supported type.
+// half) and is refused here. An ECDH negotiation key is the
+// uncompressed point, and its type is the curve the point lies
+// on, secp256r1 judged before secp256k1. The second result is
+// false when they parse as no supported type.
 func classifyKemKey(kemKey []byte) (string, bool) {
 	if _, _, err := ParseHybridEncapsulationKey(kemKey); err == nil {
 		return KemTypeX25519MLKEM768, true
+	}
+	if isECPoint(elliptic.P256(), kemKey) {
+		return KemTypeSecp256r1, true
+	}
+	if _, err := parseSecp256k1Point(kemKey); err == nil {
+		return KemTypeSecp256k1, true
 	}
 	return "", false
 }

@@ -30,6 +30,8 @@ import (
 	"sync/atomic"
 
 	"github.com/cloudflare/circl/sign/ed448"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
@@ -147,6 +149,54 @@ func NewECDSAP521PubkeyLogin(key *ecdsa.PrivateKey) *PubkeyLogin {
 			return ecdsa.SignASN1(rand.Reader, key, digest[:])
 		},
 	}
+}
+
+// NewECDSASecp256k1PubkeyLogin builds the credential for an
+// ECDSA secp256k1 login key in its plain form
+// (appgw.LoginKeyTypeECDSAK1). The public key's canonical form
+// is the SubjectPublicKeyInfo the gateway's own parser reads
+// (appgw.MarshalSecp256k1PublicKey); signatures are ASN.1 DER
+// over the message's SHA-256 digest, the form the menu's other
+// ECDSA types carry.
+func NewECDSASecp256k1PubkeyLogin(key *secp256k1.PrivateKey) (*PubkeyLogin, error) {
+	pubKey, err := appgw.MarshalSecp256k1PublicKey(key.PubKey())
+	if err != nil {
+		return nil, err
+	}
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeECDSAK1,
+		PublicKey: pubKey,
+		sign: func(message []byte) ([]byte, error) {
+			digest := sha256.Sum256(message)
+			return k1ecdsa.Sign(key, digest[:]).Serialize(), nil
+		},
+	}, nil
+}
+
+// NewECDSASecp256k1PersonalSignPubkeyLogin builds the
+// credential for an ECDSA secp256k1 login key in its Ethereum
+// form (appgw.LoginKeyTypeECDSAK1Eth): the same key and the
+// same canonical public key bytes as the plain form, with
+// personal_sign signatures (EIP-191) over the login message:
+// the recoverable 65-byte r, s, v form under the EIP-191
+// digest (appgw.EthPersonalSignDigest), the recovery value
+// last, as Ethereum carries it.
+func NewECDSASecp256k1PersonalSignPubkeyLogin(key *secp256k1.PrivateKey) (*PubkeyLogin, error) {
+	pubKey, err := appgw.MarshalSecp256k1PublicKey(key.PubKey())
+	if err != nil {
+		return nil, err
+	}
+	return &PubkeyLogin{
+		KeyType:   appgw.LoginKeyTypeECDSAK1Eth,
+		PublicKey: pubKey,
+		sign: func(message []byte) ([]byte, error) {
+			compact := k1ecdsa.SignCompact(key, appgw.EthPersonalSignDigest(message), false)
+			sig := make([]byte, 0, 65)
+			sig = append(sig, compact[1:]...)
+			sig = append(sig, compact[0])
+			return sig, nil
+		},
+	}, nil
 }
 
 // NewEd448PubkeyLogin builds the credential for an Ed448 login

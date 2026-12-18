@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"github.com/cloudflare/circl/sign/ed448"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	k1ecdsa "github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
 
 // fakeLoginKeys is an in-memory LoginKeySource: the registration
@@ -131,6 +133,42 @@ func ecdsaP521LoginKey(t *testing.T) loginKeyMaterial {
 			return ecdsa.SignASN1(rand.Reader, priv, digest[:])
 		},
 	}
+}
+
+// secp256k1LoginKeys builds the two login materials of one
+// secp256k1 key: the plain form and the Ethereum personal_sign
+// form, over the same canonical public key bytes, as one key
+// serves both forms under different registered type names.
+func secp256k1LoginKeys(t *testing.T) (plain, eth loginKeyMaterial) {
+	t.Helper()
+	priv, err := secp256k1.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKey, err := MarshalSecp256k1PublicKey(priv.PubKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain = loginKeyMaterial{
+		keyType: LoginKeyTypeECDSAK1,
+		pubKey:  pubKey,
+		sign: func(message []byte) ([]byte, error) {
+			digest := sha256.Sum256(message)
+			return k1ecdsa.Sign(priv, digest[:]).Serialize(), nil
+		},
+	}
+	eth = loginKeyMaterial{
+		keyType: LoginKeyTypeECDSAK1Eth,
+		pubKey:  pubKey,
+		sign: func(message []byte) ([]byte, error) {
+			compact := k1ecdsa.SignCompact(priv, EthPersonalSignDigest(message), false)
+			sig := make([]byte, 0, 65)
+			sig = append(sig, compact[1:]...)
+			sig = append(sig, compact[0])
+			return sig, nil
+		},
+	}
+	return plain, eth
 }
 
 func ed448LoginKey(t *testing.T) loginKeyMaterial {
@@ -292,19 +330,41 @@ func loginFields(t *testing.T, key loginKeyMaterial, challenge, kemType string) 
 	}, dk
 }
 
+// loginFieldsWithKem assembles a well-formed public-key login
+// request for key, signed over challenge, declaring kemType and
+// carrying the given negotiation key bytes of that type.
+func loginFieldsWithKem(t *testing.T, key loginKeyMaterial, challenge, kemType string, kemKey []byte) map[string]any {
+	t.Helper()
+	sig, err := key.sign(LoginMessage(challenge))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]any{
+		"provider":  pubkeyProvider,
+		"publicKey": base64.StdEncoding.EncodeToString(key.pubKey),
+		"kemType":   kemType,
+		"kemKey":    base64.StdEncoding.EncodeToString(kemKey),
+		"challenge": challenge,
+		"signature": base64.StdEncoding.EncodeToString(sig),
+	}
+}
+
 // allLoginKeyMaterials builds one login key pair per wired key
 // type. The six RSA types share one generated RSA key: the
 // types differ in the public key's canonical form and in the
 // signature's hash, not in the key itself.
 func allLoginKeyMaterials(t *testing.T) map[string]loginKeyMaterial {
 	t.Helper()
+	k1Plain, k1Eth := secp256k1LoginKeys(t)
 	out := map[string]loginKeyMaterial{
-		LoginKeyTypeEd25519:   ed25519LoginKey(t),
-		LoginKeyTypeEd448:     ed448LoginKey(t),
-		LoginKeyTypeECDSAP256: ecdsaP256LoginKey(t),
-		LoginKeyTypeECDSAP384: ecdsaP384LoginKey(t),
-		LoginKeyTypeECDSAP521: ecdsaP521LoginKey(t),
-		LoginKeyTypeMLDSA65:   mlDSA65LoginKey(t),
+		LoginKeyTypeEd25519:    ed25519LoginKey(t),
+		LoginKeyTypeEd448:      ed448LoginKey(t),
+		LoginKeyTypeECDSAP256:  ecdsaP256LoginKey(t),
+		LoginKeyTypeECDSAP384:  ecdsaP384LoginKey(t),
+		LoginKeyTypeECDSAP521:  ecdsaP521LoginKey(t),
+		LoginKeyTypeECDSAK1:    k1Plain,
+		LoginKeyTypeECDSAK1Eth: k1Eth,
+		LoginKeyTypeMLDSA65:    mlDSA65LoginKey(t),
 	}
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -358,6 +418,79 @@ func TestPubkeyLoginSucceeds(t *testing.T) {
 			}
 			if row[0] != wantUser || row[1] != pubkeyProvider {
 				t.Fatalf("stored session = (%v, %v), want (%s, %s)", row[0], row[1], wantUser, pubkeyProvider)
+			}
+			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared, err := dk.Decapsulate(ct)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessKey, err := DeriveSessionKey(shared, authResp.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := SealRequest(sessKey, 1, http.MethodPost, "/whoami", []byte("ping"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := EncodeEnvelope(env)
+			req, _ := http.NewRequest(http.MethodPost, f.ts.URL+"/whoami", strings.NewReader(string(body)))
+			req.Header.Set("X-Session-Id", authResp.SessionID)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			respRaw, _ := io.ReadAll(resp.Body)
+			respEnv, err := DecodeEnvelope(respRaw)
+			if err != nil {
+				t.Fatalf("response not an envelope: %v (%s)", err, respRaw)
+			}
+			_, plain, err := OpenResponse(sessKey, respEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "user=" + wantUser + " provider=" + pubkeyProvider; string(plain) != want {
+				t.Fatalf("business logic saw %q, want %q", plain, want)
+			}
+		})
+	}
+}
+
+// TestPubkeyLoginECDHNegotiation runs a full public-key login
+// once per ECDH negotiation group: the registration lists the
+// group, the login declares it and presents a negotiation key
+// of it, and the session the login establishes carries traffic
+// under the key the agreement produced.
+func TestPubkeyLoginECDHNegotiation(t *testing.T) {
+	for _, kemType := range []string{KemTypeSecp256r1, KemTypeSecp256k1} {
+		t.Run(kemType, func(t *testing.T) {
+			f := newPubkeyFixture(t)
+			key := ed25519LoginKey(t)
+			f.keys.register(key.keyType, key.pubKey, []string{kemType})
+			wantUser := LoginUserID(key.pubKey)
+
+			dk, err := GenerateECDHKey(kemType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fields := loginFieldsWithKem(t, key, f.challenge(t), kemType, dk.EncapsulationKey())
+			status, raw := f.attempt(t, fields)
+			if status != http.StatusOK {
+				t.Fatalf("/auth status = %d, body = %s", status, raw)
+			}
+			var authResp struct {
+				SessionID     string `json:"sessionId"`
+				KemCiphertext string `json:"kemCiphertext"`
+				UserID        string `json:"userId"`
+			}
+			if err := json.Unmarshal(raw, &authResp); err != nil {
+				t.Fatal(err)
+			}
+			if authResp.UserID != wantUser {
+				t.Fatalf("authenticated user = %q, want the key handle %q", authResp.UserID, wantUser)
 			}
 			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
 			if err != nil {
@@ -517,6 +650,77 @@ func TestPubkeyLoginRejections(t *testing.T) {
 		want401(t, f, status, raw)
 	})
 
+	t.Run("secp256k1 key registered plain, ethereum signature presented", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		_, eth := secp256k1LoginKeys(t)
+		// The registration names the plain form; the signature
+		// presented is of the Ethereum form. The gateway verifies
+		// under the registered form alone and refuses: the other
+		// form is never tried.
+		f.keys.register(LoginKeyTypeECDSAK1, eth.pubKey, []string{KemTypeX25519MLKEM768})
+		fields, _ := loginFields(t, eth, f.challenge(t), KemTypeX25519MLKEM768)
+		status, raw := f.attempt(t, fields)
+		want401(t, f, status, raw)
+	})
+
+	t.Run("secp256k1 key registered ethereum, plain signature presented", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		plain, _ := secp256k1LoginKeys(t)
+		f.keys.register(LoginKeyTypeECDSAK1Eth, plain.pubKey, []string{KemTypeX25519MLKEM768})
+		fields, _ := loginFields(t, plain, f.challenge(t), KemTypeX25519MLKEM768)
+		status, raw := f.attempt(t, fields)
+		want401(t, f, status, raw)
+	})
+
+	t.Run("secp256k1 key registered under an unrelated type", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		plain, _ := secp256k1LoginKeys(t)
+		// The key's shape names its two secp256k1 forms only; a
+		// registration naming it ecdsa_secp256r1_sha256 fails the
+		// type gate before any signature is looked at.
+		f.keys.register(LoginKeyTypeECDSAP256, plain.pubKey, []string{KemTypeX25519MLKEM768})
+		fields, _ := loginFields(t, plain, f.challenge(t), KemTypeX25519MLKEM768)
+		status, raw := f.attempt(t, fields)
+		want401(t, f, status, raw)
+	})
+
+	t.Run("secp256r1 declared, secp256k1 negotiation key presented", func(t *testing.T) {
+		f, key := setup(t)
+		f.keys.register(key.keyType, key.pubKey, []string{KemTypeSecp256r1})
+		dk, err := GenerateECDHKey(KemTypeSecp256k1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := loginFieldsWithKem(t, key, f.challenge(t), KemTypeSecp256r1, dk.EncapsulationKey())
+		status, raw := f.attempt(t, fields)
+		want401(t, f, status, raw)
+	})
+
+	t.Run("secp256k1 declared, secp256r1 negotiation key presented", func(t *testing.T) {
+		f, key := setup(t)
+		f.keys.register(key.keyType, key.pubKey, []string{KemTypeSecp256k1})
+		dk, err := GenerateECDHKey(KemTypeSecp256r1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := loginFieldsWithKem(t, key, f.challenge(t), KemTypeSecp256k1, dk.EncapsulationKey())
+		status, raw := f.attempt(t, fields)
+		want401(t, f, status, raw)
+	})
+
+	t.Run("ecdh negotiation type not in the registered list", func(t *testing.T) {
+		f, key := setup(t)
+		// setup registered the hybrid alone; the login declares
+		// secp256k1, which the key's registration does not list.
+		dk, err := GenerateECDHKey(KemTypeSecp256k1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := loginFieldsWithKem(t, key, f.challenge(t), KemTypeSecp256k1, dk.EncapsulationKey())
+		status, raw := f.attempt(t, fields)
+		want401(t, f, status, raw)
+	})
+
 	t.Run("rsa key registered under the other family's type", func(t *testing.T) {
 		materials := allLoginKeyMaterials(t)
 		for _, tc := range []struct{ key, registeredAs string }{
@@ -628,7 +832,8 @@ func TestClassifyLoginKey(t *testing.T) {
 	materials := allLoginKeyMaterials(t)
 	// Every wired type's own key classifies to a set holding
 	// that type: the singleton for the raw and point shapes,
-	// the family's three hash variants for the RSA shapes.
+	// the family's three hash variants for the RSA shapes, and
+	// the key's two signature forms for the secp256k1 shape.
 	for _, keyType := range SupportedLoginKeyTypes() {
 		key, ok := materials[keyType]
 		if !ok {
@@ -646,6 +851,10 @@ func TestClassifyLoginKey(t *testing.T) {
 			LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512:
 			if len(got) != 3 {
 				t.Fatalf("classifyLoginKey(%s key) = %v, want the family's three types", keyType, got)
+			}
+		case LoginKeyTypeECDSAK1, LoginKeyTypeECDSAK1Eth:
+			if len(got) != 2 {
+				t.Fatalf("classifyLoginKey(%s key) = %v, want the key's two signature forms", keyType, got)
 			}
 		default:
 			if len(got) != 1 {
@@ -672,6 +881,17 @@ func TestClassifyLoginKey(t *testing.T) {
 	}
 	if got, ok := classifyKemKey(mustHybridKey(t)); !ok || got != KemTypeX25519MLKEM768 {
 		t.Fatalf("classifyKemKey(x25519mlkem768) = %q, %v", got, ok)
+	}
+	// Each ECDH group's point classifies as its own group: the
+	// curve the point lies on names the type.
+	for _, kemType := range []string{KemTypeSecp256r1, KemTypeSecp256k1} {
+		dk, err := GenerateECDHKey(kemType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := classifyKemKey(dk.EncapsulationKey()); !ok || got != kemType {
+			t.Fatalf("classifyKemKey(%s point) = %q, %v", kemType, got, ok)
+		}
 	}
 	// A bare ML-KEM-768 encapsulation key is not the hybrid's
 	// combined key and classifies as nothing.
