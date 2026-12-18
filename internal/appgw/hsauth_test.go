@@ -35,8 +35,8 @@ func jwtNegotiatedSession(t *testing.T, f *pubkeyFixture, issuer jwtIssuerMateri
 		t.Fatalf("JWT login: /auth status = %d, body = %s", status, raw)
 	}
 	var authResp struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func jwtNegotiatedSession(t *testing.T, f *pubkeyFixture, issuer jwtIssuerMateri
 	if authResp.SessionID == "" {
 		t.Fatalf("JWT login response carries no session id: %s", raw)
 	}
-	ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,9 +115,9 @@ func hsLogin(t *testing.T, f *pubkeyFixture, alg, sessionID string, sessKey []by
 		t.Fatalf("HS login: /auth status = %d, body = %s", status, raw)
 	}
 	var authResp struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
-		UserID        string `json:"userId"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
+		UserID         string `json:"userId"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
@@ -128,7 +128,7 @@ func hsLogin(t *testing.T, f *pubkeyFixture, alg, sessionID string, sessKey []by
 	if authResp.UserID != "user-123" {
 		t.Fatalf("HS login authenticated user = %q, want the token subject", authResp.UserID)
 	}
-	ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}

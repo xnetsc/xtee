@@ -302,8 +302,7 @@ func NewMLDSA65PubkeyLogin(key *mldsa.PrivateKey) *PubkeyLogin {
 // returning the host's /auth response. The caller verifies the
 // response with AuthResponse.Verify before using the session,
 // exactly as for an OAuth login, with the expected user id
-// appgw.LoginUserID of the login public key and ownKemKey the
-// encapsulation key submitted here.
+// appgw.LoginUserID of the login public key.
 func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string, login *PubkeyLogin, kemType string, encapsulationKey []byte) (*AuthResponse, error) {
 	challenge, err := FetchLoginChallenge(ctx, client, baseURL)
 	if err != nil {
@@ -344,8 +343,7 @@ func AuthenticatePubkey(ctx context.Context, client *http.Client, baseURL string
 // arrives whole from the issuer, and presenting it is all
 // that remains. The caller verifies the response with
 // AuthResponse.Verify before using the session, with the
-// expected user id the token's subject and ownKemKey the
-// encapsulation key the nonce carries.
+// expected user id the token's subject.
 func AuthenticateJWT(ctx context.Context, client *http.Client, baseURL string, token string) (*AuthResponse, error) {
 	return submitAuth(ctx, client, baseURL, "application/jwt", "JWT login", []byte(token))
 }
@@ -365,8 +363,7 @@ func AuthenticateJWT(ctx context.Context, client *http.Client, baseURL string, t
 // X25519MLKEM768, the type this flow has always used. The
 // caller verifies the response with AuthResponse.Verify
 // before using the session, with the expected user id the
-// token's subject and ownKemKey the encapsulation key
-// submitted here.
+// token's subject.
 func AuthenticateOAuth(ctx context.Context, client *http.Client, baseURL string, provider, idToken, kemType string, encapsulationKey []byte) (*AuthResponse, error) {
 	reqBody, err := json.Marshal(map[string]any{
 		"provider": provider,
@@ -555,40 +552,46 @@ func (r *streamBodyReader) Read(p []byte) (int, error) {
 
 // AuthResponse is the framework host's /auth response.
 type AuthResponse struct {
-	SessionID       string `json:"sessionId"`
-	KemCiphertext   string `json:"kemCiphertext"`
-	ExpiresAt       int64  `json:"expiresAt"`
-	UserID          string `json:"userId"`
-	HostCertificate string `json:"hostCertificate"`
-	Signature       string `json:"signature"`
+	SessionID string `json:"sessionId"`
+	// NegotiationKey is the node's answer to the negotiation
+	// key this login submitted: the node's ephemeral
+	// negotiation public key itself for the Diffie-Hellman
+	// groups, the encapsulation ciphertext for ML-KEM and the
+	// hybrid groups.
+	NegotiationKey string `json:"negotiationKey"`
+	ExpiresAt      int64  `json:"expiresAt"`
+	UserID         string `json:"userId"`
+	// Attestation is the bare hardware attestation for the
+	// exchange: a DCAP quote, base64 wrapped, no certificate
+	// carrier. Its report data is the SHA-512 hash of the
+	// NegotiationKey bytes.
+	Attestation string `json:"attestation"`
 }
 
 // Verify checks the response's attestation binding, in full:
 //
-//  1. the carried identity certificate is a valid RA-TLS
-//     certificate: self-signed, carrying a quote whose signature
-//     chain verifies and anchors at the Intel SGX Root CA (in
-//     tests, at the software authority's root, accepted through
-//     the verifier's anchor hook when extraRootPEM names it),
-//     whose report data binds the certificate's public key, and
-//     whose DCAP collateral, fetched from the PCS endpoint at
-//     collateralURL (the default Intel PCS endpoint when empty)
-//     and evaluated in full, passes
-//     (ratls.Verifier.VerifyLeaf). The platform TCB policy the
-//     collateral is evaluated against is the embedding app's own
-//     deployment configuration, supplied as policy (the same
-//     policy value the deployment's nodes take from the registry
-//     contract's ratls.config.tcbPolicy entry or its bootstrap
-//     value); a nil policy applies the verifier's strict default,
-//     which accepts only fully up to date platforms;
-//  2. the certificate's measurement is in the expected set;
-//  3. the authenticated user id is the expected one;
-//  4. the response signature verifies under the certificate's
-//     ML-DSA public key over the canonical response digest, which
-//     covers the hash of THIS client's encapsulation key
-//     (ownKemKey): a response signed for another client's key —
-//     for example a captured response replayed into a later
-//     exchange — fails here.
+//  1. the carried attestation is a bare DCAP quote whose
+//     signature chain verifies and anchors at the Intel SGX
+//     Root CA (in tests, at the software authority's root,
+//     accepted through the verifier's anchor hook when
+//     extraRootPEM names it), whose enclave attributes are
+//     acceptable, and whose DCAP collateral, fetched from the
+//     PCS endpoint at collateralURL (the default Intel PCS
+//     endpoint when empty) and evaluated in full, passes
+//     (ratls.Verifier.VerifyQuote). The platform TCB policy the
+//     collateral is evaluated against is the embedding app's
+//     own deployment configuration, supplied as policy (the
+//     same policy value the deployment's nodes take from the
+//     registry contract's ratls.config.tcbPolicy entry or its
+//     bootstrap value); a nil policy applies the verifier's
+//     strict default, which accepts only fully up to date
+//     platforms;
+//  2. the quote's measurement is in the expected set;
+//  3. the quote's report data is the SHA-512 hash of the
+//     response's negotiation key bytes: the proof was issued
+//     for exactly the negotiation key this response carries,
+//     so a negotiation key substituted on the way fails here;
+//  4. the authenticated user id is the expected one.
 //
 // Any failure means the response did not provably come from the
 // attested TEE the client intended to talk to, and the session
@@ -596,18 +599,14 @@ type AuthResponse struct {
 // TEE knows the session password, so traffic that decrypts under
 // it is thereby proven to come from the TEE (and the reverse for
 // requests).
-func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, ownKemKey []byte, policy *ratls.TCBPolicy) error {
-	certDER, err := base64.StdEncoding.DecodeString(r.HostCertificate)
+func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, policy *ratls.TCBPolicy) error {
+	quoteRaw, err := base64.StdEncoding.DecodeString(r.Attestation)
 	if err != nil {
-		return fmt.Errorf("host certificate is not base64: %w", err)
+		return fmt.Errorf("attestation is not base64: %w", err)
 	}
-	sig, err := base64.StdEncoding.DecodeString(r.Signature)
+	negotiationKey, err := base64.StdEncoding.DecodeString(r.NegotiationKey)
 	if err != nil {
-		return fmt.Errorf("response signature is not base64: %w", err)
-	}
-	leaf, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		return fmt.Errorf("parse host certificate: %w", err)
+		return fmt.Errorf("negotiation key is not base64: %w", err)
 	}
 	v := &ratls.Verifier{Collateral: ratls.NewHTTPCollateralProvider(collateralURL)}
 	if policy != nil {
@@ -624,7 +623,7 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expecte
 		}
 		v.AnchorHook = func() *x509.Certificate { return rootCert }
 	}
-	m, err := v.VerifyLeaf(leaf)
+	q, err := v.VerifyQuote(quoteRaw)
 	if err != nil {
 		return fmt.Errorf("host attestation: %w", err)
 	}
@@ -637,25 +636,20 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expecte
 		if err != nil {
 			return fmt.Errorf("expected measurement: %w", err)
 		}
-		if want == m {
+		if want == q.MRENCLAVE {
 			known = true
 			break
 		}
 	}
 	if !known {
-		return &fingerprintMismatchError{m: m}
+		return &fingerprintMismatchError{m: q.MRENCLAVE}
+	}
+	reportData := sha512.Sum512(negotiationKey)
+	if q.ReportData != reportData {
+		return fmt.Errorf("attestation report data does not bind the response's negotiation key")
 	}
 	if wantUserID != "" && r.UserID != wantUserID {
 		return fmt.Errorf("host authenticated user %q, want %q", r.UserID, wantUserID)
-	}
-	pub, ok := leaf.PublicKey.(*mldsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("host certificate key is %T, not ML-DSA", leaf.PublicKey)
-	}
-	kemKeyHash := sha256.Sum256(ownKemKey)
-	digest := appgw.AuthResponseDigest(r.SessionID, r.KemCiphertext, r.ExpiresAt, r.UserID, kemKeyHash[:])
-	if err := mldsa.Verify(pub, digest, sig, nil); err != nil {
-		return fmt.Errorf("auth response signature does not verify: %w", err)
 	}
 	return nil
 }

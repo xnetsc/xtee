@@ -4,12 +4,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -25,6 +22,7 @@ import (
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/pluginapi"
 )
 
@@ -127,38 +125,15 @@ func (f *infoLoginKeys) register(keyType string, pubKey []byte, kemTypes []strin
 	f.keys[sha256.Sum256(pubKey)] = infoLoginKeyReg{keyType: keyType, kemTypes: kemTypes}
 }
 
-// infoSigner is a test appgw.AuthSigner: an ML-DSA key and a
-// self-signed certificate without a quote.
-type infoSigner struct {
-	priv *mldsa.PrivateKey
-	der  []byte
-}
+// infoQuoteSource is a test ratls.QuoteSource: it answers every
+// issuance with a stand-in quote embedding the report data it
+// was asked to bind.
+type infoQuoteSource struct{}
 
-func newInfoSigner(t *testing.T) *infoSigner {
-	t.Helper()
-	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "test-host"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &infoSigner{priv: priv, der: der}
-}
+var _ ratls.QuoteSource = infoQuoteSource{}
 
-var _ appgw.AuthSigner = (*infoSigner)(nil)
-
-func (s *infoSigner) CertificateDER() []byte { return s.der }
-
-func (s *infoSigner) Sign(digest []byte) ([]byte, error) {
-	return s.priv.Sign(rand.Reader, digest, nil)
+func (infoQuoteSource) GetQuote(reportData [64]byte) ([]byte, error) {
+	return append([]byte("fake-quote:"), reportData[:]...), nil
 }
 
 // infoJWKS serves one RSA key as a JWKS endpoint and mints
@@ -208,13 +183,13 @@ func (j *infoJWKS) mint(t *testing.T, claims map[string]any) string {
 func infoAuthAnswer(t *testing.T, raw []byte, dk *appgw.HybridDecapsulationKey) (string, []byte) {
 	t.Helper()
 	var authResp struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,7 +481,7 @@ func TestPluginClientInfoEndToEnd(t *testing.T) {
 	verifier.GoogleJWKSURL = jwks.srv.URL
 	loginKeys := &infoLoginKeys{}
 	gw := appgw.NewServer(verifier, repo, transport)
-	gw.Signer = newInfoSigner(t)
+	gw.QuoteSource = infoQuoteSource{}
 	gw.LoginKeys = loginKeys
 	ts := httptest.NewServer(gw.Handler())
 	defer ts.Close()

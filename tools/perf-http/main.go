@@ -95,10 +95,10 @@ func authenticate(base, _ string) (*session, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return nil, err
 	}
-	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, dk.EncapsulationKey(), authConfig.policy); err != nil {
+	if err := auth.Verify(authConfig.rootPEM, authConfig.collateralURL, authConfig.expected, authConfig.user, authConfig.policy); err != nil {
 		return nil, fmt.Errorf("auth response verification: %w", err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(auth.NegotiationKey)
 	if err != nil {
 		return nil, err
 	}

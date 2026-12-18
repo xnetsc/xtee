@@ -250,6 +250,34 @@ func (v *Verifier) VerifyLeaf(leaf *x509.Certificate) ([32]byte, error) {
 	return q.MRENCLAVE, nil
 }
 
+// VerifyQuote verifies one bare DCAP quote end to end, with no
+// certificate carrier, and returns it parsed: the quote's
+// signature chain verifies and anchors at the Intel SGX Root CA,
+// the enclave attributes are acceptable, and the DCAP collateral
+// evaluation passes. These are the same checks VerifyLeaf runs
+// on the quote a certificate carries, minus the certificate's
+// own checks and the report-data binding to a certificate key:
+// a bare quote's report data binds whatever its issuer put
+// there, and judging it (and the measurement) against the
+// caller's expectations is the caller's step.
+func (v *Verifier) VerifyQuote(raw []byte) (*Quote, error) {
+	pckLeaf, pckChain, err := v.verifyQuoteChainFull(raw)
+	if err != nil {
+		return nil, fmt.Errorf("ratls: quote verification failed: %w", err)
+	}
+	q, err := ParseQuote(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkEnclaveAttributes(q.Attributes, v.effectivePolicy().AllowDebug); err != nil {
+		return nil, err
+	}
+	if err := v.checkCollateral(q, pckLeaf, pckChain); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
 // MeasurementFromCert extracts and verifies the measurement of an
 // RA-TLS certificate. Used where the TLS stack has already terminated
 // (for example, an HTTP handler reading the request's TLS state).

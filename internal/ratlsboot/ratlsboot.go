@@ -27,13 +27,11 @@ package ratlsboot
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -956,28 +954,14 @@ func (b *Boot) NodeClientConfig() *tls.Config {
 	return b.Verifier.ClientConfigDynamic(b.Identity, b.Classifier.Policy())
 }
 
-// CertificateDER returns the current identity certificate, DER
-// encoded. Together with Sign it implements the app gateway's
-// AuthSigner interface: the framework host signs its /auth
-// responses with the identity, and clients verify the signature
-// against the certificate (and the quote inside it).
-func (b *Boot) CertificateDER() []byte {
-	id := b.Identity()
-	if id == nil || len(id.Certificate.Certificate) == 0 {
-		return nil
-	}
-	return id.Certificate.Certificate[0]
-}
-
-// Sign signs a digest with the current identity's ML-DSA private
-// key. The key is never exposed and never leaves process memory;
-// only signatures come out.
-func (b *Boot) Sign(digest []byte) ([]byte, error) {
-	id := b.Identity()
-	if id == nil {
-		return nil, errors.New("ratlsboot: no identity")
-	}
-	return id.PrivateKey.Sign(rand.Reader, digest, nil)
+// QuoteSource returns the quote source this process generates
+// its attestations from: the same source the RA-TLS identity
+// was generated with (hardware first, the software source as
+// the configured fallback). The app gateway takes each /auth
+// exchange's bare attestation from it, read-only: the source's
+// own behaviour is the identity path's, unchanged.
+func (b *Boot) QuoteSource() ratls.QuoteSource {
+	return b.source
 }
 
 // WSPeerCallback returns the callback that records accepted WSS

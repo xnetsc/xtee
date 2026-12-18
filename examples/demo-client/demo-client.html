@@ -35054,17 +35054,17 @@ var NoblePQ = (() => {
 //     X25519 public key); the SHA-256 hash of the combined key
 //     is bound into an OAuth ID token as its nonce claim;
 //   - the token and the key go to the gateway's /auth endpoint,
-//     which answers with the combined ciphertext (the ML-KEM
-//     ciphertext followed by the host's ephemeral X25519 public
-//     key) and returns the session parameters signed with the
-//     host's RA-TLS identity;
-//   - the client verifies the host's attestation (the quote inside
-//     the identity certificate, its collateral, the report-data
-//     binding of the certificate key, and the response signature)
-//     before using the session;
-//   - the session key is HKDF-SHA256 of the combined shared
-//     secret (the ML-KEM shared secret followed by the X25519
-//     shared secret) and the session id, and later traffic is
+//     which answers with the negotiation key (for the hybrid,
+//     the ML-KEM ciphertext followed by the host's ephemeral
+//     X25519 public key) and a bare hardware attestation
+//     obtained for the exchange itself;
+//   - the client verifies the attestation (the quote itself,
+//     its collateral, and the report-data binding of the
+//     negotiation key) before using the session;
+//   - the session key is PBKDF2-HMAC-SHA256 over the combined
+//     shared secret (the ML-KEM shared secret followed by the
+//     X25519 shared secret), the session id as the salt, one
+//     iteration, and later traffic is
 //     AES-256-GCM envelopes under that key, each bound to its
 //     sequence number, method and target. A request may instead
 //     declare the streaming envelope (internal/appgw stream.go):
@@ -35072,7 +35072,7 @@ var NoblePQ = (() => {
 //     encryption layer cut into separately sealed frames.
 //
 // The core is environment-agnostic: it uses the NoblePQ bundle
-// (ML-KEM, ML-DSA, SHA-2, HKDF), its own X25519 below (the
+// (ML-KEM, ML-DSA, SHA-2), its own X25519 below (the
 // bundle carries none), the SGX quote verifier
 // (window.SGXQuoteVerifier) and the platform fetch and WebCrypto.
 // The demo page drives it from the DOM; the verification harness
@@ -35517,20 +35517,36 @@ function parseRedirectFragment(hash) {
 }
 
 // ----------------------------------------------------------------
-// /auth: the response digest the host signs
-// (internal/appgw.AuthResponseDigest), and the session key
-// derivation (internal/appgw.DeriveSessionKey).
+// /auth: the session key derivation
+// (internal/appgw.DeriveSessionKey): PBKDF2-HMAC-SHA256 over
+// the negotiated shared secret, the session id as the salt,
+// one iteration, 32 bytes out. The negotiated secret is never
+// itself the session key; this derivation is what makes it
+// one, bound to this session alone.
 
-function authResponseDigest(sessionId, kemCiphertextB64, expiresAt, userId, kemKeyHash) {
-  var text = 'ratls-auth-response-v1\n' + sessionId + '\n' + kemCiphertextB64 + '\n' +
-             expiresAt + '\n' + userId + '\n' + hex(kemKeyHash) + '\n';
-  return NP.sha256(utf8(text));
+function hmacSha256(key, msg) {
+  var blockSize = 64;
+  var k = key.length > blockSize ? NP.sha256(key) : key;
+  var inner = new Uint8Array(blockSize + msg.length);
+  var outer = new Uint8Array(blockSize + 32);
+  for (var i = 0; i < blockSize; i++) {
+    var kb = i < k.length ? k[i] : 0;
+    inner[i] = kb ^ 0x36;
+    outer[i] = kb ^ 0x5c;
+  }
+  inner.set(msg, blockSize);
+  outer.set(NP.sha256(inner), blockSize);
+  return NP.sha256(outer);
 }
 
-var SESSION_KEY_INFO = 'rqlite-ratls app session v1';
-
 function deriveSessionKey(sharedSecret, sessionId) {
-  return NP.hkdf(NP.sha256, sharedSecret, utf8(sessionId), utf8(SESSION_KEY_INFO), 32);
+  // PBKDF2 with one iteration and a 32-byte output is a single
+  // block: HMAC(password, salt || INT32_BE(1)).
+  var salt = utf8(sessionId);
+  var msg = new Uint8Array(salt.length + 4);
+  msg.set(salt);
+  msg[salt.length + 3] = 1;
+  return hmacSha256(sharedSecret, msg);
 }
 
 // ----------------------------------------------------------------
@@ -36080,15 +36096,16 @@ function installForgeCrlShim() {
 
 // ----------------------------------------------------------------
 // Attestation verification. The step list mirrors the checks the
-// Go client performs (internal/ratls VerifyLeaf, then
-// internal/appclient AuthResponse.Verify): the quote library
-// (the sgx-ra-tls-verify package, inlined in this file) runs the
-// quote chain, collateral and TCB evaluation; this core adds the
-// certificate's own checks, the report-data binding and the
-// /auth response signature, which are the parts specific to this
-// system's certificates. One deliberate difference from the Go
-// client: the measurement is shown, not compared — the demo
-// carries no expectation to compare it against.
+// Go client performs (internal/appclient AuthResponse.Verify over
+// internal/ratls VerifyQuote): the response carries the hardware
+// proof itself, as data, with no certificate around it; the quote
+// library (the sgx-ra-tls-verify package, inlined in this file)
+// runs the quote chain, collateral and TCB evaluation; this core
+// adds the report-data binding, the proof's report data against
+// the SHA-512 hash of the negotiation key the response carries.
+// One deliberate difference from the Go client: the measurement
+// is shown, not compared — the demo carries no expectation to
+// compare it against.
 
 var LIB_STEP_TITLES = {
   quoteExtraction: 'Proof extraction',
@@ -36098,7 +36115,7 @@ var LIB_STEP_TITLES = {
   qeIdentitySignature: 'Proof signer identity signature and issuer chain',
   certChainSignatures: 'Machine key certificate chain signatures',
   certChainRevocation: 'Certificate chain revocation check (revocation list)',
-  raTlsBinding: 'Proof bound to the certificate key (report data)',
+  raTlsBinding: 'Proof bound to the negotiation key (report data)',
   quoteSignature: 'Proof signature (hardware proof key)',
   qeReportDataBinding: 'Proof signer report data binding (hardware proof key into the proof signer report)',
   qeReportSignature: 'Proof signer report signature (machine key)',
@@ -36109,9 +36126,9 @@ var LIB_STEP_TITLES = {
 };
 
 async function verifyAttestation(input) {
-  // input: { certDER, extraRootPEM (string or ''), collateral:
-  //          {baseUrl, pasted}, policy: {allowDebug, allowOutdated,
-  //          allowConfig, allowSwHardening} }
+  // input: { quoteRaw, negotiationKey, extraRootPEM (string or ''),
+  //          collateral: {baseUrl, pasted}, policy: {allowDebug,
+  //          allowOutdated, allowConfig, allowSwHardening} }
   var steps = [];
   function step(id, title, ok, detail, extra) {
     var s = { id: id, title: title, ok: ok, detail: detail || '', extra: extra || null };
@@ -36119,31 +36136,9 @@ async function verifyAttestation(input) {
     return s;
   }
 
-  var cert = parseCertificate(input.certDER);
-  var now = new Date();
-  step('cert-key-type', 'Identity certificate key is ML-DSA-65',
-    cert.spkiAlgorithm === MLDSA65_SPKI_OID,
-    'subjectPublicKeyInfo algorithm ' + cert.spkiAlgorithm +
-    ' (ML-DSA-65 is ' + MLDSA65_SPKI_OID + '), signature algorithm ' + cert.signatureAlgorithm);
-  step('cert-validity', 'Identity certificate is inside its validity window',
-    cert.notBefore && cert.notAfter && now >= cert.notBefore && now <= cert.notAfter,
-    'notBefore ' + (cert.notBefore && cert.notBefore.toISOString()) +
-    ', notAfter ' + (cert.notAfter && cert.notAfter.toISOString()) + ', now ' + now.toISOString());
-
-  var selfSigOk = false, selfSigErr = '';
-  try {
-    selfSigOk = NP.ml_dsa65.verify(cert.signature, cert.tbsBytes, cert.publicKey);
-  } catch (e) { selfSigErr = e.message; }
-  step('cert-self-signed', 'Identity certificate is self-signed with its own key',
-    selfSigOk, selfSigErr || 'ML-DSA-65 verification of the certificate signature over its TBSCertificate');
-
-  var quoteRaw = cert.extensions[QUOTE_EXTENSION_OID];
-  if (!quoteRaw) {
-    step('quote-present', 'Certificate carries a proof (extension ' + QUOTE_EXTENSION_OID + ')', false, 'extension not found');
-    return { steps: steps, ok: false, cert: cert, quote: null };
-  }
+  var quoteRaw = input.quoteRaw;
   var quote = parseQuote(quoteRaw);
-  step('quote-present', 'Certificate carries a proof (extension ' + QUOTE_EXTENSION_OID + ')', true,
+  step('quote-present', 'The response carries the hardware proof itself, as data', true,
     'proof of ' + quoteRaw.length + ' bytes, version ' + quote.version + ', hardware proof key type ' + quote.attKeyType);
 
   // The quote library runs the chain, collateral and TCB checks.
@@ -36250,12 +36245,12 @@ async function verifyAttestation(input) {
   }
 
   // Report-data binding, done here (the library skips it for raw
-  // quote input): SHA-512 of the certificate's public key encoding
-  // must equal the quote's report data.
-  var rd = NP.sha512(cert.spkiDER);
-  step('report-data-binding', 'Proof report data binds the certificate public key',
+  // quote input): SHA-512 of the negotiation key the response
+  // carries must equal the quote's report data.
+  var rd = NP.sha512(input.negotiationKey);
+  step('report-data-binding', 'Proof report data binds the negotiation key',
     bytesEqual(rd, quote.body.reportData),
-    'SHA-512(subjectPublicKeyInfo) = ' + hex(rd) + '\nproof report data        = ' + hex(quote.body.reportData));
+    'SHA-512(negotiation key) = ' + hex(rd) + '\nproof report data        = ' + hex(quote.body.reportData));
 
   // The measurement is displayed, not judged: this demo shows
   // the MRENCLAVE the quote carries and leaves it at that. A
@@ -36272,18 +36267,7 @@ async function verifyAttestation(input) {
     if (steps[j].ok === false) ok = false;
   }
   if (libResult && !libResult.verified) ok = false;
-  return { steps: steps, ok: ok, cert: cert, quote: quote, libResult: libResult, sources: cache.sources };
-}
-
-// verifyAuthSignature checks the host's ML-DSA signature over the
-// /auth response digest (internal/appclient step 4).
-function verifyAuthSignature(cert, auth, kemKeyBytes) {
-  var kemKeyHash = NP.sha256(kemKeyBytes);
-  var digest = authResponseDigest(auth.sessionId, auth.kemCiphertext, auth.expiresAt, auth.userId, kemKeyHash);
-  var sig = unb64(auth.signature);
-  var ok = false, err = '';
-  try { ok = NP.ml_dsa65.verify(sig, digest, cert.publicKey); } catch (e) { err = e.message; }
-  return { ok: ok, digest: digest, signature: sig, error: err };
+  return { steps: steps, ok: ok, quote: quote, libResult: libResult, sources: cache.sources };
 }
 
 global.XTCore = {
@@ -36294,12 +36278,12 @@ global.XTCore = {
   keyBindingNonce: keyBindingNonce, decodeToken: decodeToken,
   buildAuthorizeUrl: buildAuthorizeUrl, parseRedirectFragment: parseRedirectFragment,
   envelopeHeaderValue: envelopeHeaderValue,
-  authResponseDigest: authResponseDigest, deriveSessionKey: deriveSessionKey,
+  deriveSessionKey: deriveSessionKey,
   sealRequest: sealRequest, openResponse: openResponse,
   sealRequestStream: sealRequestStream, openResponseStream: openResponseStream,
   STREAM_HEADER: STREAM_HEADER,
   requestAD: requestAD, sequenceAD: sequenceAD,
-  verifyAttestation: verifyAttestation, verifyAuthSignature: verifyAuthSignature,
+  verifyAttestation: verifyAttestation,
   MLDSA65_SPKI_OID: MLDSA65_SPKI_OID, QUOTE_EXTENSION_OID: QUOTE_EXTENSION_OID,
   CONFIG_EXTENSION_OID: CONFIG_EXTENSION_OID,
   sha256: function (b) { return NP.sha256(b); },
@@ -37208,36 +37192,17 @@ async function runAuth() {
     }
     var auth = JSON.parse(state.authRawText);
     state.auth = auth;
-    var certDER = C.unb64(auth.hostCertificate);
-    state.cert = C.parseCertificate(certDER);
-    var quoteRaw = state.cert.extensions[C.QUOTE_EXTENSION_OID];
+    var quoteRaw = C.unb64(auth.attestation);
     var html = kv([
       ['sessionId', mono(auth.sessionId)],
       ['userId (as the node authenticated it)', esc(auth.userId)],
       ['expiresAt', auth.expiresAt + ' (' + new Date(auth.expiresAt * 1000).toISOString() + ')'],
-      ['kemCiphertext, base64', mono(auth.kemCiphertext)],
-      ['hostCertificate, base64 DER', auth.hostCertificate.length + ' base64 characters, ' + certDER.length + ' bytes DER'],
-      ['signature, base64', mono(auth.signature)]
+      ['negotiationKey, base64', mono(auth.negotiationKey)],
+      ['attestation, base64 (the bare hardware proof)', auth.attestation.length + ' base64 characters, ' + quoteRaw.length + ' bytes']
     ]);
-    html += '<h4>Identity certificate</h4>' + kv([
-      ['Subject name (CN)', esc(state.cert.subjectCN)],
-      ['Issuer name (CN, self-signed)', esc(state.cert.issuerCN)],
-      ['Serial number', mono(state.cert.serialHex)],
-      ['Public key algorithm', esc(state.cert.spkiAlgorithm) + ' (ML-DSA-65)'],
-      ['Validity', state.cert.notBefore.toISOString() + ' to ' + state.cert.notAfter.toISOString()]
-    ]);
-    if (!quoteRaw) {
-      html += fail('The certificate carries no hardware proof (' + C.QUOTE_EXTENSION_OID + '); verification will fail.');
-      show('auth-out', $('auth-out').innerHTML + html);
-      setStep(3, 'pass', OAUTH_LINE);
-      landRest(3, OAUTH_LINE);
-      setCurrent(4);
-      $('btn-verify').disabled = false;
-      return;
-    }
     var quote = C.parseQuote(quoteRaw);
     state.quote = quote;
-    html += '<h4>Hardware proof taken from the certificate (extension ' + C.QUOTE_EXTENSION_OID + ')</h4>' + kv([
+    html += '<h4>Hardware proof (the attestation itself, no certificate)</h4>' + kv([
       ['Raw hardware proof', quoteRaw.length + ' bytes; base64, first 96 characters: ' + C.b64(quoteRaw).slice(0, 96) + '…'],
       ['Proof format version', String(quote.version)],
       ['Proof signing key type', quote.attKeyType + ' (2 = ECDSA P-256)'],
@@ -37254,17 +37219,17 @@ async function runAuth() {
       ['REPORTDATA', mono(C.hex(quote.body.reportData))],
       ['Certification data type', quote.certDataType + ' (5 = the machine key certificate chain (PCK), PEM, ' + quote.certData.length + ' bytes)']
     ]);
-    var spkiHash = C.sha512(state.cert.spkiDER);
-    var bound = C.bytesEqual(spkiHash, quote.body.reportData);
-    html += '<h4>How the proof is bound to this certificate</h4>' + kv([
-      ['SHA-512 of the certificate public key (subjectPublicKeyInfo DER)', mono(C.hex(spkiHash))],
-      ['Binding', verdict(bound, bound ? 'equals the proof REPORTDATA: the proof was issued for this certificate key'
+    var keyHash = C.sha512(C.unb64(auth.negotiationKey));
+    var bound = C.bytesEqual(keyHash, quote.body.reportData);
+    html += '<h4>How the proof is bound to the negotiation key</h4>' + kv([
+      ['SHA-512 of the negotiation key', mono(C.hex(keyHash))],
+      ['Binding', verdict(bound, bound ? 'equals the proof REPORTDATA: the proof was issued for this negotiation key'
                                        : 'does not equal the proof REPORTDATA')]
     ]);
     show('auth-out', $('auth-out').innerHTML + html);
     // Rested only now, after the last of the output is
     // rendered: the fold covers the whole of it, the
-    // identity and proof tables above included.
+    // proof table above included.
     setStep(3, 'pass', OAUTH_LINE);
     landRest(3, OAUTH_LINE);
     setCurrent(4);
@@ -37298,9 +37263,9 @@ $('btn-verify').addEventListener('click', async function () {
   $('btn-verify').classList.add('act-run');
   show('verify-out', '<p>Running the checks…</p>');
   try {
-    var certDER = C.unb64(state.auth.hostCertificate);
     var result = await C.verifyAttestation({
-      certDER: certDER,
+      quoteRaw: C.unb64(state.auth.attestation),
+      negotiationKey: C.unb64(state.auth.negotiationKey),
       extraRootPEM: $('rootpem').value.trim(),
       collateral: { baseUrl: $('collateral').value.trim(), pasted: pastedCollateral() },
       policy: {
@@ -37316,16 +37281,8 @@ $('btn-verify').addEventListener('click', async function () {
         (s.detail ? mono(displayTerms(s.detail)) : '') + '</td></tr>';
     });
     html += '</table>';
-    // The /auth response signature is verified as part of the
-    // session decision (internal/appclient step 4).
-    var sig = C.verifyAuthSignature(result.cert, state.auth, state.ekBytes);
-    html += '<h4>/auth response signature</h4>' + kv([
-      ['Signed fingerprint (SHA-256 of the reply text)', mono(C.hex(sig.digest))],
-      ['Signature (ML-DSA-65, ' + sig.signature.length + ' bytes)', verdict(sig.ok,
-        sig.error || 'verifies under the certificate public key')],
-      ['What the signature covers', 'the signed fingerprint covers this page\'s public key, so a reply signed for another key fails here']
-    ]);
-    var allOk = result.ok && sig.ok;
+    var allOk = result.ok;
+
     html += '<p>' + verdict(allOk, allOk
       ? 'every check passed: the session key below is negotiated with the checked node'
       : 'at least one check failed: the connection is refused, exactly as the framework\'s Go client library refuses it') + '</p>';
@@ -37346,7 +37303,6 @@ $('btn-verify').addEventListener('click', async function () {
       landRest(4, PROOF_FAIL_LINE, { done: false });
     }
     state.verified = allOk;
-    state.cert = result.cert;
     $('btn-session').disabled = !allOk;
   } catch (e) {
     show('verify-out', fail('Verification run failed: ' + e.message));
@@ -37505,13 +37461,13 @@ $('btn-contract').addEventListener('click', async function () {
 
 $('btn-session').addEventListener('click', function () {
   try {
-    var ct = C.unb64(state.auth.kemCiphertext);
+    var ct = C.unb64(state.auth.negotiationKey);
     var shared = C.kemDecapsulate(ct, state.kem.secretKey);
     state.sessionKey = C.deriveSessionKey(shared, state.auth.sessionId);
     state.seq = 0;
     show('session-out', kv([
-      ['Sealed key-exchange message', ct.length + ' bytes'],
-      ['Shared secret from the sealed key-exchange message (hex)', mono(C.hex(shared))],
+      ['Negotiation key from the node', ct.length + ' bytes'],
+      ['Shared secret from the negotiation (hex)', mono(C.hex(shared))],
       ['Session key, worked out with the node', mono(C.hex(state.sessionKey))],
       ['sessionId', mono(state.auth.sessionId)],
       ['Expires at', state.auth.expiresAt + ' (' + new Date(state.auth.expiresAt * 1000).toISOString() + ')'],
@@ -37523,8 +37479,8 @@ $('btn-session').addEventListener('click', function () {
     setStep(6, 'pass', 'session key ready');
     landRest(6, 'session key ready'); setCurrent(7);
   } catch (e) {
-    show('session-out', fail('Opening the sealed reply failed: ' + e.message));
-    setStep(6, 'fail', 'opening the sealed message failed');
+    show('session-out', fail('Completing the negotiation failed: ' + e.message));
+    setStep(6, 'fail', 'completing the negotiation failed');
   }
 });
 

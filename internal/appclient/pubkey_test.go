@@ -60,10 +60,10 @@ func (g *stubPubkeyGateway) handler(t *testing.T) http.Handler {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"sessionId":     "sess-1",
-			"userId":        appgw.LoginUserID(pubKey),
-			"kemCiphertext": base64.StdEncoding.EncodeToString([]byte("ciphertext")),
-			"signature":     base64.StdEncoding.EncodeToString([]byte("host signature")),
+			"sessionId":      "sess-1",
+			"userId":         appgw.LoginUserID(pubKey),
+			"negotiationKey": base64.StdEncoding.EncodeToString([]byte("negotiation key")),
+			"attestation":    base64.StdEncoding.EncodeToString([]byte("attestation")),
 		})
 	})
 	return mux

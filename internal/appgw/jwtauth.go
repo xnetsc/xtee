@@ -703,7 +703,7 @@ func (s *Server) finishJWTLogin(w http.ResponseWriter, r *http.Request, token *l
 	// token this login was established on, as an OAuth
 	// login records its ID token's (see SessionDetails).
 	details := &SessionDetails{OAuth: &OAuthDetails{Claims: token.claims}}
-	s.completeAuth(w, r, subject, issuer, details, kemBytes, shared, ciphertext)
+	s.completeAuth(w, r, subject, issuer, details, shared, ciphertext)
 }
 
 // claimString reads one claim of a claim set as a string.

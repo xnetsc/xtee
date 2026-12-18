@@ -41,7 +41,7 @@ func TestClockGateRefusesUntilInitialised(t *testing.T) {
 	store := &SessionStore{DB: db, TTL: time.Hour, Now: nowFn}
 	f.verifier.Now = nowFn
 	srv := NewServer(f.verifier, store, businessTransport(biz))
-	srv.Signer = newFakeAuthSigner(t)
+	srv.QuoteSource = newFakeQuoteSource()
 	srv.ClockReady = func() bool { return current.Initialized() }
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()

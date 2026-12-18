@@ -35,10 +35,10 @@ func (g *stubJWTGateway) handler() http.Handler {
 		g.gotBody = string(raw)
 		g.gotContentType = r.Header.Get("Content-Type")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"sessionId":     "sess-1",
-			"userId":        "user-123",
-			"kemCiphertext": base64.StdEncoding.EncodeToString([]byte("ciphertext")),
-			"signature":     base64.StdEncoding.EncodeToString([]byte("host signature")),
+			"sessionId":      "sess-1",
+			"userId":         "user-123",
+			"negotiationKey": base64.StdEncoding.EncodeToString([]byte("negotiation key")),
+			"attestation":    base64.StdEncoding.EncodeToString([]byte("attestation")),
 		})
 	})
 	return mux

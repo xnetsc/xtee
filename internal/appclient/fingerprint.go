@@ -18,7 +18,7 @@ import (
 const DefaultFingerprintCacheTTL = 24 * time.Hour
 
 // fingerprintMismatchError is the failure AuthResponse.Verify
-// reports when the host certificate's measurement is not in the
+// reports when the attested quote's measurement is not in the
 // expected set. FingerprintCache matches on it to decide that a
 // verification is retried against a freshly fetched set.
 type fingerprintMismatchError struct {

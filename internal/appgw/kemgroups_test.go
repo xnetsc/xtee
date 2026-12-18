@@ -80,13 +80,13 @@ func generateKemClientKey(t *testing.T, kemType string) kemClientKey {
 func finishLogin(t *testing.T, f *pubkeyFixture, dk kemClientKey, raw []byte, wantWhoami string) {
 	t.Helper()
 	var authResp struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -120,8 +120,8 @@ func ParseHybridEncapsulationKey(combined []byte) (*mlkem.EncapsulationKey768, *
 // by the ephemeral X25519 public key the client completes the
 // Diffie-Hellman leg against). The ephemeral public key travels
 // inside the ciphertext value, so everything that binds the
-// ciphertext — the /auth response digest above all — binds it
-// too.
+// ciphertext — the /auth attestation's report data above all —
+// binds it too.
 func EncapsulateHybrid(combined []byte) (shared, ciphertext []byte, err error) {
 	ek, clientX, err := ParseHybridEncapsulationKey(combined)
 	if err != nil {

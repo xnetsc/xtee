@@ -108,10 +108,10 @@ func run() error {
 	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
 		return err
 	}
-	if err := auth.Verify(rootPEM, *collat, expected, *user, dk.EncapsulationKey(), policy); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user, policy); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(auth.NegotiationKey)
 	if err != nil {
 		return err
 	}

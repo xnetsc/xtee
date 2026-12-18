@@ -424,12 +424,14 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// above both take boot.Clock.Now), and none of it may be judged
 	// against an uninitialised clock.
 	gw.ClockReady = boot.Clock.Initialized
-	// /auth responses are signed with the host's RA-TLS identity,
-	// so app clients can verify that the session they are about to
-	// use was established by the attested host. The boot object
-	// exposes only the certificate and a signing operation; the
-	// identity private key stays inside it.
-	gw.Signer = boot
+	// Each /auth response carries a bare hardware attestation
+	// obtained for the exchange itself, its report data binding
+	// the response's negotiation key, so app clients can verify
+	// that the session they are about to use was established by
+	// the attested host. The gateway takes the quotes from the
+	// same source the boot object generated the host's RA-TLS
+	// identity from.
+	gw.QuoteSource = boot.QuoteSource()
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Port),
 		Handler: gw.Handler(),

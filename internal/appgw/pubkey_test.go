@@ -290,7 +290,7 @@ func newPubkeyFixture(t *testing.T) *pubkeyFixture {
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	keys := &fakeLoginKeys{}
 	srv := NewServer(NewOAuthVerifier(nil, nil), store, businessTransport(biz))
-	srv.Signer = newFakeAuthSigner(t)
+	srv.QuoteSource = newFakeQuoteSource()
 	srv.LoginKeys = keys
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
@@ -438,9 +438,9 @@ func TestPubkeyLoginSucceeds(t *testing.T) {
 				t.Fatalf("/auth status = %d, body = %s", status, raw)
 			}
 			var authResp struct {
-				SessionID     string `json:"sessionId"`
-				KemCiphertext string `json:"kemCiphertext"`
-				UserID        string `json:"userId"`
+				SessionID      string `json:"sessionId"`
+				NegotiationKey string `json:"negotiationKey"`
+				UserID         string `json:"userId"`
 			}
 			if err := json.Unmarshal(raw, &authResp); err != nil {
 				t.Fatal(err)
@@ -455,7 +455,7 @@ func TestPubkeyLoginSucceeds(t *testing.T) {
 			if row[0] != wantUser || row[1] != pubkeyProvider {
 				t.Fatalf("stored session = (%v, %v), want (%s, %s)", row[0], row[1], wantUser, pubkeyProvider)
 			}
-			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+			ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -518,9 +518,9 @@ func TestPubkeyLoginECDHNegotiation(t *testing.T) {
 				t.Fatalf("/auth status = %d, body = %s", status, raw)
 			}
 			var authResp struct {
-				SessionID     string `json:"sessionId"`
-				KemCiphertext string `json:"kemCiphertext"`
-				UserID        string `json:"userId"`
+				SessionID      string `json:"sessionId"`
+				NegotiationKey string `json:"negotiationKey"`
+				UserID         string `json:"userId"`
 			}
 			if err := json.Unmarshal(raw, &authResp); err != nil {
 				t.Fatal(err)
@@ -528,7 +528,7 @@ func TestPubkeyLoginECDHNegotiation(t *testing.T) {
 			if authResp.UserID != wantUser {
 				t.Fatalf("authenticated user = %q, want the key handle %q", authResp.UserID, wantUser)
 			}
-			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+			ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -848,7 +848,7 @@ func TestPubkeyLoginDisabled(t *testing.T) {
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	srv := NewServer(NewOAuthVerifier(nil, nil), store, nil)
-	srv.Signer = newFakeAuthSigner(t)
+	srv.QuoteSource = newFakeQuoteSource()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

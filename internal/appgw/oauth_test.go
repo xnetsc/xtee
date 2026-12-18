@@ -6,12 +6,10 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -320,7 +318,7 @@ func TestAuthEndpointProviders(t *testing.T) {
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	srv := NewServer(f.verifier, store, businessTransport(biz))
-	srv.Signer = newFakeAuthSigner(t)
+	srv.QuoteSource = newFakeQuoteSource()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -411,38 +409,21 @@ func keyBindingNonce(encapsulationKey []byte) string {
 	return base64.RawURLEncoding.EncodeToString(h[:])
 }
 
-// fakeAuthSigner is a test AuthSigner: an ML-DSA key and a
-// self-signed certificate without a quote. It exercises the /auth
-// signing path; quote verification is covered on the client side
-// by the e2e scripts.
-type fakeAuthSigner struct {
-	priv *mldsa.PrivateKey
-	der  []byte
+// fakeQuoteSource is a test ratls.QuoteSource: it answers every
+// issuance with a stand-in quote embedding the report data it
+// was asked to bind, and records the last report data it saw, so
+// tests can check what the gateway bound into the attestation.
+// Real quote issuance and verification are covered on the client
+// side by the software-authority tests.
+type fakeQuoteSource struct {
+	lastRD [64]byte
 }
 
-func newFakeAuthSigner(t *testing.T) *fakeAuthSigner {
-	t.Helper()
-	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "test-host"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return &fakeAuthSigner{priv: priv, der: der}
-}
+func newFakeQuoteSource() *fakeQuoteSource { return &fakeQuoteSource{} }
 
-func (f *fakeAuthSigner) CertificateDER() []byte { return f.der }
-
-func (f *fakeAuthSigner) Sign(digest []byte) ([]byte, error) {
-	return f.priv.Sign(rand.Reader, digest, nil)
+func (f *fakeQuoteSource) GetQuote(reportData [64]byte) ([]byte, error) {
+	f.lastRD = reportData
+	return append([]byte("fake-quote:"), reportData[:]...), nil
 }
 
 // doAuth performs one /auth exchange and returns the session id
@@ -472,19 +453,19 @@ func doAuth(t *testing.T, baseURL, provider string, mint func(nonce string) stri
 		t.Fatalf("/auth status = %d, body = %s", resp.StatusCode, raw)
 	}
 	var authResp struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
-		ExpiresAt     int64  `json:"expiresAt"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
+		ExpiresAt      int64  `json:"expiresAt"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(ct) != HybridCiphertextSize {
-		t.Fatalf("kemCiphertext is %d bytes, want the hybrid ciphertext's %d", len(ct), HybridCiphertextSize)
+		t.Fatalf("negotiationKey is %d bytes, want the hybrid negotiation key's %d", len(ct), HybridCiphertextSize)
 	}
 	shared, err := dk.Decapsulate(ct)
 	if err != nil {
@@ -502,14 +483,15 @@ func doAuth(t *testing.T, baseURL, provider string, mint func(nonce string) stri
 // token carries in its nonce claim. A token bound to a different
 // key, and a token without a nonce, are both rejected with 401
 // before any session is created; the correctly bound request is
-// accepted and its response is signed by the host identity.
+// accepted and its response carries the bare attestation whose
+// report data binds the response's negotiation key.
 func TestAuthNonceBinding(t *testing.T) {
 	f := newOAuthFixture(t)
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	srv := NewServer(f.verifier, store, nil)
-	signer := newFakeAuthSigner(t)
-	srv.Signer = signer
+	source := newFakeQuoteSource()
+	srv.QuoteSource = source
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -565,8 +547,9 @@ func TestAuthNonceBinding(t *testing.T) {
 	}
 
 	// Correct binding: accepted, session stored, and the response
-	// carries the host certificate and a signature that verifies
-	// over the canonical response digest.
+	// carries the bare attestation the quote source issued for
+	// this exchange, its report data the SHA-512 hash of the
+	// response's negotiation key.
 	dk = newKey()
 	ekBytes := dk.EncapsulationKey()
 	status, raw = post(boundToken(ekBytes), ekBytes)
@@ -577,12 +560,11 @@ func TestAuthNonceBinding(t *testing.T) {
 		t.Fatalf("bound request stored %d sessions, want 1", len(db.sessions))
 	}
 	var authResp struct {
-		SessionID       string `json:"sessionId"`
-		KemCiphertext   string `json:"kemCiphertext"`
-		ExpiresAt       int64  `json:"expiresAt"`
-		UserID          string `json:"userId"`
-		HostCertificate string `json:"hostCertificate"`
-		Signature       string `json:"signature"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
+		ExpiresAt      int64  `json:"expiresAt"`
+		UserID         string `json:"userId"`
+		Attestation    string `json:"attestation"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
@@ -590,22 +572,20 @@ func TestAuthNonceBinding(t *testing.T) {
 	if authResp.UserID != "user-google" {
 		t.Fatalf("response user id = %q", authResp.UserID)
 	}
-	certDER, err := base64.StdEncoding.DecodeString(authResp.HostCertificate)
+	negotiationKey, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(certDER, signer.der) {
-		t.Fatal("response does not carry the host identity certificate")
+	wantRD := sha512.Sum512(negotiationKey)
+	if source.lastRD != wantRD {
+		t.Fatal("the gateway did not bind the SHA-512 hash of the negotiation key into the attestation report data")
 	}
-	sig, err := base64.StdEncoding.DecodeString(authResp.Signature)
+	quote, err := base64.StdEncoding.DecodeString(authResp.Attestation)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kemHash := sha256.Sum256(ekBytes)
-	digest := AuthResponseDigest(authResp.SessionID, authResp.KemCiphertext, authResp.ExpiresAt, authResp.UserID, kemHash[:])
-	pub, _ := signer.priv.Public().(*mldsa.PublicKey)
-	if err := mldsa.Verify(pub, digest, sig, nil); err != nil {
-		t.Fatalf("response signature does not verify: %v", err)
+	if want := append([]byte("fake-quote:"), wantRD[:]...); !bytes.Equal(quote, want) {
+		t.Fatal("response does not carry the attestation issued for this exchange")
 	}
 }
 
@@ -753,7 +733,7 @@ func TestAuthEndpointNegotiationGroups(t *testing.T) {
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	srv := NewServer(f.verifier, store, businessTransport(biz))
-	srv.Signer = newFakeAuthSigner(t)
+	srv.QuoteSource = newFakeQuoteSource()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -790,13 +770,13 @@ func TestAuthEndpointNegotiationGroups(t *testing.T) {
 				t.Fatalf("/auth status = %d, body = %s", status, raw)
 			}
 			var authResp struct {
-				SessionID     string `json:"sessionId"`
-				KemCiphertext string `json:"kemCiphertext"`
+				SessionID      string `json:"sessionId"`
+				NegotiationKey string `json:"negotiationKey"`
 			}
 			if err := json.Unmarshal(raw, &authResp); err != nil {
 				t.Fatal(err)
 			}
-			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+			ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 			if err != nil {
 				t.Fatal(err)
 			}

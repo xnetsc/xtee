@@ -1,8 +1,9 @@
 package appgw
 
 import (
+	"bytes"
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,15 +15,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"filippo.io/mldsa"
 )
 
 // Tests in this file pin the fix batch's gateway properties:
 // envelope binding to method and target, envelope-less requests
-// never forwarded, /auth signer ordering and key binding, the
-// transactional replay judgement, and session revocation
-// propagation through the cache.
+// never forwarded, /auth attestation ordering and negotiation
+// key binding, the transactional replay judgement, and session
+// revocation propagation through the cache.
 
 // startBusiness returns a transport carrying straight to a
 // business-logic HTTP handler, in process, and the number of
@@ -139,12 +138,11 @@ func TestForwardEnvelopelessEmptyGetRejected(t *testing.T) {
 	}
 }
 
-// failingAuthSigner signs nothing: every Sign call errors.
-type failingAuthSigner struct{ der []byte }
+// failingQuoteSource issues nothing: every GetQuote call errors.
+type failingQuoteSource struct{}
 
-func (f *failingAuthSigner) CertificateDER() []byte { return f.der }
-func (f *failingAuthSigner) Sign([]byte) ([]byte, error) {
-	return nil, fmt.Errorf("signing unavailable")
+func (failingQuoteSource) GetQuote([64]byte) ([]byte, error) {
+	return nil, fmt.Errorf("attestation unavailable")
 }
 
 func postAuth(t *testing.T, baseURL string, token string, ekBytes []byte) (int, []byte) {
@@ -170,12 +168,12 @@ func boundGoogleToken(t *testing.T, f *oauthFixture, ekBytes []byte) string {
 	return mintToken(t, f.googleKey, "google-1", claims)
 }
 
-// TestAuthSignerFailureLeavesNoSession: with a signer whose Sign
-// fails, /auth returns an error AND the just-created session row
-// is deleted — no live session exists for an exchange the client
-// cannot use. With no signer at all, /auth fails before any
-// session is created.
-func TestAuthSignerFailureLeavesNoSession(t *testing.T) {
+// TestAttestationFailureLeavesNoSession: with a quote source
+// whose GetQuote fails, /auth returns 500 "attestation failed"
+// AND the just-created session row is deleted - no live session
+// exists for an exchange the client cannot use. With no quote
+// source at all, /auth fails before any session is created.
+func TestAttestationFailureLeavesNoSession(t *testing.T) {
 	f := newOAuthFixture(t)
 	dk, err := GenerateHybridKey()
 	if err != nil {
@@ -184,23 +182,25 @@ func TestAuthSignerFailureLeavesNoSession(t *testing.T) {
 	ekBytes := dk.EncapsulationKey()
 	token := boundGoogleToken(t, f, ekBytes)
 
-	// Sign failure: session created, then deleted on the way out.
+	// Quote failure: session created, then deleted on the way out.
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
-	good := newFakeAuthSigner(t)
 	srv := NewServer(f.verifier, store, nil)
-	srv.Signer = &failingAuthSigner{der: good.der}
+	srv.QuoteSource = failingQuoteSource{}
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	status, raw := postAuth(t, ts.URL, token, ekBytes)
 	if status != http.StatusInternalServerError {
-		t.Fatalf("sign failure: status = %d, want 500 (body %s)", status, raw)
+		t.Fatalf("quote failure: status = %d, want 500 (body %s)", status, raw)
+	}
+	if !strings.Contains(string(raw), "attestation failed") {
+		t.Fatalf("quote failure: body = %s, want it to name attestation failed", raw)
 	}
 	if len(db.sessions) != 0 {
-		t.Fatalf("sign failure left %d session rows, want 0", len(db.sessions))
+		t.Fatalf("quote failure left %d session rows, want 0", len(db.sessions))
 	}
 
-	// Nil signer: fails before any session exists.
+	// Nil quote source: fails before any session exists.
 	db2 := &stubDB{sessions: map[string][]any{}}
 	store2 := &SessionStore{DB: db2, TTL: time.Hour}
 	srv2 := NewServer(f.verifier, store2, nil)
@@ -208,26 +208,28 @@ func TestAuthSignerFailureLeavesNoSession(t *testing.T) {
 	defer ts2.Close()
 	status, raw = postAuth(t, ts2.URL, token, ekBytes)
 	if status != http.StatusInternalServerError {
-		t.Fatalf("nil signer: status = %d, want 500 (body %s)", status, raw)
+		t.Fatalf("nil quote source: status = %d, want 500 (body %s)", status, raw)
 	}
 	if len(db2.sessions) != 0 {
-		t.Fatalf("nil signer created %d session rows, want 0", len(db2.sessions))
+		t.Fatalf("nil quote source created %d session rows, want 0", len(db2.sessions))
 	}
 }
 
-// TestAuthResponseReplayedAgainstDifferentKeyRejected: the
-// signed /auth digest covers the hash of the client's
-// encapsulation key, so a response captured from one client's
-// exchange does not verify for another client: the signature
-// check the client runs (over the digest computed from ITS key)
-// fails, while it verifies for the key the exchange used.
-func TestAuthResponseReplayedAgainstDifferentKeyRejected(t *testing.T) {
+// TestAuthAttestationBindsNegotiationKey: the /auth response's
+// attestation is a quote obtained for the exchange, its report
+// data the SHA-512 hash of the response's negotiation key. The
+// comparison the client runs (the report data against the hash
+// of the negotiation key it received) holds for the key the
+// exchange produced and fails for any other bytes: a
+// substituted negotiation key does not match the report data
+// the hardware signed.
+func TestAuthAttestationBindsNegotiationKey(t *testing.T) {
 	f := newOAuthFixture(t)
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
-	signer := newFakeAuthSigner(t)
+	source := newFakeQuoteSource()
 	srv := NewServer(f.verifier, store, nil)
-	srv.Signer = signer
+	srv.QuoteSource = source
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -241,35 +243,32 @@ func TestAuthResponseReplayedAgainstDifferentKeyRejected(t *testing.T) {
 		t.Fatalf("/auth status = %d, body = %s", status, raw)
 	}
 	var authResp struct {
-		SessionID     string `json:"sessionId"`
-		KemCiphertext string `json:"kemCiphertext"`
-		ExpiresAt     int64  `json:"expiresAt"`
-		UserID        string `json:"userId"`
-		Signature     string `json:"signature"`
+		SessionID      string `json:"sessionId"`
+		NegotiationKey string `json:"negotiationKey"`
+		Attestation    string `json:"attestation"`
 	}
 	if err := json.Unmarshal(raw, &authResp); err != nil {
 		t.Fatal(err)
 	}
-	sig, err := base64.StdEncoding.DecodeString(authResp.Signature)
+	negotiationKey, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, _ := signer.priv.Public().(*mldsa.PublicKey)
-
-	ownHash := sha256.Sum256(ekBytes)
-	digest := AuthResponseDigest(authResp.SessionID, authResp.KemCiphertext, authResp.ExpiresAt, authResp.UserID, ownHash[:])
-	if err := mldsa.Verify(pub, digest, sig, nil); err != nil {
-		t.Fatalf("response does not verify for its own client key: %v", err)
+	reportData := sha512.Sum512(negotiationKey)
+	if source.lastRD != reportData {
+		t.Fatal("the gateway did not ask the quote source to bind the negotiation key's hash")
 	}
-
-	other, err := GenerateHybridKey()
+	quote, err := base64.StdEncoding.DecodeString(authResp.Attestation)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherHash := sha256.Sum256(other.EncapsulationKey())
-	digest = AuthResponseDigest(authResp.SessionID, authResp.KemCiphertext, authResp.ExpiresAt, authResp.UserID, otherHash[:])
-	if err := mldsa.Verify(pub, digest, sig, nil); err == nil {
-		t.Fatal("captured /auth response verifies against a different client key")
+	if want := append([]byte("fake-quote:"), reportData[:]...); !bytes.Equal(quote, want) {
+		t.Fatal("the response's attestation is not the quote issued for this exchange")
+	}
+	tampered := append([]byte{}, negotiationKey...)
+	tampered[0] ^= 1
+	if sha512.Sum512(tampered) == reportData {
+		t.Fatal("a tampered negotiation key still matches the report data")
 	}
 }
 

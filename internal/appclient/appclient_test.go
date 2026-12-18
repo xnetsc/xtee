@@ -1,8 +1,7 @@
 package appclient_test
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/pem"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/rqlite/rqlite/v10/internal/appclient"
-	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 )
@@ -34,7 +32,7 @@ func platformSpec(svn int) ratls.SoftSpec {
 }
 
 // TestAuthResponseVerifyTCBPolicy drives AuthResponse.Verify
-// against a host identity whose platform sits at the software
+// against a host attestation whose platform sits at the software
 // collateral's lower TCB level (status SWHardeningNeeded). With
 // no policy supplied, the strict default rejects it; with the
 // deployment's policy supplied as an explicit input, listing that
@@ -45,8 +43,9 @@ func TestAuthResponseVerifyTCBPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The collateral documents describe the platform family at
-	// its top level (components and PCESVN 16); the host identity
-	// is issued at SVN 8, so only the lower level matches it.
+	// its top level (components and PCESVN 16); the host's
+	// attestation is issued at SVN 8, so only the lower level
+	// matches it.
 	docSpec := platformSpec(8)
 	for i := range docSpec.TCBComponents {
 		docSpec.TCBComponents[i] = 16
@@ -78,35 +77,25 @@ func TestAuthResponseVerifyTCBPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := ratls.GenerateIdentity(src, [32]byte{})
+	negotiationKey := []byte("node negotiation key for the policy test")
+	reportData := sha512.Sum512(negotiationKey)
+	quote, err := src.GetQuote(reportData)
 	if err != nil {
 		t.Fatal(err)
 	}
-	leaf, err := id.Leaf()
-	if err != nil {
-		t.Fatal(err)
-	}
-	kemKey := []byte("client encapsulation key for the policy test")
-	kemHash := sha256.Sum256(kemKey)
 	resp := &appclient.AuthResponse{
-		SessionID:       "session-1",
-		KemCiphertext:   base64.StdEncoding.EncodeToString([]byte("kem ciphertext")),
-		ExpiresAt:       4102444800,
-		UserID:          "user-1",
-		HostCertificate: base64.StdEncoding.EncodeToString(leaf.Raw),
+		SessionID:      "session-1",
+		NegotiationKey: base64.StdEncoding.EncodeToString(negotiationKey),
+		ExpiresAt:      4102444800,
+		UserID:         "user-1",
+		Attestation:    base64.StdEncoding.EncodeToString(quote),
 	}
-	digest := appgw.AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID, kemHash[:])
-	sig, err := id.PrivateKey.Sign(rand.Reader, digest, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Signature = base64.StdEncoding.EncodeToString(sig)
 	rootPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: auth.RootCert.Raw})
-	expected := []string{registry.FormatMeasurement(id.Measurement)}
+	expected := []string{registry.FormatMeasurement([32]byte{1})}
 
 	// No policy supplied: the strict default applies and the
 	// platform's SWHardeningNeeded status is rejected.
-	err = resp.Verify(rootPEM, srv.URL, expected, "user-1", kemKey, nil)
+	err = resp.Verify(rootPEM, srv.URL, expected, "user-1", nil)
 	if err == nil || !strings.Contains(err.Error(), "SWHardeningNeeded") {
 		t.Fatalf("expected SWHardeningNeeded rejection with no policy supplied, got %v", err)
 	}
@@ -117,7 +106,7 @@ func TestAuthResponseVerifyTCBPolicy(t *testing.T) {
 		AllowedStatuses:   []string{"UpToDate", "SWHardeningNeeded"},
 		QEAllowedStatuses: []string{"UpToDate"},
 	}
-	if err := resp.Verify(rootPEM, srv.URL, expected, "user-1", kemKey, policy); err != nil {
+	if err := resp.Verify(rootPEM, srv.URL, expected, "user-1", policy); err != nil {
 		t.Fatalf("response rejected despite the supplied policy allowing its TCB status: %v", err)
 	}
 
@@ -127,7 +116,7 @@ func TestAuthResponseVerifyTCBPolicy(t *testing.T) {
 		AllowedStatuses:   []string{"UpToDate"},
 		QEAllowedStatuses: []string{"UpToDate"},
 	}
-	err = resp.Verify(rootPEM, srv.URL, expected, "user-1", kemKey, other)
+	err = resp.Verify(rootPEM, srv.URL, expected, "user-1", other)
 	if err == nil || !strings.Contains(err.Error(), "SWHardeningNeeded") {
 		t.Fatalf("expected SWHardeningNeeded rejection under a policy not listing it, got %v", err)
 	}

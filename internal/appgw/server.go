@@ -3,6 +3,7 @@ package appgw
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
@@ -11,40 +12,21 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
-// AuthSigner is the framework host's RA-TLS identity, exposed to
-// the gateway only as a certificate and a signing operation. The
-// gateway signs every /auth response with it, so the client can
-// verify that the response, and with it the session it is about to
-// use, was produced by the attested TEE it intended to talk to. The
-// private key itself never leaves the identity: it exists only in
-// the host process memory and is never written to disk.
-type AuthSigner interface {
-	// CertificateDER returns the identity certificate, DER encoded.
-	CertificateDER() []byte
-	// Sign signs a digest with the identity private key.
-	Sign(digest []byte) ([]byte, error)
-}
-
-// AuthResponseDigest computes the digest the host signs over an
-// /auth response. The signed content is canonical: the session id,
-// the key-agreement ciphertext (base64, as transmitted), the
-// expiry, the user id the host authenticated, and the hash of the
-// client's combined encapsulation key the session was established
-// for, in a fixed textual form with a domain separator. The key
-// hash binds the response to the client's own key: a captured
-// response replayed into a later /auth exchange was signed for a
-// different key and fails the client's verification. Clients
-// recompute this digest from the response fields and their own
-// key and verify the signature under the public key of the
-// identity certificate carried in the same response.
-func AuthResponseDigest(sessionID, kemCiphertext string, expiresAt int64, userID string, kemKeyHash []byte) []byte {
-	h := sha256.New()
-	fmt.Fprintf(h, "ratls-auth-response-v1\n%s\n%s\n%d\n%s\n%x\n", sessionID, kemCiphertext, expiresAt, userID, kemKeyHash)
-	return h.Sum(nil)
-}
+// The /auth response carries a bare hardware attestation, obtained
+// for the exchange itself: a DCAP quote whose report data is the
+// SHA-512 hash of the negotiation key the response carries. The
+// client verifies the quote, compares its measurement against the
+// contract record, and compares its report data against the hash
+// of the negotiation key it received: a negotiation key that was
+// substituted on the way cannot match the report data the
+// hardware signed. No certificate and no response signature are
+// involved: the attestation is the proof, as data.
 
 // Server is the framework host's app-facing HTTP server. It
 // terminates client authentication — OAuth identity tokens, and
@@ -68,10 +50,11 @@ type Server struct {
 	// challenge expiry: the host wires it to the coordinated
 	// clock. When nil, the system wall clock is used.
 	Now func() time.Time
-	// Signer is the host's RA-TLS identity, used to sign /auth
-	// responses. It must be set before the server serves /auth;
-	// without it /auth fails closed.
-	Signer AuthSigner
+	// QuoteSource obtains the hardware attestation each /auth
+	// response carries: the host wires the same quote source it
+	// generated its RA-TLS identity from. It must be set before
+	// the server serves /auth; without it /auth fails closed.
+	QuoteSource ratls.QuoteSource
 	// ClockReady reports whether the process's coordinated clock
 	// has been initialised. Every app-facing request is refused
 	// with 503 until it reports true: all time in this system is
@@ -87,6 +70,12 @@ type Server struct {
 
 	httpClient *http.Client
 	challenges *challengeStore
+	// quoteMu serialises quote issuance: the attestation device
+	// (Gramine's /dev/attestation/user_report_data and quote
+	// files) is one shared resource, so two /auth exchanges
+	// taking quotes at the same time would interleave one
+	// exchange's report data with the other's quote.
+	quoteMu sync.Mutex
 }
 
 // now returns the gateway's current time: Now when set, the
@@ -233,18 +222,24 @@ type authRequest struct {
 }
 
 type authResponse struct {
-	SessionID     string `json:"sessionId"`
-	KemCiphertext string `json:"kemCiphertext"`
-	ExpiresAt     int64  `json:"expiresAt"`
-	UserID        string `json:"userId"`
-	// HostCertificate is the host's RA-TLS identity certificate,
-	// DER encoded and base64 wrapped, and Signature is the host's
-	// ML-DSA signature over AuthResponseDigest of the fields above.
-	// Together they bind this response to the attested TEE: the
-	// client verifies the quote chain in the certificate, its
-	// measurement, and this signature before using the session.
-	HostCertificate string `json:"hostCertificate"`
-	Signature       string `json:"signature"`
+	SessionID string `json:"sessionId"`
+	// NegotiationKey is the node's answer to the client's
+	// negotiation key, the type of which the login request
+	// itself declared: for the Diffie-Hellman groups it is the
+	// node's ephemeral negotiation public key itself; for
+	// ML-KEM and the hybrid groups it is the encapsulation
+	// ciphertext (a hybrid's ciphertext carries the node's
+	// ephemeral X25519 public key as its second half). The
+	// client completes the negotiation against it with the
+	// private key it kept.
+	NegotiationKey string `json:"negotiationKey"`
+	ExpiresAt      int64  `json:"expiresAt"`
+	UserID         string `json:"userId"`
+	// Attestation is the bare hardware attestation for this
+	// exchange: a DCAP quote, base64 wrapped, with no
+	// certificate carrier. Its report data is the SHA-512 hash
+	// of the NegotiationKey bytes above.
+	Attestation string `json:"attestation"`
 }
 
 // handleAuth performs one login and establishes the session it
@@ -256,8 +251,8 @@ type authResponse struct {
 // The OAuth flow performs OAuth verification, key binding
 // verification, and session key negotiation in one step, then
 // stores the session (key, user id, expiry) in the database
-// and returns the session parameters signed with the host's
-// RA-TLS identity. The negotiation is the same menu on this
+// and returns the session parameters with the bare hardware
+// attestation binding the negotiation key. The negotiation is the same menu on this
 // path as on the public-key path (user ruling 2026-12-17):
 // the request declares the negotiation type it used, any type
 // of the menu may be declared, and the presented key's actual
@@ -279,12 +274,12 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if s.Signer == nil {
+	if s.QuoteSource == nil {
 		// Fail before any session is created: a session whose
-		// response cannot be signed is unusable, and creating it
-		// anyway would leave a persisted session behind for a
-		// failed exchange.
-		http.Error(w, "auth signing is not configured", http.StatusInternalServerError)
+		// response cannot carry its attestation is unusable, and
+		// creating it anyway would leave a persisted session
+		// behind for a failed exchange.
+		http.Error(w, "attestation is not configured", http.StatusInternalServerError)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -322,7 +317,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		s.handlePubkeyAuth(w, r, &req, authFail)
 		return
 	}
-	userID, nonce, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
+	userID, nonce, claims, err := s.Verifier.Verify(r.Context(), req.Provider, req.IDToken)
 	if err != nil {
 		authFail(err)
 		return
@@ -375,7 +370,12 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad kemKey", http.StatusBadRequest)
 		return
 	}
-	s.completeAuth(w, r, userID, req.Provider, kemBytes, shared, ciphertext)
+	// The session records the verified claim set of the token
+	// this login was established on: the detailed identity
+	// information the framework later answers client queries
+	// from (see SessionDetails).
+	details := &SessionDetails{OAuth: &OAuthDetails{Claims: claims}}
+	s.completeAuth(w, r, userID, req.Provider, details, shared, ciphertext)
 }
 
 // completeAuth establishes the session for an authenticated
@@ -385,11 +385,15 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 // after the registration, key and signature checks and its key
 // negotiation. It derives the session key from the shared secret
 // the negotiation produced, stores the session (key, user id,
-// provider, expiry), and signs the response with the host's
-// RA-TLS identity; the signed digest binds the response to the
-// hash of the client's encapsulation key bytes, as it always
-// has, whatever the login method was.
-func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, provider string, kemBytes, shared, ciphertext []byte) {
+// provider, expiry, and the login's verified identity details,
+// which each login method brings here in its own shape), and
+// answers with the negotiation key and a bare hardware
+// attestation obtained for this exchange, its report data the
+// SHA-512 hash of the negotiation key bytes: the proof binds
+// the negotiation key the client is about to complete the
+// negotiation against, so a substituted key fails the client's
+// comparison against the report data.
+func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, provider string, details *SessionDetails, shared, negotiationKey []byte) {
 	sessionID, err := NewSessionID()
 	if err != nil {
 		http.Error(w, "session create failed", http.StatusInternalServerError)
@@ -400,20 +404,22 @@ func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, pr
 		http.Error(w, "key derivation failed", http.StatusInternalServerError)
 		return
 	}
-	sess, err := s.Sessions.CreateWithID(r.Context(), sessionID, userID, provider, sessKey)
+	sess, err := s.Sessions.CreateWithID(r.Context(), sessionID, userID, provider, sessKey, details)
 	if err != nil {
 		http.Error(w, "session create failed", http.StatusInternalServerError)
 		return
 	}
-	resp := authResponse{
-		SessionID:     sess.ID,
-		KemCiphertext: base64.StdEncoding.EncodeToString(ciphertext),
-		ExpiresAt:     sess.ExpiresAt,
-		UserID:        userID,
-	}
-	keyHash := sha256.Sum256(kemBytes)
-	digest := AuthResponseDigest(resp.SessionID, resp.KemCiphertext, resp.ExpiresAt, resp.UserID, keyHash[:])
-	sig, err := s.Signer.Sign(digest)
+	// The attestation is obtained now, for this exchange: its
+	// report data is the SHA-512 hash of the negotiation key
+	// bytes, exactly filling the 64-byte report data field, the
+	// same convention the identity quote's key binding uses.
+	// Issuance is serialised on quoteMu: the attestation device
+	// is one shared file, and two exchanges interleaving their
+	// report data writes would bind each other's keys.
+	reportData := sha512.Sum512(negotiationKey)
+	s.quoteMu.Lock()
+	quote, err := s.QuoteSource.GetQuote(reportData)
+	s.quoteMu.Unlock()
 	if err != nil {
 		// The exchange failed after the session was created:
 		// remove the row, so a failed /auth leaves no session
@@ -421,11 +427,16 @@ func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, pr
 		if derr := s.Sessions.Delete(r.Context(), sess.ID); derr != nil {
 			log.Printf("appgw: delete session of a failed /auth exchange: %v", derr)
 		}
-		http.Error(w, "sign auth response failed", http.StatusInternalServerError)
+		http.Error(w, "attestation failed", http.StatusInternalServerError)
 		return
 	}
-	resp.HostCertificate = base64.StdEncoding.EncodeToString(s.Signer.CertificateDER())
-	resp.Signature = base64.StdEncoding.EncodeToString(sig)
+	resp := authResponse{
+		SessionID:      sess.ID,
+		NegotiationKey: base64.StdEncoding.EncodeToString(negotiationKey),
+		ExpiresAt:      sess.ExpiresAt,
+		UserID:         userID,
+		Attestation:    base64.StdEncoding.EncodeToString(quote),
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
 }
@@ -563,7 +574,18 @@ func (s *Server) handlePubkeyAuth(w http.ResponseWriter, r *http.Request, req *a
 		http.Error(w, "bad kemKey", http.StatusBadRequest)
 		return
 	}
-	s.completeAuth(w, r, LoginUserID(pubKey), pubkeyProvider, kemBytes, shared, ciphertext)
+	// The session records the registration facts this login
+	// was verified against: the key's identity handle, its
+	// registered type, and the negotiation types its
+	// registration records (see SessionDetails).
+	kemTypesCopy := make([]string, len(kemTypes))
+	copy(kemTypesCopy, kemTypes)
+	details := &SessionDetails{Pubkey: &PubkeyDetails{
+		KeyHash:  LoginUserID(pubKey),
+		KeyType:  keyType,
+		KemTypes: kemTypesCopy,
+	}}
+	s.completeAuth(w, r, LoginUserID(pubKey), pubkeyProvider, details, shared, ciphertext)
 }
 
 // handleForward decrypts the request envelope with the session key,

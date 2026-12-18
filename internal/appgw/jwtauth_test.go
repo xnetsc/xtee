@@ -281,9 +281,9 @@ func TestJWTLoginSucceeds(t *testing.T) {
 				t.Fatalf("/auth status = %d, body = %s", status, raw)
 			}
 			var authResp struct {
-				SessionID     string `json:"sessionId"`
-				KemCiphertext string `json:"kemCiphertext"`
-				UserID        string `json:"userId"`
+				SessionID      string `json:"sessionId"`
+				NegotiationKey string `json:"negotiationKey"`
+				UserID         string `json:"userId"`
 			}
 			if err := json.Unmarshal(raw, &authResp); err != nil {
 				t.Fatal(err)
@@ -301,7 +301,7 @@ func TestJWTLoginSucceeds(t *testing.T) {
 			if keyType != LoginKeyTypeEd25519 {
 				return
 			}
-			ct, err := base64.StdEncoding.DecodeString(authResp.KemCiphertext)
+			ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -375,7 +375,7 @@ func TestJWTLoginDisabledWithoutRegistrations(t *testing.T) {
 	db := &stubDB{sessions: map[string][]any{}}
 	store := &SessionStore{DB: db, TTL: time.Hour}
 	srv := NewServer(NewOAuthVerifier(nil, nil), store, businessTransport(biz))
-	srv.Signer = newFakeAuthSigner(t)
+	srv.QuoteSource = newFakeQuoteSource()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

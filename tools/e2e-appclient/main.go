@@ -120,10 +120,10 @@ func run() error {
 	// Attestation is verified at session establishment, before
 	// anything in the response is used. Subsequent traffic is
 	// authenticated by the session password alone.
-	if err := auth.Verify(rootPEM, *collat, expected, *user, ekBytes, policy); err != nil {
+	if err := auth.Verify(rootPEM, *collat, expected, *user, policy); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
 	}
-	ct, err := base64.StdEncoding.DecodeString(auth.KemCiphertext)
+	ct, err := base64.StdEncoding.DecodeString(auth.NegotiationKey)
 	if err != nil {
 		return err
 	}

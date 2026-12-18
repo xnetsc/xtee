@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hkdf"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -336,9 +336,13 @@ func rowInt64(v any) (int64, bool) {
 
 // DeriveSessionKey derives the session encryption key from the
 // shared secret the session key negotiation produced and the
-// session id.
+// session id: PBKDF2-HMAC-SHA256, the shared secret as the
+// password, the session id as the salt, one iteration, 32 bytes
+// out. The negotiated secret is never itself the session key;
+// the derivation is what makes it one, bound to this session
+// alone.
 func DeriveSessionKey(sharedSecret []byte, sessionID string) ([]byte, error) {
-	return hkdf.Key(sha256.New, sharedSecret, []byte(sessionID), "rqlite-ratls app session v1", 32)
+	return pbkdf2.Key(sha256.New, string(sharedSecret), []byte(sessionID), 1, 32)
 }
 
 // Envelope is the encrypted channel message format between the app
