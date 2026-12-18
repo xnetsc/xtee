@@ -28,21 +28,17 @@
 #             -buildmode=plugin, and the host example
 #             (examples/embed-host/goplugin) loads it with
 #             plugin.Open
-#   carchive  the library is built from the same package
-#             with the build tags
-#             "ratls_embed ratls_embed_capi" and
-#             -buildmode=c-archive, and the static host
-#             example (examples/embed-host/static, a C
-#             program) is compiled with the archive linked
-#             into it: the route produces one binary and no
-#             library file
 #
-# The dynamic routes' pair is staged under the uniform names
-# the manifest template names, /app/embed-host and
-# /app/ratls-embed.so, whichever route produced them; the
-# static route stages /app/embed-host alone. The enclave's
-# layout follows the route only in whether the library file
-# is present beside the host program.
+# (The third route, the import route, has no library and no
+# place in this packaging: its host imports the framework
+# package in its own source and is built by the host's own
+# build, not by an image build; see
+# examples/embed-host/importgo.)
+#
+# The pair is staged under the uniform names the manifest
+# template names, /app/embed-host and /app/ratls-embed.so,
+# whichever route produced them: the enclave's layout does
+# not depend on the route, only the binaries' contents do.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/golang:1.27-bookworm AS go-build
 # The archive hosts are swapped for a fast mirror before the
@@ -89,18 +85,9 @@ RUN if [ "$EMBED_MECHANISM" = "capi" ]; then \
     elif [ "$EMBED_MECHANISM" = "goplugin" ]; then \
       go build -tags "ratls_embed ratls_embed_goplugin" -buildmode=plugin -o /out/ratls-embed.so ./cmd/ratls \
       && go build -o /out/embed-host ./examples/embed-host/goplugin; \
-    elif [ "$EMBED_MECHANISM" = "carchive" ]; then \
-      go build -tags "ratls_embed ratls_embed_capi" -buildmode=c-archive -o /out/libratls-embed.a ./cmd/ratls \
-      && gcc -Iembedapi -o /out/embed-host examples/embed-host/static/main.c /out/libratls-embed.a -lm -lpthread -ldl \
-      && rm /out/libratls-embed.a /out/libratls-embed.h; \
     else \
-      echo "unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin, carchive)" >&2; exit 1; \
+      echo "unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin)" >&2; exit 1; \
     fi
-# The staged payload set the later stages copy: the host
-# program always, the framework library beside it on the
-# dynamic routes only.
-RUN mkdir -p /stage && cp /out/embed-host /stage/ \
-    && if [ -f /out/ratls-embed.so ]; then cp /out/ratls-embed.so /stage/; fi
 
 # ---------------------------------------------------------------------------
 # Gramine base: the same base the combined node's packaging
@@ -160,7 +147,8 @@ ARG DEBUG=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC \
     EMBED_MECHANISM=$EMBED_MECHANISM DEBUG=$DEBUG
 WORKDIR /app
-COPY --from=go-build /stage/ /app/
+COPY --from=go-build /out/embed-host /app/embed-host
+COPY --from=go-build /out/ratls-embed.so /app/ratls-embed.so
 COPY docker/manifests/embed.manifest.template /app/embed.manifest.template
 COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
 COPY docker/run-embed.sh /app/run.sh
@@ -176,10 +164,9 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       --ca-bundle /etc/ssl/certs/ca-certificates.crt \
       > /tmp/trusted_files.txt \
  && cp /tmp/trusted_files.txt /app/trusted-files.txt \
- && if [ "$EMBED_MECHANISM" = "carchive" ]; then EMBED_LIBRARY=; else EMBED_LIBRARY=/app/ratls-embed.so; fi \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
-      -Dembed_library="$EMBED_LIBRARY" \
+      -Dembed_library=/app/ratls-embed.so \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/embed.manifest.template /app/embed.manifest
@@ -201,13 +188,15 @@ ARG EMBED_MECHANISM=capi
 ARG DEBUG=
 ENV DEBUG=$DEBUG
 WORKDIR /work
-COPY --from=go-build /stage/ /work/embed/
+COPY --from=go-build /out/embed-host /work/embed/embed-host
+COPY --from=go-build /out/ratls-embed.so /work/embed/ratls-embed.so
 # The manifest template names the binaries by their runtime
 # paths under /app (see sgx.trusted_files in the template), so
 # the same files must also exist at those paths in this
 # stage, or gramine-manifest cannot hash them when expanding
 # trusted files.
-COPY --from=go-build /stage/ /app/
+COPY --from=go-build /out/embed-host /app/embed-host
+COPY --from=go-build /out/ratls-embed.so /app/ratls-embed.so
 COPY docker/manifests/ /work/manifests/
 COPY docker/measure.py /work/measure.py
 COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
@@ -220,10 +209,9 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       --program embed-host \
       --ca-bundle /etc/ssl/certs/ca-certificates.crt \
       > /tmp/trusted_files.txt \
- && if [ "$EMBED_MECHANISM" = "carchive" ]; then EMBED_LIBRARY=; else EMBED_LIBRARY=/app/ratls-embed.so; fi \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
-      -Dembed_library="$EMBED_LIBRARY" \
+      -Dembed_library=/app/ratls-embed.so \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/embed.manifest.template embed.manifest \

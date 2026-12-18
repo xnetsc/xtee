@@ -10,8 +10,9 @@
 # The process the enclave runs is the embedding host program
 # (/app/embed-host); on the dynamic routes the framework
 # library beside it (/app/ratls-embed.so) is the library the
-# host loads, and on the static route the library is linked
-# into the host program and no library file exists. This
+# host loads, and on the import route the framework is
+# compiled into the host program and no library file exists.
+# This
 # entrypoint's job is to run that pair under the loader the
 # mode names, with the one service the loader itself needs
 # beside it: the AESM service ships inside this image and

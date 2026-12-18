@@ -33,8 +33,8 @@
 # entry with it. It takes one of two shapes: the dynamic
 # routes' pair (the embedding host program and the framework
 # library ratls-embed.so, plus any dependency libraries), or
-# the static route's single host binary with the framework
-# library linked into it.
+# the import route's single host binary with the framework
+# compiled into it from source.
 #
 #   ratls-embed-host start /path/to/the/pushed/payload
 #

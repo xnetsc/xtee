@@ -33,8 +33,8 @@
 # entry with it. It takes one of two shapes: the dynamic
 # routes' pair (the embedding host program and the framework
 # library ratls-embed.so, plus any dependency libraries), or
-# the static route's single host binary with the framework
-# library linked into it.
+# the import route's single host binary with the framework
+# compiled into it from source.
 #
 #   ratls-embed-host start /path/to/the/pushed/payload
 #
@@ -440,10 +440,10 @@ write_entry() {
 # embedding host program (the enclave's entrypoint; the
 # example host program in examples/embed-host is the
 # reference instance) and the framework library
-# ratls-embed.so it loads; on the static route it is the one
-# host binary alone, the framework library linked into it
-# when the host was built, and no library file exists. The
-# measurement covers what is there, together with its
+# ratls-embed.so it loads; on the import route it is the one
+# host binary alone, the framework compiled into it from
+# source when the host was built, and no library file exists.
+# The measurement covers what is there, together with its
 # dependency closure: the pair, or the single binary.
 #
 # What the entry owns (the deployment system does none of
@@ -931,9 +931,9 @@ render_and_sign() {
   # The payload's shape follows from what is beside the host
   # program: a ratls-embed.so there is the dynamic routes'
   # pair, and the render names it in loader.argv; its absence
-  # is the static route's single binary, the framework
-  # library linked into the host program, and the render
-  # names no library. Neither shape is an error.
+  # is the import route's single binary, the framework
+  # compiled into the host program from source, and the
+  # render names no library. Neither shape is an error.
   local embed_library=""
   if [ -f "$APP_DIR/ratls-embed.so" ]; then
     embed_library=/app/ratls-embed.so
@@ -969,7 +969,7 @@ render_and_sign() {
     if [ -n "$embed_library" ]; then
       printf 'PAYLOAD_FORM=pair (embed-host and ratls-embed.so)\n'
     else
-      printf 'PAYLOAD_FORM=single binary (embed-host, the framework library linked in)\n'
+      printf 'PAYLOAD_FORM=single binary (embed-host, the framework compiled in from source)\n'
     fi
   } > "$F_CONFIG"
   write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
@@ -1666,15 +1666,16 @@ write_template() {
 # whose code the enclave runs is the host's, and the framework
 # is present as the library the host carries.
 #
-# The library reaches the host in one of two shapes, and this
-# one template serves both, through the embed_library render
-# define below:
+# The framework reaches the host in one of two shapes, and
+# this one template serves both, through the embed_library
+# render define below:
 #   - the dynamic routes (c-shared, Go plugin): the library
 #     is a file beside the host program, /app/ratls-embed.so,
 #     the host loads it at run time, and loader.argv carries
 #     its path as the host program's one argument
 #     (embed_library set to that path at render time);
-#   - the static route (c-archive): the library is linked
+#   - the import route: the host imports the framework
+#     package in its own source, so the framework is compiled
 #     into the host program when the host itself is built.
 #     There is no library file and no library argument:
 #     embed_library renders empty, loader.argv carries the
@@ -1688,8 +1689,8 @@ write_template() {
 #     their full DT_NEEDED closure as the enclave's loader
 #     resolves it. The measurement therefore covers both
 #     sides of this form at once: the host program the
-#     deployment ships and the framework library it carries,
-#     as a loaded file or linked into the host binary.
+#     deployment ships and the framework it carries, as a
+#     loaded file or compiled into the host binary.
 #     Neither side can be replaced without changing the
 #     measurement.
 #   - the CA root bundle the framework's TLS verification
@@ -1715,7 +1716,7 @@ write_template() {
 # this manifest's own channels, the same channels the first
 # form uses: on the dynamic routes the loader.argv below
 # carries the framework library's path (the host example's
-# one argument); on the static route it carries the program
+# one argument); on the import route it carries the program
 # name alone, there being no library file to name. The
 # loader.env entries carry the chain values the host hands
 # to the bootstrap as the node's configuration (the
@@ -1733,7 +1734,7 @@ write_template() {
 # the CA root bundle, the one file the runtime opens beyond
 # that closure; nothing else). embed_library is the library
 # path loader.argv names on the dynamic routes and empty on
-# the static route; every render site passes it. When rendered with DIRECT=1 in the environment and
+# the import route; every render site passes it. When rendered with DIRECT=1 in the environment and
 # DATA_KEY_MODE=plain, /data is a plain mount for
 # direct-mode runs. When rendered with DEBUG=1 in the
 # environment, the enclave is signed in debug mode (a

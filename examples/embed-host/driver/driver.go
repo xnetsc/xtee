@@ -1,15 +1,18 @@
 // Package driver is the shared scenario of the embedded-form
-// host examples (examples/embed-host/capi and
-// examples/embed-host/goplugin): the host side of the plugin
-// interface's second form, written once for both build routes.
+// host examples (examples/embed-host/capi,
+// examples/embed-host/goplugin and
+// examples/embed-host/importgo): the host side of the plugin
+// interface's second form, written once for all three routes.
 //
-// The host program the two mains build is a real embedding
+// The host program the three mains build is a real embedding
 // host in miniature, and it is also the business party: in
 // this form the business logic is the host's own code. It
-// loads the framework library, resolves its one bootstrap
-// symbol, and calls it with the deployment configuration;
-// from that moment everything it calls is in the returned
-// interface set. It owns the "network" the scenario runs
+// reaches the framework's one bootstrap (by loading the
+// framework library and resolving its one symbol, or, on the
+// import route, by importing the framework package and
+// naming the bootstrap in its own source), and calls it with
+// the deployment configuration; from that moment everything
+// it calls is in the returned interface set. It owns the "network" the scenario runs
 // over: an in-process HTTP transport that carries each client
 // request the way the form prescribes —
 //
@@ -88,9 +91,10 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 )
 
-// Starter brings one embedded node up: the host main's half of
-// the loading (dlopen or plugin.Open, the one symbol, the one
-// call), parameterised so this scenario is written once.
+// Starter brings one embedded node up: the host main's half
+// of the reaching (dlopen, plugin.Open, or a direct import of
+// the framework package; then the one bootstrap call),
+// parameterised so this scenario is written once.
 type Starter func(cfg embedapi.Config) (embedapi.API, error)
 
 // flowCtx is the host's own per-flow context object for the

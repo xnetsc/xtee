@@ -15,10 +15,10 @@
 # embedding host program (the enclave's entrypoint; the
 # example host program in examples/embed-host is the
 # reference instance) and the framework library
-# ratls-embed.so it loads; on the static route it is the one
-# host binary alone, the framework library linked into it
-# when the host was built, and no library file exists. The
-# measurement covers what is there, together with its
+# ratls-embed.so it loads; on the import route it is the one
+# host binary alone, the framework compiled into it from
+# source when the host was built, and no library file exists.
+# The measurement covers what is there, together with its
 # dependency closure: the pair, or the single binary.
 #
 # What the entry owns (the deployment system does none of
@@ -506,9 +506,9 @@ render_and_sign() {
   # The payload's shape follows from what is beside the host
   # program: a ratls-embed.so there is the dynamic routes'
   # pair, and the render names it in loader.argv; its absence
-  # is the static route's single binary, the framework
-  # library linked into the host program, and the render
-  # names no library. Neither shape is an error.
+  # is the import route's single binary, the framework
+  # compiled into the host program from source, and the
+  # render names no library. Neither shape is an error.
   local embed_library=""
   if [ -f "$APP_DIR/ratls-embed.so" ]; then
     embed_library=/app/ratls-embed.so
@@ -544,7 +544,7 @@ render_and_sign() {
     if [ -n "$embed_library" ]; then
       printf 'PAYLOAD_FORM=pair (embed-host and ratls-embed.so)\n'
     else
-      printf 'PAYLOAD_FORM=single binary (embed-host, the framework library linked in)\n'
+      printf 'PAYLOAD_FORM=single binary (embed-host, the framework compiled in from source)\n'
     fi
   } > "$F_CONFIG"
   write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/embed.sig")"
