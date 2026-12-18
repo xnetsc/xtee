@@ -22,6 +22,7 @@ require (
 	github.com/rqlite/go-sqlite3 v1.59.0
 	github.com/rqlite/raft-boltdb/v2 v2.0.0-20230523104317-c08e70f4de48
 	github.com/rqlite/rqlite-disco-clients v0.0.0-20250205044118-8ada2b350099
+	github.com/rqlite/rqlite/v10/embedapi v0.0.0
 	github.com/rqlite/rqlite/v10/pluginapi v0.0.0
 	github.com/rqlite/sql v0.0.0-20261016220845-5c0832fea6e1
 	go.etcd.io/bbolt v1.5.1
@@ -121,3 +122,5 @@ require (
 replace github.com/armon/go-metrics => github.com/hashicorp/go-metrics v0.5.1
 
 replace github.com/rqlite/rqlite/v10/pluginapi => ./pluginapi
+
+replace github.com/rqlite/rqlite/v10/embedapi => ./embedapi
