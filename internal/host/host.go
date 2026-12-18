@@ -517,31 +517,22 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 }
 
 // setupOIDCKMS builds the node's OIDC issuer over the node's
-// database channel: it loads the issuer address's TLS chain
-// (whose fingerprints the registration information carries),
-// creates the feature's state table, publishes the artifacts
-// into the publish directory, prints the registration
-// information in full (two blocks, one per cloud — as it does
-// at every start, first install, restart and post-update start
-// alike), starts the signing key's lifecycle loop (which
-// re-publishes and re-prints whenever the key state changes),
-// and puts the JWT interface suite at the framework services'
-// disposal for the business plugin. The host's part ends
-// there: it signs, and the plugin spends the tokens. A chain
-// file that cannot be read or parsed fails the start with the
-// reason and the remedy: without it the registration
-// information would be incomplete, which is a defect, not a
-// state to serve in.
+// database channel: it creates the feature's state table,
+// publishes the artifacts into the publish directory, prints
+// the registration information in full (two blocks, one per
+// cloud — as it does at every start, first install, restart
+// and post-update start alike), starts the signing key's
+// lifecycle loop (which re-publishes and re-prints whenever
+// the key state changes), and puts the JWT interface suite at
+// the framework services' disposal for the business plugin.
+// The host's part ends there: it signs, and the plugin spends
+// the tokens.
 func setupOIDCKMS(ctx context.Context, oc *oidckms.Config, dbClient *appgw.HTTPDBClient, now func() time.Time) (*oidckms.Issuer, error) {
-	chain, err := oidckms.LoadTLSChain(oc.TLSChainFile)
-	if err != nil {
-		return nil, err
-	}
 	store := &oidckms.Store{DB: dbClient, Now: now}
 	if err := store.EnsureSchema(ctx); err != nil {
 		return nil, fmt.Errorf("create the oidc-kms state table: %w", err)
 	}
-	issuer := oidckms.NewIssuer(oc, store, chain)
+	issuer := oidckms.NewIssuer(oc, store)
 	issuer.Now = now
 	km := oidckms.NewKeyManager(oc, issuer)
 	km.IsLeader = func(ctx context.Context) (bool, error) {

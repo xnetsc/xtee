@@ -5,16 +5,13 @@ import (
 	"context"
 	"crypto"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
+	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -26,8 +23,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/rqlite/rqlite/v10/internal/oidckms"
 )
 
 // This file is the fake cloud and fake state the JWT suite's
@@ -449,23 +444,18 @@ func setupJWT(t *testing.T) *jwtTestSetup {
 	dir := t.TempDir()
 	hosting := newJWTHosting(t)
 	cfg := &oidckms.Config{
-		IssuerURL:    hosting.srv.URL + "/oidc",
-		ClientID:     "ratls-node-client",
-		Subject:      "ratls-node-cluster",
-		ProviderARN:  "acs:ram::123456789012:oidc-provider/ratls-node",
-		RoleARN:      "acs:ram::123456789012:role/ratls-node-kms",
-		TLSChainFile: writeSelfSignedChain(t, dir),
-		PublishDir:   filepath.Join(dir, "publish"),
+		IssuerURL:   hosting.srv.URL + "/oidc",
+		ClientID:    "ratls-node-client",
+		Subject:     "ratls-node-cluster",
+		ProviderARN: "acs:ram::123456789012:oidc-provider/ratls-node",
+		RoleARN:     "acs:ram::123456789012:role/ratls-node-kms",
+		PublishDir:  filepath.Join(dir, "publish"),
 	}
 	store := &oidckms.Store{DB: &jwtFakeDB{}}
 	if err := store.EnsureSchema(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	chain, err := oidckms.LoadTLSChain(cfg.TLSChainFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	issuer := oidckms.NewIssuer(cfg, store, chain)
+	issuer := oidckms.NewIssuer(cfg, store)
 	if _, err := issuer.CreateInitialKey(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -481,30 +471,4 @@ func setupJWT(t *testing.T) *jwtTestSetup {
 	t.Setenv("RATLS_TEST_CLOUD_URL", cloud.srv.URL)
 	t.Setenv("RATLS_TEST_AAP", "fixture-aap")
 	return &jwtTestSetup{cfg: cfg, issuer: issuer, hosting: hosting, cloud: cloud}
-}
-
-func writeSelfSignedChain(t *testing.T, dir string) string {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "issuer.example.test"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(24 * time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "chain.pem")
-	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }

@@ -50,10 +50,6 @@ func render() ([]byte, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("RATLS_OIDC_KMS is not switched on; there is no issuer to render registration information for")
 	}
-	chain, err := oidckms.LoadTLSChain(cfg.TLSChainFile)
-	if err != nil {
-		return nil, err
-	}
-	return oidckms.RenderRegistration(cfg, chain, oidckms.KeyState{}, nil, nil,
+	return oidckms.RenderRegistration(cfg, oidckms.KeyState{}, nil, nil,
 		"Rendered by tools/oidc-registration from the environment configuration, before any node has booted: the signing key does not exist yet, so it reports as not created and the publishable documents render as pending. A running node renders the same document live from the standing state.")
 }

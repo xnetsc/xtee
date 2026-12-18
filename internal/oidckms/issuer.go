@@ -138,7 +138,6 @@ func (st *issuerState) publishedKeys() []issuerKey {
 type Issuer struct {
 	cfg   *Config
 	store *Store
-	chain *TLSChain
 
 	// Now supplies the current time: the host wires it to the
 	// coordinated clock, so token times and rotation times are
@@ -151,8 +150,8 @@ type Issuer struct {
 	parsed  map[string]*rsa.PrivateKey
 }
 
-func NewIssuer(cfg *Config, store *Store, chain *TLSChain) *Issuer {
-	return &Issuer{cfg: cfg, store: store, chain: chain, parsed: map[string]*rsa.PrivateKey{}}
+func NewIssuer(cfg *Config, store *Store) *Issuer {
+	return &Issuer{cfg: cfg, store: store, parsed: map[string]*rsa.PrivateKey{}}
 }
 
 func (iss *Issuer) now() time.Time {
@@ -500,7 +499,7 @@ func (iss *Issuer) Registration(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return RenderRegistration(iss.cfg, iss.chain, ks, discovery, jwks, registrationGeneratedFrom)
+	return RenderRegistration(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
 }
 
 // RegistrationSections renders the two per-cloud sections of
@@ -516,7 +515,7 @@ func (iss *Issuer) RegistrationSections(ctx context.Context) (aliyun, aws []byte
 	if err != nil {
 		return nil, nil, err
 	}
-	a, w, _, err := renderRegistrationSets(iss.cfg, iss.chain, ks, discovery, jwks, registrationGeneratedFrom)
+	a, w, _, err := renderRegistrationSets(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
 	return a, w, err
 }
 

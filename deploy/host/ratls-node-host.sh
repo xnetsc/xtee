@@ -1972,6 +1972,23 @@ loader.env.HOME = "/data"
 # passthrough: the node ID is resolved by the database from its
 # own data directory, never supplied at start time.
 loader.env.RATLS_RAFT_ADV = { passthrough = true }
+# The OIDC issuer feature's configuration group (Segment 27):
+# these values are deployment property, not security material
+# (the issuer address is public by design; the client ID and
+# subject are printed in the registration information; the two
+# ARNs are cloud-assigned public identifiers; the publish
+# directory is a local path), so they are declared as
+# passthrough like the Raft address above: the operator
+# supplies them in the start environment and they are never
+# baked into this measured manifest (user ruling, 2026-12-17).
+loader.env.RATLS_OIDC_KMS = { passthrough = true }
+loader.env.RATLS_OIDC_ISSUER_URL = { passthrough = true }
+loader.env.RATLS_OIDC_CLIENT_ID = { passthrough = true }
+loader.env.RATLS_OIDC_SUBJECT = { passthrough = true }
+loader.env.RATLS_OIDC_PUBLISH_DIR = { passthrough = true }
+loader.env.RATLS_OIDC_PROVIDER_ARN = { passthrough = true }
+loader.env.RATLS_OIDC_ROLE_ARN = { passthrough = true }
+loader.env.RATLS_OIDC_ROTATE_KEY = { passthrough = true }
 loader.env.RATLS_HOST_PORT = "3000"
 loader.env.RATLS_HOST_PLUGIN = "{{ plugin }}"
 loader.env.RATLS_HOST_PLUGINS_ALLOWED = "{{ plugin }}"

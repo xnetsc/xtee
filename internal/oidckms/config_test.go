@@ -15,7 +15,6 @@ func fullEnv() map[string]string {
 		"RATLS_OIDC_ISSUER_URL":  "https://issuer.example.test/oidc",
 		"RATLS_OIDC_CLIENT_ID":   "ratls-node-client",
 		"RATLS_OIDC_SUBJECT":     "ratls-node-cluster",
-		"RATLS_OIDC_TLS_CHAIN":   "/data/chain.pem",
 		"RATLS_OIDC_PUBLISH_DIR": "/data/publish",
 	}
 }
@@ -52,7 +51,7 @@ func TestConfigComplete(t *testing.T) {
 func TestConfigMissingRequired(t *testing.T) {
 	for _, drop := range []string{
 		"RATLS_OIDC_ISSUER_URL", "RATLS_OIDC_CLIENT_ID", "RATLS_OIDC_SUBJECT",
-		"RATLS_OIDC_TLS_CHAIN", "RATLS_OIDC_PUBLISH_DIR",
+		"RATLS_OIDC_PUBLISH_DIR",
 	} {
 		env := fullEnv()
 		delete(env, drop)

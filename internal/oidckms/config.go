@@ -126,15 +126,6 @@ type Config struct {
 	// feedback value, assigned by RAM when the role is created,
 	// carried and surfaced exactly as ProviderARN is.
 	RoleARN string
-	// TLSChainFile names a PEM file holding the TLS certificate
-	// chain served at the issuer address, leaf first: the chain
-	// of the static hosting that serves the published discovery
-	// document and JWKS (the node itself serves nothing
-	// publicly). Certificates are public material; the chain is
-	// read so the registration information can carry the chain's
-	// SHA-1 fingerprints, which both clouds' registration forms
-	// require and which only the chain itself determines.
-	TLSChainFile string
 	// PublishDir is the directory the node writes the two
 	// publishable issuer artifacts into — the discovery document
 	// and the JWKS, rendered from the cluster's current issuer
@@ -177,13 +168,12 @@ func parseConfig(getenv func(string) string) (*Config, error) {
 		return nil, nil
 	}
 	c := &Config{
-		IssuerURL:    strings.TrimSuffix(getenv("RATLS_OIDC_ISSUER_URL"), "/"),
-		ClientID:     getenv("RATLS_OIDC_CLIENT_ID"),
-		Subject:      getenv("RATLS_OIDC_SUBJECT"),
-		ProviderARN:  getenv("RATLS_OIDC_PROVIDER_ARN"),
-		RoleARN:      getenv("RATLS_OIDC_ROLE_ARN"),
-		TLSChainFile: getenv("RATLS_OIDC_TLS_CHAIN"),
-		PublishDir:   getenv("RATLS_OIDC_PUBLISH_DIR"),
+		IssuerURL:   strings.TrimSuffix(getenv("RATLS_OIDC_ISSUER_URL"), "/"),
+		ClientID:    getenv("RATLS_OIDC_CLIENT_ID"),
+		Subject:     getenv("RATLS_OIDC_SUBJECT"),
+		ProviderARN: getenv("RATLS_OIDC_PROVIDER_ARN"),
+		RoleARN:     getenv("RATLS_OIDC_ROLE_ARN"),
+		PublishDir:  getenv("RATLS_OIDC_PUBLISH_DIR"),
 	}
 	if v := getenv("RATLS_OIDC_ROTATE_KEY"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -200,7 +190,6 @@ func parseConfig(getenv func(string) string) (*Config, error) {
 		{"RATLS_OIDC_ISSUER_URL", c.IssuerURL, "the issuer URL: the iss of every token this node signs and the address RAM and IAM register and fetch discovery and JWKS from"},
 		{"RATLS_OIDC_CLIENT_ID", c.ClientID, "the client ID: the aud of every token and the client ID registered with the providers"},
 		{"RATLS_OIDC_SUBJECT", c.Subject, "the subject: the sub of every token, the stable identity the role trust policies pin"},
-		{"RATLS_OIDC_TLS_CHAIN", c.TLSChainFile, "the path of the PEM file holding the TLS certificate chain served at the issuer address, needed to compute the SHA-1 fingerprints both clouds' registration forms require"},
 		{"RATLS_OIDC_PUBLISH_DIR", c.PublishDir, "the directory the node writes the publishable discovery document and JWKS into, for the deployment to place on the static hosting at the issuer address"},
 	}
 	for _, r := range required {

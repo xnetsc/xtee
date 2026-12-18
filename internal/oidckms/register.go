@@ -1,12 +1,9 @@
 package oidckms
 
 import (
-	"crypto/sha1"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
-	"os"
+	"net/url"
 	"strings"
 )
 
@@ -37,82 +34,10 @@ import (
 // the document files are one and the same render.
 //
 // Nothing in the registration information is secret: it carries
-// public issuer values, public key material, certificate
-// fingerprints, and policy documents. Private keys, ClientKey
-// material, and STS credentials never appear in it.
-
-// TLSChain is the certificate chain the static hosting at the
-// issuer address serves, leaf first, loaded from the PEM file
-// the configuration names. The clouds' fingerprint registrations
-// are computed from it; it is an input the operator supplies
-// (the certificate for the issuer address is issued and renewed
-// outside the node), and it is also the yardstick for the
-// open verification items recorded in Segment 27.
-type TLSChain struct {
-	Certs []*x509.Certificate // leaf first
-}
-
-// LoadTLSChain reads and parses the PEM chain at path.
-func LoadTLSChain(path string) (*TLSChain, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read the issuer TLS chain file: %w; RATLS_OIDC_TLS_CHAIN must name a PEM file holding the certificate chain served at the issuer address, leaf first", err)
-	}
-	chain := &TLSChain{}
-	for {
-		var block *pem.Block
-		block, raw = pem.Decode(raw)
-		if block == nil {
-			break
-		}
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse a certificate in the issuer TLS chain file %s: %w", path, err)
-		}
-		chain.Certs = append(chain.Certs, cert)
-	}
-	if len(chain.Certs) == 0 {
-		return nil, fmt.Errorf("the issuer TLS chain file %s holds no certificates; it must hold the chain served at the issuer address, leaf first, in PEM form", path)
-	}
-	return chain, nil
-}
-
-func sha1Hex(cert *x509.Certificate, upper bool) string {
-	sum := sha1.Sum(cert.Raw)
-	if upper {
-		return fmt.Sprintf("%X", sum)
-	}
-	return fmt.Sprintf("%x", sum)
-}
-
-// aliyunFingerprints returns the fingerprint list for RAM's
-// CreateOIDCProvider: the SHA-1 fingerprint of every non-leaf
-// certificate in the chain (the CA certificates), uppercase
-// hexadecimal without separators. A chain of a single
-// (self-signed) certificate contributes that certificate
-// itself, there being no CA certificate above it.
-func (c *TLSChain) aliyunFingerprints() []string {
-	src := c.Certs
-	if len(src) > 1 {
-		src = src[1:]
-	}
-	out := make([]string, 0, len(src))
-	for _, cert := range src {
-		out = append(out, sha1Hex(cert, true))
-	}
-	return out
-}
-
-// awsThumbprints returns the thumbprint list for IAM's
-// CreateOpenIDConnectProvider: the SHA-1 thumbprint of the
-// topmost certificate in the chain (the last one served),
-// lowercase hexadecimal, 40 characters.
-func (c *TLSChain) awsThumbprints() []string {
-	return []string{sha1Hex(c.Certs[len(c.Certs)-1], false)}
-}
+// public issuer values, public key material, the fingerprint
+// provenance both clouds' registrations need, and policy documents.
+// Private keys, ClientKey material, and STS credentials never
+// appear in it.
 
 // KeyState is the live signing-key state the registration
 // information reports.
@@ -159,20 +84,10 @@ type regSigningKey struct {
 }
 
 type regFingerprints struct {
-	Form      string         `json:"form"`
-	Values    []string       `json:"values"`
-	Method    string         `json:"method"`
-	Reproduce string         `json:"reproduce_with"`
-	Chain     []regCertEntry `json:"chain_leaf_first"`
-}
-
-type regCertEntry struct {
-	Position        int    `json:"position"` // 0 is the leaf
-	Subject         string `json:"subject"`
-	Issuer          string `json:"issuer"`
-	SerialNumber    string `json:"serial_number"`
-	NotAfter        string `json:"not_after"`
-	SHA1Fingerprint string `json:"sha1_fingerprint"`
+	Form      string `json:"form"`
+	Source    string `json:"source"`
+	Method    string `json:"method"`
+	Reproduce string `json:"reproduce_with"`
 }
 
 type regDocument struct {
@@ -203,19 +118,19 @@ type regStep struct {
 // section bytes inside it are exactly the bytes the startup
 // print shows per cloud and the bytes of that cloud's
 // registration file.
-func RenderRegistration(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks []byte, generatedFrom string) ([]byte, error) {
-	_, _, full, err := renderRegistrationSets(cfg, chain, ks, discovery, jwks, generatedFrom)
+func RenderRegistration(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) ([]byte, error) {
+	_, _, full, err := renderRegistrationSets(cfg, ks, discovery, jwks, generatedFrom)
 	return full, err
 }
 
 // renderRegistrationSets renders both sets and the combined
 // document from one pass over the inputs.
-func renderRegistrationSets(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks []byte, generatedFrom string) (aliyunSet, awsSet, full []byte, err error) {
-	a, err := renderAliyunSet(cfg, chain, ks, discovery, jwks, generatedFrom)
+func renderRegistrationSets(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) (aliyunSet, awsSet, full []byte, err error) {
+	a, err := renderAliyunSet(cfg, ks, discovery, jwks, generatedFrom)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	w, err := renderAWSSet(cfg, chain, ks, discovery, jwks, generatedFrom)
+	w, err := renderAWSSet(cfg, ks, discovery, jwks, generatedFrom)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -257,21 +172,6 @@ func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) regist
 	return set
 }
 
-func chainEntries(chain *TLSChain) []regCertEntry {
-	out := make([]regCertEntry, 0, len(chain.Certs))
-	for i, cert := range chain.Certs {
-		out = append(out, regCertEntry{
-			Position:        i,
-			Subject:         cert.Subject.String(),
-			Issuer:          cert.Issuer.String(),
-			SerialNumber:    cert.SerialNumber.String(),
-			NotAfter:        cert.NotAfter.UTC().Format("2006-01-02T15:04:05Z"),
-			SHA1Fingerprint: sha1Hex(cert, true),
-		})
-	}
-	return out
-}
-
 func documentsFor(cfg *Config, discovery, jwks []byte, discoveryName, jwksName string) []regDocument {
 	mk := func(kind, name string, body []byte, url string) regDocument {
 		d := regDocument{
@@ -294,16 +194,15 @@ func documentsFor(cfg *Config, discovery, jwks []byte, discoveryName, jwksName s
 	}
 }
 
-func renderAliyunSet(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks []byte, generatedFrom string) (*registrationSet, error) {
+func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) (*registrationSet, error) {
 	set := baseSet(cfg, ks, generatedFrom, "aliyun", AliyunRegistrationFile)
 	set.Title = "Alibaba Cloud RAM registration information for this node's OIDC issuer"
 	set.Scope = "This set registers the issuer with Alibaba Cloud RAM (OIDC identity provider, role, and the least-privilege policy for the KMS work) and walks the whole chain from publishing the issuer documents to the first key. The runtime chain runs on this cloud, on the business plugin's side: the plugin takes a freshly signed token from the node's JWT interface suite and spends it itself (AssumeRoleWithOIDC, STS temporary credentials, KMS) through the framework's generic HTTP callback. The node only signs; it exchanges nothing and calls no KMS API."
 	set.Fingerprints = regFingerprints{
 		Form:      "uppercase hexadecimal, no separators",
-		Values:    chain.aliyunFingerprints(),
-		Method:    "SHA-1 fingerprint of every non-leaf (CA) certificate in the chain the issuer address serves, leaf first; a chain of a single self-signed certificate contributes that certificate itself. RAM accepts at most 5. If the hosting's certificate chain changes (renewal under a new CA, a different chain), recompute and update the provider registration, or exchanges start failing.",
-		Reproduce: "openssl s_client -connect <issuer-host>:443 -showcerts, split the chain into PEM files leaf first, then for each CA certificate: openssl x509 -in <cert>.pem -noout -fingerprint -sha1, and remove the colons",
-		Chain:     chainEntries(chain),
+		Source:    "the TLS certificate chain the hosted issuer endpoint serves at registration time. The node holds no copy of that chain and computes nothing from one: the issuer documents live on static hosting, the node serves no TLS for the issuer, and the chain is the hosting's, liable to change (renewal, a different CA) without the node knowing. The values are taken from the live endpoint when registering: the RAM console's fingerprint fetch reads them off the endpoint itself, and an API registration computes them from the endpoint with the commands under reproduce_with.",
+		Method:    "SHA-1 fingerprint of every non-leaf (CA) certificate in the chain the issuer address serves, leaf first; a chain of a single self-signed certificate contributes that certificate itself. RAM accepts at most 5. If the hosting's certificate chain changes, update the provider's fingerprints, or exchanges start failing.",
+		Reproduce: fmt.Sprintf("openssl s_client -connect %s:443 -servername %s -showcerts, split the served chain into PEM files leaf first, then for each CA certificate: openssl x509 -in <cert>.pem -noout -fingerprint -sha1, and remove the colons", issuerHost(cfg.IssuerURL), issuerHost(cfg.IssuerURL)),
 	}
 	trustPolicy := map[string]any{
 		"Version": "1",
@@ -331,7 +230,7 @@ func renderAliyunSet(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks 
 			"OIDCProviderName":    "ratls-node",
 			"IssuerUrl":           cfg.IssuerURL,
 			"ClientIds":           []string{cfg.ClientID},
-			"Fingerprints":        chain.aliyunFingerprints(),
+			"Fingerprints":        "taken at registration time from the chain the issuer endpoint serves; see this set's fingerprints section for the source and the method",
 			"IssuanceLimitTime":   1,
 			"issuance_limit_note": "hours; the provider rejects tokens issued longer ago than this. The node's tokens live 5 minutes, so 1 hour is ample; the form's default is 12.",
 			"Description":         "ratls-node OIDC issuer (SGX node cluster)",
@@ -409,7 +308,7 @@ func renderAliyunSet(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks 
 	return &set, nil
 }
 
-func renderAWSSet(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks []byte, generatedFrom string) (*registrationSet, error) {
+func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) (*registrationSet, error) {
 	set := baseSet(cfg, ks, generatedFrom, "aws", AWSRegistrationFile)
 	set.Title = "AWS IAM registration information for this node's OIDC issuer"
 	set.Scope = "This set registers the same issuer with AWS IAM (OpenID Connect provider and role) so the issuer also federates into AWS. The business plugin's key work runs on Alibaba Cloud KMS (see the aliyun set); nothing in this set is needed for it, and this set needs nothing from that one."
@@ -434,10 +333,9 @@ func renderAWSSet(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks []b
 	}
 	set.Fingerprints = regFingerprints{
 		Form:      "lowercase hexadecimal, exactly 40 characters",
-		Values:    chain.awsThumbprints(),
+		Source:    "the TLS certificate chain the hosted issuer endpoint serves at registration time. The node holds no copy of that chain and computes nothing from one: the issuer documents live on static hosting, the node serves no TLS for the issuer, and the chain is the hosting's, liable to change without the node knowing. The values are taken from the live endpoint when registering, with the commands under reproduce_with.",
 		Method:    "SHA-1 thumbprint of the topmost certificate in the chain the issuer address serves (the last certificate in the served chain). AWS verifies the discovery and JWKS endpoints' TLS against its own trusted root library first and uses the registered thumbprints when the certificate is not from a trusted CA, so a self-signed chain is carried by this thumbprint. If the discovery and JWKS are ever served under different hosts, both hosts' topmost thumbprints must be listed (at most 5); here they share one host, so one thumbprint covers both.",
-		Reproduce: "openssl s_client -connect <issuer-host>:443 -showcerts, take the last certificate in the chain, then: openssl x509 -in <cert>.pem -noout -fingerprint -sha1, remove the colons and lowercase the result",
-		Chain:     chainEntries(chain),
+		Reproduce: fmt.Sprintf("openssl s_client -connect %s:443 -servername %s -showcerts, take the last certificate in the served chain, then: openssl x509 -in <cert>.pem -noout -fingerprint -sha1, remove the colons and lowercase the result", issuerHost(cfg.IssuerURL), issuerHost(cfg.IssuerURL)),
 	}
 	set.Registration = map[string]any{
 		"console_path": "IAM console, identity providers, add provider, OpenID Connect",
@@ -445,7 +343,7 @@ func renderAWSSet(cfg *Config, chain *TLSChain, ks KeyState, discovery, jwks []b
 		"fields": map[string]any{
 			"Url":            cfg.IssuerURL,
 			"ClientIDList":   []string{cfg.ClientID},
-			"ThumbprintList": chain.awsThumbprints(),
+			"ThumbprintList": "taken at registration time from the chain the issuer endpoint serves; see this set's fingerprints section for the source and the method",
 		},
 	}
 	set.Role = map[string]any{
@@ -502,4 +400,14 @@ func configuredOrNot(v string) string {
 // condition keys.
 func issuerHostPath(issuerURL string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(issuerURL, "https://"), "http://")
+}
+
+// issuerHost returns the issuer URL's host alone, the address
+// the registration's fingerprint commands connect to.
+func issuerHost(issuerURL string) string {
+	u, err := url.Parse(issuerURL)
+	if err != nil || u.Host == "" {
+		return issuerHostPath(issuerURL)
+	}
+	return u.Host
 }

@@ -3,9 +3,7 @@ package oidckms
 import (
 	"bytes"
 	"context"
-	"crypto/sha1"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +21,6 @@ type testRig struct {
 	cfg      *Config
 	db       *fakeDB
 	store    *Store
-	chain    *TLSChain
 	issuer   *Issuer
 	km       *KeyManager
 	hosting  *fakeHosting
@@ -35,15 +32,14 @@ type testRig struct {
 func newTestRig(t *testing.T) *testRig {
 	t.Helper()
 	dir := t.TempDir()
-	chain, _ := testChain(t, dir)
-	rig := &testRig{chain: chain, now: time.Now(), leader: true}
+	rig := &testRig{now: time.Now(), leader: true}
 	rig.hosting = newFakeHosting(t)
 	cfg := testConfig(filepath.Join(dir, "publish"))
 	cfg.IssuerURL = rig.hosting.srv.URL + "/oidc"
 	rig.cfg = cfg
 	rig.db = &fakeDB{}
 	rig.store = testStore(rig.db)
-	rig.issuer = NewIssuer(cfg, rig.store, chain)
+	rig.issuer = NewIssuer(cfg, rig.store)
 	rig.issuer.Now = func() time.Time { return rig.now }
 	rig.km = NewKeyManager(cfg, rig.issuer)
 	rig.km.IsLeader = func(context.Context) (bool, error) { return rig.leader, nil }
@@ -124,7 +120,7 @@ func TestCrossNodeVerification(t *testing.T) {
 	rig.createKey(t)
 
 	// Node B: a separate issuer over the same cluster state.
-	issuerB := NewIssuer(rig.cfg, rig.store, rig.chain)
+	issuerB := NewIssuer(rig.cfg, rig.store)
 	issuerB.Now = rig.issuer.Now
 	discA, jwksA, err := rig.issuer.Documents(ctx)
 	if err != nil {
@@ -170,7 +166,7 @@ func TestTokenNegativeCases(t *testing.T) {
 	// client ID.
 	other := *rig.cfg
 	other.ClientID = "someone-else"
-	issOther := NewIssuer(&other, rig.store, rig.chain)
+	issOther := NewIssuer(&other, rig.store)
 	issOther.Now = rig.issuer.Now
 	tokOtherAud, err := issOther.Mint(ctx)
 	if err != nil {
@@ -184,7 +180,7 @@ func TestTokenNegativeCases(t *testing.T) {
 	// token the first cluster's JWKS does not carry.
 	db2 := &fakeDB{}
 	store2 := testStore(db2)
-	iss2 := NewIssuer(rig.cfg, store2, rig.chain)
+	iss2 := NewIssuer(rig.cfg, store2)
 	iss2.Now = rig.issuer.Now
 	if _, err := iss2.CreateInitialKey(ctx); err != nil {
 		t.Fatal(err)
@@ -275,9 +271,8 @@ func TestRotationSequence(t *testing.T) {
 
 func TestRegistrationCompleteness(t *testing.T) {
 	dir := t.TempDir()
-	chain, certs := testChain(t, dir)
 	cfg := testConfig(filepath.Join(dir, "publish"))
-	doc, err := RenderRegistration(cfg, chain, KeyState{Exists: true, KID: "kid-1"},
+	doc, err := RenderRegistration(cfg, KeyState{Exists: true, KID: "kid-1"},
 		[]byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`), "test render")
 	if err != nil {
 		t.Fatal(err)
@@ -294,28 +289,40 @@ func TestRegistrationCompleteness(t *testing.T) {
 	}
 	text := string(doc)
 
-	// Aliyun form values: fingerprints computed from the chain
-	// (non-leaf SHA-1, uppercase).
-	fps := chain.aliyunFingerprints()
-	if len(fps) != 2 {
-		t.Fatalf("aliyun fingerprints = %v, want the two CA certificates", fps)
-	}
-	for i, cert := range certs[1:] {
-		want := fmt.Sprintf("%X", sha1.Sum(cert.Raw))
-		if fps[i] != want {
-			t.Fatalf("fingerprint %d = %s, want %s", i, fps[i], want)
+	// Fingerprints carry provenance, not values (user ruling,
+	// 2026-12-17): the node holds no copy of the hosted
+	// endpoint's TLS chain, so each set names the source (the
+	// chain the issuer endpoint serves at registration time),
+	// the selection method, and the reproduction commands
+	// against the live endpoint; no fingerprint values and no
+	// chain entries appear anywhere in the render.
+	for _, cloud := range []map[string]any{top.Aliyun, top.AWS} {
+		fps, _ := cloud["fingerprints"].(map[string]any)
+		if fps == nil {
+			t.Fatal("a registration set lacks its fingerprints section")
 		}
-		if !strings.Contains(text, want) {
-			t.Fatalf("fingerprint %s missing from the rendered information", want)
+		if _, ok := fps["values"]; ok {
+			t.Fatal("the fingerprints section still carries values")
+		}
+		if _, ok := fps["chain_leaf_first"]; ok {
+			t.Fatal("the fingerprints section still carries chain entries")
+		}
+		src, _ := fps["source"].(string)
+		if !strings.Contains(src, "at registration time") || !strings.Contains(src, "holds no copy") {
+			t.Fatalf("fingerprints source = %q, want the registration-time endpoint provenance", src)
+		}
+		repro, _ := fps["reproduce_with"].(string)
+		if !strings.Contains(repro, "issuer.example.test") || !strings.Contains(repro, "openssl s_client") {
+			t.Fatalf("fingerprints reproduce_with = %q, want openssl commands against the issuer host", repro)
 		}
 	}
-	// AWS thumbprint: last certificate, lowercase.
-	wantThumb := fmt.Sprintf("%x", sha1.Sum(certs[len(certs)-1].Raw))
-	if got := chain.awsThumbprints(); len(got) != 1 || got[0] != wantThumb {
-		t.Fatalf("aws thumbprints = %v, want [%s]", got, wantThumb)
+	aliyunMethod, _ := top.Aliyun["fingerprints"].(map[string]any)["method"].(string)
+	if !strings.Contains(aliyunMethod, "non-leaf") {
+		t.Fatalf("aliyun fingerprints method = %q, want the non-leaf selection", aliyunMethod)
 	}
-	if !strings.Contains(text, wantThumb) {
-		t.Fatal("the AWS thumbprint is missing from the rendered information")
+	awsMethod, _ := top.AWS["fingerprints"].(map[string]any)["method"].(string)
+	if !strings.Contains(awsMethod, "topmost") {
+		t.Fatalf("aws fingerprints method = %q, want the topmost selection", awsMethod)
 	}
 	// Trust policies pin iss, aud and sub; both clouds' forms
 	// and the whole follow-on flow are present.
@@ -369,7 +376,7 @@ func TestRegistrationCompleteness(t *testing.T) {
 		}
 	}
 	// Deterministic: the same inputs render the same bytes.
-	doc2, err := RenderRegistration(cfg, chain, KeyState{Exists: true, KID: "kid-1"},
+	doc2, err := RenderRegistration(cfg, KeyState{Exists: true, KID: "kid-1"},
 		[]byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`), "test render")
 	if err != nil {
 		t.Fatal(err)
