@@ -15,7 +15,7 @@ import (
 // fingerprint set when FingerprintCache.TTL is not set: a set
 // fetched from the registry is used for this long before the
 // next verification fetches it again.
-const DefaultFingerprintCacheTTL = 5 * time.Minute
+const DefaultFingerprintCacheTTL = 24 * time.Hour
 
 // fingerprintMismatchError is the failure AuthResponse.Verify
 // reports when the host certificate's measurement is not in the
