@@ -78,10 +78,26 @@ static int shimFinit(void) {
 	extern int ratlsFinit(void);
 	return ratlsFinit();
 }
+static int shimJWTStatus(char **result_json, char **err) {
+	extern int ratlsJWTStatus(char **, char **);
+	return ratlsJWTStatus(result_json, err);
+}
+static int shimJWTIssue(const char *cloud, const char *audience, char **token, char **err) {
+	extern int ratlsJWTIssue(char *, char *, char **, char **);
+	return ratlsJWTIssue((char *)cloud, (char *)audience, token, err);
+}
+static int shimJWTIssuerInfo(char **result_json, char **err) {
+	extern int ratlsJWTIssuerInfo(char **, char **);
+	return ratlsJWTIssuerInfo(result_json, err);
+}
+static int shimClientInfo(uint64_t client_id, char **info_json, char **err) {
+	extern int ratlsClientInfo(uint64_t, char **, char **);
+	return ratlsClientInfo(client_id, info_json, err);
+}
 
 static const RatlsAPI *ratlsMakeAPI(void) {
 	static RatlsAPI api;
-	api.version = 1;
+	api.version = 2;
 	api.on_client_challenge = shimOnClientChallenge;
 	api.on_client_auth = shimOnClientAuth;
 	api.on_client_connect = shimOnClientConnect;
@@ -89,12 +105,17 @@ static const RatlsAPI *ratlsMakeAPI(void) {
 	api.send_data = shimSendData;
 	api.on_client_close = shimOnClientClose;
 	api.finit = shimFinit;
+	api.jwt_status = shimJWTStatus;
+	api.jwt_issue = shimJWTIssue;
+	api.jwt_issuer_info = shimJWTIssuerInfo;
+	api.client_info = shimClientInfo;
 	return &api;
 }
 */
 import "C"
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -221,6 +242,95 @@ func ratlsOnClientClose(clientID C.uint64_t) C.int {
 	}
 	initState.api.OnClientClose(uint64(clientID))
 	return 0
+}
+
+//export ratlsJWTStatus
+func ratlsJWTStatus(resultJSON **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return 1
+	}
+	st, err := initState.api.JWTStatus()
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	if resultJSON != nil {
+		*resultJSON = C.CString(string(raw))
+	}
+	return 0
+}
+
+//export ratlsJWTIssue
+func ratlsJWTIssue(cloud, audience *C.char, tokenOut **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return 1
+	}
+	token, err := initState.api.JWTIssue(cStr(cloud), cStr(audience))
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	if tokenOut != nil {
+		*tokenOut = C.CString(token)
+	}
+	return 0
+}
+
+//export ratlsJWTIssuerInfo
+func ratlsJWTIssuerInfo(resultJSON **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return 1
+	}
+	raw, err := initState.api.JWTIssuerInfo()
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	if resultJSON != nil {
+		*resultJSON = C.CString(string(raw))
+	}
+	return 0
+}
+
+//export ratlsClientInfo
+func ratlsClientInfo(clientID C.uint64_t, infoJSON **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return 1
+	}
+	info, err := initState.api.ClientInfo(uint64(clientID))
+	if err != nil {
+		setErr(errOut, err)
+		return 1
+	}
+	if infoJSON != nil {
+		*infoJSON = nil
+		if info != nil {
+			raw, err := json.Marshal(info)
+			if err != nil {
+				setErr(errOut, err)
+				return 1
+			}
+			*infoJSON = C.CString(string(raw))
+		}
+	}
+	return 0
+}
+
+// cStr reads a possibly-NULL C string argument.
+func cStr(s *C.char) string {
+	if s == nil {
+		return ""
+	}
+	return C.GoString(s)
 }
 
 //export ratlsFinit

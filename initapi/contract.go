@@ -176,6 +176,56 @@ func (e *Refusal) Error() string {
 	return fmt.Sprintf("embedded form: the request is refused with status %d: %s", e.Status, e.Body)
 }
 
+// JWTStatus is the node's OIDC issuer status, the answer of
+// the JWTStatus entry: whether the issuer feature is
+// configured on this node at all, and if so whether its
+// signing key exists yet, which cloud registration it serves
+// and the issuer URL. Configured is false when the feature
+// is off (the deployment did not enable it); Ready is true
+// once the signing key exists. Detail carries a plain-words
+// reason whenever something is not ready. It is the first
+// form's status answer, field for field.
+type JWTStatus struct {
+	Configured bool   `json:"configured"`
+	Ready      bool   `json:"ready"`
+	Cloud      string `json:"cloud"`
+	Issuer     string `json:"issuer"`
+	KID        string `json:"kid,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+// ClientInfo is what the framework knows about the client
+// behind one data flow, the answer of the ClientInfo entry:
+// the session's user id and login provider, and the
+// login-specific detail the session carries. It is the first
+// form's client information answer, field for field and JSON
+// shape for shape: exactly one of OAuth and Pubkey is set,
+// matching the provider the session was established with.
+type ClientInfo struct {
+	UserID   string      `json:"userId"`
+	Provider string      `json:"provider"`
+	OAuth    *OAuthInfo  `json:"oauth,omitempty"`
+	Pubkey   *PubkeyInfo `json:"pubkey,omitempty"`
+}
+
+// OAuthInfo is the login-specific detail of an
+// OAuth-established session: the claims of the ID token the
+// session was established with, as they arrived.
+type OAuthInfo struct {
+	Claims map[string]any `json:"claims"`
+}
+
+// PubkeyInfo is the login-specific detail of a
+// public-key-established session: the hash of the login
+// public key (the session's user id), the registered key
+// type, and the key-agreement types the key is registered
+// for.
+type PubkeyInfo struct {
+	KeyHash  string   `json:"keyHash"`
+	KeyType  string   `json:"keyType"`
+	KemTypes []string `json:"kemTypes"`
+}
+
 // API is the complete host-callable interface set of the
 // embedded form, returned by the bootstrap. It is the whole
 // set: every entry the host is allowed or required to call is
@@ -200,6 +250,18 @@ func (e *Refusal) Error() string {
 // sequential (the host's own ordering responsibility, as in
 // the first form); calls for different ones may be
 // concurrent.
+//
+// Beside the client stream, the set carries the node's
+// capability entries, the same capabilities the first form
+// exposes to its business plugin, with the same names,
+// signatures and semantics: ClientInfo, the per-client
+// query, and the JWT suite (JWTStatus, JWTIssue,
+// JWTIssuerInfo), the node's locally signing OIDC issuer.
+// The host calls them from its own business code whenever
+// it needs them; they are not part of any client exchange.
+// One plugin-form capability is deliberately absent: the
+// generic HTTP request entry has no place in this form,
+// whose host owns the network itself.
 type API interface {
 	// OnClientChallenge is the authentication stage's first
 	// handler: the host calls it with the body of the
@@ -309,6 +371,49 @@ type API interface {
 	// disconnect ends the forwarded request, never the
 	// session.
 	OnClientClose(clientID uint64)
+
+	// ClientInfo answers what the framework knows about the
+	// client behind one live data flow, addressed by the
+	// flow's client id: the session's user id and login
+	// provider, and the login-specific detail the session
+	// carries (the ID token's claims for an OAuth session,
+	// the registered key facts for a public-key session).
+	// The answer's shape is the first form's, field for
+	// field. A client id that names no live flow — unknown,
+	// or retired by the flow's end — is not an error: the
+	// answer is nil with a nil error, the same no-information
+	// answer the first form gives for a client that is gone.
+	ClientInfo(clientID uint64) (*ClientInfo, error)
+
+	// JWTStatus reports the state of the node's OIDC issuer
+	// suite: whether the feature is configured on this node
+	// at all, and if so whether its signing key exists yet,
+	// which cloud registration it serves and the issuer URL.
+	// It answers in every state, including unconfigured —
+	// the status itself says so.
+	JWTStatus() (*JWTStatus, error)
+
+	// JWTIssue mints a fresh JSON Web Token, signed locally
+	// by the node's own issuer key, for the named cloud
+	// registration ("aliyun" or "aws"; empty means the
+	// default). The audience, when given, must be the
+	// registered client ID: role trust policies pin the
+	// audience, so minting for another is refused. The
+	// returned string is the compact JWS. When the issuer
+	// feature is not configured on this node, the call is
+	// refused with an error saying so.
+	JWTIssue(cloud, audience string) (string, error)
+
+	// JWTIssuerInfo returns the issuer registration
+	// information document: the same render the node's
+	// registration endpoint serves and its publish directory
+	// carries — the issuer URL, the token endpoint, the JWKS
+	// with the current signing key, and the per-cloud role
+	// registration material. It is how a cloud account's role
+	// trust policy gets pointed at this node. When the
+	// issuer feature is not configured on this node, the
+	// call is refused with an error saying so.
+	JWTIssuerInfo() ([]byte, error)
 
 	// Finit is the whole deinitialisation, Init's reverse:
 	// it retires every live flow and binding, stops the

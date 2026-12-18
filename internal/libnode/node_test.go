@@ -14,8 +14,14 @@ package libnode
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/http"
 	"os"
 	"reflect"
@@ -275,7 +281,7 @@ func TestOnClientCloseDestroysFlow(t *testing.T) {
 // three.
 func TestSurfaceAudit(t *testing.T) {
 	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
-	want := []string{"Finit", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
+	want := []string{"ClientInfo", "Finit", "JWTIssue", "JWTIssuerInfo", "JWTStatus", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	var got []string
 	for i := 0; i < apiType.NumMethod(); i++ {
 		got = append(got, apiType.Method(i).Name)
@@ -294,7 +300,7 @@ func TestSurfaceAudit(t *testing.T) {
 	}
 
 	// The C header mirrors the set: its RatlsAPI fields
-	// are exactly the seven entries plus the version, and it
+	// are exactly the eleven entries plus the version, and it
 	// declares no host callback struct at all (every callback
 	// arrives as a call's handler parameter there too).
 	raw, err := os.ReadFile("../../initapi/ratls_init.h")
@@ -318,8 +324,245 @@ func TestSurfaceAudit(t *testing.T) {
 	for _, m := range regexp.MustCompile(`\(\*([a-z_]+)\)`).FindAllStringSubmatch(region, -1) {
 		fields = append(fields, m[1])
 	}
-	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "finit"}
+	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "finit", "jwt_status", "jwt_issue", "jwt_issuer_info", "client_info"}
 	if !reflect.DeepEqual(fields, wantFields) {
 		t.Fatalf("the C header's returned set is %v, want exactly %v", fields, wantFields)
 	}
+}
+
+// TestClientInfoSessionRecord checks the ClientInfo entry
+// against a session the test creates directly in the session
+// layer: the answer carries the session record's own fields
+// (user id and provider) and no login detail (none was
+// captured, the login path not having run), and once the
+// flow is destroyed — and for an id that never existed —
+// the answer is the no-information result with no error.
+// The full public-key detail answer is covered by the
+// driver scenario (TestDriverScenario and the compiled
+// examples), where a real login runs.
+func TestClientInfoSessionRecord(t *testing.T) {
+	n := embedTestNode(t)
+	sess, _ := embedTestSession(t, n)
+
+	id, err := n.OnClientConnect(sess.ID)
+	if err != nil {
+		t.Fatalf("OnClientConnect: %v", err)
+	}
+	info, err := n.ClientInfo(id)
+	if err != nil {
+		t.Fatalf("ClientInfo on a live flow: %v", err)
+	}
+	if info == nil {
+		t.Fatalf("ClientInfo on a live flow answered no information")
+	}
+	if info.UserID != "user-1" || info.Provider != "pubkey" {
+		t.Fatalf("ClientInfo = %+v, want the session record's user-1 / pubkey", info)
+	}
+	if info.Pubkey != nil || info.OAuth != nil {
+		t.Fatalf("ClientInfo = %+v, want no login detail for a session created without a login", info)
+	}
+	n.OnClientClose(id)
+	info, err = n.ClientInfo(id)
+	if err != nil || info != nil {
+		t.Fatalf("ClientInfo after the flow's end = (%+v, %v), want (nil, nil)", info, err)
+	}
+	info, err = n.ClientInfo(1 << 40)
+	if err != nil || info != nil {
+		t.Fatalf("ClientInfo for an unknown id = (%+v, %v), want (nil, nil)", info, err)
+	}
+}
+
+// TestJWTUnconfigured checks the JWT entries on a node whose
+// deployment does not enable the issuer feature: the status
+// answers honestly and the other two refuse.
+func TestJWTUnconfigured(t *testing.T) {
+	n := embedTestNode(t)
+	st, err := n.JWTStatus()
+	if err != nil {
+		t.Fatalf("JWTStatus: %v", err)
+	}
+	if st.Configured || st.Ready || st.Detail == "" {
+		t.Fatalf("JWTStatus = %+v, want configured=false with a detail", st)
+	}
+	if _, err := n.JWTIssue("aliyun", ""); err == nil {
+		t.Fatalf("JWTIssue minted on an unconfigured node")
+	}
+	if _, err := n.JWTIssuerInfo(); err == nil {
+		t.Fatalf("JWTIssuerInfo answered on an unconfigured node")
+	}
+}
+
+// TestJWTConfigured checks the JWT entries on a node whose
+// deployment enables the issuer feature through the first
+// form's own environment channel: the status turns ready
+// once the leader creates the signing key, and a minted
+// token verifies against the registration document's own
+// key — the same oidckms implementation the first form's
+// suite is served by.
+func TestJWTConfigured(t *testing.T) {
+	t.Setenv("RATLS_REGISTRY_RPC", "")
+	t.Setenv("RATLS_CONTRACT_ADDR", "")
+	t.Setenv("RATLS_SESSION_TTL_SECONDS", "")
+	t.Setenv("RATLS_OIDC_KMS", "1")
+	t.Setenv("RATLS_OIDC_ISSUER_URL", "https://embed-test.example")
+	if err := os.RemoveAll("/data"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll("/data") })
+	api, err := Init()
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	n, ok := api.(*node)
+	if !ok {
+		t.Fatalf("Init returned %T, want *node", api)
+	}
+	t.Cleanup(func() { _ = n.Finit() })
+
+	var st *initapi.JWTStatus
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		st, err = n.JWTStatus()
+		if err != nil {
+			t.Fatalf("JWTStatus: %v", err)
+		}
+		if !st.Configured {
+			t.Fatalf("JWTStatus = %+v, want the feature configured", st)
+		}
+		if st.Ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the issuer key never became ready: %+v", st)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if st.Issuer != "https://embed-test.example" || st.KID == "" {
+		t.Fatalf("the ready status = %+v, want the configured issuer URL and a key id", st)
+	}
+	token, err := n.JWTIssue("aliyun", "")
+	if err != nil {
+		t.Fatalf("JWTIssue: %v", err)
+	}
+	doc, err := n.JWTIssuerInfo()
+	if err != nil {
+		t.Fatalf("JWTIssuerInfo: %v", err)
+	}
+	if err := verifyTokenAgainstDocument(token, doc, st.KID); err != nil {
+		t.Fatalf("the minted token does not verify: %v", err)
+	}
+	if _, err := n.JWTIssue("aliyun", "an-unregistered-audience"); err == nil {
+		t.Fatalf("JWTIssue minted for an unregistered audience")
+	}
+}
+
+// jwksFromRegistration extracts the JWKS document from the
+// issuer registration document (its per-cloud sections'
+// documents list, the entry of kind "jwks").
+func jwksFromRegistration(registration []byte) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(registration, &doc); err != nil {
+		return nil, fmt.Errorf("the registration document does not parse: %w", err)
+	}
+	var walk func(v any) (string, bool)
+	walk = func(v any) (string, bool) {
+		switch t := v.(type) {
+		case map[string]any:
+			if t["kind"] == "jwks" {
+				if content, ok := t["content"].(string); ok && content != "" {
+					return content, true
+				}
+			}
+			for _, child := range t {
+				if content, ok := walk(child); ok {
+					return content, true
+				}
+			}
+		case []any:
+			for _, child := range t {
+				if content, ok := walk(child); ok {
+					return content, true
+				}
+			}
+		}
+		return "", false
+	}
+	content, ok := walk(doc)
+	if !ok {
+		return nil, fmt.Errorf("the registration document carries no JWKS")
+	}
+	return []byte(content), nil
+}
+
+// verifyTokenAgainstDocument checks one minted token's
+// signature against the JWKS the registration document
+// carries, and its issuer claim.
+func verifyTokenAgainstDocument(token string, registration []byte, wantKID string) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return fmt.Errorf("the token has %d segments, want 3", len(parts))
+	}
+	headerRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return err
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		KID string `json:"kid"`
+	}
+	if err := json.Unmarshal(headerRaw, &header); err != nil {
+		return err
+	}
+	if header.Alg != "RS256" || header.KID != wantKID {
+		return fmt.Errorf("the token header = alg %q kid %q, want RS256 / %q", header.Alg, header.KID, wantKID)
+	}
+	claimsRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return err
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(claimsRaw, &claims); err != nil {
+		return err
+	}
+	if claims["iss"] != "https://embed-test.example" {
+		return fmt.Errorf("the token issuer is %v", claims["iss"])
+	}
+	jwksRaw, err := jwksFromRegistration(registration)
+	if err != nil {
+		return err
+	}
+	var jwks struct {
+		Keys []struct {
+			KID string `json:"kid"`
+			N   string `json:"n"`
+			E   string `json:"e"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(jwksRaw, &jwks); err != nil {
+		return err
+	}
+	var pub *rsa.PublicKey
+	for _, k := range jwks.Keys {
+		if k.KID != header.KID {
+			continue
+		}
+		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
+		if err != nil {
+			return err
+		}
+		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
+		if err != nil {
+			return err
+		}
+		pub = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: int(new(big.Int).SetBytes(eBytes).Int64())}
+	}
+	if pub == nil {
+		return fmt.Errorf("the JWKS carries no key with the token's key id")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	return rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig)
 }

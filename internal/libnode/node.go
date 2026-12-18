@@ -75,6 +75,7 @@ import (
 	"context"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -103,6 +104,7 @@ import (
 	"github.com/rqlite/rqlite/v10/cluster"
 	httpd "github.com/rqlite/rqlite/v10/http"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"github.com/rqlite/rqlite/v10/proxy"
 	"github.com/rqlite/rqlite/v10/store"
 	"github.com/rqlite/rqlite/v10/tcp"
@@ -168,6 +170,32 @@ type node struct {
 	authHandler http.Handler
 	sessions    *appgw.CachedSessions
 
+	// loginKeys is the node's own handle on the registry
+	// contract's login key registrations (nil when the
+	// deployment names no registry): the same reader the
+	// gateway judges public-key logins against, kept so the
+	// ClientInfo entry can state a public-key session's
+	// registered key facts from the same source.
+	loginKeys *rpcLoginKeys
+
+	// The node's OIDC issuer suite, the JWT entries' backing:
+	// the shared oidckms service, nil when the deployment
+	// does not enable the feature, and its key manager's
+	// stop, cancelled by shutdown.
+	jwt        *oidckms.Service
+	oidcCancel context.CancelFunc
+
+	// details holds the login-specific session details the
+	// ClientInfo entry answers with, captured by OnClientAuth
+	// as each login succeeds, keyed by session id. The
+	// session record itself carries none of it (the first
+	// form reads the same facts from its own session
+	// details, captured at its logins the same way); an entry
+	// is dropped when its session is found gone, and the
+	// whole map dies with the node.
+	detailsMu sync.Mutex
+	details   map[string]*sessionDetails
+
 	mu     sync.Mutex
 	flows  map[uint64]*flow
 	closed bool
@@ -182,6 +210,15 @@ type node struct {
 	str         *store.Store
 	mux         *tcp.Mux
 	socketPath  string
+}
+
+// sessionDetails is the login-specific detail of one
+// session, the part of the ClientInfo answer the session
+// record does not carry: exactly one field is set, matching
+// the provider the session was established with.
+type sessionDetails struct {
+	oauth  *initapi.OAuthInfo
+	pubkey *initapi.PubkeyInfo
 }
 
 // deployment is the node's deployment configuration as the
@@ -376,8 +413,90 @@ func (n *node) assemble(d deployment) error {
 			return fmt.Errorf("embedded form: connect the login key registration source: %w", err)
 		}
 		gw.LoginKeys = reg
+		n.loginKeys = reg
 	}
 	n.authHandler = gw.Handler()
+
+	// The node's OIDC issuer suite, behind the JWT entries:
+	// the same shared implementation the first form wires
+	// (the oidckms package), enabled by the same deployment
+	// channel — the process environment under the first
+	// form's own names, RATLS_OIDC_KMS and
+	// RATLS_OIDC_ISSUER_URL, read by oidckms.ConfigFromEnv
+	// itself. Its publish directory is the fixed place
+	// inside the node's data area, as the first form's is
+	// inside its own data area. Unconfigured, the suite is
+	// simply absent and the JWT entries answer so.
+	oc, err := oidckms.ConfigFromEnv()
+	if err != nil {
+		return err
+	}
+	if oc != nil {
+		oc.PublishDir = filepath.Join(d.dataDir, oidckms.PublishDirName)
+		if err := n.setupOIDC(oc, dbClient); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setupOIDC wires the node's OIDC issuer suite over the
+// node's own database: the issuer state table, the issuer,
+// and the leader-gated key manager that creates the signing
+// key as cluster state, exactly as the first form's setup
+// wires them (its setupOIDCKMS). The one difference is the
+// clock: this form has no coordinated-time service, so the
+// suite runs on the wall clock, the same documented
+// boundary the rest of this form's timekeeping stands on.
+// The registration material is published and printed at
+// setup and on every later key state change, as in the
+// first form.
+func (n *node) setupOIDC(cfg *oidckms.Config, dbClient *appgw.HTTPDBClient) error {
+	oidcStore := &oidckms.Store{DB: dbClient, Now: time.Now}
+	ctx := context.Background()
+	for {
+		err := oidcStore.EnsureSchema(ctx)
+		if err == nil {
+			break
+		}
+		if !schemaNotReady(err) {
+			return fmt.Errorf("embedded form: create the OIDC issuer state table: %w", err)
+		}
+		select {
+		case <-time.After(time.Second):
+		}
+	}
+	issuer := oidckms.NewIssuer(cfg, oidcStore)
+	issuer.Now = time.Now
+	km := oidckms.NewKeyManager(cfg, issuer)
+	km.IsLeader = func(ctx context.Context) (bool, error) {
+		return oidckms.IsLeader(ctx, dbClient)
+	}
+	km.Logf = log.Printf
+	refresh := func() {
+		changed, err := issuer.PublishArtifacts(ctx)
+		if err != nil {
+			log.Printf("oidc issuer: publish registration artifacts: %v", err)
+			return
+		}
+		for _, name := range changed {
+			log.Printf("oidc issuer: registration artifact updated: %s", filepath.Join(cfg.PublishDir, name))
+		}
+		aliyun, aws, err := issuer.RegistrationSections(ctx)
+		if err != nil {
+			log.Printf("oidc issuer: render the registration document: %v", err)
+			return
+		}
+		log.Printf("oidc issuer: cloud role registration material follows")
+		log.Printf("%s", aliyun)
+		log.Printf("%s", aws)
+	}
+	km.OnStateChange = refresh
+	refresh()
+	oidcCtx, cancel := context.WithCancel(context.Background())
+	n.oidcCancel = cancel
+	go km.Run(oidcCtx)
+	n.jwt = oidckms.NewService(cfg, issuer)
 	return nil
 }
 
@@ -539,9 +658,244 @@ func (n *node) OnClientChallenge(request []byte) ([]byte, error) {
 	return n.runAuth("/auth/challenge", request)
 }
 
-// OnClientAuth implements initapi.API.
+// OnClientAuth implements initapi.API. A successful login
+// also leaves its login-specific detail with the node (see
+// captureDetails), for the ClientInfo entry to answer with.
 func (n *node) OnClientAuth(request []byte) ([]byte, error) {
-	return n.runAuth("/auth", request)
+	resp, err := n.runAuth("/auth", request)
+	if err == nil {
+		n.captureDetails(request, resp)
+	}
+	return resp, err
+}
+
+// errJWTNotConfigured is the JWT entries' refusal when the
+// deployment does not enable the node's OIDC issuer feature:
+// the first form's own words for the same state.
+var errJWTNotConfigured = fmt.Errorf("the JWT interface suite is unavailable: the OIDC issuer feature is not configured on this node (RATLS_OIDC_KMS is off)")
+
+// checkOpen reports the closed state every entry shares:
+// after Finit, the whole returned set fails.
+func (n *node) checkOpen() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return fmt.Errorf("embedded form: the node is closed")
+	}
+	return nil
+}
+
+// capabilityCtx is the capability entries' call context, the
+// first form's own bound for the same calls.
+func (n *node) capabilityCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), 30*time.Second)
+}
+
+// JWTStatus implements initapi.API: the state of the node's
+// OIDC issuer suite, answered by the shared oidckms service
+// the first form's entries answer through. Unconfigured, the
+// status itself says so, with the first form's own detail.
+func (n *node) JWTStatus() (*initapi.JWTStatus, error) {
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	if n.jwt == nil {
+		return &initapi.JWTStatus{
+			Configured: false,
+			Detail:     "the OIDC issuer feature is not configured on this node (RATLS_OIDC_KMS is off)",
+		}, nil
+	}
+	ctx, cancel := n.capabilityCtx()
+	defer cancel()
+	st, err := n.jwt.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &initapi.JWTStatus{
+		Configured: st.Configured,
+		Ready:      st.Ready,
+		Cloud:      st.Cloud,
+		Issuer:     st.Issuer,
+		KID:        st.KID,
+		Detail:     st.Detail,
+	}, nil
+}
+
+// JWTIssue implements initapi.API: a fresh token from the
+// node's own issuer, minted by the shared oidckms service.
+func (n *node) JWTIssue(cloud, audience string) (string, error) {
+	if err := n.checkOpen(); err != nil {
+		return "", err
+	}
+	if n.jwt == nil {
+		return "", errJWTNotConfigured
+	}
+	ctx, cancel := n.capabilityCtx()
+	defer cancel()
+	return n.jwt.Issue(ctx, cloud, audience)
+}
+
+// JWTIssuerInfo implements initapi.API: the issuer
+// registration document, rendered by the shared oidckms
+// service from the same source as the first form's.
+func (n *node) JWTIssuerInfo() ([]byte, error) {
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	if n.jwt == nil {
+		return nil, errJWTNotConfigured
+	}
+	ctx, cancel := n.capabilityCtx()
+	defer cancel()
+	return n.jwt.IssuerInfo(ctx)
+}
+
+// ClientInfo implements initapi.API: what the framework
+// knows about the client behind one live data flow. The
+// flow's client id names the session; the session is read
+// fresh from the node's own store, as the first form reads
+// its own, and a flow whose session is gone, or a client id
+// that names no live flow at all, answers with the
+// no-information result (nil, nil), never an error.
+func (n *node) ClientInfo(clientID uint64) (*initapi.ClientInfo, error) {
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	f, err := n.flow(clientID)
+	if err != nil {
+		return nil, nil
+	}
+	ctx, cancel := n.capabilityCtx()
+	defer cancel()
+	sess, err := n.sessions.Get(ctx, f.sess.ID)
+	if err != nil {
+		return nil, err
+	}
+	if sess == nil {
+		n.dropDetails(f.sess.ID)
+		return nil, nil
+	}
+	info := &initapi.ClientInfo{UserID: sess.UserID, Provider: sess.Provider}
+	if d := n.detailsFor(f.sess.ID); d != nil {
+		info.OAuth = d.oauth
+		info.Pubkey = d.pubkey
+	}
+	return info, nil
+}
+
+// captureDetails records the login-specific detail of the
+// session a successful OnClientAuth just established, for
+// the ClientInfo entry. The session record carries none of
+// it, so it is taken from the exchange itself, the facts the
+// client presented and the framework judged: for a
+// public-key login, the presented key's registered facts,
+// read back from the same contract source the login was
+// judged against; for an OAuth login, the presented ID
+// token's claims. (This form's third login shape, the JWT
+// form, presents no such facts at this edge: the issuer key
+// it names is judged inside the gateway and not retained,
+// so a session it establishes carries no detail here.) A
+// failed login, or an exchange whose facts cannot be read,
+// records nothing: ClientInfo then answers with the session
+// record's own fields alone.
+func (n *node) captureDetails(request, resp []byte) {
+	head, body, found := bytes.Cut(resp, []byte("\r\n\r\n"))
+	if !found {
+		return
+	}
+	statusLine := string(head)
+	if i := strings.IndexByte(statusLine, '\r'); i >= 0 {
+		statusLine = statusLine[:i]
+	}
+	parts := strings.SplitN(statusLine, " ", 3)
+	if len(parts) < 2 || parts[1] != "200" {
+		return
+	}
+	var established struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(body, &established); err != nil || established.SessionID == "" {
+		return
+	}
+	var req struct {
+		Provider  string `json:"provider"`
+		IDToken   string `json:"idToken"`
+		PublicKey string `json:"publicKey"`
+	}
+	if err := json.Unmarshal(request, &req); err != nil {
+		return
+	}
+	d := &sessionDetails{}
+	switch {
+	case req.Provider == "pubkey" && req.PublicKey != "":
+		raw, err := base64.StdEncoding.DecodeString(req.PublicKey)
+		if err != nil || n.loginKeys == nil {
+			return
+		}
+		hash := sha256.Sum256(raw)
+		ctx, cancel := n.capabilityCtx()
+		defer cancel()
+		keyType, kemTypes, registered, err := n.loginKeys.LoginKey(ctx, hash)
+		if err != nil || !registered {
+			return
+		}
+		d.pubkey = &initapi.PubkeyInfo{
+			KeyHash:  appgw.LoginUserID(raw),
+			KeyType:  keyType,
+			KemTypes: kemTypes,
+		}
+	case req.Provider != "pubkey" && req.IDToken != "":
+		claims, err := idTokenClaims(req.IDToken)
+		if err != nil {
+			return
+		}
+		d.oauth = &initapi.OAuthInfo{Claims: claims}
+	default:
+		return
+	}
+	n.detailsMu.Lock()
+	if n.details == nil {
+		n.details = make(map[string]*sessionDetails)
+	}
+	n.details[established.SessionID] = d
+	n.detailsMu.Unlock()
+}
+
+// idTokenClaims reads the claims out of an ID token's
+// payload segment, as presented: no verification happens
+// here (the gateway verified the token before the session
+// existed); this only carries the claims into the node's
+// session detail, as the first form's login carries them
+// into its own.
+func idTokenClaims(token string) (map[string]any, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, fmt.Errorf("the ID token does not have three segments")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return nil, err
+	}
+	return claims, nil
+}
+
+// detailsFor returns the recorded login detail of one
+// session, or nil when the session carries none.
+func (n *node) detailsFor(sessionID string) *sessionDetails {
+	n.detailsMu.Lock()
+	defer n.detailsMu.Unlock()
+	return n.details[sessionID]
+}
+
+// dropDetails forgets one session's recorded login detail.
+func (n *node) dropDetails(sessionID string) {
+	n.detailsMu.Lock()
+	defer n.detailsMu.Unlock()
+	delete(n.details, sessionID)
 }
 
 // runAuth runs one authentication exchange through the
@@ -754,6 +1108,9 @@ func (n *node) Finit() error {
 // a failed assembly; every step tolerates a part that never
 // started.
 func (n *node) shutdown() {
+	if n.oidcCancel != nil {
+		n.oidcCancel()
+	}
 	if n.sweepCancel != nil {
 		n.sweepCancel()
 	}

@@ -130,8 +130,11 @@ typedef void (*RatlsSendDataHandler)(void *context,
  * comes back through that handler exactly as it went in —
  * no exceptions. */
 typedef struct RatlsAPI {
-  /* API version. Currently 1. New fields are only ever
-   * appended. */
+  /* API version. Currently 2: version 1 was the
+   * client-stream set alone; version 2 appends the
+   * capability entries (jwt_status, jwt_issue,
+   * jwt_issuer_info, client_info) after finit. New fields
+   * are only ever appended. */
   uint32_t version;
 
   /* The authentication stage's first handler: the body of
@@ -239,6 +242,53 @@ typedef struct RatlsAPI {
    * of this set fails, this one included (a second call
    * fails). Like Init it takes no parameters. */
   int (*finit)(void);
+
+  /* Reports the state of the node's OIDC issuer suite as a
+   * JSON document in *result_json_out (a buffer the host
+   * frees with free()): whether the feature is configured on
+   * this node at all, and if so whether its signing key
+   * exists yet, which cloud registration it serves and the
+   * issuer URL. It answers in every state, including
+   * unconfigured — the document itself says so. Returns 0
+   * on success; non-zero, with *err_out set the same way,
+   * when the edge itself refuses (the node is closed). */
+  int (*jwt_status)(char **result_json_out, char **err_out);
+
+  /* Mints a fresh JSON Web Token, signed locally by the
+   * node's own issuer key, for the named cloud registration
+   * ("aliyun" or "aws"; an empty string means the default).
+   * The audience, when given, must be the registered client
+   * ID: role trust policies pin the audience, so minting for
+   * another is refused. The compact JWS lands in *token_out
+   * (a buffer the host frees with free()). Returns 0 on
+   * success; non-zero, with *err_out set the same way, when
+   * the issuer feature is not configured on this node or
+   * the minting is refused. */
+  int (*jwt_issue)(const char *cloud, const char *audience,
+                   char **token_out, char **err_out);
+
+  /* Returns the issuer registration information document in
+   * *result_json_out (a buffer the host frees with free()):
+   * the same render the node's registration endpoint serves
+   * and its publish directory carries — the issuer URL, the
+   * token endpoint, the JWKS with the current signing key,
+   * and the per-cloud role registration material. Returns 0
+   * on success; non-zero, with *err_out set the same way,
+   * when the issuer feature is not configured on this node. */
+  int (*jwt_issuer_info)(char **result_json_out, char **err_out);
+
+  /* Answers what the framework knows about the client
+   * behind one live data flow, addressed by the flow's
+   * client id, as a JSON document in *info_json_out (a
+   * buffer the host frees with free()): the session's user
+   * id and login provider, and the login-specific detail the
+   * session carries. A client id that names no live flow —
+   * unknown, or retired by the flow's end — is not an
+   * error: the return is 0 and *info_json_out is NULL, the
+   * no-information answer. Returns non-zero, with *err_out
+   * set the same way, only when the edge itself fails. */
+  int (*client_info)(uint64_t client_id, char **info_json_out,
+                     char **err_out);
 } RatlsAPI;
 
 /* The one entry point the host resolves after loading the

@@ -70,11 +70,16 @@ static int callSendData(int (*fn)(uint64_t, const void *, size_t, RatlsSendDataH
 }
 static int callOnClientClose(int (*fn)(uint64_t), uint64_t id) { return fn(id); }
 static int callFinit(int (*fn)(void)) { return fn(); }
+static int callJWTStatus(int (*fn)(char **, char **), char **result, char **err) { return fn(result, err); }
+static int callJWTIssue(int (*fn)(const char *, const char *, char **, char **), const char *cloud, const char *audience, char **token, char **err) { return fn(cloud, audience, token, err); }
+static int callJWTIssuerInfo(int (*fn)(char **, char **), char **result, char **err) { return fn(result, err); }
+static int callClientInfo(int (*fn)(uint64_t, char **, char **), uint64_t id, char **info, char **err) { return fn(id, info, err); }
 */
 import "C"
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/textproto"
@@ -259,6 +264,74 @@ func (n *capiNode) Finit() error {
 		return fmt.Errorf("embedded form (C route): Finit failed (already finished)")
 	}
 	return nil
+}
+
+// cErr turns a failed capability call's error output into a
+// Go error, freeing the buffer.
+func cErr(errOut *C.char) error {
+	msg := "the entry refused"
+	if errOut != nil {
+		msg = C.GoString(errOut)
+		C.free(unsafe.Pointer(errOut))
+	}
+	return fmt.Errorf("embedded form (C route): %s", msg)
+}
+
+// cString takes ownership of a C string result and frees it.
+func cString(s *C.char) string {
+	if s == nil {
+		return ""
+	}
+	out := C.GoString(s)
+	C.free(unsafe.Pointer(s))
+	return out
+}
+
+func (n *capiNode) JWTStatus() (*initapi.JWTStatus, error) {
+	var result, errOut *C.char
+	if rc := C.callJWTStatus(n.api.jwt_status, &result, &errOut); rc != 0 {
+		return nil, cErr(errOut)
+	}
+	var st initapi.JWTStatus
+	if err := json.Unmarshal([]byte(cString(result)), &st); err != nil {
+		return nil, fmt.Errorf("embedded form (C route): the JWT status document does not parse: %w", err)
+	}
+	return &st, nil
+}
+
+func (n *capiNode) JWTIssue(cloud, audience string) (string, error) {
+	cCloud := C.CString(cloud)
+	defer C.free(unsafe.Pointer(cCloud))
+	cAudience := C.CString(audience)
+	defer C.free(unsafe.Pointer(cAudience))
+	var token, errOut *C.char
+	if rc := C.callJWTIssue(n.api.jwt_issue, cCloud, cAudience, &token, &errOut); rc != 0 {
+		return "", cErr(errOut)
+	}
+	return cString(token), nil
+}
+
+func (n *capiNode) JWTIssuerInfo() ([]byte, error) {
+	var result, errOut *C.char
+	if rc := C.callJWTIssuerInfo(n.api.jwt_issuer_info, &result, &errOut); rc != 0 {
+		return nil, cErr(errOut)
+	}
+	return []byte(cString(result)), nil
+}
+
+func (n *capiNode) ClientInfo(clientID uint64) (*initapi.ClientInfo, error) {
+	var info, errOut *C.char
+	if rc := C.callClientInfo(n.api.client_info, C.uint64_t(clientID), &info, &errOut); rc != 0 {
+		return nil, cErr(errOut)
+	}
+	if info == nil {
+		return nil, nil
+	}
+	var ci initapi.ClientInfo
+	if err := json.Unmarshal([]byte(cString(info)), &ci); err != nil {
+		return nil, fmt.Errorf("embedded form (C route): the client information document does not parse: %w", err)
+	}
+	return &ci, nil
 }
 
 func main() {

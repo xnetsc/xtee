@@ -60,15 +60,31 @@
 // its after-finit refusals. Every check
 // prints a line; the first failure ends the run with the
 // reason.
+//
+// The scenario also exercises the returned set's capability
+// entries, in two phases over two deployments. The main
+// phase's deployment does not enable the node's OIDC issuer
+// feature: there the scenario checks ClientInfo against a
+// live flow (the session's own facts, read mid-flow) and
+// after its end (the no-information answer), and the JWT
+// suite's unconfigured answers (the status says so, minting
+// and the registration document refuse). Main then runs a
+// second scenario process whose deployment enables the
+// issuer feature, and that phase (RunJWT) checks the suite
+// configured: the status turns ready, a minted token
+// verifies against the registration document's own key, and
+// a foreign audience is refused.
 package driver
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -77,6 +93,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -622,6 +639,20 @@ const (
 	deployMarkerEnv = "EMBED_HOST_DEPLOYMENT"
 	loginSeed1Env   = "EMBED_HOST_LOGIN_SEED_1"
 	loginSeed2Env   = "EMBED_HOST_LOGIN_SEED_2"
+
+	// phaseEnv names the scenario phase a child process
+	// runs: unset for the main phase, phaseJWT for the
+	// JWT-enabled phase, whose deployment additionally
+	// carries the node's OIDC issuer switch and issuer URL
+	// under the first form's own names.
+	phaseEnv = "EMBED_HOST_PHASE"
+	phaseJWT = "jwt"
+
+	// jwtIssuerURL is the issuer URL the JWT phase's
+	// deployment names: a plain HTTPS origin, as the
+	// issuer configuration requires. Nothing is fetched
+	// from it; it is the iss the minted tokens carry.
+	jwtIssuerURL = "https://embed-host.example"
 )
 
 // Main is the whole main of a compiled example host: it runs
@@ -645,6 +676,15 @@ const (
 // first half waits for it and reports its result. The chain
 // stub stays in the first half: the child reaches it over
 // its RPC surface, as any client would.
+//
+// The scenario runs in two phases, one child process each,
+// because the JWT capability checks need one deployment
+// with the node's issuer feature off and one with it on,
+// and a process's deployment is fixed at its start. The
+// first child runs the main phase (Run); the second runs
+// the JWT phase (RunJWT) with the issuer switch and issuer
+// URL added to its deployment environment, on a fresh data
+// area, as a fresh deployment's would be.
 func Main(load func() (Starter, error)) int {
 	if os.Getenv(deployMarkerEnv) == "" {
 		stub := chainstub.New()
@@ -664,22 +704,32 @@ func Main(load func() (Starter, error)) int {
 			}
 			env = append(env, name+"="+hex.EncodeToString(seed))
 		}
-		if err := os.RemoveAll("/data"); err != nil {
-			fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
-			return 1
-		}
-		cmd := exec.Command(os.Args[0], os.Args[1:]...)
-		cmd.Env = env
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				return exitErr.ExitCode()
+		runChild := func(extra []string) int {
+			if err := os.RemoveAll("/data"); err != nil {
+				fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+				return 1
 			}
-			fmt.Fprintln(os.Stderr, "embed-host: running the scenario process:", err)
-			return 1
+			cmd := exec.Command(os.Args[0], os.Args[1:]...)
+			cmd.Env = append(append([]string{}, env...), extra...)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if err := cmd.Run(); err != nil {
+				if exitErr, ok := err.(*exec.ExitError); ok {
+					return exitErr.ExitCode()
+				}
+				fmt.Fprintln(os.Stderr, "embed-host: running the scenario process:", err)
+				return 1
+			}
+			return 0
 		}
-		return 0
+		if rc := runChild(nil); rc != 0 {
+			return rc
+		}
+		return runChild([]string{
+			phaseEnv + "=" + phaseJWT,
+			"RATLS_OIDC_KMS=1",
+			"RATLS_OIDC_ISSUER_URL=" + jwtIssuerURL,
+		})
 	}
 
 	dep := &Deployment{}
@@ -697,7 +747,11 @@ func Main(load func() (Starter, error)) int {
 		fmt.Fprintln(os.Stderr, "embed-host: loading the framework:", err)
 		return 1
 	}
-	if err := Run(dep, start); err != nil {
+	run := Run
+	if os.Getenv(phaseEnv) == phaseJWT {
+		run = RunJWT
+	}
+	if err := run(dep, start); err != nil {
 		fmt.Fprintln(os.Stderr, "embed-host: FAIL:", err)
 		return 1
 	}
@@ -893,6 +947,31 @@ func Run(dep *Deployment, start Starter) error {
 	}
 	step("onclose: the session itself survives a disconnect report, as in the first form; only the flow's resources were destroyed")
 
+	// --- Capability entries, on this phase's deployment,
+	// which does not enable the node's OIDC issuer feature:
+	// the JWT suite answers for its unconfigured state, and
+	// ClientInfo answers against a live flow and after its
+	// end. ---
+	st, err := node.JWTStatus()
+	if err != nil {
+		return fmt.Errorf("jwt status (unconfigured deployment): %w", err)
+	}
+	if st.Configured || st.Ready || st.Detail == "" {
+		return fmt.Errorf("jwt status (unconfigured deployment) = %+v, want configured=false, ready=false and a detail saying why", st)
+	}
+	if _, err := node.JWTIssue("aliyun", ""); err == nil {
+		return fmt.Errorf("JWTIssue minted a token on a deployment that does not enable the issuer feature")
+	}
+	if _, err := node.JWTIssuerInfo(); err == nil {
+		return fmt.Errorf("JWTIssuerInfo returned a document on a deployment that does not enable the issuer feature")
+	}
+	step("jwt (unconfigured): the status answers honestly (configured=false, with the reason), and minting and the registration document both refuse; the enabled deployment's suite is checked by the second phase (RunJWT)")
+
+	if err := clientInfoLeg(node, biz, sess1, loginKey1); err != nil {
+		return err
+	}
+	step("clientinfo: on a live flow the entry answers with the session's own facts (the user id, the pubkey provider, the login key's hash, registered type and agreement types, all as the first form shapes them); after the flow's end, and for an id that never existed, it answers with the no-information result and no error")
+
 	// --- The host-visible surface audit. ---
 	if err := auditSurface(); err != nil {
 		return err
@@ -914,6 +993,294 @@ func Run(dep *Deployment, start Starter) error {
 	step("finit: the node is deinitialised; later entries and a second finit are refused")
 
 	fmt.Println("embed-host: PASS")
+	return nil
+}
+
+// clientInfoLeg runs one message-form flow by hand, so the
+// scenario can query the ClientInfo entry while the flow is
+// live, and checks the answer against the session's own
+// facts: the user id, the provider, and the public-key
+// detail (the login key's hash, its registered type and its
+// registered agreement types, in the first form's shape).
+// The flow then ends in order, and the same id — and one
+// that never existed — must answer with the no-information
+// result and no error.
+func clientInfoLeg(node initapi.API, biz *business, sess *session, login *appclient.PubkeyLogin) error {
+	seq := sess.seqs.Next()
+	body, err := appclient.SealRequest(sess.key, seq, http.MethodPost, "/notes", []byte(`{"body":"info-note"}`))
+	if err != nil {
+		return err
+	}
+	raw := rawRequest(http.MethodPost, "/notes", map[string]string{"X-Session-Id": sess.id}, body)
+	id, err := node.OnClientConnect(sess.id)
+	if err != nil {
+		return fmt.Errorf("clientinfo leg, OnClientConnect: %w", err)
+	}
+	if id == 0 {
+		return fmt.Errorf("clientinfo leg, OnClientConnect minted no client id")
+	}
+	fc := &flowCtx{}
+	if err := deliverRequest(node, id, raw, biz.onPlaintext, fc); err != nil {
+		return fmt.Errorf("clientinfo leg, request delivery: %w", err)
+	}
+	if !fc.responded {
+		return fmt.Errorf("clientinfo leg, the business handler never responded")
+	}
+	info, err := node.ClientInfo(id)
+	if err != nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo on the live flow: %w", err)
+	}
+	if info == nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo on the live flow answered no information for a live, authenticated flow")
+	}
+	if info.UserID != sess.userID || info.Provider != "pubkey" {
+		return fmt.Errorf("clientinfo leg, ClientInfo = user %q provider %q, want the session's %q / pubkey", info.UserID, info.Provider, sess.userID)
+	}
+	if info.OAuth != nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo carries OAuth detail %+v for a public-key session", info.OAuth)
+	}
+	if info.Pubkey == nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo carries no public-key detail for a public-key session")
+	}
+	if want := appgw.LoginUserID(login.PublicKey); info.Pubkey.KeyHash != want {
+		return fmt.Errorf("clientinfo leg, the key hash is %q, want %q (the login key's SHA-256, the session's user id)", info.Pubkey.KeyHash, want)
+	}
+	if info.Pubkey.KeyType != login.KeyType {
+		return fmt.Errorf("clientinfo leg, the key type is %q, want the registered %q", info.Pubkey.KeyType, login.KeyType)
+	}
+	if len(info.Pubkey.KemTypes) != 1 || info.Pubkey.KemTypes[0] != appgw.KemTypeX25519MLKEM768 {
+		return fmt.Errorf("clientinfo leg, the agreement types are %v, want [%s]", info.Pubkey.KemTypes, appgw.KemTypeX25519MLKEM768)
+	}
+	sc := &sendCtx{}
+	var respBuf bytes.Buffer
+	fmt.Fprintf(&respBuf, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", fc.respStatus, http.StatusText(fc.respStatus), len(fc.respBody))
+	respBuf.Write(fc.respBody)
+	if err := deliverResponse(node, id, respBuf.Bytes(), sc); err != nil {
+		return fmt.Errorf("clientinfo leg, response delivery: %w", err)
+	}
+	info, err = node.ClientInfo(id)
+	if err != nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo after the flow's end: %w", err)
+	}
+	if info != nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo after the flow's end = %+v, want the no-information answer", info)
+	}
+	info, err = node.ClientInfo(1 << 40)
+	if err != nil || info != nil {
+		return fmt.Errorf("clientinfo leg, ClientInfo for an id that never existed = (%+v, %v), want (nil, nil)", info, err)
+	}
+	return nil
+}
+
+// jwksFromRegistration extracts the JWKS document from the
+// issuer registration document: the document is one JSON
+// object whose per-cloud sections carry a documents list,
+// and the entry of kind "jwks" holds the JWKS JSON as its
+// content.
+func jwksFromRegistration(registration []byte) ([]byte, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(registration, &doc); err != nil {
+		return nil, fmt.Errorf("the registration document does not parse: %w", err)
+	}
+	var walk func(v any) (string, bool)
+	walk = func(v any) (string, bool) {
+		switch t := v.(type) {
+		case map[string]any:
+			if t["kind"] == "jwks" {
+				if content, ok := t["content"].(string); ok && content != "" {
+					return content, true
+				}
+			}
+			for _, child := range t {
+				if content, ok := walk(child); ok {
+					return content, true
+				}
+			}
+		case []any:
+			for _, child := range t {
+				if content, ok := walk(child); ok {
+					return content, true
+				}
+			}
+		}
+		return "", false
+	}
+	content, ok := walk(doc)
+	if !ok {
+		return nil, fmt.Errorf("the registration document carries no JWKS")
+	}
+	return []byte(content), nil
+}
+
+// RunJWT is the scenario's second phase, run by Main in its
+// own process: the same bootstrap against a deployment that
+// enables the node's OIDC issuer feature (the switch and
+// the issuer URL stand in the process environment under the
+// first form's own names). It checks the JWT suite
+// configured: the status turns ready once the leader has
+// created the signing key, a minted token verifies against
+// the registration document's own key with the registered
+// claims, a foreign audience is refused, and the phase ends
+// with the surface audit and Finit, as the main phase does.
+func RunJWT(dep *Deployment, start Starter) error {
+	step := func(name string) { fmt.Printf("embed-host: %s\n", name) }
+
+	node, err := start()
+	if err != nil {
+		return fmt.Errorf("jwt phase, the bootstrap refused: %w", err)
+	}
+	step("jwt phase bootstrap: the interface set is returned under a deployment that enables the issuer feature")
+
+	var st *initapi.JWTStatus
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		st, err = node.JWTStatus()
+		if err != nil {
+			return fmt.Errorf("jwt phase, status: %w", err)
+		}
+		if !st.Configured {
+			return fmt.Errorf("jwt phase, the status reports the issuer feature unconfigured (%+v) on a deployment that enables it", st)
+		}
+		if st.Ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("jwt phase, the issuer signing key never became ready: %+v", st)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if st.Issuer != jwtIssuerURL || st.KID == "" {
+		return fmt.Errorf("jwt phase, the ready status = %+v, want the deployment's issuer URL and a key id", st)
+	}
+	step(fmt.Sprintf("jwt (configured): the status is configured and ready, issuer %s, key %s", st.Issuer, st.KID))
+
+	doc, err := node.JWTIssuerInfo()
+	if err != nil {
+		return fmt.Errorf("jwt phase, issuer info: %w", err)
+	}
+	token, err := node.JWTIssue("aliyun", "")
+	if err != nil {
+		return fmt.Errorf("jwt phase, issue: %w", err)
+	}
+	if err := verifyMintedToken(token, doc, st.KID); err != nil {
+		return fmt.Errorf("jwt phase, the minted token does not verify: %w", err)
+	}
+	step("jwt (configured): a token minted through JWTIssue verifies against the registration document's own key (the signing implementation is the first form's own suite), with the registered issuer, audience and subject")
+	if _, err := node.JWTIssue("aliyun", "an-unregistered-audience"); err == nil {
+		return fmt.Errorf("jwt phase, JWTIssue minted for an unregistered audience")
+	}
+	awsToken, err := node.JWTIssue("aws", "")
+	if err != nil {
+		return fmt.Errorf("jwt phase, issue for aws: %w", err)
+	}
+	if err := verifyMintedToken(awsToken, doc, st.KID); err != nil {
+		return fmt.Errorf("jwt phase, the aws token does not verify: %w", err)
+	}
+	step("jwt (configured): a foreign audience is refused, and the aws registration mints and verifies the same way")
+
+	if err := auditSurface(); err != nil {
+		return err
+	}
+	if err := node.Finit(); err != nil {
+		return fmt.Errorf("jwt phase, finit: %w", err)
+	}
+	if _, err := node.JWTStatus(); err == nil {
+		return fmt.Errorf("jwt phase, the JWT suite answered after Finit")
+	}
+	step("jwt phase finit: the node is deinitialised; the JWT suite refuses afterwards")
+
+	fmt.Println("embed-host: PASS")
+	return nil
+}
+
+// verifyMintedToken verifies one minted token the way a
+// cloud-side verifier would: the signature is checked
+// against the key the registration document itself carries
+// (its embedded JWKS), and the claims are the registered
+// ones (the issuer suite's client ID and subject).
+func verifyMintedToken(token string, registration []byte, wantKID string) error {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return fmt.Errorf("the token has %d segments, want 3", len(parts))
+	}
+	headerRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fmt.Errorf("the token header does not decode: %w", err)
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		KID string `json:"kid"`
+	}
+	if err := json.Unmarshal(headerRaw, &header); err != nil {
+		return fmt.Errorf("the token header does not parse: %w", err)
+	}
+	if header.Alg != "RS256" || header.KID != wantKID {
+		return fmt.Errorf("the token header = alg %q kid %q, want RS256 and the status's key id %q", header.Alg, header.KID, wantKID)
+	}
+	claimsRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return fmt.Errorf("the token claims do not decode: %w", err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(claimsRaw, &claims); err != nil {
+		return fmt.Errorf("the token claims do not parse: %w", err)
+	}
+	if claims["iss"] != jwtIssuerURL {
+		return fmt.Errorf("the token issuer is %v, want %s", claims["iss"], jwtIssuerURL)
+	}
+	if claims["aud"] != "ratls-node-client" {
+		return fmt.Errorf("the token audience is %v, want the registered client ID", claims["aud"])
+	}
+	if claims["sub"] != "ratls-node-cluster" {
+		return fmt.Errorf("the token subject is %v, want the registered subject", claims["sub"])
+	}
+	exp, ok := claims["exp"].(float64)
+	if !ok || int64(exp) <= time.Now().Unix() {
+		return fmt.Errorf("the token expiry is %v, want a time in the future", claims["exp"])
+	}
+	jwksRaw, err := jwksFromRegistration(registration)
+	if err != nil {
+		return err
+	}
+	var jwks struct {
+		Keys []struct {
+			KID string `json:"kid"`
+			N   string `json:"n"`
+			E   string `json:"e"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(jwksRaw, &jwks); err != nil {
+		return fmt.Errorf("the registration document's JWKS does not parse: %w", err)
+	}
+	var pub *rsa.PublicKey
+	for _, k := range jwks.Keys {
+		if k.KID != header.KID {
+			continue
+		}
+		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
+		if err != nil {
+			return fmt.Errorf("the JWKS modulus does not decode: %w", err)
+		}
+		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
+		if err != nil {
+			return fmt.Errorf("the JWKS exponent does not decode: %w", err)
+		}
+		pub = &rsa.PublicKey{
+			N: new(big.Int).SetBytes(nBytes),
+			E: int(new(big.Int).SetBytes(eBytes).Int64()),
+		}
+	}
+	if pub == nil {
+		return fmt.Errorf("the registration document's JWKS carries no key with the token's key id")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fmt.Errorf("the token signature does not decode: %w", err)
+	}
+	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig); err != nil {
+		return fmt.Errorf("the signature does not verify against the registration document's key: %w", err)
+	}
 	return nil
 }
 
@@ -1091,7 +1458,10 @@ func disconnectLeg(node initapi.API, biz *business, sess *session) error {
 
 // auditSurface pins the host-visible surface of the form by
 // reflection over the contract: the returned set is exactly
-// the seven entries, the bootstrap takes no parameters at
+// the eleven entries (the client-stream entries and Finit,
+// plus the capability entries: ClientInfo and the JWT
+// suite; the plugin form's generic HTTP entry is not among
+// them), the bootstrap takes no parameters at
 // all (every callback arrives later, as a call's handler
 // parameter; the deployment values are the framework's own
 // business and never cross), both handler types exist with
@@ -1102,7 +1472,7 @@ func disconnectLeg(node initapi.API, biz *business, sess *session) error {
 // and any key.)
 func auditSurface() error {
 	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
-	wantAPI := []string{"Finit", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
+	wantAPI := []string{"ClientInfo", "Finit", "JWTIssue", "JWTIssuerInfo", "JWTStatus", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	if got := methodNames(apiType); !reflect.DeepEqual(got, wantAPI) {
 		return fmt.Errorf("the returned set is %v, want exactly %v", got, wantAPI)
 	}
@@ -1124,7 +1494,7 @@ func auditSurface() error {
 			}
 		}
 	}
-	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, Finit}; the bootstrap takes no parameters; both handler types lead with the host's context; no entry's signature names a key or a binding")
+	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, ClientInfo, JWTStatus, JWTIssue, JWTIssuerInfo, Finit} (the client stream, the per-client query and the JWT suite; no generic HTTP entry); the bootstrap takes no parameters; both handler types lead with the host's context; no entry's signature names a key or a binding")
 	return nil
 }
 
