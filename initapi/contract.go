@@ -255,11 +255,16 @@ type PubkeyInfo struct {
 // capability entries, the same capabilities the first form
 // exposes to its business plugin, with the same names,
 // signatures and semantics: ClientInfo, the per-client
-// query, and the JWT suite (JWTStatus, JWTIssue,
-// JWTIssuerInfo), the node's locally signing OIDC issuer.
-// The host calls them from its own business code whenever
-// it needs them; they are not part of any client exchange.
-// One plugin-form capability is deliberately absent: the
+// query; the JWT suite (JWTStatus, JWTIssue,
+// JWTIssuerInfo), the node's locally signing OIDC issuer;
+// and the file capability (FileOpen, FileRead, FileWrite,
+// FileSeek, FileClose, FileDelete, FileList, FileSize), the
+// handle-style set over the business's own file area inside
+// the node's data area, served by the same store
+// implementation the first form serves it from. The host
+// calls them from its own business code whenever it needs
+// them; they are not part of any client exchange. One
+// plugin-form capability is deliberately absent: the
 // generic HTTP request entry has no place in this form,
 // whose host owns the network itself.
 type API interface {
@@ -415,6 +420,72 @@ type API interface {
 	// call is refused with an error saying so.
 	JWTIssuerInfo() ([]byte, error)
 
+	// FileOpen opens the named file inside the business's
+	// file area and returns its handle. It is the Go form of
+	// file_open. The file capability is a handle-style set
+	// of eight operations (FileOpen, FileRead, FileWrite,
+	// FileClose, FileDelete, FileList, FileSeek, FileSize)
+	// over one designated directory, the business's own file
+	// area inside the node's data area, encrypted by where
+	// it sits (the data area is the encrypted mount). In
+	// this form the area is the fixed place inside the
+	// node's data area the framework keeps for it, the
+	// counterpart of the first form's deployment-designated
+	// directory; the same store implementation serves both
+	// forms, so the semantics are the first form's exactly.
+	//
+	// There is no path in this interface: the host names a
+	// file, never a location, and the framework joins the
+	// name to the area's root itself. Name validation is the
+	// fence, and it is a hard boundary: an empty name, "."
+	// or "..", a name carrying a forward or backward path
+	// separator, or a name carrying an embedded NUL is
+	// refused outright, and a symbolic link planted inside
+	// the area is not followed. flags carries one access
+	// mode (O_RDONLY, O_WRONLY or O_RDWR) plus any of
+	// O_CREAT, O_TRUNC and O_APPEND, at their standard
+	// values.
+	FileOpen(name string, flags int) (uint64, error)
+
+	// FileRead reads up to len(buf) bytes from the handle's
+	// current position into buf and returns the number of
+	// bytes read, 0 at end of file. It is the Go form of
+	// file_read.
+	FileRead(handle uint64, buf []byte) (int, error)
+
+	// FileWrite writes data at the handle's current position
+	// and returns the number of bytes written. It is the Go
+	// form of file_write.
+	FileWrite(handle uint64, data []byte) (int, error)
+
+	// FileClose closes the handle; the handle is void from
+	// this call. It is the Go form of file_close.
+	FileClose(handle uint64) error
+
+	// FileDelete deletes the named file from the file area.
+	// It is the Go form of file_delete.
+	FileDelete(name string) error
+
+	// FileList lists the file area: the file names in it,
+	// names only, sorted. It is the Go form of file_list.
+	FileList() ([]string, error)
+
+	// FileSeek sets the handle's read/write position and
+	// returns the new position. whence is one of the Seek*
+	// constants: the offset is taken from the start of the
+	// file, from the current position, or from the end of
+	// the file. A seek whose resulting position would be
+	// negative fails and leaves the position unchanged; a
+	// seek past the end of the file succeeds, a read there
+	// returns end of file at once, and a write there extends
+	// the file with a zero-filled gap. It is the Go form of
+	// file_seek.
+	FileSeek(handle uint64, offset int64, whence int) (int64, error)
+
+	// FileSize returns the current size of the handle's
+	// file in bytes. It is the Go form of file_size.
+	FileSize(handle uint64) (int64, error)
+
 	// Finit is the whole deinitialisation, Init's reverse:
 	// it retires every live flow and binding, stops the
 	// node's services and releases its resources, in the
@@ -423,3 +494,26 @@ type API interface {
 	// on a second call. Like Init it takes no parameters.
 	Finit() error
 }
+
+// The open flags for FileOpen, at their standard values:
+// the access mode is one of the first three, combined with
+// any of the rest. They are the os package's flag values,
+// and the RATLS_O_* constants of the C form. They are the
+// first form's constants, name for name and value for value.
+const (
+	O_RDONLY = 0
+	O_WRONLY = 1
+	O_RDWR   = 2
+	O_CREAT  = 0o100
+	O_TRUNC  = 0o1000
+	O_APPEND = 0o2000
+)
+
+// The seek bases for FileSeek, at their standard values:
+// the io package's SeekStart, SeekCurrent and SeekEnd, and
+// the RATLS_SEEK_* constants of the C form.
+const (
+	SeekStart   = 0
+	SeekCurrent = 1
+	SeekEnd     = 2
+)

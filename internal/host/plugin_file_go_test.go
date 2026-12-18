@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/plugindata"
 )
 
 // The Go-form fixture plugin for the plugin file capability:
@@ -154,7 +156,7 @@ var RatlsPluginStart pluginapi.StartFunc = start
 func installPluginData(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := newPluginDataStore(dir)
+	s, err := plugindata.NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

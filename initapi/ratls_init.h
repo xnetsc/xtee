@@ -130,11 +130,14 @@ typedef void (*RatlsSendDataHandler)(void *context,
  * comes back through that handler exactly as it went in —
  * no exceptions. */
 typedef struct RatlsAPI {
-  /* API version. Currently 2: version 1 was the
+  /* API version. Currently 3: version 1 was the
    * client-stream set alone; version 2 appends the
    * capability entries (jwt_status, jwt_issue,
-   * jwt_issuer_info, client_info) after finit. New fields
-   * are only ever appended. */
+   * jwt_issuer_info, client_info) after finit; version 3
+   * appends the file capability entries (file_open,
+   * file_read, file_write, file_close, file_delete,
+   * file_list, file_seek, file_size) after client_info.
+   * New fields are only ever appended. */
   uint32_t version;
 
   /* The authentication stage's first handler: the body of
@@ -289,7 +292,107 @@ typedef struct RatlsAPI {
    * set the same way, only when the edge itself fails. */
   int (*client_info)(uint64_t client_id, char **info_json_out,
                      char **err_out);
+
+  /* The file capability: a handle-style set of eight
+   * operations over one designated directory, the
+   * business's own file area inside the node's data area,
+   * encrypted by where it sits (the data area is the
+   * encrypted mount). In this form the area is the fixed
+   * place inside the node's data area the framework keeps
+   * for it, the counterpart of the first form's
+   * deployment-designated directory; the same store
+   * implementation serves both forms, so the semantics are
+   * the first form's exactly.
+   *
+   * There is no path in this interface: the host names a
+   * file, never a location, and the framework joins the
+   * name to the area's root itself. Name validation is the
+   * fence, and it is a hard boundary: an empty name, "." or
+   * "..", a name carrying a forward or backward path
+   * separator, or a name carrying an embedded NUL is
+   * refused outright, and a symbolic link planted inside
+   * the area is refused too: the host has no way to create
+   * one through this interface, so the framework does not
+   * follow one found there.
+   *
+   * The entries are plain local file work: they call
+   * nothing back into the host, so they are safe to call
+   * from inside handler callbacks, and safe concurrently
+   * for different files (operations on one handle are the
+   * caller's own ordering responsibility, as with client
+   * sends). */
+
+  /* open(2) for the named file inside the file area:
+   * flags is the standard flag set (the access mode
+   * RATLS_O_RDONLY, RATLS_O_WRONLY or RATLS_O_RDWR, plus
+   * RATLS_O_CREAT, RATLS_O_TRUNC and RATLS_O_APPEND; no
+   * other flags are admitted). Returns the handle, or -1
+   * on failure with *err_out set. */
+  int64_t (*file_open)(const char *name, int flags,
+                       char **err_out);
+
+  /* read(2): up to count bytes from the handle's current
+   * position into buf. Returns the number of bytes read, 0
+   * at end of file, or -1 on failure with *err_out set. */
+  ssize_t (*file_read)(uint64_t handle, void *buf,
+                       size_t count, char **err_out);
+
+  /* write(2): count bytes from buf at the handle's current
+   * position. Returns the number of bytes written, or -1
+   * on failure with *err_out set. */
+  ssize_t (*file_write)(uint64_t handle, const void *buf,
+                        size_t count, char **err_out);
+
+  /* close(2). The handle is void from this call: further
+   * operations on it fail. Returns 0 on success, -1 on
+   * failure with *err_out set. */
+  int (*file_close)(uint64_t handle, char **err_out);
+
+  /* unlink(2) for the named file in the file area. Returns
+   * 0 on success, -1 on failure with *err_out set; deleting
+   * a name that does not exist fails. */
+  int (*file_delete)(const char *name, char **err_out);
+
+  /* The area listing: on success *result_json_out holds a
+   * JSON array of the file names in the file area, names
+   * only, sorted, freed with free(): ["a.txt","b.txt"].
+   * Returns 0 on success, -1 on failure with *err_out
+   * set. */
+  int (*file_list)(char **result_json_out, char **err_out);
+
+  /* lseek(2): set the handle's read/write position.
+   * whence is RATLS_SEEK_SET, RATLS_SEEK_CUR or
+   * RATLS_SEEK_END. Returns the new position, or -1 on
+   * failure with *err_out set. A seek whose resulting
+   * position would be negative fails and leaves the
+   * position unchanged; a seek past the end of the file
+   * succeeds, a read there returns end of file at once,
+   * and a write there extends the file with a zero-filled
+   * gap. */
+  int64_t (*file_seek)(uint64_t handle, int64_t offset,
+                       int whence, char **err_out);
+
+  /* The handle's file size in bytes: fstat(2)'s st_size.
+   * Returns the size, or -1 on failure with *err_out
+   * set. */
+  int64_t (*file_size)(uint64_t handle, char **err_out);
 } RatlsAPI;
+
+/* The open flags for file_open, at their standard
+ * (Linux) values: the access mode is one of the first
+ * three, combined with any of the rest. */
+#define RATLS_O_RDONLY 0
+#define RATLS_O_WRONLY 1
+#define RATLS_O_RDWR   2
+#define RATLS_O_CREAT  0100
+#define RATLS_O_TRUNC  01000
+#define RATLS_O_APPEND 02000
+
+/* The seek bases for file_seek, at their standard
+ * values: where the offset is taken from. */
+#define RATLS_SEEK_SET 0
+#define RATLS_SEEK_CUR 1
+#define RATLS_SEEK_END 2
 
 /* The one entry point the host resolves after loading the
  * library. It takes no arguments: the node's deployment

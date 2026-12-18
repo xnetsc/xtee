@@ -105,6 +105,7 @@ import (
 	httpd "github.com/rqlite/rqlite/v10/http"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
+	"github.com/rqlite/rqlite/v10/internal/plugindata"
 	"github.com/rqlite/rqlite/v10/proxy"
 	"github.com/rqlite/rqlite/v10/store"
 	"github.com/rqlite/rqlite/v10/tcp"
@@ -184,6 +185,12 @@ type node struct {
 	// stop, cancelled by shutdown.
 	jwt        *oidckms.Service
 	oidcCancel context.CancelFunc
+
+	// The file capability's store, the file entries'
+	// backing: the shared plugindata implementation both
+	// forms serve their file entries from, opened on this
+	// form's file area (see assemble).
+	files *plugindata.Store
 
 	// details holds the login-specific session details the
 	// ClientInfo entry answers with, captured by OnClientAuth
@@ -416,6 +423,20 @@ func (n *node) assemble(d deployment) error {
 		n.loginKeys = reg
 	}
 	n.authHandler = gw.Handler()
+
+	// The file capability, behind the file entries: the
+	// shared plugindata store both forms serve the
+	// capability from, opened on this form's file area —
+	// the fixed place inside the node's data area, the
+	// counterpart of the first form's designated directory
+	// (its RATLS_HOST_PLUGIN_DATA_DIR channel). This form's
+	// deployment always carries the area, so the capability
+	// always exists here; there is no unconfigured state.
+	files, err := plugindata.NewStore(filepath.Join(d.dataDir, "plugin-data"))
+	if err != nil {
+		return fmt.Errorf("embedded form: open the file capability's area: %w", err)
+	}
+	n.files = files
 
 	// The node's OIDC issuer suite, behind the JWT entries:
 	// the same shared implementation the first form wires
@@ -781,6 +802,92 @@ func (n *node) ClientInfo(clientID uint64) (*initapi.ClientInfo, error) {
 		info.Pubkey = d.pubkey
 	}
 	return info, nil
+}
+
+// The file entries: the file capability, served by the
+// shared plugindata store the first form's entries are
+// served by, over this form's file area. The semantics are
+// the store's, unchanged: the name fence, the handle
+// discipline and the refusal texts are the first form's
+// own, because the implementation is the same one.
+
+func (n *node) fileStore() (*plugindata.Store, error) {
+	if err := n.checkOpen(); err != nil {
+		return nil, err
+	}
+	return n.files, nil
+}
+
+// FileOpen implements initapi.API.
+func (n *node) FileOpen(name string, flags int) (uint64, error) {
+	s, err := n.fileStore()
+	if err != nil {
+		return 0, err
+	}
+	return s.Open(name, flags)
+}
+
+// FileRead implements initapi.API.
+func (n *node) FileRead(handle uint64, buf []byte) (int, error) {
+	s, err := n.fileStore()
+	if err != nil {
+		return 0, err
+	}
+	return s.Read(handle, buf)
+}
+
+// FileWrite implements initapi.API.
+func (n *node) FileWrite(handle uint64, data []byte) (int, error) {
+	s, err := n.fileStore()
+	if err != nil {
+		return 0, err
+	}
+	return s.Write(handle, data)
+}
+
+// FileSeek implements initapi.API.
+func (n *node) FileSeek(handle uint64, offset int64, whence int) (int64, error) {
+	s, err := n.fileStore()
+	if err != nil {
+		return 0, err
+	}
+	return s.Seek(handle, offset, whence)
+}
+
+// FileClose implements initapi.API.
+func (n *node) FileClose(handle uint64) error {
+	s, err := n.fileStore()
+	if err != nil {
+		return err
+	}
+	return s.CloseHandle(handle)
+}
+
+// FileDelete implements initapi.API.
+func (n *node) FileDelete(name string) error {
+	s, err := n.fileStore()
+	if err != nil {
+		return err
+	}
+	return s.Delete(name)
+}
+
+// FileList implements initapi.API.
+func (n *node) FileList() ([]string, error) {
+	s, err := n.fileStore()
+	if err != nil {
+		return nil, err
+	}
+	return s.List()
+}
+
+// FileSize implements initapi.API.
+func (n *node) FileSize(handle uint64) (int64, error) {
+	s, err := n.fileStore()
+	if err != nil {
+		return 0, err
+	}
+	return s.Size(handle)
 }
 
 // captureDetails records the login-specific detail of the

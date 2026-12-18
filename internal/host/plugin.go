@@ -92,6 +92,7 @@ import (
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
+	"github.com/rqlite/rqlite/v10/internal/plugindata"
 	"github.com/rqlite/rqlite/v10/pluginapi"
 )
 
@@ -109,7 +110,7 @@ var frameworkServices struct {
 	// by Run only when the deployment designated a plugin
 	// data directory; nil is the unconfigured state the file
 	// entries refuse from (see plugindata.go).
-	data *pluginDataStore
+	data *plugindata.Store
 	// now supplies the coordinated time for the now_unix_nano
 	// framework callback: the host's coordinated clock.
 	now func() time.Time

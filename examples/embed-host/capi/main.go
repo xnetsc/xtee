@@ -74,6 +74,14 @@ static int callJWTStatus(int (*fn)(char **, char **), char **result, char **err)
 static int callJWTIssue(int (*fn)(const char *, const char *, char **, char **), const char *cloud, const char *audience, char **token, char **err) { return fn(cloud, audience, token, err); }
 static int callJWTIssuerInfo(int (*fn)(char **, char **), char **result, char **err) { return fn(result, err); }
 static int callClientInfo(int (*fn)(uint64_t, char **, char **), uint64_t id, char **info, char **err) { return fn(id, info, err); }
+static int64_t callFileOpen(int64_t (*fn)(const char *, int, char **), const char *name, int flags, char **err) { return fn(name, flags, err); }
+static ssize_t callFileRead(ssize_t (*fn)(uint64_t, void *, size_t, char **), uint64_t handle, void *buf, size_t count, char **err) { return fn(handle, buf, count, err); }
+static ssize_t callFileWrite(ssize_t (*fn)(uint64_t, const void *, size_t, char **), uint64_t handle, const void *buf, size_t count, char **err) { return fn(handle, buf, count, err); }
+static int callFileClose(int (*fn)(uint64_t, char **), uint64_t handle, char **err) { return fn(handle, err); }
+static int callFileDelete(int (*fn)(const char *, char **), const char *name, char **err) { return fn(name, err); }
+static int callFileList(int (*fn)(char **, char **), char **result, char **err) { return fn(result, err); }
+static int64_t callFileSeek(int64_t (*fn)(uint64_t, int64_t, int, char **), uint64_t handle, int64_t offset, int whence, char **err) { return fn(handle, offset, whence, err); }
+static int64_t callFileSize(int64_t (*fn)(uint64_t, char **), uint64_t handle, char **err) { return fn(handle, err); }
 */
 import "C"
 
@@ -317,6 +325,91 @@ func (n *capiNode) JWTIssuerInfo() ([]byte, error) {
 		return nil, cErr(errOut)
 	}
 	return []byte(cString(result)), nil
+}
+
+func (n *capiNode) FileOpen(name string, flags int) (uint64, error) {
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var errOut *C.char
+	h := C.callFileOpen(n.api.file_open, cName, C.int(flags), &errOut)
+	if h < 0 {
+		return 0, cErr(errOut)
+	}
+	return uint64(h), nil
+}
+
+func (n *capiNode) FileRead(handle uint64, buf []byte) (int, error) {
+	var bufPtr unsafe.Pointer
+	if len(buf) > 0 {
+		bufPtr = unsafe.Pointer(&buf[0])
+	}
+	var errOut *C.char
+	nr := C.callFileRead(n.api.file_read, C.uint64_t(handle), bufPtr, C.size_t(len(buf)), &errOut)
+	if nr < 0 {
+		return 0, cErr(errOut)
+	}
+	return int(nr), nil
+}
+
+func (n *capiNode) FileWrite(handle uint64, data []byte) (int, error) {
+	var dataPtr unsafe.Pointer
+	if len(data) > 0 {
+		dataPtr = unsafe.Pointer(&data[0])
+	}
+	var errOut *C.char
+	nw := C.callFileWrite(n.api.file_write, C.uint64_t(handle), dataPtr, C.size_t(len(data)), &errOut)
+	if nw < 0 {
+		return 0, cErr(errOut)
+	}
+	return int(nw), nil
+}
+
+func (n *capiNode) FileClose(handle uint64) error {
+	var errOut *C.char
+	if rc := C.callFileClose(n.api.file_close, C.uint64_t(handle), &errOut); rc != 0 {
+		return cErr(errOut)
+	}
+	return nil
+}
+
+func (n *capiNode) FileDelete(name string) error {
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName))
+	var errOut *C.char
+	if rc := C.callFileDelete(n.api.file_delete, cName, &errOut); rc != 0 {
+		return cErr(errOut)
+	}
+	return nil
+}
+
+func (n *capiNode) FileList() ([]string, error) {
+	var result, errOut *C.char
+	if rc := C.callFileList(n.api.file_list, &result, &errOut); rc != 0 {
+		return nil, cErr(errOut)
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(cString(result)), &names); err != nil {
+		return nil, fmt.Errorf("embedded form (C route): the file listing document does not parse: %w", err)
+	}
+	return names, nil
+}
+
+func (n *capiNode) FileSeek(handle uint64, offset int64, whence int) (int64, error) {
+	var errOut *C.char
+	pos := C.callFileSeek(n.api.file_seek, C.uint64_t(handle), C.int64_t(offset), C.int(whence), &errOut)
+	if pos < 0 {
+		return 0, cErr(errOut)
+	}
+	return int64(pos), nil
+}
+
+func (n *capiNode) FileSize(handle uint64) (int64, error) {
+	var errOut *C.char
+	size := C.callFileSize(n.api.file_size, C.uint64_t(handle), &errOut)
+	if size < 0 {
+		return 0, cErr(errOut)
+	}
+	return int64(size), nil
 }
 
 func (n *capiNode) ClientInfo(clientID uint64) (*initapi.ClientInfo, error) {

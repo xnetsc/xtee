@@ -120,6 +120,7 @@ import (
 
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
+	"github.com/rqlite/rqlite/v10/internal/plugindata"
 	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
 )
 
@@ -446,7 +447,7 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	frameworkServices.sessions = sessionsRepo
 
 	if cfg.PluginDataDir != "" {
-		store, err := newPluginDataStore(cfg.PluginDataDir)
+		store, err := plugindata.NewStore(cfg.PluginDataDir)
 		if err != nil {
 			return fmt.Errorf("plugin data directory: %w", err)
 		}

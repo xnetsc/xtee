@@ -281,7 +281,7 @@ func TestOnClientCloseDestroysFlow(t *testing.T) {
 // three.
 func TestSurfaceAudit(t *testing.T) {
 	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
-	want := []string{"ClientInfo", "Finit", "JWTIssue", "JWTIssuerInfo", "JWTStatus", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
+	want := []string{"ClientInfo", "FileClose", "FileDelete", "FileList", "FileOpen", "FileRead", "FileSeek", "FileSize", "FileWrite", "Finit", "JWTIssue", "JWTIssuerInfo", "JWTStatus", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	var got []string
 	for i := 0; i < apiType.NumMethod(); i++ {
 		got = append(got, apiType.Method(i).Name)
@@ -300,7 +300,7 @@ func TestSurfaceAudit(t *testing.T) {
 	}
 
 	// The C header mirrors the set: its RatlsAPI fields
-	// are exactly the eleven entries plus the version, and it
+	// are exactly the nineteen entries plus the version, and it
 	// declares no host callback struct at all (every callback
 	// arrives as a call's handler parameter there too).
 	raw, err := os.ReadFile("../../initapi/ratls_init.h")
@@ -324,7 +324,7 @@ func TestSurfaceAudit(t *testing.T) {
 	for _, m := range regexp.MustCompile(`\(\*([a-z_]+)\)`).FindAllStringSubmatch(region, -1) {
 		fields = append(fields, m[1])
 	}
-	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "finit", "jwt_status", "jwt_issue", "jwt_issuer_info", "client_info"}
+	wantFields := []string{"on_client_challenge", "on_client_auth", "on_client_connect", "on_client_data", "send_data", "on_client_close", "finit", "jwt_status", "jwt_issue", "jwt_issuer_info", "client_info", "file_open", "file_read", "file_write", "file_close", "file_delete", "file_list", "file_seek", "file_size"}
 	if !reflect.DeepEqual(fields, wantFields) {
 		t.Fatalf("the C header's returned set is %v, want exactly %v", fields, wantFields)
 	}

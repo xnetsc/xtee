@@ -94,10 +94,42 @@ static int shimClientInfo(uint64_t client_id, char **info_json, char **err) {
 	extern int ratlsClientInfo(uint64_t, char **, char **);
 	return ratlsClientInfo(client_id, info_json, err);
 }
+static int64_t shimFileOpen(const char *name, int flags, char **err) {
+	extern int64_t ratlsFileOpen(char *, int, char **);
+	return ratlsFileOpen((char *)name, flags, err);
+}
+static ssize_t shimFileRead(uint64_t handle, void *buf, size_t count, char **err) {
+	extern ssize_t ratlsFileRead(uint64_t, void *, size_t, char **);
+	return ratlsFileRead(handle, buf, count, err);
+}
+static ssize_t shimFileWrite(uint64_t handle, const void *buf, size_t count, char **err) {
+	extern ssize_t ratlsFileWrite(uint64_t, void *, size_t, char **);
+	return ratlsFileWrite(handle, (void *)buf, count, err);
+}
+static int shimFileClose(uint64_t handle, char **err) {
+	extern int ratlsFileClose(uint64_t, char **);
+	return ratlsFileClose(handle, err);
+}
+static int shimFileDelete(const char *name, char **err) {
+	extern int ratlsFileDelete(char *, char **);
+	return ratlsFileDelete((char *)name, err);
+}
+static int shimFileList(char **result_json, char **err) {
+	extern int ratlsFileList(char **, char **);
+	return ratlsFileList(result_json, err);
+}
+static int64_t shimFileSeek(uint64_t handle, int64_t offset, int whence, char **err) {
+	extern int64_t ratlsFileSeek(uint64_t, int64_t, int, char **);
+	return ratlsFileSeek(handle, offset, whence, err);
+}
+static int64_t shimFileSize(uint64_t handle, char **err) {
+	extern int64_t ratlsFileSize(uint64_t, char **);
+	return ratlsFileSize(handle, err);
+}
 
 static const RatlsAPI *ratlsMakeAPI(void) {
 	static RatlsAPI api;
-	api.version = 2;
+	api.version = 3;
 	api.on_client_challenge = shimOnClientChallenge;
 	api.on_client_auth = shimOnClientAuth;
 	api.on_client_connect = shimOnClientConnect;
@@ -109,6 +141,14 @@ static const RatlsAPI *ratlsMakeAPI(void) {
 	api.jwt_issue = shimJWTIssue;
 	api.jwt_issuer_info = shimJWTIssuerInfo;
 	api.client_info = shimClientInfo;
+	api.file_open = shimFileOpen;
+	api.file_read = shimFileRead;
+	api.file_write = shimFileWrite;
+	api.file_close = shimFileClose;
+	api.file_delete = shimFileDelete;
+	api.file_list = shimFileList;
+	api.file_seek = shimFileSeek;
+	api.file_size = shimFileSize;
 	return &api;
 }
 */
@@ -323,6 +363,132 @@ func ratlsClientInfo(clientID C.uint64_t, infoJSON **C.char, errOut **C.char) C.
 		}
 	}
 	return 0
+}
+
+// The file entries, in the first form's C shapes: a failed
+// call returns -1 and sets *errOut, as the first form's C
+// file entries answer.
+
+//export ratlsFileOpen
+func ratlsFileOpen(name *C.char, flags C.int, errOut **C.char) C.int64_t {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	h, err := initState.api.FileOpen(cStr(name), int(flags))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.int64_t(h)
+}
+
+//export ratlsFileRead
+func ratlsFileRead(handle C.uint64_t, buf unsafe.Pointer, count C.size_t, errOut **C.char) C.ssize_t {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	gobuf := make([]byte, int(count))
+	n, err := initState.api.FileRead(uint64(handle), gobuf)
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	if n > 0 && buf != nil {
+		copy(unsafe.Slice((*byte)(buf), int(count)), gobuf[:n])
+	}
+	return C.ssize_t(n)
+}
+
+//export ratlsFileWrite
+func ratlsFileWrite(handle C.uint64_t, data unsafe.Pointer, count C.size_t, errOut **C.char) C.ssize_t {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	n, err := initState.api.FileWrite(uint64(handle), goBytes(data, count))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.ssize_t(n)
+}
+
+//export ratlsFileClose
+func ratlsFileClose(handle C.uint64_t, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	if err := initState.api.FileClose(uint64(handle)); err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return 0
+}
+
+//export ratlsFileDelete
+func ratlsFileDelete(name *C.char, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	if err := initState.api.FileDelete(cStr(name)); err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return 0
+}
+
+//export ratlsFileList
+func ratlsFileList(resultJSON **C.char, errOut **C.char) C.int {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	names, err := initState.api.FileList()
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	raw, err := json.Marshal(names)
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	if resultJSON != nil {
+		*resultJSON = C.CString(string(raw))
+	}
+	return 0
+}
+
+//export ratlsFileSeek
+func ratlsFileSeek(handle C.uint64_t, offset C.int64_t, whence C.int, errOut **C.char) C.int64_t {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	pos, err := initState.api.FileSeek(uint64(handle), int64(offset), int(whence))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.int64_t(pos)
+}
+
+//export ratlsFileSize
+func ratlsFileSize(handle C.uint64_t, errOut **C.char) C.int64_t {
+	if initState.api == nil {
+		setErr(errOut, fmt.Errorf("embedded form: the node is not running"))
+		return -1
+	}
+	size, err := initState.api.FileSize(uint64(handle))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.int64_t(size)
 }
 
 // cStr reads a possibly-NULL C string argument.

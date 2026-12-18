@@ -972,6 +972,13 @@ func Run(dep *Deployment, start Starter) error {
 	}
 	step("clientinfo: on a live flow the entry answers with the session's own facts (the user id, the pubkey provider, the login key's hash, registered type and agreement types, all as the first form shapes them); after the flow's end, and for an id that never existed, it answers with the no-information result and no error")
 
+	// --- The file capability, over the node's own file
+	// area: the whole eight, end to end, plus the fence. ---
+	if err := fileLeg(node); err != nil {
+		return err
+	}
+	step("files: the file capability ran end to end over the node's file area (open, write, size, close, list, reopen, read, seek, delete, with a closed handle refusing afterwards), and the name fence refused every path-shaped name, for open and delete alike")
+
 	// --- The host-visible surface audit. ---
 	if err := auditSurface(); err != nil {
 		return err
@@ -1005,6 +1012,90 @@ func Run(dep *Deployment, start Starter) error {
 // The flow then ends in order, and the same id — and one
 // that never existed — must answer with the no-information
 // result and no error.
+// fileLeg runs the file capability's whole round trip
+// against the node's file area: create and write, size,
+// close, list, reopen and read the bytes back, seek and
+// read a window, delete and confirm the file is gone —
+// and the name fence's refusals, for open and delete
+// alike. The semantics exercised are the first form's
+// capability semantics, through this form's entries on
+// the same store implementation.
+func fileLeg(node initapi.API) error {
+	const content = "hello-file-capability"
+	h, err := node.FileOpen("scenario.txt", initapi.O_WRONLY|initapi.O_CREAT|initapi.O_TRUNC)
+	if err != nil {
+		return fmt.Errorf("files leg, open for write: %w", err)
+	}
+	if n, err := node.FileWrite(h, []byte(content)); err != nil || n != len(content) {
+		return fmt.Errorf("files leg, write = %d, %v; want %d bytes written", n, err, len(content))
+	}
+	if size, err := node.FileSize(h); err != nil || size != int64(len(content)) {
+		return fmt.Errorf("files leg, size = %d, %v; want %d", size, err, len(content))
+	}
+	if err := node.FileClose(h); err != nil {
+		return fmt.Errorf("files leg, close: %w", err)
+	}
+	if _, err := node.FileRead(h, make([]byte, 1)); err == nil {
+		return fmt.Errorf("files leg, a read on the closed handle was accepted")
+	}
+	names, err := node.FileList()
+	if err != nil {
+		return fmt.Errorf("files leg, list: %w", err)
+	}
+	found := false
+	for _, name := range names {
+		if name == "scenario.txt" {
+			found = true
+		}
+	}
+	if !found {
+		return fmt.Errorf("files leg, list = %v, want scenario.txt among the names", names)
+	}
+	h, err = node.FileOpen("scenario.txt", initapi.O_RDONLY)
+	if err != nil {
+		return fmt.Errorf("files leg, reopen for read: %w", err)
+	}
+	buf := make([]byte, len(content))
+	if n, err := node.FileRead(h, buf); err != nil || n != len(content) || string(buf) != content {
+		return fmt.Errorf("files leg, read = %d %q, %v; want the written bytes back", n, buf, err)
+	}
+	pos, err := node.FileSeek(h, 6, initapi.SeekStart)
+	if err != nil || pos != 6 {
+		return fmt.Errorf("files leg, seek to 6 = %d, %v", pos, err)
+	}
+	window := make([]byte, len("file-capability"))
+	if n, err := node.FileRead(h, window); err != nil || n != len(window) || string(window) != "file-capability" {
+		return fmt.Errorf("files leg, window read = %d %q, %v; want the bytes from offset 6", n, window, err)
+	}
+	if err := node.FileClose(h); err != nil {
+		return fmt.Errorf("files leg, close after read: %w", err)
+	}
+	for _, bad := range []string{"", ".", "..", "../escape.txt", "sub/dir.txt", `sub\dir.txt`, "nul\x00name.txt"} {
+		if _, err := node.FileOpen(bad, initapi.O_RDONLY); err == nil {
+			return fmt.Errorf("files leg, open accepted the fenced name %q", bad)
+		}
+		if err := node.FileDelete(bad); err == nil {
+			return fmt.Errorf("files leg, delete accepted the fenced name %q", bad)
+		}
+	}
+	if err := node.FileDelete("scenario.txt"); err != nil {
+		return fmt.Errorf("files leg, delete: %w", err)
+	}
+	names, err = node.FileList()
+	if err != nil {
+		return fmt.Errorf("files leg, list after delete: %w", err)
+	}
+	for _, name := range names {
+		if name == "scenario.txt" {
+			return fmt.Errorf("files leg, list after delete still names scenario.txt: %v", names)
+		}
+	}
+	if _, err := node.FileOpen("scenario.txt", initapi.O_RDONLY); err == nil {
+		return fmt.Errorf("files leg, the deleted file opened again")
+	}
+	return nil
+}
+
 func clientInfoLeg(node initapi.API, biz *business, sess *session, login *appclient.PubkeyLogin) error {
 	seq := sess.seqs.Next()
 	body, err := appclient.SealRequest(sess.key, seq, http.MethodPost, "/notes", []byte(`{"body":"info-note"}`))
@@ -1458,10 +1549,10 @@ func disconnectLeg(node initapi.API, biz *business, sess *session) error {
 
 // auditSurface pins the host-visible surface of the form by
 // reflection over the contract: the returned set is exactly
-// the eleven entries (the client-stream entries and Finit,
-// plus the capability entries: ClientInfo and the JWT
-// suite; the plugin form's generic HTTP entry is not among
-// them), the bootstrap takes no parameters at
+// the nineteen entries (the client-stream entries and Finit,
+// plus the capability entries: ClientInfo, the JWT suite
+// and the file eight; the plugin form's generic HTTP entry
+// is not among them), the bootstrap takes no parameters at
 // all (every callback arrives later, as a call's handler
 // parameter; the deployment values are the framework's own
 // business and never cross), both handler types exist with
@@ -1472,7 +1563,7 @@ func disconnectLeg(node initapi.API, biz *business, sess *session) error {
 // and any key.)
 func auditSurface() error {
 	apiType := reflect.TypeOf((*initapi.API)(nil)).Elem()
-	wantAPI := []string{"ClientInfo", "Finit", "JWTIssue", "JWTIssuerInfo", "JWTStatus", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
+	wantAPI := []string{"ClientInfo", "FileClose", "FileDelete", "FileList", "FileOpen", "FileRead", "FileSeek", "FileSize", "FileWrite", "Finit", "JWTIssue", "JWTIssuerInfo", "JWTStatus", "OnClientAuth", "OnClientChallenge", "OnClientClose", "OnClientConnect", "OnClientData", "SendData"}
 	if got := methodNames(apiType); !reflect.DeepEqual(got, wantAPI) {
 		return fmt.Errorf("the returned set is %v, want exactly %v", got, wantAPI)
 	}
@@ -1494,7 +1585,7 @@ func auditSurface() error {
 			}
 		}
 	}
-	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, ClientInfo, JWTStatus, JWTIssue, JWTIssuerInfo, Finit} (the client stream, the per-client query and the JWT suite; no generic HTTP entry); the bootstrap takes no parameters; both handler types lead with the host's context; no entry's signature names a key or a binding")
+	fmt.Println("embed-host: surface audit: the returned set is exactly {OnClientChallenge, OnClientAuth, OnClientConnect, OnClientData, SendData, OnClientClose, ClientInfo, JWTStatus, JWTIssue, JWTIssuerInfo, FileOpen, FileRead, FileWrite, FileSeek, FileClose, FileDelete, FileList, FileSize, Finit} (the client stream, the per-client query, the JWT suite and the file capability; no generic HTTP entry); the bootstrap takes no parameters; both handler types lead with the host's context; no entry's signature names a key or a binding")
 	return nil
 }
 
