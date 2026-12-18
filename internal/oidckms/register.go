@@ -204,12 +204,23 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 		Method:    "SHA-1 fingerprint of every non-leaf (CA) certificate in the chain the issuer address serves, leaf first; a chain of a single self-signed certificate contributes that certificate itself. RAM accepts at most 5. If the hosting's certificate chain changes, update the provider's fingerprints, or exchanges start failing.",
 		Reproduce: fmt.Sprintf("openssl s_client -connect %s:443 -servername %s -showcerts, split the served chain into PEM files leaf first, then for each CA certificate: openssl x509 -in <cert>.pem -noout -fingerprint -sha1, and remove the colons", issuerHost(cfg.IssuerURL), issuerHost(cfg.IssuerURL)),
 	}
+	// The trust policy's action is sts:AssumeRole, not the
+	// API's name: in RAM's policy language every role
+	// assumption, OIDC federation included, is the one action
+	// sts:AssumeRole, and a policy naming
+	// sts:AssumeRoleWithOIDC matches nothing. Measured in the
+	// Segment 27 real-cloud run on 2026-12-17: STS answered
+	// the exchange with AuthenticationFail.NoPermission
+	// (ImplicitDeny on the AssumeRolePolicy, diagnostic
+	// AuthAction sts:AssumeRole) until the role's policy
+	// carried sts:AssumeRole; with it, the same token
+	// exchanged successfully.
 	trustPolicy := map[string]any{
 		"Version": "1",
 		"Statement": []any{
 			map[string]any{
 				"Effect": "Allow",
-				"Action": "sts:AssumeRoleWithOIDC",
+				"Action": "sts:AssumeRole",
 				"Principal": map[string]any{
 					"Federated": []string{"acs:ram::<account-id>:oidc-provider/ratls-node"},
 				},

@@ -239,7 +239,7 @@ func TestRegistrationCompleteness(t *testing.T) {
 	// and the whole follow-on flow are present.
 	for _, want := range []string{
 		cfg.IssuerURL, ClientID, Subject,
-		"sts:AssumeRoleWithOIDC", "oidc:iss", "oidc:aud", "oidc:sub",
+		"sts:AssumeRole", "oidc:iss", "oidc:aud", "oidc:sub",
 		"kms:CreateClientKey", "kms:CreateKey", "kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey",
 		"sts:AssumeRoleWithWebIdentity",
 		"the business plugin's own configuration",
