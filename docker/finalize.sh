@@ -68,8 +68,7 @@ FINALIZE=1 bash docker/build.sh
 
 # Assemble the delivery bundle: the one file a run machine
 # receives. It carries exactly the finalized image file and its
-# checksum, the start script that runs it, the kernel step the
-# start script runs on the host first, and the measurement
+# checksum, the start script that runs it, and the measurement
 # record; no sources, no build scripts, nothing that refers
 # back to this repository.
 BUNDLE_STAGE=$(mktemp -d)
@@ -77,11 +76,9 @@ mkdir -p "$BUNDLE_STAGE/ratls-node-bundle"
 cp docker/dist/ratls-node.tar \
    docker/dist/ratls-node.tar.sha256 \
    docker/dist/start-node.sh \
-   docker/dist/update-kernel.sh \
    docker/dist/measurements.json \
    "$BUNDLE_STAGE/ratls-node-bundle/"
-chmod +x "$BUNDLE_STAGE/ratls-node-bundle/start-node.sh" \
-         "$BUNDLE_STAGE/ratls-node-bundle/update-kernel.sh"
+chmod +x "$BUNDLE_STAGE/ratls-node-bundle/start-node.sh"
 tar -czf docker/dist/ratls-node-bundle.tar.gz -C "$BUNDLE_STAGE" ratls-node-bundle
 rm -rf "$BUNDLE_STAGE"
 (cd docker/dist && sha256sum ratls-node-bundle.tar.gz > ratls-node-bundle.tar.gz.sha256)

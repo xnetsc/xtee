@@ -164,7 +164,7 @@ func TestOAuthVerifyValidGoogle(t *testing.T) {
 	f := newOAuthFixture(t)
 	tok := mintToken(t, f.googleKey, "google-1",
 		validClaims(googleIssuer, googleClientID, "user-google"))
-	uid, _, err := f.verifier.Verify(context.Background(), "google", tok)
+	uid, _, _, err := f.verifier.Verify(context.Background(), "google", tok)
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -177,7 +177,7 @@ func TestOAuthVerifyValidGoogle(t *testing.T) {
 	bound := validClaims(googleIssuer, googleClientID, "user-google")
 	bound["nonce"] = "binding-value"
 	tok = mintToken(t, f.googleKey, "google-1", bound)
-	_, nonce, err := f.verifier.Verify(context.Background(), "google", tok)
+	_, nonce, _, err := f.verifier.Verify(context.Background(), "google", tok)
 	if err != nil {
 		t.Fatalf("Verify with nonce: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestOAuthVerifyValidGoogleBareIssuer(t *testing.T) {
 	f := newOAuthFixture(t)
 	tok := mintToken(t, f.googleKey, "google-1",
 		validClaims("accounts.google.com", googleClientID, "user-google"))
-	if _, _, err := f.verifier.Verify(context.Background(), "google", tok); err != nil {
+	if _, _, _, err := f.verifier.Verify(context.Background(), "google", tok); err != nil {
 		t.Fatalf("Verify with bare issuer: %v", err)
 	}
 }
@@ -199,7 +199,7 @@ func TestOAuthVerifyValidApple(t *testing.T) {
 	f := newOAuthFixture(t)
 	tok := mintToken(t, f.appleKey, "apple-1",
 		validClaims(appleIssuer, appleClientID, "user-apple"))
-	uid, _, err := f.verifier.Verify(context.Background(), "apple", tok)
+	uid, _, _, err := f.verifier.Verify(context.Background(), "apple", tok)
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -266,7 +266,7 @@ func TestOAuthVerifyRejections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := f.verifier.Verify(context.Background(), tc.provider, tc.token); err == nil {
+			if _, _, _, err := f.verifier.Verify(context.Background(), tc.provider, tc.token); err == nil {
 				t.Fatalf("Verify(%s) succeeded, want error", tc.name)
 			}
 		})
@@ -289,13 +289,13 @@ func TestOAuthVerifyKeyAddedLater(t *testing.T) {
 	}
 	tok := mintToken(t, lateKey, "google-2",
 		validClaims(googleIssuer, googleClientID, "user-google"))
-	if _, _, err := f.verifier.Verify(context.Background(), "google", tok); err == nil {
+	if _, _, _, err := f.verifier.Verify(context.Background(), "google", tok); err == nil {
 		t.Fatal("Verify succeeded before the key was published, want error")
 	}
 	f.google.mu.Lock()
 	f.google.keys["google-2"] = lateKey
 	f.google.mu.Unlock()
-	uid, _, err := f.verifier.Verify(context.Background(), "google", tok)
+	uid, _, _, err := f.verifier.Verify(context.Background(), "google", tok)
 	if err != nil {
 		t.Fatalf("Verify after key publication: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestOAuthVerifyKeyRemovedStopsVerifying(t *testing.T) {
 
 	oldToken := mintToken(t, f.googleKey, "google-1",
 		validClaims(googleIssuer, googleClientID, "user-google"))
-	if _, _, err := f.verifier.Verify(ctx, "google", oldToken); err != nil {
+	if _, _, _, err := f.verifier.Verify(ctx, "google", oldToken); err != nil {
 		t.Fatalf("Verify with published key: %v", err)
 	}
 
@@ -611,12 +611,12 @@ func TestOAuthVerifyKeyRemovedStopsVerifying(t *testing.T) {
 	newKey := f.google.addKey(t, "google-2")
 	newToken := mintToken(t, newKey, "google-2",
 		validClaims(googleIssuer, googleClientID, "user-google"))
-	if _, _, err := f.verifier.Verify(ctx, "google", newToken); err != nil {
+	if _, _, _, err := f.verifier.Verify(ctx, "google", newToken); err != nil {
 		t.Fatalf("Verify with replacement key: %v", err)
 	}
 
 	// The removed key must no longer verify anything.
-	if _, _, err := f.verifier.Verify(ctx, "google", oldToken); err == nil {
+	if _, _, _, err := f.verifier.Verify(ctx, "google", oldToken); err == nil {
 		t.Fatal("Verify succeeded with a key the provider removed from its JWKS")
 	}
 }
@@ -635,7 +635,7 @@ func TestOAuthVerifyBogusKidFetchDamping(t *testing.T) {
 	for _, kid := range []string{"bogus-1", "bogus-2", "bogus-3"} {
 		tok := mintToken(t, otherKey, kid,
 			validClaims(googleIssuer, googleClientID, "user-google"))
-		if _, _, err := f.verifier.Verify(ctx, "google", tok); err == nil {
+		if _, _, _, err := f.verifier.Verify(ctx, "google", tok); err == nil {
 			t.Fatalf("Verify with kid %q succeeded, want error", kid)
 		}
 	}

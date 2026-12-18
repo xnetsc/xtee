@@ -12,7 +12,7 @@ import (
 // way.
 type SessionRepository interface {
 	Create(ctx context.Context, userID, provider string, key []byte) (*Session, error)
-	CreateWithID(ctx context.Context, id, userID, provider string, key []byte) (*Session, error)
+	CreateWithID(ctx context.Context, id, userID, provider string, key []byte, details *SessionDetails) (*Session, error)
 	Get(ctx context.Context, id string) (*Session, error)
 	Delete(ctx context.Context, id string) error
 	UpdateKey(ctx context.Context, id string, key []byte) error
@@ -231,8 +231,8 @@ func (c *CachedSessions) Create(ctx context.Context, userID, provider string, ke
 
 // CreateWithID stores a new session under the given id in the
 // database and caches it.
-func (c *CachedSessions) CreateWithID(ctx context.Context, id, userID, provider string, key []byte) (*Session, error) {
-	sess, err := c.Store.CreateWithID(ctx, id, userID, provider, key)
+func (c *CachedSessions) CreateWithID(ctx context.Context, id, userID, provider string, key []byte, details *SessionDetails) (*Session, error) {
+	sess, err := c.Store.CreateWithID(ctx, id, userID, provider, key, details)
 	if err != nil {
 		return nil, err
 	}

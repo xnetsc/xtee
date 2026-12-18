@@ -79,20 +79,61 @@ case "$PORT" in
   *[!0-9]*|"") echo "start-node-direct: --port \"$PORT\" is not a number" >&2; exit 2 ;;
 esac
 
-if [ -f ratls-node.tar ]; then
-  if [ -f ratls-node.tar.sha256 ]; then
-    sha256sum -c ratls-node.tar.sha256 >/dev/null 2>&1 || {
-      echo "start-node-direct: ratls-node.tar does not match ratls-node.tar.sha256; the image file is damaged or was replaced" >&2
-      exit 1
-    }
-  fi
-  docker load -i ratls-node.tar >/dev/null
-elif ! docker image inspect ratls-node:latest >/dev/null 2>&1; then
-  echo "start-node-direct: no ratls-node.tar in this directory and no ratls-node:latest image is loaded; bring the image file here first" >&2
+# The runner: Docker when a daemon answers, buildah where
+# none does (the same selection docker/build.sh makes for the
+# image builder), running the image under chroot isolation on
+# the host network. The buildah form differs from the Docker
+# form only where the missing daemon forces it: there is no
+# container network, so the gateway serves on port 3000 and
+# the raft listener on the advertised port, both directly on
+# the host, and the --port value has no effect; the mounts
+# are read-write, because a read-only bind mount cannot be
+# remounted under chroot isolation; the unconfined seccomp
+# profile the header describes is set as a security option
+# when the working container is created, instead of as a
+# docker run flag; and /etc/hosts is
+# supplied with the node's own raft host name in it, which
+# the daemon writes into a container's hosts file itself in
+# the Docker form.
+if docker info >/dev/null 2>&1; then
+  DRIVER=docker
+elif command -v buildah >/dev/null 2>&1; then
+  DRIVER=buildah
+  B="buildah --storage-driver vfs"
+else
+  echo "start-node-direct: no Docker daemon answers and buildah is not available; one of the two is needed to run the node image" >&2
   exit 1
 fi
 
-docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
+if [ "$DRIVER" = docker ]; then
+  if [ -f ratls-node.tar ]; then
+    if [ -f ratls-node.tar.sha256 ]; then
+      sha256sum -c ratls-node.tar.sha256 >/dev/null 2>&1 || {
+        echo "start-node-direct: ratls-node.tar does not match ratls-node.tar.sha256; the image file is damaged or was replaced" >&2
+        exit 1
+      }
+    fi
+    docker load -i ratls-node.tar >/dev/null
+  elif ! docker image inspect ratls-node:latest >/dev/null 2>&1; then
+    echo "start-node-direct: no ratls-node.tar in this directory and no ratls-node:latest image is loaded; bring the image file here first" >&2
+    exit 1
+  fi
+
+  docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
+else
+  if [ -f ratls-node.tar ]; then
+    if [ -f ratls-node.tar.sha256 ]; then
+      sha256sum -c ratls-node.tar.sha256 >/dev/null 2>&1 || {
+        echo "start-node-direct: ratls-node.tar does not match ratls-node.tar.sha256; the image file is damaged or was replaced" >&2
+        exit 1
+      }
+    fi
+    $B pull "docker-archive:$PWD/ratls-node.tar" >/dev/null
+  elif ! $B inspect --type image ratls-node:latest >/dev/null 2>&1; then
+    echo "start-node-direct: no ratls-node.tar in this directory and no ratls-node:latest image in buildah storage; bring the image file here first" >&2
+    exit 1
+  fi
+fi
 
 case "$DATA_DIR" in
   /*) ;;
@@ -112,6 +153,34 @@ if [ -n "$SOFT_NODE_FILE" ]; then
 fi
 
 echo "ratls-node: DIRECT test mode (no SGX protection)"
+if [ "$DRIVER" = buildah ]; then
+  HOSTS_FILE=$(mktemp)
+  {
+    echo "127.0.0.1 localhost"
+    echo "::1 localhost ip6-localhost ip6-loopback"
+    case "$RAFT_HOST" in
+      localhost|127.0.0.1) ;;
+      *) echo "127.0.0.1 $RAFT_HOST" ;;
+    esac
+  } > "$HOSTS_FILE"
+  $B rm "$NAME" >/dev/null 2>&1 || true
+  CTR=$($B from --security-opt seccomp=unconfined --name "$NAME" ratls-node:latest) || exit 1
+  if [ -n "$SOFT_NODE_FILE" ]; then
+    exec $B run --isolation chroot \
+      -e RATLS_MODE=direct \
+      -e RATLS_RAFT_ADV="$RAFT_ADV" \
+      -v "$DATA_DIR:/data" \
+      -v "$SOFT_NODE_FILE:/app/node.json" \
+      -v "$HOSTS_FILE:/etc/hosts" \
+      "$CTR" /app/run.sh
+  fi
+  exec $B run --isolation chroot \
+    -e RATLS_MODE=direct \
+    -e RATLS_RAFT_ADV="$RAFT_ADV" \
+    -v "$DATA_DIR:/data" \
+    -v "$HOSTS_FILE:/etc/hosts" \
+    "$CTR" /app/run.sh
+fi
 if [ -n "$SOFT_NODE_FILE" ]; then
   exec docker run --rm --name "$NAME" --network ratls-net \
     --security-opt seccomp=unconfined \

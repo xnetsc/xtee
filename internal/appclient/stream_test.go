@@ -42,11 +42,11 @@ func newFakeSessions() *fakeSessions {
 }
 
 func (f *fakeSessions) Create(_ context.Context, userID, provider string, key []byte) (*appgw.Session, error) {
-	return f.CreateWithID(context.Background(), "session-1", userID, provider, key)
+	return f.CreateWithID(context.Background(), "session-1", userID, provider, key, nil)
 }
 
-func (f *fakeSessions) CreateWithID(_ context.Context, id, userID, provider string, key []byte) (*appgw.Session, error) {
-	s := &appgw.Session{ID: id, UserID: userID, Provider: provider, Key: key, ExpiresAt: time.Now().Add(time.Hour).Unix()}
+func (f *fakeSessions) CreateWithID(_ context.Context, id, userID, provider string, key []byte, details *appgw.SessionDetails) (*appgw.Session, error) {
+	s := &appgw.Session{ID: id, UserID: userID, Provider: provider, Key: key, ExpiresAt: time.Now().Add(time.Hour).Unix(), Details: details}
 	f.mu.Lock()
 	f.byID[id] = s
 	f.mu.Unlock()

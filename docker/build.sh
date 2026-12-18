@@ -162,6 +162,23 @@ else
 fi
 echo "image builder: $DRIVER"
 
+if [ "$DRIVER" = buildah ]; then
+  # buildah stages the layers it commits through the system
+  # temp directory (TMPDIR, /var/tmp by default). Where that
+  # directory is a small tmpfs, committing a large stage
+  # fails with "no space left" even when the build's own
+  # filesystem has room, so the buildah form stages through
+  # a temp directory of the build's own, under the output
+  # directory: that directory is outside the build context
+  # (see .dockerignore), so the staging files cannot enter
+  # a stage that copies the whole tree. The directory is
+  # removed with the other staged inputs when the build
+  # ends (see the trap below).
+  mkdir -p "$DIST/.tmp"
+  TMPDIR=$PWD/$DIST/.tmp
+  export TMPDIR
+fi
+
 # build_target <stage> <tag>: build one Dockerfile stage into a
 # tagged image. The build log goes to stderr in both drivers
 # (buildx writes there itself; the buildah branch redirects),
@@ -263,7 +280,12 @@ fi
 (cd "$GRAMINE_TMP" && sha256sum -c "$GRAMINE_ASSET.sha256")
 rm -rf docker/.gramine
 mkdir -p docker/.gramine
-tar -xzf "$GRAMINE_TMP/$GRAMINE_ASSET" -C docker/.gramine
+# The staged tree is a build input, consumed by content: its
+# recorded file ownership is not part of the build, and
+# restoring it also fails outright on filesystems that refuse
+# ownership changes, so the extraction does not restore it.
+# File modes are unaffected.
+tar --no-same-owner -xzf "$GRAMINE_TMP/$GRAMINE_ASSET" -C docker/.gramine
 rm -rf "$GRAMINE_TMP"
 echo "patched Gramine: staged release $GRAMINE_TAG ($GRAMINE_ASSET, checksum verified)"
 
@@ -301,11 +323,11 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
 
 # Stage the host CA bundle so the image build can verify TLS
 # through the host's egress proxy. The staged inputs (the CA
-# bundle and the patched Gramine tree) are removed again when
-# the build ends.
+# bundle, the patched Gramine tree and the buildah temp
+# directory) are removed again when the build ends.
 mkdir -p docker/.ca
 cp /etc/ssl/certs/ca-certificates.crt docker/.ca/ca-certificates.crt
-trap 'rm -rf docker/.ca docker/.gramine' EXIT
+trap 'rm -rf docker/.ca docker/.gramine docker/dist/.tmp' EXIT
 
 # The contract artifact, the deployment payload and the
 # deployment tool all come out of the image build; extract

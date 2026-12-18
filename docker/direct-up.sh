@@ -26,6 +26,12 @@
 #     and the collateral documents are served by a small
 #     container the driver starts, at the paths the verifier
 #     fetches them from.
+#   - in the buildah form, the node's time: a small responder
+#     the driver starts on the host's 127.0.0.1:123, answering
+#     with the host clock, and the setup calls name it as the
+#     node's only NTP server, because the public servers are
+#     not reachable from every machine that form runs on. The
+#     Docker form keeps the configured NTP servers.
 #   - the start parameters of the node are taken from the first
 #     entry of the .env node list.
 #
@@ -58,12 +64,58 @@ COLLATERAL_NODE=http://ratls-direct-collateral:8651
 NODE_IMAGE=node:24-bookworm-slim
 CHAIN_CONTAINER=ratls-direct-chain
 COLLATERAL_CONTAINER=ratls-direct-collateral
+SNTP_CONTAINER=ratls-direct-sntp
 
-command -v docker >/dev/null 2>&1 || {
+# The runner: Docker when a daemon answers, buildah where
+# none does (the same selection docker/build.sh makes for
+# the image builder). In the buildah form the chain, the
+# collateral endpoint and the node run as buildah chroot
+# processes on the host network instead of containers on a
+# bridge network: the addresses the Docker form reaches by
+# container name are host addresses then, and the state the
+# Docker form reads back from the daemon (which containers
+# run, which host port the chain published, container logs)
+# is kept in files in the work directory instead (chain.pid,
+# chain.port, chain.log, collateral.pid, collateral.log,
+# node.pid). With a daemon answering, every step below is
+# the Docker form unchanged.
+if docker info >/dev/null 2>&1; then
+  DRIVER=docker
+elif command -v buildah >/dev/null 2>&1; then
+  DRIVER=buildah
+  B="buildah --storage-driver vfs"
+  RPC_NODE=$RPC_HOST
+  COLLATERAL_NODE=http://127.0.0.1:8651
+else
   echo "direct-up: docker is not available on this machine; the local test mode needs docker" >&2
   exit 1
-}
+fi
 mkdir -p "$WORK"
+
+# The chain installs its npm packages when it starts. On a
+# machine whose egress goes through a proxy named in the
+# environment, a container on a bridge network would use
+# the machine's network as it is, so only the buildah form
+# (which shares the host network) passes the proxy variables
+# in, by name, taking the values from this script's own
+# environment.
+PROXY_ARGS=""
+CA_ARGS=""
+if [ "$DRIVER" = buildah ]; then
+  for v in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY; do
+    if [ -n "$(printenv "$v" 2>/dev/null)" ]; then
+      PROXY_ARGS="$PROXY_ARGS -e $v"
+    fi
+  done
+  # The image build stages the host CA bundle into the
+  # build for the same npm download (see the Dockerfile:
+  # the bundle lets TLS verify through the build machine's
+  # egress proxy, and Node does not read the system CA
+  # store by default). The chain runs the stock node image,
+  # so the buildah form mounts the bundle and names it the
+  # same way.
+  CA_ARGS="-v /etc/ssl/certs/ca-certificates.crt:/usr/local/share/ca-certificates/host-egress-ca.crt -e NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/host-egress-ca.crt"
+fi
 
 set_env() {
   # set_env KEY VALUE: replace the KEY= line of ./.env, or append
@@ -97,6 +149,7 @@ bash docker/build.sh
 # happens to answer on the host port cannot stand in for it.
 # When the host port is taken, the container publishes a
 # different host port; inside the network it is always 8545.
+if [ "$DRIVER" = docker ]; then
 docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
 if docker ps --format '{{.Names}}' | grep -qx "$CHAIN_CONTAINER"; then
   HOST_PORT=$(docker port "$CHAIN_CONTAINER" 8545 | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p' | head -n 1)
@@ -119,6 +172,34 @@ else
     -w /contracts "$NODE_IMAGE" \
     sh -c "npm install --no-audit --no-fund && npx hardhat node --hostname 0.0.0.0 --port 8545" >/dev/null
 fi
+else
+if [ -f "$WORK/chain.pid" ] && kill -0 "$(cat "$WORK/chain.pid")" 2>/dev/null && [ -f "$WORK/chain.port" ]; then
+  HOST_PORT=$(cat "$WORK/chain.port")
+  RPC_HOST="http://127.0.0.1:$HOST_PORT"
+  RPC_NODE=$RPC_HOST
+  echo "direct-up: the local chain process is already running (host port $HOST_PORT)"
+else
+  HOST_PORT=8545
+  if [ -n "$(chain_id_now)" ]; then
+    HOST_PORT=18545
+    echo "direct-up: port 8545 is taken by another service; the local chain publishes $HOST_PORT on the host instead"
+  fi
+  RPC_HOST="http://127.0.0.1:$HOST_PORT"
+  RPC_NODE=$RPC_HOST
+  echo "direct-up: starting the repository's Hardhat local chain"
+  mkdir -p "$WORK/node-modules"
+  $B rm "$CHAIN_CONTAINER" >/dev/null 2>&1 || true
+  $B from --name "$CHAIN_CONTAINER" "$NODE_IMAGE" >/dev/null
+  setsid nohup $B run --isolation chroot $PROXY_ARGS $CA_ARGS \
+    -v "$ROOT/contracts:/contracts" \
+    -v "$ROOT/$WORK/node-modules:/contracts/node_modules" \
+    "$CHAIN_CONTAINER" \
+    sh -c "cd /contracts && npm install --no-audit --no-fund && npx hardhat node --hostname 0.0.0.0 --port $HOST_PORT" \
+    > "$WORK/chain.log" 2>&1 &
+  echo $! > "$WORK/chain.pid"
+  printf '%s\n' "$HOST_PORT" > "$WORK/chain.port"
+fi
+fi
 waited=0
 while :; do
   case "$(chain_id_now)" in
@@ -130,7 +211,11 @@ while :; do
   esac
   if [ "$waited" -ge 600 ]; then
     echo "direct-up: the local chain did not come up within 600 seconds; its last log lines:" >&2
-    docker logs --tail 20 "$CHAIN_CONTAINER" >&2 || true
+    if [ "$DRIVER" = docker ]; then
+      docker logs --tail 20 "$CHAIN_CONTAINER" >&2 || true
+    else
+      tail -n 20 "$WORK/chain.log" >&2 || true
+    fi
     exit 1
   fi
   sleep 5; waited=$((waited + 5))
@@ -163,6 +248,8 @@ CONTRACT_ADDR=$(env_value CONTRACT_ADDR)
 # rendered into the manifest (and written into the contract)
 # use those names; the host-side tools above and below keep
 # using the host-side addresses given to them as parameters.
+# In the buildah form the two variables hold the host
+# addresses instead (see the runner selection above).
 set_env REGISTRY_RPC "$RPC_NODE"
 set_env COLLATERAL_URL "$COLLATERAL_NODE"
 
@@ -185,9 +272,22 @@ MEASUREMENT=$(cat "$WORK/measurement")
 
 # --- the collateral endpoint --------------------------------------
 if [ "$AUTHORITY_FRESH" = "1" ]; then
-  docker rm -f "$COLLATERAL_CONTAINER" >/dev/null 2>&1 || true
+  if [ "$DRIVER" = docker ]; then
+    docker rm -f "$COLLATERAL_CONTAINER" >/dev/null 2>&1 || true
+  elif [ -f "$WORK/collateral.pid" ]; then
+    kill "$(cat "$WORK/collateral.pid")" 2>/dev/null || true
+    rm -f "$WORK/collateral.pid"
+  fi
 fi
-if ! docker ps --format '{{.Names}}' | grep -qx "$COLLATERAL_CONTAINER"; then
+COLLATERAL_RUNNING=0
+if [ "$DRIVER" = docker ]; then
+  if docker ps --format '{{.Names}}' | grep -qx "$COLLATERAL_CONTAINER"; then
+    COLLATERAL_RUNNING=1
+  fi
+elif [ -f "$WORK/collateral.pid" ] && kill -0 "$(cat "$WORK/collateral.pid")" 2>/dev/null; then
+  COLLATERAL_RUNNING=1
+fi
+if [ "$COLLATERAL_RUNNING" = "0" ]; then
   cat > "$WORK/collateral-server.js" <<'EOF'
 // Serves the software platform's collateral documents at the
 // paths the verifier fetches them from, in the response shapes
@@ -215,12 +315,23 @@ http.createServer((req, res) => {
   res.end(fs.readFileSync(dir + '/' + route[0]));
 }).listen(8651, '0.0.0.0');
 EOF
-  docker rm -f "$COLLATERAL_CONTAINER" >/dev/null 2>&1 || true
-  docker run -d --name "$COLLATERAL_CONTAINER" --network ratls-net \
-    -p 8651:8651 \
-    -v "$ROOT/$WORK/authority/collateral:/collateral:ro" \
-    -v "$ROOT/$WORK/collateral-server.js:/server.js:ro" \
-    "$NODE_IMAGE" node /server.js >/dev/null
+  if [ "$DRIVER" = docker ]; then
+    docker rm -f "$COLLATERAL_CONTAINER" >/dev/null 2>&1 || true
+    docker run -d --name "$COLLATERAL_CONTAINER" --network ratls-net \
+      -p 8651:8651 \
+      -v "$ROOT/$WORK/authority/collateral:/collateral:ro" \
+      -v "$ROOT/$WORK/collateral-server.js:/server.js:ro" \
+      "$NODE_IMAGE" node /server.js >/dev/null
+  else
+    $B rm "$COLLATERAL_CONTAINER" >/dev/null 2>&1 || true
+    $B from --name "$COLLATERAL_CONTAINER" "$NODE_IMAGE" >/dev/null
+    setsid nohup $B run --isolation chroot \
+      -v "$ROOT/$WORK/authority/collateral:/collateral" \
+      -v "$ROOT/$WORK/collateral-server.js:/server.js" \
+      "$COLLATERAL_CONTAINER" node /server.js \
+      > "$WORK/collateral.log" 2>&1 &
+    echo $! > "$WORK/collateral.pid"
+  fi
   waited=0
   while :; do
     if curl -s -m 3 -o /dev/null "http://127.0.0.1:8651/sgx/certification/v4/qe/identity"; then
@@ -228,12 +339,84 @@ EOF
     fi
     if [ "$waited" -ge 60 ]; then
       echo "direct-up: the collateral endpoint did not come up within 60 seconds; its last log lines:" >&2
-      docker logs --tail 20 "$COLLATERAL_CONTAINER" >&2 || true
+      if [ "$DRIVER" = docker ]; then
+        docker logs --tail 20 "$COLLATERAL_CONTAINER" >&2 || true
+      else
+        tail -n 20 "$WORK/collateral.log" >&2 || true
+      fi
       exit 1
     fi
     sleep 2; waited=$((waited + 2))
   done
   echo "direct-up: collateral endpoint is up"
+fi
+
+# --- the local time source (buildah form only) ------------------
+# The node's clock gate opens only after an NTP answer, the
+# contract candidate check probes the named servers the same
+# way, and the public servers do not answer from every machine
+# the buildah form runs on, so in this form the driver supplies
+# the time itself, like everything else it supplies: a small
+# responder on the host's 127.0.0.1:123 answering with the host
+# clock, and the setup calls below name 127.0.0.1 as the node's
+# only NTP server. The responder's replies go out on a
+# connected socket: this class of machine refuses the
+# destination-carrying send (sendto) for ordinary processes
+# and lets a connected socket's send through, which is also
+# why an NTP client here can ask but a plain responder cannot
+# answer.
+if [ "$DRIVER" = buildah ]; then
+  SNTP_RUNNING=0
+  if [ -f "$WORK/sntp.pid" ] && kill -0 "$(cat "$WORK/sntp.pid")" 2>/dev/null; then
+    SNTP_RUNNING=1
+  fi
+  if [ "$SNTP_RUNNING" = "0" ]; then
+    cat > "$WORK/sntp-server.js" <<'EOF'
+// Minimal SNTP responder: answers a client's 48-byte request
+// with the host clock in NTP wire format. Replies go out on a
+// connected socket bound to the same port: this machine
+// refuses destination-carrying sends (sendto) for ordinary
+// processes, while sends on a connected socket pass, which is
+// also why NTP clients here can ask but a plain responder
+// cannot answer.
+const dgram = require('dgram');
+const EPOCH = 2208988800; // seconds between 1900 and 1970
+function stamp(buf, off, ms) {
+  buf.writeUInt32BE((Math.floor(ms / 1000) + EPOCH) >>> 0, off);
+  buf.writeUInt32BE(Math.floor((ms % 1000) / 1000 * 4294967296) >>> 0, off + 4);
+}
+const srv = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+srv.on('message', (msg, rinfo) => {
+  if (msg.length < 48) return;
+  const recv = Date.now();
+  const out = Buffer.alloc(48);
+  out[0] = 0x24; // LI 0, version 4, mode 4 (server)
+  out[1] = 1;    // stratum 1
+  msg.copy(out, 24, 40, 48); // originate = the client's transmit stamp
+  stamp(out, 16, recv);      // reference
+  stamp(out, 32, recv);      // receive
+  stamp(out, 40, Date.now()); // transmit
+  const reply = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  reply.bind(123, '127.0.0.1', () => {
+    reply.connect(rinfo.port, rinfo.address, () => {
+      reply.send(out, (e) => {
+        if (e) console.log('send error', e.code || e.message);
+        reply.close();
+      });
+    });
+  });
+});
+srv.bind(123, '0.0.0.0');
+EOF
+    $B rm "$SNTP_CONTAINER" >/dev/null 2>&1 || true
+    $B from --name "$SNTP_CONTAINER" "$NODE_IMAGE" >/dev/null
+    setsid nohup $B run --isolation chroot \
+      -v "$ROOT/$WORK/sntp-server.js:/server.js" \
+      "$SNTP_CONTAINER" node /server.js \
+      > "$WORK/sntp.log" 2>&1 &
+    echo $! > "$WORK/sntp.pid"
+    echo "direct-up: local time responder is up (127.0.0.1:123)"
+  fi
 fi
 
 # --- build (second pass: the deployed values are rendered in) ---
@@ -242,6 +425,11 @@ bash docker/build.sh
 
 # --- the setup calls ----------------------------------------------
 . ./.env
+# In the buildah form the node's only NTP server is the
+# driver's own responder (see the local time source above).
+if [ "$DRIVER" = buildah ]; then
+  NTP_SERVERS=127.0.0.1
+fi
 printf '{"node": "%s"}\n' "$MEASUREMENT" > "$WORK/measurements.json"
 docker/dist/contract-calls calls \
   --contract-addr "$CONTRACT_ADDR" --chain-id "$CHAIN_ID" \
@@ -273,14 +461,35 @@ if [ -z "$RAFT_ADV" ]; then
   exit 1
 fi
 RAFT_HOST=${RAFT_ADV%%:*}
-docker rm -f "$RAFT_HOST" >/dev/null 2>&1 || true
+if [ "$DRIVER" = docker ]; then
+  docker rm -f "$RAFT_HOST" >/dev/null 2>&1 || true
+elif [ -f "$WORK/node.pid" ]; then
+  OLD_NODE_PID=$(cat "$WORK/node.pid")
+  kill "$OLD_NODE_PID" 2>/dev/null || true
+  waited_stop=0
+  while kill -0 "$OLD_NODE_PID" 2>/dev/null && [ "$waited_stop" -lt 10 ]; do
+    sleep 1; waited_stop=$((waited_stop + 1))
+  done
+  rm -f "$WORK/node.pid"
+fi
 echo "direct-up: starting node $RAFT_ADV"
-nohup ./docker/start-node-direct.sh \
-  --raft-adv "$RAFT_ADV" \
-  --data-dir "$ROOT/$WORK/node-data" \
-  --port 3000 --name "$RAFT_HOST" \
-  --soft-node-file "$ROOT/$WORK/authority/node-node.json" \
-  > "$WORK/node.log" 2>&1 &
+if [ "$DRIVER" = docker ]; then
+  nohup ./docker/start-node-direct.sh \
+    --raft-adv "$RAFT_ADV" \
+    --data-dir "$ROOT/$WORK/node-data" \
+    --port 3000 --name "$RAFT_HOST" \
+    --soft-node-file "$ROOT/$WORK/authority/node-node.json" \
+    > "$WORK/node.log" 2>&1 &
+else
+  setsid nohup ./docker/start-node-direct.sh \
+    --raft-adv "$RAFT_ADV" \
+    --data-dir "$ROOT/$WORK/node-data" \
+    --port 3000 --name "$RAFT_HOST" \
+    --soft-node-file "$ROOT/$WORK/authority/node-node.json" \
+    > "$WORK/node.log" 2>&1 &
+  echo $! > "$WORK/node.pid"
+fi
+NODE_PID=$!
 
 waited=0
 seen=0
@@ -293,12 +502,22 @@ while :; do
   # running and is then gone: before its first appearance the
   # start script is still loading and inspecting the image,
   # which is not a stop.
-  if docker ps --format '{{.Names}}' | grep -qx "$RAFT_HOST"; then
-    seen=1
-  elif [ "$seen" -eq 1 ]; then
-    echo "direct-up: the node container stopped before serving; its log tail:" >&2
-    tail -n 30 "$WORK/node.log" >&2 || true
-    exit 1
+  if [ "$DRIVER" = docker ]; then
+    if docker ps --format '{{.Names}}' | grep -qx "$RAFT_HOST"; then
+      seen=1
+    elif [ "$seen" -eq 1 ]; then
+      echo "direct-up: the node container stopped before serving; its log tail:" >&2
+      tail -n 30 "$WORK/node.log" >&2 || true
+      exit 1
+    fi
+  else
+    if kill -0 "$NODE_PID" 2>/dev/null; then
+      seen=1
+    elif [ "$seen" -eq 1 ]; then
+      echo "direct-up: the node process stopped before serving; its log tail:" >&2
+      tail -n 30 "$WORK/node.log" >&2 || true
+      exit 1
+    fi
   fi
   if [ "$waited" -ge 300 ]; then
     echo "direct-up: the node did not serve within 300 seconds; its log tail:" >&2
@@ -308,6 +527,7 @@ while :; do
   sleep 3; waited=$((waited + 3))
 done
 
+if [ "$DRIVER" = docker ]; then
 cat <<EOF
 direct-up: the local test node is serving.
 
@@ -327,3 +547,28 @@ Stop the node with: docker rm -f $RAFT_HOST
 Stop the local chain and the collateral endpoint with:
   docker rm -f $CHAIN_CONTAINER $COLLATERAL_CONTAINER
 EOF
+else
+cat <<EOF
+direct-up: the local test node is serving.
+
+  node        $RAFT_ADV, process $(cat "$WORK/node.pid")
+  gateway     http://127.0.0.1:3000
+  contract    $CONTRACT_ADDR on the local chain (id $CHAIN_ID)
+  node log    $WORK/node.log
+  work dir    $WORK (key, authority, setup calls, node data)
+
+This run used the buildah form (no Docker daemon answered):
+the chain, the collateral endpoint and the node are
+processes sharing the host network, so their ports are the
+host's own and a further node cannot share this machine in
+this form. Their process ids are recorded in $WORK/chain.pid,
+$WORK/collateral.pid, $WORK/sntp.pid and $WORK/node.pid.
+
+Stop the node with: kill $(cat "$WORK/node.pid")
+Stop the local chain, the collateral endpoint and the local
+time responder with:
+  kill $(cat "$WORK/chain.pid")
+  kill $(cat "$WORK/collateral.pid")
+  kill $(cat "$WORK/sntp.pid")
+EOF
+fi

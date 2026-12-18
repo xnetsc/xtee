@@ -25,6 +25,55 @@ type Session struct {
 	Provider  string
 	Key       []byte
 	ExpiresAt int64 // Unix seconds
+	// Details is the detailed verified identity information of
+	// the login that established the session, stored in the
+	// session's record at creation and deleted with it: the
+	// facts the host verified (or read from the contract
+	// registration) at login, in the shape SessionDetails
+	// defines. It is nil for a session created without details
+	// (no production login creates one: both login methods
+	// pass theirs).
+	Details *SessionDetails
+}
+
+// SessionDetails is the detailed verified identity information
+// stored in a session's record: what the framework's client
+// information query (see the plugin contract) reads back. It
+// holds exactly the facts the host established at login and
+// nothing else: nothing a client merely presented, nothing
+// derived at query time. Exactly one of its two method parts
+// is set, the one matching the session's login method.
+type SessionDetails struct {
+	// OAuth is set for a session an OAuth login established:
+	// the verified claim set of the ID token.
+	OAuth *OAuthDetails `json:"oauth,omitempty"`
+	// Pubkey is set for a session a public-key login
+	// established: the login key's registration facts.
+	Pubkey *PubkeyDetails `json:"pubkey,omitempty"`
+}
+
+// OAuthDetails is the OAuth part of SessionDetails: the claim
+// set of the ID token the host verified at login, carried as
+// the token carried it (subject, issuer, and whatever further
+// claims the token held). The verifier produced it only after
+// the token's signature, issuer, audience and expiry all
+// checked out, so every claim in it is one the provider
+// attested and the host verified the attestation of.
+type OAuthDetails struct {
+	Claims map[string]any `json:"claims"`
+}
+
+// PubkeyDetails is the public-key part of SessionDetails: the
+// facts of the login key's contract registration, read under
+// the key's hash at login. KeyHash is the SHA-256 hash of the
+// login public key in the 0x-prefixed hex form that is also
+// the session's user id (LoginUserID), KeyType the key's
+// registered type, and KemTypes the session key-negotiation
+// types the registration records for the key.
+type PubkeyDetails struct {
+	KeyHash  string   `json:"keyHash"`
+	KeyType  string   `json:"keyType"`
+	KemTypes []string `json:"kemTypes"`
 }
 
 // SessionStore persists sessions in the database.
@@ -51,7 +100,8 @@ const sessionSchema = `CREATE TABLE IF NOT EXISTS app_sessions (
 	user_id TEXT NOT NULL,
 	provider TEXT NOT NULL,
 	session_key TEXT NOT NULL,
-	expires_at INTEGER NOT NULL
+	expires_at INTEGER NOT NULL,
+	details TEXT NOT NULL DEFAULT ''
 )`
 
 // sequenceSchema holds the in-window replay records of a session:
@@ -82,6 +132,37 @@ func (s *SessionStore) EnsureSchema(ctx context.Context) error {
 			return err
 		}
 	}
+	return s.ensureDetailsColumn(ctx)
+}
+
+// ensureDetailsColumn adds the details column to a session
+// table created before the column existed: CREATE TABLE IF
+// NOT EXISTS leaves an existing table's shape alone, so a
+// database from an earlier deployment has no details column
+// until this adds it. The table's own column list is the
+// judge: when details already stands in it, nothing happens.
+// Rows the earlier shape wrote read back with no details,
+// which is the truth about them: their logins recorded none.
+func (s *SessionStore) ensureDetailsColumn(ctx context.Context) error {
+	_, rows, err := s.DB.Query(ctx, `PRAGMA table_info(app_sessions)`)
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if name, _ := r[1].(string); name == "details" {
+			return nil
+		}
+	}
+	if err := s.DB.Execute(ctx, `ALTER TABLE app_sessions ADD COLUMN details TEXT NOT NULL DEFAULT ''`); err != nil {
+		// Two hosts starting against the same database can
+		// both judge the column missing and both add it; the
+		// loser's add names the column a duplicate, which is
+		// the state it wanted anyway.
+		if strings.Contains(err.Error(), "duplicate column name") {
+			return nil
+		}
+		return err
+	}
 	return nil
 }
 
@@ -100,21 +181,37 @@ func (s *SessionStore) Create(ctx context.Context, userID, provider string, key 
 	if err != nil {
 		return nil, err
 	}
-	return s.CreateWithID(ctx, id, userID, provider, key)
+	return s.CreateWithID(ctx, id, userID, provider, key, nil)
 }
 
-// CreateWithID stores a new session under the given id.
-func (s *SessionStore) CreateWithID(ctx context.Context, id, userID, provider string, key []byte) (*Session, error) {
+// CreateWithID stores a new session under the given id. The
+// details are the login's verified identity information (see
+// SessionDetails): they are marshalled into the session's own
+// record in the same insert that creates the session, so the
+// record holds them from the session's first moment and they
+// are deleted with it, never stored apart from it and never
+// added to it later. A nil details stores the empty form: the
+// session has no detailed information recorded.
+func (s *SessionStore) CreateWithID(ctx context.Context, id, userID, provider string, key []byte, details *SessionDetails) (*Session, error) {
 	sess := &Session{
 		ID:        id,
 		UserID:    userID,
 		Provider:  provider,
 		Key:       key,
 		ExpiresAt: s.now().Add(s.TTL).Unix(),
+		Details:   details,
+	}
+	detailsJSON := ""
+	if details != nil {
+		raw, err := json.Marshal(details)
+		if err != nil {
+			return nil, fmt.Errorf("encode session details: %w", err)
+		}
+		detailsJSON = string(raw)
 	}
 	err := s.DB.Execute(ctx,
-		`INSERT INTO app_sessions (session_id, user_id, provider, session_key, expires_at) VALUES (?, ?, ?, ?, ?)`,
-		sess.ID, sess.UserID, sess.Provider, base64.StdEncoding.EncodeToString(sess.Key), sess.ExpiresAt)
+		`INSERT INTO app_sessions (session_id, user_id, provider, session_key, expires_at, details) VALUES (?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.UserID, sess.Provider, base64.StdEncoding.EncodeToString(sess.Key), sess.ExpiresAt, detailsJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +222,7 @@ func (s *SessionStore) CreateWithID(ctx context.Context, id, userID, provider st
 // reported as missing.
 func (s *SessionStore) Get(ctx context.Context, id string) (*Session, error) {
 	_, rows, err := s.DB.Query(ctx,
-		`SELECT user_id, provider, session_key, expires_at FROM app_sessions WHERE session_id = ?`, id)
+		`SELECT user_id, provider, session_key, expires_at, details FROM app_sessions WHERE session_id = ?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -140,6 +237,13 @@ func (s *SessionStore) Get(ctx context.Context, id string) (*Session, error) {
 	sess.Key, err = base64.StdEncoding.DecodeString(keyStr)
 	if err != nil {
 		return nil, fmt.Errorf("decode stored session key: %w", err)
+	}
+	if detailsStr, _ := r[4].(string); detailsStr != "" {
+		var details SessionDetails
+		if err := json.Unmarshal([]byte(detailsStr), &details); err != nil {
+			return nil, fmt.Errorf("decode stored session details: %w", err)
+		}
+		sess.Details = &details
 	}
 	switch e := r[3].(type) {
 	case float64:

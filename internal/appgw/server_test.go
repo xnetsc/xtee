@@ -16,11 +16,16 @@ import (
 // stubDB is an in-memory DBClient that understands only the session
 // store's statements, including the replay tables: sequence inserts
 // enforce the (session_id, seq) primary key with a constraint
-// error, exactly as the database does.
+// error, exactly as the database does. A session row is
+// {user_id, provider, session_key, expires_at, details}.
+// noDetailsColumn models a session table created before the
+// details column existed: PRAGMA reports the column missing,
+// inserts naming it fail, and the store's ALTER adds it.
 type stubDB struct {
-	sessions   map[string][]any
-	seqs       map[string]map[int64]int64 // session id -> seq -> arrived_at
-	watermarks map[string]int64
+	sessions        map[string][]any
+	seqs            map[string]map[int64]int64 // session id -> seq -> arrived_at
+	watermarks      map[string]int64
+	noDetailsColumn bool
 }
 
 func (s *stubDB) seqMap(id string) map[int64]int64 {
@@ -77,9 +82,18 @@ func (s *stubDB) Execute(_ context.Context, sql string, params ...any) error {
 	case strings.HasPrefix(sql, "DELETE FROM app_session_replay"):
 		delete(s.watermarks, params[0].(string))
 		return nil
+	case strings.HasPrefix(sql, "ALTER TABLE app_sessions ADD COLUMN"):
+		if !s.noDetailsColumn {
+			return fmt.Errorf("duplicate column name: details")
+		}
+		s.noDetailsColumn = false
+		return nil
 	case strings.HasPrefix(sql, "INSERT INTO app_sessions"):
+		if s.noDetailsColumn {
+			return fmt.Errorf("table app_sessions has no column named details")
+		}
 		id := params[0].(string)
-		s.sessions[id] = []any{params[1], params[2], params[3], params[4]}
+		s.sessions[id] = []any{params[1], params[2], params[3], params[4], params[5]}
 		return nil
 	case strings.HasPrefix(sql, "UPDATE app_sessions"):
 		row := s.sessions[params[1].(string)]
@@ -136,12 +150,34 @@ func (s *stubDB) Query(_ context.Context, sql string, params ...any) ([]string, 
 			}
 		}
 		return nil, rows, nil
-	case strings.HasPrefix(sql, "SELECT user_id, provider, session_key, expires_at FROM app_sessions"):
+	case strings.HasPrefix(sql, "SELECT user_id, provider, session_key, expires_at, details FROM app_sessions"):
+		if s.noDetailsColumn {
+			return nil, nil, fmt.Errorf("no such column: details")
+		}
 		row, ok := s.sessions[params[0].(string)]
 		if !ok {
 			return nil, nil, nil
 		}
+		// A row written before the details column existed has
+		// no fifth element; the database answers the column's
+		// default for it.
+		if len(row) < 5 {
+			padded := make([]any, 5)
+			copy(padded, row)
+			padded[4] = ""
+			row = padded
+		}
 		return nil, [][]any{row}, nil
+	case strings.HasPrefix(sql, "PRAGMA table_info(app_sessions)"):
+		cols := []string{"session_id", "user_id", "provider", "session_key", "expires_at"}
+		if !s.noDetailsColumn {
+			cols = append(cols, "details")
+		}
+		var rows [][]any
+		for i, name := range cols {
+			rows = append(rows, []any{float64(i), name, "TEXT", float64(0), nil, float64(0)})
+		}
+		return []string{"cid", "name", "type", "notnull", "dflt_value", "pk"}, rows, nil
 	case strings.HasPrefix(sql, "SELECT watermark FROM app_session_replay"):
 		wm, ok := s.watermarks[params[0].(string)]
 		if !ok {

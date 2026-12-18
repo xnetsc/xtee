@@ -168,7 +168,7 @@ func TestCachedSessionsUpdateKeyReflected(t *testing.T) {
 func TestCachedSessionsCreateServedFromCache(t *testing.T) {
 	cached, _, counting, _ := newCachedSessions(time.Hour)
 	ctx := context.Background()
-	sess, err := cached.CreateWithID(ctx, "sess-fixed", "user-9", "apple", cacheTestKey)
+	sess, err := cached.CreateWithID(ctx, "sess-fixed", "user-9", "apple", cacheTestKey, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
