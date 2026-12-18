@@ -449,7 +449,12 @@ func setupJWT(t *testing.T) *jwtTestSetup {
 		t.Fatal(err)
 	}
 	issuer := oidckms.NewIssuer(cfg, store)
-	if _, err := issuer.CreateKey(context.Background()); err != nil {
+	// The fixture's fake cloud verifies the RSA form (it
+	// models the Segment 27 cloud shape), so the fixture
+	// creates its issuer key under rsa_pkcs1_sha256, naming
+	// the algorithm at creation as a leader would from the
+	// contract entry.
+	if _, err := issuer.CreateKey(context.Background(), "rsa_pkcs1_sha256"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := issuer.PublishArtifacts(context.Background()); err != nil {

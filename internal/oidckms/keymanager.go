@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+// SigningAlgSource returns the signing algorithm the
+// contract's configuration names in the adopted state: the
+// value and whether an entry is present. It is the key
+// manager's one read of the contract's signing algorithm
+// entry (ratls.config.oidcSigningAlg), wired by the host to
+// the contract follower's adopted-configuration read.
+type SigningAlgSource func(ctx context.Context) (string, bool, error)
+
 // KeyManager drives the signing key's one lifecycle event:
 // its creation. The key's life is creation only (user
 // ruling, 2026-12-17): the leader generates it once, it is
@@ -17,6 +25,16 @@ import (
 // signing itself is a local read of that state on every
 // node. Nothing here touches a cloud: what a token is spent
 // on is the business plugin's own work.
+//
+// The creation fixes the signing algorithm with the key
+// (user rulings, 2026-12-18): the leader creating the key
+// reads the algorithm from SigningAlgSource — the contract's
+// ratls.config.oidcSigningAlg entry, through the node's
+// contract-following channel — or DefaultSigningAlgorithm
+// when the contract carries no entry, and the created state
+// carries that algorithm from then on. The source is read
+// only at that moment: afterwards its value has no effect on
+// the standing key, and a difference is logged, not acted on.
 type KeyManager struct {
 	cfg    *Config
 	issuer *Issuer
@@ -26,6 +44,14 @@ type KeyManager struct {
 	// treats as not leading: creation on unknown leadership is
 	// exactly what the leader rule forbids.
 	IsLeader func(ctx context.Context) (bool, error)
+
+	// SigningAlgSource is the manager's read of the contract's
+	// signing algorithm entry. It is consulted at the key's
+	// creation only (and, once a key stands, to log a
+	// divergence from the standing key's algorithm). A nil
+	// source means no contract channel is wired, and creation
+	// uses the default.
+	SigningAlgSource SigningAlgSource
 
 	Now func() time.Time
 
@@ -81,6 +107,26 @@ func (m *KeyManager) leader(ctx context.Context) bool {
 	return leader
 }
 
+// creationAlgorithm resolves the algorithm a creation now
+// would use: the contract entry's value when the source
+// names one, the default when it does not. A source error is
+// the caller's to refuse on: creating under a guessed
+// algorithm while the contract's value is unreadable would
+// fix the wrong algorithm into the key for its whole life.
+func (m *KeyManager) creationAlgorithm(ctx context.Context) (string, error) {
+	if m.SigningAlgSource == nil {
+		return DefaultSigningAlgorithm, nil
+	}
+	alg, ok, err := m.SigningAlgSource(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return DefaultSigningAlgorithm, nil
+	}
+	return alg, nil
+}
+
 // Step runs one key-lifecycle pass. Waiting states are not
 // errors; they are reported through status and the pass
 // returns nil.
@@ -94,15 +140,29 @@ func (m *KeyManager) Step(ctx context.Context) error {
 			m.status("waiting: the leader creates the issuer signing key")
 			return nil
 		}
-		kid, err := m.issuer.CreateKey(ctx)
+		alg, err := m.creationAlgorithm(ctx)
+		if err != nil {
+			return fmt.Errorf("read the contract's signing algorithm entry for the creation: %w", err)
+		}
+		kid, err := m.issuer.CreateKey(ctx, alg)
 		if err != nil {
 			return err
 		}
-		m.logf("oidc-kms: issuer signing key created by the leader, kid %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information)", kid)
+		m.logf("oidc-kms: issuer signing key created by the leader under %s, kid %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information)", alg, kid)
 		m.changed()
 		return nil
 	}
 
+	// The key stands, and its state row's algorithm governs.
+	// A contract value that now differs is recorded once per
+	// distinct divergence and changes nothing: the algorithm
+	// is re-read only when the state row has been cleared and
+	// the leader creates a fresh key.
+	if m.SigningAlgSource != nil {
+		if alg, ok, err := m.SigningAlgSource(ctx); err == nil && ok && alg != ks.Algorithm {
+			m.status("the contract's signing algorithm entry now names %s, but the standing issuer key was created under %s and the state row governs; the contract value takes effect only when the state row is cleared and the leader creates a fresh key", alg, ks.Algorithm)
+		}
+	}
 	return nil
 }
 

@@ -368,6 +368,36 @@ func TestGateRejectsCandidateWithDeadCollateralEndpoint(t *testing.T) {
 	}
 }
 
+// A candidate whose signing algorithm entry is not a
+// TLS-standard name — a JOSE name is the realistic operator
+// mistake — is malformed configuration and is rejected whole,
+// under the validate-before-overwrite rule: the standing
+// configuration stays in force (Segment 48).
+func TestGateRejectsCandidateWithBadOIDCSigningAlg(t *testing.T) {
+	contract := &fakeContract{chainID: 31337, hasChain: true, version: 1,
+		db:      [][32]byte{meas(0xa1)},
+		oidcAlg: "ecdsa_secp384r1_sha384"}
+	f, _, _ := gateFollower(t, contract)
+	ctx := context.Background()
+	mustAdoptV1(t, f)
+	if alg, ok, err := f.OIDCSigningAlg(ctx); err != nil || !ok || alg != "ecdsa_secp384r1_sha384" {
+		t.Fatalf("OIDCSigningAlg at v1 = %q, %v, %v; want the v1 value", alg, ok, err)
+	}
+
+	contract.oidcAlg = "ES384"
+	contract.version = 2
+	backdate(f)
+	if _, err := f.ensure(ctx); err != nil {
+		t.Fatalf("ensure with a JOSE-named candidate: %v", err)
+	}
+	if cfg, _ := f.Resolved(); cfg.Version != 1 {
+		t.Fatalf("resolved version = %d, want 1: the JOSE-named candidate must not be adopted", cfg.Version)
+	}
+	if alg, ok, err := f.OIDCSigningAlg(ctx); err != nil || !ok || alg != "ecdsa_secp384r1_sha384" {
+		t.Fatalf("OIDCSigningAlg after rejection = %q, %v, %v; want the v1 value still in force", alg, ok, err)
+	}
+}
+
 func TestGateRejectsCandidateWithDeadPCCSEndpoint(t *testing.T) {
 	contract := &fakeContract{chainID: 31337, hasChain: true, version: 1,
 		db:   [][32]byte{meas(0xa1)},

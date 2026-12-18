@@ -408,7 +408,7 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// provisioning loop running for the node's lifetime.
 	var oidcIssuer *oidckms.Issuer
 	if cfg.OIDCKMS != nil {
-		issuer, err := setupOIDCKMS(ctx, cfg.OIDCKMS, dbClient, boot.Clock.Now)
+		issuer, err := setupOIDCKMS(ctx, cfg.OIDCKMS, dbClient, boot.Clock.Now, boot.OIDCSigningAlg)
 		if err != nil {
 			return err
 		}
@@ -539,7 +539,7 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 // the framework services' disposal for the business plugin.
 // The host's part ends there: it signs, and the plugin spends
 // the tokens.
-func setupOIDCKMS(ctx context.Context, oc *oidckms.Config, dbClient *appgw.HTTPDBClient, now func() time.Time) (*oidckms.Issuer, error) {
+func setupOIDCKMS(ctx context.Context, oc *oidckms.Config, dbClient *appgw.HTTPDBClient, now func() time.Time, signingAlgSource oidckms.SigningAlgSource) (*oidckms.Issuer, error) {
 	store := &oidckms.Store{DB: dbClient, Now: now}
 	if err := store.EnsureSchema(ctx); err != nil {
 		return nil, fmt.Errorf("create the oidc-kms state table: %w", err)
@@ -550,6 +550,12 @@ func setupOIDCKMS(ctx context.Context, oc *oidckms.Config, dbClient *appgw.HTTPD
 	km.IsLeader = func(ctx context.Context) (bool, error) {
 		return oidckms.IsLeader(ctx, dbClient)
 	}
+	// The signing algorithm a creation uses comes from the
+	// contract's configuration, through the boot follower's
+	// adopted state: the host hands the key manager the
+	// follower's read, and the manager consults it at the
+	// key's creation only.
+	km.SigningAlgSource = signingAlgSource
 	km.Logf = log.Printf
 	refresh := func() {
 		changed, err := issuer.PublishArtifacts(ctx)

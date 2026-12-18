@@ -61,6 +61,8 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
 // registryABI is the deployment and setup surface of
@@ -281,10 +283,10 @@ func parseNodeList(s string) ([]byte, error) {
 // setupEntries assembles the configuration entries of the setup
 // setConfig call from the finalize inputs, in the order
 // contracts/scripts/admin.js writes them: rpc, chainId, nodes,
-// tcbPolicy, then ntpServers, collateralUrl and pccsUrl when
-// supplied. An entry whose input is empty or unset is skipped,
-// never written empty.
-func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL string) ([]configEntry, error) {
+// tcbPolicy, then ntpServers, collateralUrl, pccsUrl and
+// oidcSigningAlg when supplied. An entry whose input is empty
+// or unset is skipped, never written empty.
+func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL, oidcSigningAlg string) ([]configEntry, error) {
 	var entries []configEntry
 	if rpc != "" {
 		entries = append(entries, configEntry{"ratls.config.rpc", []byte(rpc)})
@@ -324,6 +326,22 @@ func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers
 	}
 	if pccsURL != "" {
 		entries = append(entries, configEntry{"ratls.config.pccsUrl", []byte(pccsURL)})
+	}
+	// The OIDC signing algorithm entry is optional in exactly
+	// the same way: a deployment that leaves it unset runs the
+	// node's issuer on the default ecdsa_secp256r1_sha256 (see
+	// internal/oidckms). A set value must be one of the
+	// TLS-standard names, validated here against the same
+	// table the node validates with, so a bad name is refused
+	// by this tool rather than by the node's configuration
+	// adoption. The node reads the entry only at the issuer
+	// key's creation.
+	if oidcSigningAlg != "" {
+		alg, err := registry.ParseOIDCSigningAlg([]byte(oidcSigningAlg))
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, configEntry{"ratls.config.oidcSigningAlg", []byte(alg)})
 	}
 	return entries, nil
 }
@@ -488,6 +506,7 @@ func runCalls(args []string) error {
 	ntpServers := fs.String("ntp-servers", "", "comma-separated NTP servers (ratls.config.ntpServers); skipped when empty")
 	collateralURL := fs.String("collateral-url", "", "PCS base URL (ratls.config.collateralUrl); skipped when empty")
 	pccsURL := fs.String("pccs-url", "", "PCCS URL for quote generation (ratls.config.pccsUrl); skipped when empty")
+	oidcSigningAlg := fs.String("oidc-signing-alg", "", "OIDC issuer signing algorithm, a TLS-standard name (ratls.config.oidcSigningAlg); skipped when empty, and the issuer then creates its key under the default ecdsa_secp256r1_sha256")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -502,7 +521,7 @@ func runCalls(args []string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL)
+	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg)
 	if err != nil {
 		return err
 	}

@@ -57,6 +57,19 @@ function configEntries() {
     keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.pccsUrl")));
     values.push(ethers.toUtf8Bytes(process.env.PCCS_URL));
   }
+  // The OIDC signing algorithm is an optional entry under the
+  // same rules: when OIDC_SIGNING_ALG is not supplied the
+  // entry is not written, and the node's issuer creates its
+  // key under the default ecdsa_secp256r1_sha256. A supplied
+  // value is a TLS-standard algorithm name (rsa_pkcs1_sha256,
+  // rsa_pkcs1_sha384, rsa_pkcs1_sha512,
+  // ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+  // ecdsa_secp521r1_sha512, mldsa65); the node reads it only
+  // at the issuer key's creation.
+  if (process.env.OIDC_SIGNING_ALG) {
+    keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.oidcSigningAlg")));
+    values.push(ethers.toUtf8Bytes(process.env.OIDC_SIGNING_ALG));
+  }
   return { keys, values };
 }
 
@@ -78,6 +91,7 @@ const CONFIG_ENTRY_NAMES = [
   "ratls.config.ntpServers",
   "ratls.config.collateralUrl",
   "ratls.config.pccsUrl",
+  "ratls.config.oidcSigningAlg",
 ];
 
 // envEntries is configEntries without the requirement that the
@@ -94,6 +108,7 @@ function envEntries() {
   if (process.env.NTP_SERVERS_JSON) put("ratls.config.ntpServers", ethers.toUtf8Bytes(process.env.NTP_SERVERS_JSON));
   if (process.env.COLLATERAL_URL) put("ratls.config.collateralUrl", ethers.toUtf8Bytes(process.env.COLLATERAL_URL));
   if (process.env.PCCS_URL) put("ratls.config.pccsUrl", ethers.toUtf8Bytes(process.env.PCCS_URL));
+  if (process.env.OIDC_SIGNING_ALG) put("ratls.config.oidcSigningAlg", ethers.toUtf8Bytes(process.env.OIDC_SIGNING_ALG));
   return out;
 }
 

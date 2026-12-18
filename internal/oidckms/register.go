@@ -40,10 +40,14 @@ import (
 // appear in it.
 
 // KeyState is the live signing-key state the registration
-// information reports.
+// information reports. Algorithm is the TLS-standard name of
+// the algorithm the standing key was created under; it is
+// empty while no key exists, when the creation rule itself
+// (see baseSet) is what the information reports.
 type KeyState struct {
-	Exists bool
-	KID    string
+	Exists    bool
+	KID       string
+	Algorithm string
 }
 
 // registrationSet is one cloud's complete registration set.
@@ -147,6 +151,17 @@ func renderRegistrationSets(cfg *Config, ks KeyState, discovery, jwks []byte, ge
 }
 
 func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) registrationSet {
+	// The signing algorithm the sets report is the standing
+	// key's, by its TLS-standard name (the JOSE name lives in
+	// the discovery document and the tokens). Before a key
+	// exists there is no standing algorithm to report: the
+	// issuer's algorithm field then names the creation
+	// default, and the signing key's status states the rule
+	// the creation will follow.
+	alg := ks.Algorithm
+	if alg == "" {
+		alg = DefaultSigningAlgorithm
+	}
 	set := registrationSet{
 		Cloud:           cloud,
 		ContainsSecrets: false,
@@ -155,19 +170,19 @@ func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) regist
 			IssuerURL:            cfg.IssuerURL,
 			ClientID:             ClientID,
 			Subject:              Subject,
-			SigningAlgorithm:     signingAlgorithm,
+			SigningAlgorithm:     alg,
 			TokenLifetimeSeconds: int(tokenLifetime.Seconds()),
 			DiscoveryURL:         cfg.IssuerURL + discoverySuffix,
 			JWKSURL:              cfg.IssuerURL + jwksSuffix,
 		},
-		SigningKey: regSigningKey{Algorithm: signingAlgorithm},
+		SigningKey: regSigningKey{Algorithm: alg},
 	}
 	set.Surfaces = fmt.Sprintf("This %s set is one render with three surfaces, all byte-identical: the node's registration endpoint (path %s on its own listener) returns it as the %q section of one JSON document; the node prints it at every startup as its own block; and the file %s in the publish directory (a fixed directory in the node's data area) holds the same bytes.", cloud, registrationSuffix, cloud, file)
 	if ks.Exists {
 		set.SigningKey.Status = "created; the cluster's nodes all sign with this one key and serve the same JWKS"
 		set.SigningKey.KID = ks.KID
 	} else {
-		set.SigningKey.Status = "not created yet; the leader creates it as cluster state and it then appears here, in the JWKS, and in the publish directory without any operator action"
+		set.SigningKey.Status = "not created yet; the leader creates it as cluster state, under the signing algorithm the contract's ratls.config.oidcSigningAlg entry names at creation time, or " + DefaultSigningAlgorithm + " when the contract carries no such entry, and it then appears here, in the JWKS, and in the publish directory without any operator action"
 	}
 	return set
 }

@@ -110,7 +110,46 @@ var (
 	// configuration entry: manifest or environment at bootstrap,
 	// the contract once read.
 	KeyPCCSURL = crypto.Keccak256Hash([]byte("ratls.config.pccsUrl"))
+	// KeyOIDCSigningAlg holds the signing algorithm the node's
+	// OIDC issuer creates its signing key under (UTF-8 string):
+	// one of OIDCSigningAlgorithms, named with the TLS-standard
+	// type names, the same names the login key registration
+	// uses (user ruling, 2026-12-18: the value written into the
+	// contract is a TLS-standard name, so an operator setting
+	// the entry knows exactly what to write; the JOSE algorithm
+	// name exists only inside the tokens and documents the
+	// issuer itself produces, mapped by the issuer, and never
+	// appears here). It is an ordinary configuration entry,
+	// read and adopted under the same rules as every other
+	// entry. Its one consumer reads it at a single moment: the
+	// leader creating the issuer key reads the value in force
+	// then (the default in oidckms when the entry is absent),
+	// and the created key's state row carries the algorithm
+	// from then on; a later change to this entry does not move
+	// a standing key.
+	KeyOIDCSigningAlg = crypto.Keccak256Hash([]byte("ratls.config.oidcSigningAlg"))
 )
+
+// OIDCSigningAlgorithms is the value set of the
+// ratls.config.oidcSigningAlg entry: the TLS-standard
+// signature algorithm names the node's OIDC issuer can create
+// its signing key under. Each name is the TLS registry name of
+// the algorithm, identical to the login key type name of the
+// same algorithm: the three RSA PKCS#1 v1.5 names (an RSA-2048
+// key), the three NIST ECDSA names (P-256, P-384, P-521) and
+// mldsa65 (ML-DSA-65). The PS family is not in the set: the
+// cloud federation documents the issuer design rests on list
+// the RS and ES families (see internal/oidckms), and the set
+// is not widened past that evidence.
+var OIDCSigningAlgorithms = []string{
+	"rsa_pkcs1_sha256",
+	"rsa_pkcs1_sha384",
+	"rsa_pkcs1_sha512",
+	"ecdsa_secp256r1_sha256",
+	"ecdsa_secp384r1_sha384",
+	"ecdsa_secp521r1_sha512",
+	"mldsa65",
+}
 
 // SetLocalNodes installs the locally configured node list: the
 // value the deployment's local configuration carries (written
@@ -302,6 +341,50 @@ func ParsePCCSURL(b []byte) (string, error) {
 	return s, nil
 }
 
+// ParseOIDCSigningAlg parses a contract OIDC signing
+// algorithm value: exactly one of OIDCSigningAlgorithms, the
+// TLS-standard names. A JOSE algorithm name (RS256, ES256,
+// ML-DSA-65) or any other value is malformed configuration
+// here and is rejected by name, with the expected set named:
+// the contract carries TLS names only (user ruling,
+// 2026-12-18).
+func ParseOIDCSigningAlg(b []byte) (string, error) {
+	s := string(b)
+	for _, name := range OIDCSigningAlgorithms {
+		if s == name {
+			return s, nil
+		}
+	}
+	return "", fmt.Errorf("parse contract OIDC signing algorithm: %q is not one of the TLS-standard names %s", s, strings.Join(OIDCSigningAlgorithms, ", "))
+}
+
+// OIDCSigningAlg returns the OIDC issuer signing algorithm of
+// the adopted configuration: the algorithm a leader creating
+// the issuer key now would create it under. The second result
+// is false when the adopted contract state carries no signing
+// algorithm entry, in which case the consumer uses its
+// default. A standing issuer key is not governed by this
+// value: the key's own state row carries the algorithm it was
+// created under, and this entry is read only at creation.
+func (f *FollowingRegistry) OIDCSigningAlg(ctx context.Context) (string, bool, error) {
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return "", false, err
+		}
+	}
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
+		return "", false, nil
+	}
+	if it.oidcAlgErr != nil {
+		return "", false, it.oidcAlgErr
+	}
+	if !it.oidcAlgSet {
+		return "", false, nil
+	}
+	return it.oidcAlg, true, nil
+}
+
 // PCCSURL returns the PCCS URL of the adopted configuration:
 // the endpoint quote generation fetches the PCK certificate
 // chain from. The second result is false when the adopted
@@ -349,9 +432,9 @@ func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, er
 	return it.coll, true, nil
 }
 
-// configItems is the outcome of reading the five configuration
+// configItems is the outcome of reading the six configuration
 // entries (node list, NTP server list, TCB policy, collateral
-// URL, PCCS URL) from one contract state. Each entry's outcome is
+// URL, PCCS URL, OIDC signing algorithm) from one contract state. Each entry's outcome is
 // independent: the parsed value and its presence, or the error
 // its read or parse produced. An entry read that failed (the
 // per-entry Read flag) is a transient outcome — the next read
@@ -383,11 +466,16 @@ type configItems struct {
 	pccsSet  bool
 	pccsErr  error
 	pccsRead bool
+
+	oidcAlg     string
+	oidcAlgSet  bool
+	oidcAlgErr  error
+	oidcAlgRead bool
 }
 
 // readFailed reports whether any entry's read failed.
 func (it *configItems) readFailed() bool {
-	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead
+	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead
 }
 
 // firstReadFailure returns the entry name and error of the
@@ -402,8 +490,10 @@ func (it *configItems) firstReadFailure() (string, error) {
 		return "TCB policy", it.tcbErr
 	case it.collRead:
 		return "collateral URL", it.collErr
-	default:
+	case it.pccsRead:
 		return "PCCS URL", it.pccsErr
+	default:
+		return "OIDC signing algorithm", it.oidcAlgErr
 	}
 }
 
@@ -412,10 +502,10 @@ func (it *configItems) firstReadFailure() (string, error) {
 // adopted record's own (see adoptedItems).
 func (it *configItems) clean() bool {
 	return !it.readFailed() &&
-		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil
+		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil
 }
 
-// readItems reads the five configuration entries from one
+// readItems reads the six configuration entries from one
 // contract binding and parses each. Every entry is attempted
 // independently: one entry's failure never masks another's
 // outcome.
@@ -471,6 +561,16 @@ func readItems(ctx context.Context, reg *EthRegistry) *configItems {
 			it.pccs, it.pccsSet = u, true
 		}
 	}
+	if b, err := reg.GetConfig(ctx, KeyOIDCSigningAlg); err != nil {
+		it.oidcAlgErr, it.oidcAlgRead = err, true
+	} else if len(b) > 0 {
+		a, err := ParseOIDCSigningAlg(b)
+		if err != nil {
+			it.oidcAlgErr = err
+		} else {
+			it.oidcAlg, it.oidcAlgSet = a, true
+		}
+	}
 	return it
 }
 
@@ -500,6 +600,10 @@ func (it *configItems) applyTo(cfg *ResolvedConfig) {
 		cfg.PCCSURL = it.pccs
 		cfg.HasPCCSURL = true
 	}
+	if it.oidcAlgSet {
+		cfg.OIDCSigningAlg = it.oidcAlg
+		cfg.HasOIDCSigningAlg = true
+	}
 }
 
 // itemsFromRecord reconstructs the entry outcomes of a record
@@ -523,6 +627,9 @@ func itemsFromRecord(cfg *ResolvedConfig) *configItems {
 	}
 	if cfg.HasPCCSURL {
 		it.pccs, it.pccsSet = cfg.PCCSURL, true
+	}
+	if cfg.HasOIDCSigningAlg {
+		it.oidcAlg, it.oidcAlgSet = cfg.OIDCSigningAlg, true
 	}
 	return it
 }
@@ -559,7 +666,8 @@ type ResolvedConfig struct {
 	Nodes []string `json:"nodes,omitempty"`
 	// The remaining configuration entries adopted with this
 	// configuration: the NTP server list, the TCB policy, the
-	// collateral URL and the PCCS URL, each with its presence flag (an entry
+	// collateral URL, the PCCS URL and the OIDC signing
+	// algorithm, each with its presence flag (an entry
 	// the contract does not carry is absent, and the consumer
 	// keeps its bootstrap or last resolved value, exactly as a
 	// live read reporting absence would leave it). The entries
@@ -568,14 +676,16 @@ type ResolvedConfig struct {
 	// contract state that has not been adopted (a candidate
 	// version the adoption gate rejected, see walkLocked)
 	// never leaks its entries to consumers through a getter.
-	NTPServers       []string `json:"ntpServers,omitempty"`
-	HasNTPServers    bool     `json:"hasNtpServers,omitempty"`
-	TCBPolicy        string   `json:"tcbPolicy,omitempty"`
-	HasTCBPolicy     bool     `json:"hasTcbPolicy,omitempty"`
-	CollateralURL    string   `json:"collateralUrl,omitempty"`
-	HasCollateralURL bool     `json:"hasCollateralUrl,omitempty"`
-	PCCSURL          string   `json:"pccsUrl,omitempty"`
-	HasPCCSURL       bool     `json:"hasPccsUrl,omitempty"`
+	NTPServers        []string `json:"ntpServers,omitempty"`
+	HasNTPServers     bool     `json:"hasNtpServers,omitempty"`
+	TCBPolicy         string   `json:"tcbPolicy,omitempty"`
+	HasTCBPolicy      bool     `json:"hasTcbPolicy,omitempty"`
+	CollateralURL     string   `json:"collateralUrl,omitempty"`
+	HasCollateralURL  bool     `json:"hasCollateralUrl,omitempty"`
+	PCCSURL           string   `json:"pccsUrl,omitempty"`
+	HasPCCSURL        bool     `json:"hasPccsUrl,omitempty"`
+	OIDCSigningAlg    string   `json:"oidcSigningAlg,omitempty"`
+	HasOIDCSigningAlg bool     `json:"hasOidcSigningAlg,omitempty"`
 	// ItemsRead records that the configuration entries above
 	// were read from the contract state this record names (its
 	// contract at its version) and are complete as read: every
@@ -609,6 +719,8 @@ func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 		c.HasCollateralURL == o.HasCollateralURL &&
 		c.PCCSURL == o.PCCSURL &&
 		c.HasPCCSURL == o.HasPCCSURL &&
+		c.OIDCSigningAlg == o.OIDCSigningAlg &&
+		c.HasOIDCSigningAlg == o.HasOIDCSigningAlg &&
 		c.ItemsRead == o.ItemsRead
 }
 
@@ -721,6 +833,7 @@ func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string
 		item("TCB policy", tcbPolicyText(prev.HasTCBPolicy, prev.TCBPolicy), tcbPolicyText(next.HasTCBPolicy, next.TCBPolicy))
 		item("collateral URL", optStringText(prev.HasCollateralURL, endpointText(prev.CollateralURL)), optStringText(next.HasCollateralURL, endpointText(next.CollateralURL)))
 		item("PCCS URL", optStringText(prev.HasPCCSURL, endpointText(prev.PCCSURL)), optStringText(next.HasPCCSURL, endpointText(next.PCCSURL)))
+		item("OIDC signing algorithm", optStringText(prev.HasOIDCSigningAlg, prev.OIDCSigningAlg), optStringText(next.HasOIDCSigningAlg, next.OIDCSigningAlg))
 	}
 }
 
@@ -1460,6 +1573,7 @@ func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, sav
 			resolved.TCBPolicy, resolved.HasTCBPolicy = src.TCBPolicy, src.HasTCBPolicy
 			resolved.CollateralURL, resolved.HasCollateralURL = src.CollateralURL, src.HasCollateralURL
 			resolved.PCCSURL, resolved.HasPCCSURL = src.PCCSURL, src.HasPCCSURL
+			resolved.OIDCSigningAlg, resolved.HasOIDCSigningAlg = src.OIDCSigningAlg, src.HasOIDCSigningAlg
 			resolved.ItemsRead = true
 			break
 		}
@@ -2047,6 +2161,9 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethc
 	}
 	if items.pccsErr != nil {
 		return nil, &candidateRejection{"PCCS URL", "shape", items.pccsErr}
+	}
+	if items.oidcAlgErr != nil {
+		return nil, &candidateRejection{"OIDC signing algorithm", "shape", items.oidcAlgErr}
 	}
 	if items.ntpSet && len(items.ntp) > 0 {
 		if err := f.probeNTP(items.ntp); err != nil {

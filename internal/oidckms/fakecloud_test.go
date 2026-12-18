@@ -2,8 +2,12 @@ package oidckms
 
 import (
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -89,6 +93,117 @@ func (h *fakeHosting) get(t *testing.T, path string) []byte {
 	return body
 }
 
+// verifySignature is the holder-side JWS verification over
+// the published key form, one branch per key family, written
+// from the JOSE forms themselves (RFC 7515, RFC 8037's EC
+// encoding rules, RFC 9964's AKP form): RSASSA-PKCS1-v1_5
+// with the algorithm's hash for an RSA key, ECDSA over the
+// fixed-width r||s signature for an EC key, and ML-DSA over
+// the signing input itself for an AKP key. An alg the key
+// form does not carry, or a key form the verifier does not
+// know, is a refusal, never a guess.
+func verifySignature(key *jwk, alg, signingInput string, sig []byte) error {
+	digestFor := func() ([]byte, crypto.Hash, error) {
+		switch alg {
+		case "RS256", "ES256":
+			sum := sha256.Sum256([]byte(signingInput))
+			return sum[:], crypto.SHA256, nil
+		case "RS384", "ES384":
+			sum := sha512.Sum384([]byte(signingInput))
+			return sum[:], crypto.SHA384, nil
+		case "RS512", "ES512":
+			sum := sha512.Sum512([]byte(signingInput))
+			return sum[:], crypto.SHA512, nil
+		}
+		return nil, 0, fmt.Errorf("alg %q has no digest here", alg)
+	}
+	switch key.Kty {
+	case "RSA":
+		if key.Alg != alg || (alg != "RS256" && alg != "RS384" && alg != "RS512") {
+			return fmt.Errorf("alg %q does not belong to the RSA key form", alg)
+		}
+		nBytes, err := base64.RawURLEncoding.DecodeString(key.N)
+		if err != nil {
+			return err
+		}
+		eBytes, err := base64.RawURLEncoding.DecodeString(key.E)
+		if err != nil {
+			return err
+		}
+		pub := &rsa.PublicKey{
+			N: new(big.Int).SetBytes(nBytes),
+			E: int(new(big.Int).SetBytes(eBytes).Int64()),
+		}
+		digest, hash, err := digestFor()
+		if err != nil {
+			return err
+		}
+		return rsa.VerifyPKCS1v15(pub, hash, digest, sig)
+	case "EC":
+		var curve elliptic.Curve
+		switch key.Crv {
+		case "P-256":
+			curve = elliptic.P256()
+			if alg != "ES256" {
+				return fmt.Errorf("alg %q does not belong to a P-256 key", alg)
+			}
+		case "P-384":
+			curve = elliptic.P384()
+			if alg != "ES384" {
+				return fmt.Errorf("alg %q does not belong to a P-384 key", alg)
+			}
+		case "P-521":
+			curve = elliptic.P521()
+			if alg != "ES512" {
+				return fmt.Errorf("alg %q does not belong to a P-521 key", alg)
+			}
+		default:
+			return fmt.Errorf("crv %q not accepted", key.Crv)
+		}
+		xBytes, err := base64.RawURLEncoding.DecodeString(key.X)
+		if err != nil {
+			return err
+		}
+		yBytes, err := base64.RawURLEncoding.DecodeString(key.Y)
+		if err != nil {
+			return err
+		}
+		pub := &ecdsa.PublicKey{
+			Curve: curve,
+			X:     new(big.Int).SetBytes(xBytes),
+			Y:     new(big.Int).SetBytes(yBytes),
+		}
+		size := (curve.Params().BitSize + 7) / 8
+		if len(sig) != 2*size {
+			return fmt.Errorf("ECDSA signature is %d bytes, want %d", len(sig), 2*size)
+		}
+		r := new(big.Int).SetBytes(sig[:size])
+		s := new(big.Int).SetBytes(sig[size:])
+		digest, _, err := digestFor()
+		if err != nil {
+			return err
+		}
+		if !ecdsa.Verify(pub, digest, r, s) {
+			return fmt.Errorf("ECDSA signature does not verify")
+		}
+		return nil
+	case "AKP":
+		if alg != "ML-DSA-65" {
+			return fmt.Errorf("alg %q does not belong to the AKP key form", alg)
+		}
+		pubBytes, err := base64.RawURLEncoding.DecodeString(key.Pub)
+		if err != nil {
+			return err
+		}
+		pub, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pubBytes)
+		if err != nil {
+			return err
+		}
+		return mldsa.Verify(pub, []byte(signingInput), sig, nil)
+	}
+	return fmt.Errorf("kty %q not accepted", key.Kty)
+}
+
 // tokenVerifier models a cloud verifier (RAM's
 // AssumeRoleWithOIDC, or any holder of the JWKS): it fetches
 // the discovery document and the JWKS from the published
@@ -154,9 +269,6 @@ func (v *tokenVerifier) verify(token string) error {
 	if err := json.Unmarshal(headerRaw, &header); err != nil {
 		return err
 	}
-	if header.Alg != "RS256" {
-		return fmt.Errorf("alg %q not accepted", header.Alg)
-	}
 	var key *jwk
 	for i := range jwks.Keys {
 		if jwks.Keys[i].Kid == header.Kid {
@@ -167,24 +279,14 @@ func (v *tokenVerifier) verify(token string) error {
 	if key == nil {
 		return fmt.Errorf("kid %q not in the published JWKS", header.Kid)
 	}
-	nBytes, err := base64.RawURLEncoding.DecodeString(key.N)
-	if err != nil {
-		return err
-	}
-	eBytes, err := base64.RawURLEncoding.DecodeString(key.E)
-	if err != nil {
-		return err
-	}
-	pub := &rsa.PublicKey{
-		N: new(big.Int).SetBytes(nBytes),
-		E: int(new(big.Int).SetBytes(eBytes).Int64()),
+	if key.Alg != header.Alg {
+		return fmt.Errorf("the JWKS names alg %q for the key, the token header names %q", key.Alg, header.Alg)
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
 		return err
 	}
-	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig); err != nil {
+	if err := verifySignature(key, header.Alg, parts[0]+"."+parts[1], sig); err != nil {
 		return fmt.Errorf("signature does not verify: %w", err)
 	}
 	claimsRaw, err := base64.RawURLEncoding.DecodeString(parts[1])

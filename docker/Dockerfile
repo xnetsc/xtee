@@ -394,6 +394,7 @@ ARG APPLE_IDS=
 ARG TCB_POLICY=
 ARG COLLATERAL_URL=
 ARG PCCS_URL=
+ARG OIDC_SIGNING_ALG=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
 ARG DEMO_IDS=
@@ -473,6 +474,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
         --rpc "$REGISTRY_RPC" --nodes "$NODES" \
         --tcb-policy "$TCB_POLICY" --ntp-servers "$NTP_SERVERS" \
         --collateral-url "$COLLATERAL_URL" --pccs-url "$PCCS_URL" \
+        --oidc-signing-alg "$OIDC_SIGNING_ALG" \
         > /work/out/contract-calls.json; \
     fi
 

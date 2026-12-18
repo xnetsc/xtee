@@ -249,6 +249,7 @@ docker/dist/contract-calls calls \
   --rpc "$REGISTRY_RPC" --nodes "$NODES" \
   --tcb-policy "${TCB_POLICY:-}" --ntp-servers "${NTP_SERVERS:-}" \
   --collateral-url "${COLLATERAL_URL:-}" \
+  --oidc-signing-alg "${OIDC_SIGNING_ALG:-}" \
   > "$WORK/contract-calls.json"
 echo "direct-up: applying the setup calls"
 docker/dist/contract-deploy apply \

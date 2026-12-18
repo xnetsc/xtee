@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,17 @@ type testRig struct {
 	verifier *tokenVerifier
 	leader   bool
 	now      time.Time
+	// algValue and algSet are what the rig's signing algorithm
+	// source reports: the contract entry's value and its
+	// presence. The rig starts with the entry set to
+	// rsa_pkcs1_sha256 — the algorithm Segment 27 shipped
+	// fixed, so the pre-Segment-48 tests keep exercising
+	// exactly that chain — and the Segment 48 tests move the
+	// fields before creating.
+	algValue string
+	algSet   bool
+	algErr   error
+	logs     []string
 }
 
 func newTestRig(t *testing.T) *testRig {
@@ -41,11 +53,25 @@ func newTestRig(t *testing.T) *testRig {
 	rig.store = testStore(rig.db)
 	rig.issuer = NewIssuer(cfg, rig.store)
 	rig.issuer.Now = func() time.Time { return rig.now }
+	rig.algValue, rig.algSet = "rsa_pkcs1_sha256", true
 	rig.km = NewKeyManager(cfg, rig.issuer)
-	rig.km.IsLeader = func(context.Context) (bool, error) { return rig.leader, nil }
-	rig.km.Logf = func(string, ...any) {}
+	rig.wireManager(rig.km)
 	rig.verifier = &tokenVerifier{hosting: rig.hosting, issuerURL: cfg.IssuerURL, clientID: ClientID, subject: Subject}
 	return rig
+}
+
+// wireManager sets a key manager's host-side functions from
+// the rig: leadership, the signing algorithm source (reading
+// the rig's fields, so a test can move the contract value
+// between passes), and log capture.
+func (r *testRig) wireManager(km *KeyManager) {
+	km.IsLeader = func(context.Context) (bool, error) { return r.leader, nil }
+	km.SigningAlgSource = func(context.Context) (string, bool, error) {
+		return r.algValue, r.algSet, r.algErr
+	}
+	km.Logf = func(format string, args ...any) {
+		r.logs = append(r.logs, fmt.Sprintf(format, args...))
+	}
 }
 
 // createKey runs key-manager passes until the signing key
@@ -103,9 +129,9 @@ func TestLeaderCreatesKeyFollowerDoesNot(t *testing.T) {
 	kid := mustKID(t, rig)
 	// A restart (a fresh manager over the same state) creates
 	// nothing new: the key stands and is adopted as-is.
+	rig.leader = true
 	rig.km = NewKeyManager(rig.cfg, rig.issuer)
-	rig.km.IsLeader = func(context.Context) (bool, error) { return true, nil }
-	rig.km.Logf = func(string, ...any) {}
+	rig.wireManager(rig.km)
 	if err := rig.km.Step(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +194,7 @@ func TestTokenNegativeCases(t *testing.T) {
 	store2 := testStore(db2)
 	iss2 := NewIssuer(rig.cfg, store2)
 	iss2.Now = rig.issuer.Now
-	if _, err := iss2.CreateKey(ctx); err != nil {
+	if _, err := iss2.CreateKey(ctx, "rsa_pkcs1_sha256"); err != nil {
 		t.Fatal(err)
 	}
 	tokWrongKey, err := iss2.Mint(ctx)
@@ -389,15 +415,17 @@ func readAll(resp *http.Response) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// TestMaterialFollowsStateFreshly pins the two output rules
-// (user rulings, 2026-12-17): the registration render — the
-// startup print's and the registration endpoint's one source —
-// is generated from the standing state on every read, never
-// from a cached render or a cached key state; and generation
-// plus publication put the current material on screen (the
-// render) and in the publish directory, including after the
-// state is wiped and the leader generates a new key, when the
-// new key's material replaces the old everywhere.
+// TestMaterialFollowsStateFreshly pins the output rules
+// across the Segment 48 change: every read of the
+// registration material — the startup print's and the
+// registration endpoint's one source — is served from the
+// standing state row at that moment, never from a cached
+// copy (user ruling, 2026-12-17); what the row carries since
+// Segment 48 is the document set generated with the key at
+// its creation (user ruling, 2026-12-18), so freshness now
+// means the served bytes are the standing row's, and a wipe
+// plus a fresh creation replaces the old key's material
+// everywhere, exactly as the live render did before.
 func TestMaterialFollowsStateFreshly(t *testing.T) {
 	dir := t.TempDir()
 	publish := filepath.Join(dir, "publish")

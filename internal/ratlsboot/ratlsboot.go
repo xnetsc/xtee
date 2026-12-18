@@ -380,6 +380,21 @@ func (b *Boot) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyType strin
 	return b.follower.LoginKey(ctx, pubKeyHash)
 }
 
+// OIDCSigningAlg returns the OIDC issuer signing algorithm
+// the followed contract's configuration names, through the
+// follower's adopted configuration: the value a leader
+// creating the issuer key now would create it under. The
+// second result is false when no contract is followed or the
+// adopted configuration carries no such entry; the caller
+// then applies its default. A standing issuer key is not
+// governed by this value (see registry.KeyOIDCSigningAlg).
+func (b *Boot) OIDCSigningAlg(ctx context.Context) (string, bool, error) {
+	if b.follower == nil {
+		return "", false, nil
+	}
+	return b.follower.OIDCSigningAlg(ctx)
+}
+
 func envFallback(p *Params) error {
 	if p.RegistryRPC == "" {
 		p.RegistryRPC = os.Getenv("RATLS_REGISTRY_RPC")

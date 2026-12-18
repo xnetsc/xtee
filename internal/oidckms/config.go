@@ -11,7 +11,7 @@
 //
 // The shape, link by link:
 //
-//   - The node is the issuer. A single RSA signing key exists for
+//   - The node is the issuer. A single signing key exists for
 //     the whole cluster: it is created once, by the leader, and
 //     kept as replicated state in the node's own database, so
 //     every node renders the same discovery document and the
@@ -55,11 +55,27 @@
 // 2026-12-17; the comparison is recorded in Segment 27 of
 // ~/workspace/sgx-test/ROUND2-STATUS.md):
 //
-//   - Signature: RS256 over an RSA-2048 key. AWS documents
-//     RS256/384/512 and ES256/384/512; Alibaba publishes no
-//     algorithm list for federation tokens and every official
-//     Alibaba example and Alibaba-operated issuer uses RS256,
-//     so RS256 is the only algorithm evidenced on both sides.
+//   - Signature: the algorithm is chosen at the signing key's
+//     creation, not fixed (user ruling, 2026-12-18; Segment 27
+//     shipped it fixed at RS256, and this is the recorded
+//     change). The leader creating the key reads the contract's
+//     ratls.config.oidcSigningAlg entry — a TLS-standard
+//     algorithm name, the login key registration's names — or
+//     the default ecdsa_secp256r1_sha256 when the contract
+//     carries no entry, and the created key's state carries
+//     the algorithm from then on; the creatable set is the
+//     three rsa_pkcs1 names over an RSA-2048 key, the three
+//     ecdsa names, and mldsa65 (see signing.go). The evidence
+//     the original fixed choice rested on stands as history:
+//     AWS documents RS256/384/512 and ES256/384/512; Alibaba
+//     publishes no algorithm list for federation tokens and
+//     every official Alibaba example and Alibaba-operated
+//     issuer uses RS256, so RS256 was the only algorithm
+//     evidenced on both sides. That evidence now bounds
+//     nothing but the PS family's exclusion from the set; the
+//     acceptance of any non-RS256 algorithm by a cloud's
+//     federation is not evidenced (the Segment 27 real-cloud
+//     run measured RS256 only).
 //   - Claims: iss, sub, aud, iat, exp, jti, integer seconds.
 //     Both clouds validate iss and aud, both offer sub as a
 //     trust-policy condition key.
@@ -128,11 +144,17 @@ const PublishDirName = "oidc-publish"
 // Everything else the feature needs is either fixed by the
 // node (the client ID and subject above), fixed by place
 // (the publish directory), the cluster's own state (the
-// signing key, generated once by the leader; there is no
-// rotation), or the business plugin's own
+// signing key, generated once by the leader under the
+// algorithm the contract's configuration names at that
+// moment; there is no rotation), or the business plugin's own
 // business (the cloud-assigned ARNs the registration hands
 // back go to the plugin's configuration, never to the host:
-// the host only signs and never uses them).
+// the host only signs and never uses them). The signing
+// algorithm is deliberately not environment configuration:
+// it is a contract configuration entry, read through the
+// node's contract-following channel at the key's creation
+// (see KeyManager.SigningAlgSource), so it is not a field
+// here.
 type Config struct {
 	// IssuerURL is the issuer identifier: the iss claim of every
 	// token, the base the discovery document and JWKS are served

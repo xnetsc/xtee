@@ -29,6 +29,7 @@ type fakeContract struct {
 	rpc       string
 	collat    string
 	pccs      string
+	oidcAlg   string
 	version   uint64
 	db        [][32]byte
 	pairs     map[[32]byte][32]byte
@@ -200,6 +201,10 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 				if c.pccs != "" {
 					val = []byte(c.pccs)
 				}
+			case KeyOIDCSigningAlg:
+				if c.oidcAlg != "" {
+					val = []byte(c.oidcAlg)
+				}
 			}
 			return m.Outputs.Pack(val)
 		case "successor":
@@ -344,6 +349,41 @@ func TestFollowPCCSURL(t *testing.T) {
 	}
 }
 
+// The OIDC signing algorithm is an ordinary contract
+// configuration entry under the same rules (Segment 48): the
+// follower's getter returns the TLS-standard name the adopted
+// contract carries, and reports absence when the contract
+// carries none (the consumer then applies its default).
+func TestFollowOIDCSigningAlg(t *testing.T) {
+	ctx := context.Background()
+
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1, oidcAlg: "ecdsa_secp384r1_sha384",
+			db: [][32]byte{meas(0xa1)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	a, ok, err := f.OIDCSigningAlg(ctx)
+	if err != nil {
+		t.Fatalf("OIDCSigningAlg: %v", err)
+	}
+	if !ok || a != "ecdsa_secp384r1_sha384" {
+		t.Fatalf("OIDCSigningAlg = %q, %v; want the contract value, true", a, ok)
+	}
+
+	chain2 := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1,
+			db: [][32]byte{meas(0xa1)}},
+	})
+	srv2 := httptest.NewServer(chain2)
+	defer srv2.Close()
+	f2 := NewFollowingRegistry(srv2.URL, 31337, addrA)
+	if _, ok, err := f2.OIDCSigningAlg(ctx); err != nil || ok {
+		t.Fatalf("OIDCSigningAlg without an entry = %v, %v; want false, nil", ok, err)
+	}
+}
+
 // A re-walk over an unchanged contract state re-adopts the
 // level without re-reading its configuration entries, so the
 // re-adopted record takes its entries from the record already
@@ -352,8 +392,9 @@ func TestFollowPCCSURL(t *testing.T) {
 // a dropped entry reads absent to the getters from then on,
 // and the consumer falls back to its bootstrap value. This
 // asserts the full entry set — the node list, the NTP servers,
-// the TCB policy, the collateral URL and the PCCS URL — across
-// repeated resolutions of the same state.
+// the TCB policy, the collateral URL, the PCCS URL and the
+// OIDC signing algorithm — across repeated resolutions of the
+// same state.
 func TestFollowSameStateRewalkKeepsAllItems(t *testing.T) {
 	ctx := context.Background()
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
@@ -363,6 +404,7 @@ func TestFollowSameStateRewalkKeepsAllItems(t *testing.T) {
 			tcbRaw:   []byte(`{"allowedStatuses":["UpToDate"],"qeAllowedStatuses":["UpToDate"]}`),
 			collat:   "http://127.0.0.1:19001",
 			pccs:     "http://127.0.0.1:19002/sgx/certification/v4/",
+			oidcAlg:  "mldsa65",
 			db:       [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
@@ -395,6 +437,7 @@ func TestFollowSameStateRewalkKeepsAllItems(t *testing.T) {
 		{"TCB policy", before.HasTCBPolicy && before.TCBPolicy != ""},
 		{"collateral URL", before.HasCollateralURL && before.CollateralURL == "http://127.0.0.1:19001"},
 		{"PCCS URL", before.HasPCCSURL && before.PCCSURL == "http://127.0.0.1:19002/sgx/certification/v4/"},
+		{"OIDC signing algorithm", before.HasOIDCSigningAlg && before.OIDCSigningAlg == "mldsa65"},
 	} {
 		if !chk.ok {
 			t.Fatalf("adopted record is missing its %s entry: %+v", chk.name, before)

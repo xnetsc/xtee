@@ -4,14 +4,11 @@ import (
 	"context"
 	"crypto"
 	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,11 +17,6 @@ import (
 	"sync"
 	"time"
 )
-
-// signingAlgorithm is the JWT signature algorithm of every
-// token this issuer mints: RS256, the intersection value of
-// the two clouds' requirements (see the package comment).
-const signingAlgorithm = "RS256"
 
 // tokenLifetime is the lifetime of a minted token: five
 // minutes, inside both clouds' bounds with room for clock skew
@@ -64,29 +56,86 @@ const (
 
 // issuerState is the cluster's issuer state document, stored
 // as the issuer_key value of the state row: the one signing
-// key. The key's lifecycle is creation only (user ruling,
-// 2026-12-17): the leader generates it once, it is stored
-// here as replicated state, and the cluster signs with it
-// from then on; there is no rotation. The JWKS and the
-// signing key are both rendered from this one document, so
-// they can never disagree.
+// key, the algorithm it was created under, and the issuer
+// documents generated with it. The key's lifecycle is
+// creation only (user ruling, 2026-12-17): the leader
+// generates it once, it is stored here as replicated state,
+// and the cluster signs with it from then on; there is no
+// rotation.
+//
+// The documents are part of the creation act, not a standing
+// render (user ruling, 2026-12-18): they are generated once,
+// in the same act that generates the key and reads the
+// contract's signing algorithm entry, and stored here beside
+// the key. Every outlet — the startup print, the publish
+// directory, the registration endpoint — serves the stored
+// bytes verbatim and never renders again; a fresh set of
+// documents exists only when a fresh key is created over a
+// cleared state row. Documents are a deterministic derivation
+// of the key, so a state row that carries a key but no
+// documents (every row written before Segment 48) has them
+// re-derived from its key on read: that is recovery, not
+// generation — it creates nothing, stores nothing, and can
+// never produce a new key (user ruling, 2026-12-18).
 type issuerState struct {
-	Version int       `json:"version"`
-	Key     issuerKey `json:"key"`
+	Version   int              `json:"version"`
+	Key       issuerKey        `json:"key"`
+	Documents *issuerDocuments `json:"documents,omitempty"`
 }
 
 type issuerKey struct {
-	KID        string `json:"kid"`
+	KID string `json:"kid"`
+	// Algorithm is the TLS-standard name of the signing
+	// algorithm this key was created under (see signing.go).
+	// Rows written before Segment 48 carry no algorithm: they
+	// hold an RSA-2048 key created under the then-fixed RS256
+	// and read as rsa_pkcs1_sha256 (see issuerKey.algorithm).
+	Algorithm  string `json:"algorithm,omitempty"`
 	PrivateKey string `json:"private_key"` // base64 (standard) PKCS#8 DER
 	CreatedAt  int64  `json:"created_at"`
 }
 
+// algorithm returns the key's signing algorithm name: the
+// stored name, or the legacy name for a row written before
+// the algorithm was recorded.
+func (k *issuerKey) algorithm() string {
+	if k.Algorithm == "" {
+		return legacySigningAlgorithm
+	}
+	return k.Algorithm
+}
+
+// spec returns the key's algorithm spec. A stored name
+// outside the table is corrupt state, not a fallback case.
+func (k *issuerKey) spec() (algSpec, error) {
+	spec, err := specFor(k.algorithm())
+	if err != nil {
+		return algSpec{}, fmt.Errorf("the stored issuer key names %v; the state is corrupt and no key is invented over it — clear the oidc_kms_state row's issuer_key to have the leader create a fresh issuer (every registration that names the old key set then has to be redone)", err)
+	}
+	return spec, nil
+}
+
+// issuerDocuments is the document set generated with the
+// signing key at its creation and stored beside it: the two
+// publishable documents and the registration information in
+// its three byte forms (the two per-cloud sections and the
+// combined document). The outlets serve these bytes; see
+// issuerState.
+type issuerDocuments struct {
+	Discovery          string `json:"discovery"`
+	JWKS               string `json:"jwks"`
+	RegistrationAliyun string `json:"registration_aliyun"`
+	RegistrationAWS    string `json:"registration_aws"`
+	RegistrationFull   string `json:"registration_full"`
+}
+
 // Issuer is the node's OIDC issuer: a live view over the
 // cluster's issuer state in the store. Every read goes to the
-// store, so what any node renders — discovery, JWKS,
+// store, so what any node serves — discovery, JWKS,
 // registration information — is the standing state at that
 // moment, never a cached copy (user ruling, 2026-12-17), and
-// every node renders byte-identical documents from it.
+// every node serves byte-identical documents from it: the
+// documents stored with the key at its creation.
 type Issuer struct {
 	cfg   *Config
 	store *Store
@@ -98,11 +147,11 @@ type Issuer struct {
 	Now func() time.Time
 
 	mu     sync.Mutex
-	parsed map[string]*rsa.PrivateKey
+	parsed map[string]crypto.Signer
 }
 
 func NewIssuer(cfg *Config, store *Store) *Issuer {
-	return &Issuer{cfg: cfg, store: store, parsed: map[string]*rsa.PrivateKey{}}
+	return &Issuer{cfg: cfg, store: store, parsed: map[string]crypto.Signer{}}
 }
 
 func (iss *Issuer) now() time.Time {
@@ -137,9 +186,15 @@ func encodeIssuerState(st *issuerState) (string, error) {
 	return string(b), nil
 }
 
-// privateKey parses (and caches) the RSA private key of one
-// state entry.
-func (iss *Issuer) privateKey(k *issuerKey) (*rsa.PrivateKey, error) {
+// signerKey parses (and caches) the private key of one state
+// entry, checking it against the entry's algorithm: a key of
+// any other shape under the entry's algorithm is corrupt
+// state.
+func (iss *Issuer) signerKey(k *issuerKey) (crypto.Signer, error) {
+	spec, err := k.spec()
+	if err != nil {
+		return nil, err
+	}
 	iss.mu.Lock()
 	defer iss.mu.Unlock()
 	if key, ok := iss.parsed[k.KID]; ok {
@@ -153,12 +208,15 @@ func (iss *Issuer) privateKey(k *issuerKey) (*rsa.PrivateKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse the stored private key for kid %s: %w", k.KID, err)
 	}
-	key, ok := parsed.(*rsa.PrivateKey)
+	signer, ok := parsed.(crypto.Signer)
 	if !ok {
-		return nil, fmt.Errorf("the stored private key for kid %s is %T, not an RSA key", k.KID, parsed)
+		return nil, fmt.Errorf("the stored private key for kid %s is %T, which cannot sign", k.KID, parsed)
 	}
-	iss.parsed[k.KID] = key
-	return key, nil
+	if err := spec.checkKey(signer); err != nil {
+		return nil, fmt.Errorf("kid %s: %w", k.KID, err)
+	}
+	iss.parsed[k.KID] = signer
+	return signer, nil
 }
 
 // KeyState reports the live signing-key state for the
@@ -171,38 +229,54 @@ func (iss *Issuer) KeyState(ctx context.Context) (KeyState, error) {
 	if st == nil {
 		return KeyState{}, nil
 	}
-	return KeyState{Exists: true, KID: st.Key.KID}, nil
+	return KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}, nil
 }
 
-// newKey generates the RSA-2048 signing key and its state
-// entry; the caller stores it.
-func (iss *Issuer) newKey() (*issuerKey, *rsa.PrivateKey, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+// newKey generates the signing key under the spec and its
+// state entry; the caller stores it.
+func (iss *Issuer) newKey(spec algSpec) (*issuerKey, crypto.Signer, error) {
+	key, err := spec.generateKey()
 	if err != nil {
-		return nil, nil, fmt.Errorf("generate the issuer signing key: %w", err)
+		return nil, nil, err
 	}
 	der, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("encode the issuer signing key: %w", err)
 	}
 	return &issuerKey{
-		KID:        jwkThumbprint(&key.PublicKey),
+		KID:        spec.thumbprint(key.Public()),
+		Algorithm:  spec.name,
 		PrivateKey: base64.StdEncoding.EncodeToString(der),
 	}, key, nil
 }
 
-// CreateKey creates the cluster's issuer key and stores it
-// through the store's conditional write, adopting whatever
-// stands afterwards. Leader-gated by its only caller. It is
+// CreateKey creates the cluster's issuer key under the named
+// signing algorithm — the value the caller read from the
+// contract's signing algorithm entry, or the default — and
+// generates the issuer documents with it, storing key,
+// algorithm and documents through the store's conditional
+// write in one act and adopting whatever stands afterwards.
+// This is the one place documents are generated (user
+// ruling, 2026-12-18): generation happens only here, where
+// no key exists yet. Leader-gated by its only caller. It is
 // the key's one creation: the stored key is the signing key
 // for the issuer's whole life.
-func (iss *Issuer) CreateKey(ctx context.Context) (string, error) {
-	entry, _, err := iss.newKey()
+func (iss *Issuer) CreateKey(ctx context.Context, algName string) (string, error) {
+	spec, err := specFor(algName)
+	if err != nil {
+		return "", err
+	}
+	entry, _, err := iss.newKey(spec)
 	if err != nil {
 		return "", err
 	}
 	entry.CreatedAt = iss.now().Unix()
-	st := &issuerState{Version: 1, Key: *entry}
+	st := &issuerState{Version: 2, Key: *entry}
+	docs, err := iss.generateDocuments(st)
+	if err != nil {
+		return "", err
+	}
+	st.Documents = docs
 	enc, err := encodeIssuerState(st)
 	if err != nil {
 		return "", err
@@ -218,6 +292,66 @@ func (iss *Issuer) CreateKey(ctx context.Context) (string, error) {
 	return adopted.Key.KID, nil
 }
 
+// generateDocuments produces the document set of a state
+// whose key has just been created: the two publishable
+// documents rendered from the key, and the registration
+// information rendered from them. It runs only inside
+// CreateKey, over the about-to-be-stored state; the
+// registration render's inputs are that state and this
+// issuer's configuration, so the stored documents are the
+// same bytes the pre-Segment-48 live render produced for the
+// same key.
+func (iss *Issuer) generateDocuments(st *issuerState) (*issuerDocuments, error) {
+	jwks, err := iss.renderJWKS(st)
+	if err != nil {
+		return nil, err
+	}
+	spec, err := st.Key.spec()
+	if err != nil {
+		return nil, err
+	}
+	discovery, err := iss.renderDiscovery(spec.jose)
+	if err != nil {
+		return nil, err
+	}
+	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}
+	aliyun, aws, full, err := renderRegistrationSets(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
+	if err != nil {
+		return nil, err
+	}
+	return &issuerDocuments{
+		Discovery:          string(discovery),
+		JWKS:               string(jwks),
+		RegistrationAliyun: string(aliyun),
+		RegistrationAWS:    string(aws),
+		RegistrationFull:   string(full),
+	}, nil
+}
+
+// deriveDocuments re-derives the two publishable documents
+// from a standing key whose state row carries no stored
+// documents (a row written before Segment 48). This is the
+// recovery path of the 2026-12-18 ruling: the documents are
+// a deterministic derivation of the key, so re-deriving them
+// restores exactly the bytes creation produced, in memory
+// only — it creates nothing, stores nothing, and never
+// touches the key.
+func (iss *Issuer) deriveDocuments(st *issuerState) (discovery, jwks []byte, err error) {
+	spec, err := st.Key.spec()
+	if err != nil {
+		return nil, nil, err
+	}
+	jwks, err = iss.renderJWKS(st)
+	if err != nil {
+		return nil, nil, err
+	}
+	discovery, err = iss.renderDiscovery(spec.jose)
+	if err != nil {
+		return nil, nil, err
+	}
+	return discovery, jwks, nil
+}
+
 func decodeIssuerState(enc string) (*issuerState, error) {
 	var st issuerState
 	if err := json.Unmarshal([]byte(enc), &st); err != nil {
@@ -226,26 +360,20 @@ func decodeIssuerState(enc string) (*issuerState, error) {
 	return &st, nil
 }
 
-// jwkThumbprint computes a key's kid as the RFC 7638 JWK
-// thumbprint of its public half: the SHA-256 of the canonical
-// required-members JSON, base64url-encoded. The kid is a pure
-// function of the public key, so every node derives the same
-// kid for the same key.
-func jwkThumbprint(pub *rsa.PublicKey) string {
-	n := base64.RawURLEncoding.EncodeToString(pub.N.Bytes())
-	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes())
-	canonical := fmt.Sprintf(`{"e":%q,"kty":"RSA","n":%q}`, e, n)
-	sum := sha256.Sum256([]byte(canonical))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
-
 type jwk struct {
 	Kty string `json:"kty"`
 	Use string `json:"use"`
 	Kid string `json:"kid"`
 	Alg string `json:"alg"`
-	N   string `json:"n"`
-	E   string `json:"e"`
+	// RSA form.
+	N string `json:"n,omitempty"`
+	E string `json:"e,omitempty"`
+	// EC form.
+	Crv string `json:"crv,omitempty"`
+	X   string `json:"x,omitempty"`
+	Y   string `json:"y,omitempty"`
+	// AKP form (RFC 9964): the raw public key.
+	Pub string `json:"pub,omitempty"`
 }
 
 type jwksDoc struct {
@@ -262,42 +390,50 @@ type discoveryDoc struct {
 }
 
 // renderJWKS renders the JWKS document for the state's
-// signing key, deterministically: the same state renders the
-// same bytes on every node.
+// signing key, in the key form of the key's algorithm. It
+// runs only where documents are produced from a key: inside
+// the creation act (generateDocuments) and on the recovery
+// path (deriveDocuments). The outlets never call it.
 func (iss *Issuer) renderJWKS(st *issuerState) ([]byte, error) {
-	key, err := iss.privateKey(&st.Key)
+	spec, err := st.Key.spec()
 	if err != nil {
 		return nil, err
 	}
-	pub := &key.PublicKey
-	doc := jwksDoc{Keys: []jwk{{
-		Kty: "RSA",
-		Use: "sig",
-		Kid: st.Key.KID,
-		Alg: signingAlgorithm,
-		N:   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
-		E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
-	}}}
+	key, err := iss.signerKey(&st.Key)
+	if err != nil {
+		return nil, err
+	}
+	doc := jwksDoc{Keys: []jwk{spec.jwkFor(key.Public(), st.Key.KID)}}
 	return json.Marshal(doc)
 }
 
-func (iss *Issuer) renderDiscovery() ([]byte, error) {
+// renderDiscovery renders the discovery document naming the
+// one signing algorithm (its JOSE name) the issuer's key was
+// created under.
+func (iss *Issuer) renderDiscovery(joseAlg string) ([]byte, error) {
 	doc := discoveryDoc{
 		Issuer:                           iss.cfg.IssuerURL,
 		JWKSURI:                          iss.cfg.IssuerURL + jwksSuffix,
 		ResponseTypesSupported:           []string{"id_token"},
 		SubjectTypesSupported:            []string{"public"},
-		IDTokenSigningAlgValuesSupported: []string{signingAlgorithm},
+		IDTokenSigningAlgValuesSupported: []string{joseAlg},
 		ClaimsSupported:                  []string{"sub", "aud", "iss", "iat", "exp", "jti"},
 	}
 	return json.Marshal(doc)
 }
 
-// Documents renders the two publishable issuer documents from
+// Documents returns the two publishable issuer documents of
 // the standing state. Both are nil when no key has been
 // created yet: there is no JWKS to publish before the first
 // key exists, and a discovery document pointing at one would
-// be a false statement.
+// be a false statement. For a state that carries its
+// documents (every state created since Segment 48) the
+// stored bytes are returned verbatim: the outlets serve what
+// creation generated, never a fresh render (user ruling,
+// 2026-12-18). For a state whose row carries a key but no
+// documents (a pre-Segment-48 row) the documents are
+// re-derived from the key on this read — recovery, per
+// deriveDocuments.
 func (iss *Issuer) Documents(ctx context.Context) (discovery, jwks []byte, err error) {
 	st, err := iss.loadState(ctx)
 	if err != nil {
@@ -306,23 +442,32 @@ func (iss *Issuer) Documents(ctx context.Context) (discovery, jwks []byte, err e
 	if st == nil {
 		return nil, nil, nil
 	}
-	jwks, err = iss.renderJWKS(st)
-	if err != nil {
-		return nil, nil, err
+	if st.Documents != nil {
+		return []byte(st.Documents.Discovery), []byte(st.Documents.JWKS), nil
 	}
-	discovery, err = iss.renderDiscovery()
-	if err != nil {
-		return nil, nil, err
-	}
-	return discovery, jwks, nil
+	return iss.deriveDocuments(st)
 }
 
-const registrationGeneratedFrom = "Rendered live by the node from its current configuration and the cluster's standing issuer state, on every rendering."
+const registrationGeneratedFrom = "Generated by the leader in the act that created the cluster's signing key, and stored with the key in the cluster state; every surface serves the stored document. A node that has not created a key yet renders the pending form of the same document from its configuration."
 
-// Registration renders the registration information document
-// (both clouds' sections) from the live configuration, key
-// state and documents.
+// Registration returns the registration information document
+// (both clouds' sections). For a state that carries its
+// documents the stored document is returned verbatim (user
+// ruling, 2026-12-18: the outlets serve what creation
+// generated). Before any key exists it renders the pending
+// form from the live configuration and key state, and for a
+// pre-Segment-48 state (a key but no stored documents) it
+// renders from the key state and the recovered documents —
+// the same bytes creation under this code produces for that
+// key, assembled on the recovery path.
 func (iss *Issuer) Registration(ctx context.Context) ([]byte, error) {
+	st, err := iss.loadState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if st != nil && st.Documents != nil {
+		return []byte(st.Documents.RegistrationFull), nil
+	}
 	ks, err := iss.KeyState(ctx)
 	if err != nil {
 		return nil, err
@@ -334,11 +479,20 @@ func (iss *Issuer) Registration(ctx context.Context) ([]byte, error) {
 	return RenderRegistration(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
 }
 
-// RegistrationSections renders the two per-cloud sections of
+// RegistrationSections returns the two per-cloud sections of
 // the registration information separately: the exact bytes the
 // startup print shows in each cloud's block and the exact
-// bytes of that cloud's registration file.
+// bytes of that cloud's registration file. The stored
+// sections are served verbatim when the state carries them,
+// under the same rule as Registration.
 func (iss *Issuer) RegistrationSections(ctx context.Context) (aliyun, aws []byte, err error) {
+	st, err := iss.loadState(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if st != nil && st.Documents != nil {
+		return []byte(st.Documents.RegistrationAliyun), []byte(st.Documents.RegistrationAWS), nil
+	}
 	ks, err := iss.KeyState(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -364,7 +518,11 @@ func (iss *Issuer) Mint(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("the issuer signing key has not been created yet; the leader creates it in provisioning")
 	}
 	entry := &st.Key
-	key, err := iss.privateKey(entry)
+	spec, err := entry.spec()
+	if err != nil {
+		return "", err
+	}
+	key, err := iss.signerKey(entry)
 	if err != nil {
 		return "", err
 	}
@@ -373,7 +531,7 @@ func (iss *Issuer) Mint(ctx context.Context) (string, error) {
 	if _, err := rand.Read(jti[:]); err != nil {
 		return "", err
 	}
-	header := map[string]any{"alg": signingAlgorithm, "kid": entry.KID, "typ": "JWT"}
+	header := map[string]any{"alg": spec.jose, "kid": entry.KID, "typ": "JWT"}
 	claims := map[string]any{
 		"iss": iss.cfg.IssuerURL,
 		"sub": Subject,
@@ -391,10 +549,9 @@ func (iss *Issuer) Mint(ctx context.Context) (string, error) {
 		return "", err
 	}
 	signing := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(c)
-	digest := sha256.Sum256([]byte(signing))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	sig, err := spec.sign(key, signing)
 	if err != nil {
-		return "", fmt.Errorf("sign the token: %w", err)
+		return "", err
 	}
 	return signing + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
@@ -411,10 +568,11 @@ func (iss *Issuer) issuerPathPrefix() string {
 }
 
 // Handler wraps the gateway handler with this feature's
-// operator endpoints, all read-only and all rendered live per
-// request: the registration document (one JSON, both clouds'
-// sections), and the per-cloud document copies whose bytes are
-// the publishable artifacts themselves. These are the
+// operator endpoints, all read-only and all served per
+// request from the standing state: the registration document
+// (one JSON, both clouds' sections), and the per-cloud
+// document copies whose bytes are the publishable artifacts
+// themselves. These are the
 // operator's copy source on the node's own listener; the
 // clouds never call them — they fetch the published copies
 // from the static hosting at the issuer address.
@@ -468,15 +626,21 @@ func writeJSON(w http.ResponseWriter, body []byte) {
 	_, _ = w.Write(body)
 }
 
-// PublishArtifacts renders the feature's six output files from
-// the standing state and writes those whose content changed
-// into the publish directory (the node's local allowed area
-// for this feature): the two per-cloud registration files and
-// the two documents under each cloud's name. Every file is
-// written from the same renders the endpoint returns and the
-// startup print shows, so the three surfaces cannot drift. It
-// returns the names of the files it (re)wrote, so the caller
-// can log the change an operator must re-publish from.
+// PublishArtifacts writes the feature's six output files
+// from the standing state's documents and writes those whose
+// content changed into the publish directory (the node's
+// local allowed area for this feature): the two per-cloud
+// registration files and the two documents under each cloud's
+// name. Every file is written from the same stored documents
+// the endpoint returns and the startup print shows, so the
+// three surfaces cannot drift. A file that is missing — the
+// publish directory lost, or not yet written — is written
+// from the state's documents (for a pre-Segment-48 state,
+// from the documents recovered from its key): that is the
+// recovery of a lost copy, not a generation (user ruling,
+// 2026-12-18). It returns the names of the files it (re)wrote,
+// so the caller can log the change an operator must
+// re-publish from.
 func (iss *Issuer) PublishArtifacts(ctx context.Context) ([]string, error) {
 	aliyun, aws, err := iss.RegistrationSections(ctx)
 	if err != nil {
