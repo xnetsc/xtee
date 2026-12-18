@@ -20,6 +20,10 @@
 //     ruling, 2026-12-17) keeps that leg at the fake-cloud
 //     verification level. CreateKey, Encrypt and Decrypt run
 //     against the default (non-instance) KMS.
+//   - The STS form carries the RPC common parameter
+//     Timestamp: the real STS endpoint refuses the exchange
+//     without it (MissingTimestamp, measured in this run on
+//     2026-12-17); the fake cloud did not require it.
 //
 // The walk answers the first completed client request with a
 // JSON summary carrying the cloud-assigned evidence of each
@@ -130,6 +134,7 @@ func chain(api pluginapi.Framework) (string, error) {
 		"Action":          {"AssumeRoleWithOIDC"},
 		"Version":         {"2015-04-01"},
 		"Format":          {"JSON"},
+		"Timestamp":       {time.Unix(0, api.NowUnixNano()).UTC().Format("2006-01-02T15:04:05Z")},
 		"OIDCProviderArn": {providerARN},
 		"RoleArn":         {roleARN},
 		"RoleSessionName": {"ratls-node"},
