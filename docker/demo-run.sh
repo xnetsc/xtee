@@ -48,6 +48,14 @@
 #   4. the node: started from the delivery bundle's
 #      start-node.sh, a real SGX node in the finalized image
 #      (in-container AESM, baked-in Intel PCS quote endpoint).
+#      start-node.sh first runs the bundle's kernel step on
+#      this host; on a machine whose kernel does not yet
+#      carry the SGX race fix, that step installs the fixed
+#      kernel and stops for a reboot, and this script stops
+#      with it, printing the step's reboot demand at once:
+#      reboot the machine and run this same command again,
+#      and the run then proceeds with no further manual
+#      step.
 #   5. the demo page: rendered with this deployment's values
 #      and served by a container named ratls-demo-page.
 #
@@ -354,6 +362,17 @@ nohup "$WORK/bundle/ratls-node-bundle/start-node.sh" \
 waited=0
 seen=0
 while :; do
+  # The start script stops at the kernel step when that
+  # step has installed the fixed kernel: no container ever
+  # appears in that case, so the wait below would burn its
+  # full budget on a run that has already ended. Surface
+  # the step's reboot demand at once instead.
+  if grep -q "KERNEL_STEP_RESULT=installed-reboot-required" "$WORK/node.log" 2>/dev/null; then
+    echo "demo-run: the node's kernel step installed the fixed kernel and stopped for a reboot; the demand it printed:" >&2
+    grep -A 20 "KERNEL REPLACED" "$WORK/node.log" >&2 || tail -n 30 "$WORK/node.log" >&2 || true
+    echo "demo-run: reboot this machine, then run the same command again: bash demo-run.sh --public-host $PUBLIC_HOST" >&2
+    exit 1
+  fi
   if docker logs "$NODE_NAME" 2>&1 | grep -q "serving app clients"; then
     break
   fi
@@ -495,5 +514,5 @@ demo-run: the SGX hardware demo is serving.
   work dir    $WORK
 
 Stop everything with:
-  docker rm -f $NODE_NAME $PAGE_CONTAINER $OAUTH_CONTAINER $CHAIN_CONTAINER
+  docker rm -f $NODE_NAME $PAGE_CONTAINER $OAUTH_CONTAINER $COLLATERAL_CONTAINER $CHAIN_CONTAINER
 EOF

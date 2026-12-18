@@ -89,8 +89,9 @@
 # the collateral URL and the PCCS URL have defaults (the
 # product's own, below) and fall back to them when a call
 # does not carry them. The configuration keys are the
-# deployment set listed in deploy/host/README.md, which also
-# documents the layout.
+# deployment set listed in the header of
+# ratls-node-host.sh, the single file that installed this
+# entry, which also documents the layout.
 set -u
 
 # ---------------------------------------------------------------------------
@@ -1318,8 +1319,10 @@ usage: ratls-node-host <command>
              enclave is up, 1 otherwise)
 
 Configuration is by environment, read from
-/etc/ratls-host/config.env when present; see
-deploy/host/README.md.
+/etc/ratls-host/config.env when present; the
+configuration set and the layout are documented in the
+header of ratls-node-host.sh, the single file that
+installed this entry.
 EOF
 }
 
