@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -538,7 +539,7 @@ type ResolvedConfig struct {
 	// Version is the contract's configuration version at the time
 	// this configuration was resolved. Versions only ever increase.
 	Version uint64 `json:"version"`
-	// The measurement list and upgrade target from the same
+	// The measurement list and upgrade pairs from the same
 	// contract read, persisted with the configuration so the cache
 	// record holds everything the version comparison needs. They
 	// are not part of the configuration identity
@@ -546,8 +547,9 @@ type ResolvedConfig struct {
 	// from and its version, and the list is read from that same
 	// contract state.
 	NodeMeasurements []string `json:"nodeMeasurements,omitempty"`
-	UpgradeTarget    string   `json:"upgradeTarget,omitempty"`
-	HasUpgradeTarget bool     `json:"hasUpgradeTarget,omitempty"`
+	// UpgradePairs is the upgrade correspondence in the JSON
+	// object form: current measurement -> succeeding measurement.
+	UpgradePairs map[string]string `json:"upgradePairs,omitempty"`
 	// Nodes is the contract node list adopted with this
 	// configuration, persisted in the same record so the list
 	// in force survives restarts in the service's encrypted
@@ -593,12 +595,11 @@ func (c ResolvedConfig) sameCoreAs(o ResolvedConfig) bool {
 
 // sameRecordAs reports whether two resolved configurations are the
 // same record in full: the identity fields and the persisted
-// measurement list and upgrade target.
+// measurement list and upgrade pairs.
 func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 	return c.sameCoreAs(o) &&
 		slices.Equal(c.NodeMeasurements, o.NodeMeasurements) &&
-		c.UpgradeTarget == o.UpgradeTarget &&
-		c.HasUpgradeTarget == o.HasUpgradeTarget &&
+		maps.Equal(c.UpgradePairs, o.UpgradePairs) &&
 		slices.Equal(c.Nodes, o.Nodes) &&
 		slices.Equal(c.NTPServers, o.NTPServers) &&
 		c.HasNTPServers == o.HasNTPServers &&
@@ -631,6 +632,26 @@ func stringListText(ss []string) string {
 		return "(none)"
 	}
 	return strings.Join(ss, ",")
+}
+
+// pairsText renders an upgrade pairs record deterministically:
+// the pairs sorted by current measurement, each rendered as
+// "old -> new", so two records of the same correspondence
+// render identically whatever order they were assembled in.
+func pairsText(p map[string]string) string {
+	if len(p) == 0 {
+		return "(none)"
+	}
+	olds := make([]string, 0, len(p))
+	for old := range p {
+		olds = append(olds, old)
+	}
+	sort.Strings(olds)
+	parts := make([]string, 0, len(olds))
+	for _, old := range olds {
+		parts = append(parts, old+" -> "+p[old])
+	}
+	return strings.Join(parts, ",")
 }
 
 func optStringText(present bool, v string) string {
@@ -685,10 +706,10 @@ func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string
 				name, oldV, newV, source, next.Contract, next.Version)
 		}
 	}
-	// The measurement list and the upgrade target are part of
+	// The measurement list and the upgrade pairs are part of
 	// every level adoption itself, so they are always compared.
 	item("node measurements", stringListText(prev.NodeMeasurements), stringListText(next.NodeMeasurements))
-	item("upgrade target", optStringText(prev.HasUpgradeTarget, prev.UpgradeTarget), optStringText(next.HasUpgradeTarget, next.UpgradeTarget))
+	item("upgrade pairs", pairsText(prev.UpgradePairs), pairsText(next.UpgradePairs))
 	// The remaining entries are compared only when the new
 	// record actually carries them read (ItemsRead): a level
 	// adopted without its entries has not changed them, it
@@ -726,49 +747,39 @@ func parseHexMeasurements(ss []string) ([][32]byte, error) {
 	return out, nil
 }
 
-// listCache is the last known copy of the measurement list, from a
-// successful contract read or from the persisted record.
+// listCache is the last known copy of the measurement list and
+// the upgrade pairs, from a successful contract read or from the
+// persisted record.
 type listCache struct {
-	nodes   [][32]byte
-	upgrade [32]byte
-	hasUp   bool
+	nodes [][32]byte
+	pairs map[[32]byte][32]byte
 }
 
 func (c *listCache) applyTo(cfg *ResolvedConfig) {
 	cfg.NodeMeasurements = hexMeasurements(c.nodes)
-	if c.hasUp {
-		cfg.UpgradeTarget = FormatMeasurement(c.upgrade)
-		cfg.HasUpgradeTarget = true
-	} else {
-		cfg.UpgradeTarget = ""
-		cfg.HasUpgradeTarget = false
-	}
+	cfg.UpgradePairs = hexPairs(c.pairs)
 }
 
 func listCacheFrom(cfg *ResolvedConfig) (*listCache, error) {
-	if len(cfg.NodeMeasurements) == 0 && !cfg.HasUpgradeTarget {
+	if len(cfg.NodeMeasurements) == 0 && len(cfg.UpgradePairs) == 0 {
 		return nil, nil
 	}
 	nodes, err := parseHexMeasurements(cfg.NodeMeasurements)
 	if err != nil {
 		return nil, err
 	}
-	c := &listCache{nodes: nodes, hasUp: cfg.HasUpgradeTarget}
-	if cfg.HasUpgradeTarget {
-		m, err := ParseMeasurement(cfg.UpgradeTarget)
-		if err != nil {
-			return nil, err
-		}
-		c.upgrade = m
+	pairs, err := parsePairs(cfg.UpgradePairs)
+	if err != nil {
+		return nil, err
 	}
-	return c, nil
+	return &listCache{nodes: nodes, pairs: pairs}, nil
 }
 
 func (c *listCache) equal(o *listCache) bool {
 	if c == nil || o == nil {
 		return c == o
 	}
-	if len(c.nodes) != len(o.nodes) || c.hasUp != o.hasUp || c.upgrade != o.upgrade {
+	if len(c.nodes) != len(o.nodes) || !maps.Equal(c.pairs, o.pairs) {
 		return false
 	}
 	for i := range c.nodes {
@@ -785,10 +796,10 @@ func (c *listCache) equal(o *listCache) bool {
 // handshake. The identity covers the whole accepted state a
 // peer's behaviour depends on: the chain id and contract address
 // (which instance this is), the configuration version, the node
-// measurement list, and the upgrade target. Two resolutions of
+// measurement list, and the upgrade pairs. Two resolutions of
 // the same contract state therefore have the same identity even
 // at equal versions with different lists, and different lists or
-// targets at the same version are different configurations. The
+// pairs at the same version are different configurations. The
 // RPC endpoint string is NOT part of the identity: the same
 // contract state read through a different endpoint spelling, or
 // a different endpoint serving the same chain, is the same
@@ -796,12 +807,17 @@ func (c *listCache) equal(o *listCache) bool {
 func (c ResolvedConfig) ID() [32]byte {
 	nodes := slices.Clone(c.NodeMeasurements)
 	sort.Strings(nodes)
-	target := ""
-	if c.HasUpgradeTarget {
-		target = strings.ToLower(c.UpgradeTarget)
+	// The pairs enter the identity in a deterministic encoding:
+	// sorted by current measurement, each pair rendered
+	// "old->new" in lower case, so the same correspondence in a
+	// different order is the same configuration.
+	pairs := make([]string, 0, len(c.UpgradePairs))
+	for old, t := range c.UpgradePairs {
+		pairs = append(pairs, strings.ToLower(old)+"->"+strings.ToLower(t))
 	}
-	canon := fmt.Sprintf("chainId=%d;contract=%s;version=%d;nodes=%s;upgradeTarget=%s",
-		c.ChainID, strings.ToLower(c.Contract.Hex()), c.Version, strings.Join(nodes, ","), target)
+	sort.Strings(pairs)
+	canon := fmt.Sprintf("chainId=%d;contract=%s;version=%d;nodes=%s;upgradePairs=%s",
+		c.ChainID, strings.ToLower(c.Contract.Hex()), c.Version, strings.Join(nodes, ","), strings.Join(pairs, ","))
 	return sha256.Sum256([]byte(canon))
 }
 
@@ -1310,7 +1326,7 @@ func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) (bool, 
 // levelState is one contract level whose complete state has been
 // read during a resolution walk: the chain id and RPC entries it
 // carries, its configuration version, its measurement lists and
-// upgrade target, and its successor. The location recorded here
+// upgrade pairs, and its successor. The location recorded here
 // is the endpoint the level was read through.
 type levelState struct {
 	reg       *EthRegistry
@@ -1388,7 +1404,7 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 	if err != nil {
 		return nil, err
 	}
-	up, hasUp, err := reg.UpgradeTarget(ctx)
+	pairs, err := reg.UpgradePairs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1402,7 +1418,7 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 		chainID:     chainID,
 		contract:    contract,
 		version:     version,
-		lists:       &listCache{nodes: nodeList, upgrade: up, hasUp: hasUp},
+		lists:       &listCache{nodes: nodeList, pairs: pairs},
 		successor:   successor,
 		declaredRPC: declaredRPC,
 	}, nil
@@ -1688,7 +1704,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 	// The walk reads one contract level at a time and adopts each
 	// level that passes the adoption checks: its version is not
 	// below the highest version already adopted, its measurement
-	// lists and upgrade target were read with it, and the adopted
+	// lists and upgrade pairs were read with it, and the adopted
 	// record is the one persisted through the sink. A level that
 	// is only reached or read without being adopted advances
 	// nothing. When the walk stalls partway (the next level or
@@ -2076,24 +2092,24 @@ func (f *FollowingRegistry) storeCachedLists(c *listCache) {
 	f.cached = c
 }
 
-// readPair reads the node list and the upgrade target from one
+// readPair reads the node list and the upgrade pairs from one
 // contract binding as one pair. The two values are only ever
 // used together, and they are only ever cached together: a pair
 // assembled from two reads at different times could name a
 // combination that never coexisted on-chain.
-func readPair(ctx context.Context, reg *EthRegistry) ([][32]byte, [32]byte, bool, error) {
+func readPair(ctx context.Context, reg *EthRegistry) ([][32]byte, map[[32]byte][32]byte, error) {
 	nodes, err := reg.NodeMeasurements(ctx)
 	if err != nil {
-		return nil, [32]byte{}, false, err
+		return nil, nil, err
 	}
-	up, has, err := reg.UpgradeTarget(ctx)
+	pairs, err := reg.UpgradePairs(ctx)
 	if err != nil {
-		return nil, [32]byte{}, false, err
+		return nil, nil, err
 	}
-	return nodes, up, has, nil
+	return nodes, pairs, nil
 }
 
-// ReadSnapshot reads the node list and the upgrade target from
+// ReadSnapshot reads the node list and the upgrade pairs from
 // ONE resolution: a single ensure (one locked follow of the
 // contract chain) and one paired read of the resolved contract,
 // so the pair a caller assembles a Snapshot from always
@@ -2102,37 +2118,36 @@ func readPair(ctx context.Context, reg *EthRegistry) ([][32]byte, [32]byte, bool
 // pair (from a successful paired read, an adopted level, or the
 // persisted record) is served instead — never a pair assembled
 // field by field from different reads.
-func (f *FollowingRegistry) ReadSnapshot(ctx context.Context) ([][32]byte, [32]byte, bool, error) {
+func (f *FollowingRegistry) ReadSnapshot(ctx context.Context) ([][32]byte, map[[32]byte][32]byte, error) {
 	reg, err := f.ensure(ctx)
 	if err == nil {
 		var nodes [][32]byte
-		var up [32]byte
-		var has bool
-		nodes, up, has, err = readPair(ctx, reg)
+		var pairs map[[32]byte][32]byte
+		nodes, pairs, err = readPair(ctx, reg)
 		if err == nil {
-			f.storeCachedLists(&listCache{nodes: nodes, upgrade: up, hasUp: has})
-			return nodes, up, has, nil
+			f.storeCachedLists(&listCache{nodes: nodes, pairs: pairs})
+			return nodes, pairs, nil
 		}
 	}
 	if c := f.cachedLists(); c != nil {
-		return c.nodes, c.upgrade, c.hasUp, nil
+		return c.nodes, clonePairs(c.pairs), nil
 	}
-	return nil, [32]byte{}, false, err
+	return nil, nil, err
 }
 
 // NodeMeasurements implements Registry. When the contract cannot be
 // read, the last known list (from a successful read, or from the
 // persisted record) is served instead.
 func (f *FollowingRegistry) NodeMeasurements(ctx context.Context) ([][32]byte, error) {
-	nodes, _, _, err := f.ReadSnapshot(ctx)
+	nodes, _, err := f.ReadSnapshot(ctx)
 	return nodes, err
 }
 
-// UpgradeTarget implements Registry, with the same fallback
+// UpgradePairs implements Registry, with the same fallback
 // behaviour as NodeMeasurements.
-func (f *FollowingRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
-	_, up, has, err := f.ReadSnapshot(ctx)
-	return up, has, err
+func (f *FollowingRegistry) UpgradePairs(ctx context.Context) (map[[32]byte][32]byte, error) {
+	_, pairs, err := f.ReadSnapshot(ctx)
+	return pairs, err
 }
 
 // LoginKey returns the public-key login registration recorded

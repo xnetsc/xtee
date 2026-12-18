@@ -3,10 +3,10 @@
 # GOPROXY the image build sets in docker/Dockerfile).
 export GOPROXY=https://goproxy.cn,direct
 # Upgrade transition end-to-end run, in file-registry mode. The
-# registry names an upgrade target; nodes with the current
-# measurement run the cluster, and a node with the target
-# measurement joins it. The run proves the full old/new
-# transition sequence:
+# registry pairs the current measurement with an upgrade target;
+# nodes with the current measurement run the cluster, and a node
+# with the target measurement joins it. The run proves the full
+# old/new transition sequence:
 #
 #   - the upgrade node joins as a non-voter (the leader's log
 #     shows the join decider forcing it) and receives full data
@@ -76,7 +76,7 @@ python3 scripts/collateral-server.py "$W/auth/collateral" 18095 "$W/collateral.l
 sleep 0.5
 export RATLS_COLLATERAL_URL="http://127.0.0.1:18095"
 cat > "$W/registry.json" <<EOF
-{"nodeMeasurements": ["$M"], "upgradeTarget": "$UPG"}
+{"nodeMeasurements": ["$M"], "upgradePairs": {"$M": "$UPG"}}
 EOF
 
 NODE_PID=""

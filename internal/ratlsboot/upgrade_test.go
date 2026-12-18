@@ -13,16 +13,15 @@ import (
 )
 
 type fakeUpgradeRegistry struct {
-	db      [][32]byte
-	upgrade [32]byte
-	hasUp   bool
+	db    [][32]byte
+	pairs map[[32]byte][32]byte
 }
 
 func (f *fakeUpgradeRegistry) NodeMeasurements(context.Context) ([][32]byte, error) {
 	return f.db, nil
 }
-func (f *fakeUpgradeRegistry) UpgradeTarget(context.Context) ([32]byte, bool, error) {
-	return f.upgrade, f.hasUp, nil
+func (f *fakeUpgradeRegistry) UpgradePairs(context.Context) (map[[32]byte][32]byte, error) {
+	return f.pairs, nil
 }
 
 type fakeUpgradeStore struct {
@@ -130,7 +129,7 @@ func newTestDriver(own [32]byte, target [32]byte) *UpgradeDriver {
 
 func newTestDriverPeers(own [32]byte, target [32]byte, peers *ratls.PeerTable) *UpgradeDriver {
 	h := registry.NewHolder(&fakeUpgradeRegistry{
-		db: [][32]byte{meas32(0x11)}, upgrade: target, hasUp: true,
+		db: [][32]byte{meas32(0x11)}, pairs: map[[32]byte][32]byte{meas32(0x11): target},
 	})
 	if err := h.Refresh(context.Background()); err != nil {
 		panic(err)

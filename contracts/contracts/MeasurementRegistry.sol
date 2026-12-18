@@ -12,10 +12,15 @@ import {WebAuthn} from "@openzeppelin/contracts/utils/cryptography/WebAuthn.sol"
 ///   node (database and HTTP service in one enclave). Nodes check
 ///   each other against this list, and app clients check the node
 ///   they establish a session with against the same list;
-/// - one upgrade target measurement: during a node upgrade, the
-///   single new measurement allowed to connect to the old nodes for
-///   full data synchronisation only. Zero means no upgrade in
-///   progress.
+/// - upgrade pairs: the upgrade correspondence, stored as pairs
+///   of measurements. A pair names one cluster's current
+///   measurement and the measurement that succeeds it during an
+///   upgrade; the successor measurement may connect to the
+///   current nodes for full data synchronisation only. The
+///   correspondence is one-to-one in both directions and is
+///   stored as pairs because it cannot be derived from two
+///   separate lists: the node list alone does not say which
+///   measurement succeeds which.
 /// - login keys: the public-key login registrations for
 ///   deployments without an OAuth provider, keyed by the
 ///   SHA-256 hash of the login public key (over the key's own
@@ -53,8 +58,6 @@ contract MeasurementRegistry {
     uint256 private _passkeyGeneration;
     mapping(uint256 => mapping(uint256 => bool)) private _usedPasskeyNonces;
 
-    bytes32 public upgradeTarget;
-
     // Contract migration: when successor is set, readers follow it to
     // the new contract and take the new contract as authoritative.
     // Set by the owner only.
@@ -63,7 +66,7 @@ contract MeasurementRegistry {
     // Configuration version. It increases on every configuration
     // change — setConfig, setSuccessor, the node list changes
     // (addNodeMeasurements, removeNodeMeasurements), the upgrade
-    // target changes (setUpgradeTarget, clearUpgradeTarget), the
+    // target changes (addUpgradePairs, removeUpgradePairs), the
     // passkey changes (setPasskey, clearPasskey) and the login key
     // changes (setLoginKeys, removeLoginKeys) — and never
     // decreases. Every state a reader's configuration identity
@@ -89,6 +92,18 @@ contract MeasurementRegistry {
     mapping(bytes32 => bool) public isNodeMeasurement;
     mapping(bytes32 => uint256) private _nodeIndex;
 
+    // The upgrade correspondence, stored as pairs in the same
+    // shape as the node list: the list holds the pairs' current
+    // (old) measurements, _pairTarget maps each old measurement
+    // to the new measurement that succeeds it, _pairSource is
+    // the reverse map (so the pairing is one-to-one in both
+    // directions and either side can be read from the other),
+    // and _pairIndex is the bookkeeping for removal.
+    bytes32[] private _pairOlds;
+    mapping(bytes32 => bytes32) private _pairTarget;
+    mapping(bytes32 => bytes32) private _pairSource;
+    mapping(bytes32 => uint256) private _pairIndex;
+
     // One public-key login registration, stored under the
     // SHA-256 hash of the login public key's own bytes — the
     // only form in which the key is ever recorded. keyType names
@@ -113,8 +128,8 @@ contract MeasurementRegistry {
     event NodeMeasurementsRemoved(bytes32[] measurements);
     event LoginKeysSet(bytes32[] pubKeyHashes);
     event LoginKeysRemoved(bytes32[] pubKeyHashes);
-    event UpgradeTargetSet(bytes32 measurement);
-    event UpgradeTargetCleared();
+    event UpgradePairsAdded(bytes32[] olds, bytes32[] news);
+    event UpgradePairsRemoved(bytes32[] olds);
     event SuccessorSet(address indexed successor);
     event ConfigSet(bytes32 indexed key);
 
@@ -343,19 +358,78 @@ contract MeasurementRegistry {
         return (k.keyType, k.kemTypes);
     }
 
-    // ----- upgrade target -----
+    // ----- upgrade pairs -----
 
-    function setUpgradeTarget(bytes32 m) external onlyManager {
-        require(m != bytes32(0), "zero measurement");
-        upgradeTarget = m;
+    /// @notice Add or replace upgrade pairs, one pair per entry
+    /// across the two arrays: olds[i] is a cluster's current
+    /// measurement and news[i] is the measurement that succeeds
+    /// it. The correspondence is one-to-one in both directions:
+    /// re-pairing an old measurement replaces its target (the
+    /// replaced target is freed), and a new measurement already
+    /// paired to a different old measurement is refused, because
+    /// the reverse lookup, which current measurement a successor
+    /// belongs to, must have exactly one answer.
+    function addUpgradePairs(bytes32[] calldata olds, bytes32[] calldata news) external onlyManager {
+        require(olds.length == news.length, "length mismatch");
+        for (uint256 i = 0; i < olds.length; i++) {
+            bytes32 oldM = olds[i];
+            bytes32 newM = news[i];
+            require(oldM != bytes32(0) && newM != bytes32(0), "zero measurement");
+            bytes32 occupant = _pairSource[newM];
+            require(occupant == bytes32(0) || occupant == oldM, "upgrade target already paired");
+            bytes32 current = _pairTarget[oldM];
+            if (current == bytes32(0)) {
+                _pairIndex[oldM] = _pairOlds.length;
+                _pairOlds.push(oldM);
+            } else if (current != newM) {
+                delete _pairSource[current];
+            }
+            _pairTarget[oldM] = newM;
+            _pairSource[newM] = oldM;
+        }
         configVersion += 1;
-        emit UpgradeTargetSet(m);
+        emit UpgradePairsAdded(olds, news);
     }
 
-    function clearUpgradeTarget() external onlyManager {
-        upgradeTarget = bytes32(0);
+    /// @notice Remove the upgrade pairs under the named current
+    /// measurements. Removing a measurement that has no pair is
+    /// a no-op.
+    function removeUpgradePairs(bytes32[] calldata olds) external onlyManager {
+        for (uint256 i = 0; i < olds.length; i++) {
+            bytes32 oldM = olds[i];
+            bytes32 target = _pairTarget[oldM];
+            if (target != bytes32(0)) {
+                uint256 idx = _pairIndex[oldM];
+                bytes32 last = _pairOlds[_pairOlds.length - 1];
+                _pairOlds[idx] = last;
+                _pairIndex[last] = idx;
+                _pairOlds.pop();
+                delete _pairTarget[oldM];
+                delete _pairSource[target];
+                delete _pairIndex[oldM];
+            }
+        }
         configVersion += 1;
-        emit UpgradeTargetCleared();
+        emit UpgradePairsRemoved(olds);
+    }
+
+    /// @notice Read all upgrade pairs: two arrays of equal
+    /// length, the current measurements and, at the same index,
+    /// the measurement that succeeds each.
+    function upgradePairs() external view returns (bytes32[] memory olds, bytes32[] memory news) {
+        olds = new bytes32[](_pairOlds.length);
+        news = new bytes32[](_pairOlds.length);
+        for (uint256 i = 0; i < _pairOlds.length; i++) {
+            olds[i] = _pairOlds[i];
+            news[i] = _pairTarget[_pairOlds[i]];
+        }
+        return (olds, news);
+    }
+
+    /// @notice Read the measurement that succeeds one current
+    /// measurement. A measurement without a pair reads as zero.
+    function upgradeTargetOf(bytes32 oldM) external view returns (bytes32) {
+        return _pairTarget[oldM];
     }
 
     // ----- migration and contract-held configuration -----

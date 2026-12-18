@@ -14,7 +14,7 @@ import (
 // wall-clock timeout. One complete level read costs exactly 7
 // requests: the chainId config entry, eth_chainId, the RPC
 // config entry, the configuration version, the node list, the
-// upgrade target, and the successor. Each
+// upgrade pairs, and the successor. Each
 // test states its bound as a multiple of that.
 
 // cycleEqual reports whether two address slices are identical.

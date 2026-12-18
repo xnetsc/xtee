@@ -16,7 +16,7 @@ import (
 // and is cleared only when a walk follows its chain to the end,
 // a hop-budget truncation is recorded, the outage fallback
 // serves only complete adopted pairs, and the identity covers
-// the node list and upgrade target but not the RPC string.
+// the node list and upgrade pairs but not the RPC string.
 
 func backdate(f *FollowingRegistry) {
 	f.resolvedAt = time.Now().Add(-time.Minute)
@@ -146,31 +146,31 @@ func TestDetectedTruncationRecorded(t *testing.T) {
 }
 
 // TestFallbackServesOnlyAdoptedPair: the outage fallback serves
-// the last complete adopted {list, target} pair. When the chain
-// moves to a new list but the target read fails, the served
+// the last complete adopted {list, pairs} pair. When the chain
+// moves to a new list but the pairs read fails, the served
 // pair is still the adopted one — never a combination assembled
 // from different reads.
 func TestFallbackServesOnlyAdoptedPair(t *testing.T) {
 	chain := newFakeChain(31337, map[common.Address]*fakeContract{
 		addrA: {chainID: 31337, hasChain: true, version: 1,
-			db: [][32]byte{meas(0xa1)}, upgrade: meas(0x99), hasUp: true},
+			db: [][32]byte{meas(0xa1)}, pairs: map[[32]byte][32]byte{meas(0xa1): meas(0x99)}},
 	})
 	srv := httptest.NewServer(chain)
 	defer srv.Close()
 	f := NewFollowingRegistry(srv.URL, 31337, addrA)
 	ctx := context.Background()
-	nodes, up, has, err := f.ReadSnapshot(ctx)
+	nodes, pairs, err := f.ReadSnapshot(ctx)
 	if err != nil {
 		t.Fatalf("ReadSnapshot: %v", err)
 	}
-	if len(nodes) != 1 || nodes[0] != meas(0xa1) || !has || up != meas(0x99) {
-		t.Fatalf("adopted pair = (%v, %x, %v)", nodes, up, has)
+	if len(nodes) != 1 || nodes[0] != meas(0xa1) || len(pairs) != 1 || pairs[meas(0xa1)] != meas(0x99) {
+		t.Fatalf("adopted pair = (%v, %v)", nodes, pairs)
 	}
 
-	// The list moves on-chain, but the target read now fails:
+	// The list moves on-chain, but the pairs read now fails:
 	// no complete new pair exists, so the adopted pair stands.
 	chain.contracts[addrA].db = [][32]byte{meas(0xa2)}
-	chain.contracts[addrA].failTarget = true
+	chain.contracts[addrA].failPairs = true
 	backdate(f)
 	nodes, err = f.NodeMeasurements(ctx)
 	if err != nil {
@@ -179,14 +179,14 @@ func TestFallbackServesOnlyAdoptedPair(t *testing.T) {
 	if len(nodes) != 1 || nodes[0] != meas(0xa1) {
 		t.Fatalf("served list = %v, want the adopted pair's list (the new list was never part of a complete pair)", nodes)
 	}
-	up, has, err = f.UpgradeTarget(ctx)
-	if err != nil || !has || up != meas(0x99) {
-		t.Fatalf("served target = (%x, %v, %v), want the adopted pair's target", up, has, err)
+	pairs, err = f.UpgradePairs(ctx)
+	if err != nil || len(pairs) != 1 || pairs[meas(0xa1)] != meas(0x99) {
+		t.Fatalf("served pairs = (%v, %v), want the adopted pair's pairs", pairs, err)
 	}
 }
 
 // TestResolvedConfigIDCoverage: the identity covers the node
-// list (order-insensitively) and the upgrade target; the same
+// list (order-insensitively) and the upgrade pairs; the same
 // state through a different endpoint spelling is the same
 // identity.
 func TestResolvedConfigIDCoverage(t *testing.T) {
@@ -206,11 +206,15 @@ func TestResolvedConfigIDCoverage(t *testing.T) {
 	if otherEndpoint.ID() != base.ID() {
 		t.Fatal("identity depends on the RPC endpoint string")
 	}
-	withTarget := base
-	withTarget.UpgradeTarget = FormatMeasurement(meas(3))
-	withTarget.HasUpgradeTarget = true
-	if withTarget.ID() == base.ID() {
-		t.Fatal("identity does not cover the upgrade target")
+	withPairs := base
+	withPairs.UpgradePairs = map[string]string{FormatMeasurement(meas(1)): FormatMeasurement(meas(3))}
+	if withPairs.ID() == base.ID() {
+		t.Fatal("identity does not cover the upgrade pairs")
+	}
+	otherPairs := base
+	otherPairs.UpgradePairs = map[string]string{FormatMeasurement(meas(1)): FormatMeasurement(meas(4))}
+	if otherPairs.ID() == withPairs.ID() || otherPairs.ID() == base.ID() {
+		t.Fatal("identity does not distinguish different upgrade pairs")
 	}
 	otherList := base
 	otherList.NodeMeasurements = []string{FormatMeasurement(meas(1)), FormatMeasurement(meas(4))}
@@ -224,12 +228,12 @@ func TestResolvedConfigIDCoverage(t *testing.T) {
 type combinedRegistry struct {
 	snapshotCalls int
 	listCalls     int
-	targetCalls   int
+	pairCalls     int
 }
 
-func (c *combinedRegistry) ReadSnapshot(context.Context) ([][32]byte, [32]byte, bool, error) {
+func (c *combinedRegistry) ReadSnapshot(context.Context) ([][32]byte, map[[32]byte][32]byte, error) {
 	c.snapshotCalls++
-	return [][32]byte{meas(1)}, meas(9), true, nil
+	return [][32]byte{meas(1)}, map[[32]byte][32]byte{meas(1): meas(9)}, nil
 }
 
 func (c *combinedRegistry) NodeMeasurements(context.Context) ([][32]byte, error) {
@@ -237,9 +241,9 @@ func (c *combinedRegistry) NodeMeasurements(context.Context) ([][32]byte, error)
 	return [][32]byte{meas(1)}, nil
 }
 
-func (c *combinedRegistry) UpgradeTarget(context.Context) ([32]byte, bool, error) {
-	c.targetCalls++
-	return meas(9), true, nil
+func (c *combinedRegistry) UpgradePairs(context.Context) (map[[32]byte][32]byte, error) {
+	c.pairCalls++
+	return map[[32]byte][32]byte{meas(1): meas(9)}, nil
 }
 
 // TestHolderRefreshUsesOneCombinedRead: Holder.Refresh
@@ -251,12 +255,12 @@ func TestHolderRefreshUsesOneCombinedRead(t *testing.T) {
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if reg.snapshotCalls != 1 || reg.listCalls != 0 || reg.targetCalls != 0 {
-		t.Fatalf("Refresh calls = %d combined, %d list, %d target; want 1 combined only",
-			reg.snapshotCalls, reg.listCalls, reg.targetCalls)
+	if reg.snapshotCalls != 1 || reg.listCalls != 0 || reg.pairCalls != 0 {
+		t.Fatalf("Refresh calls = %d combined, %d list, %d pairs; want 1 combined only",
+			reg.snapshotCalls, reg.listCalls, reg.pairCalls)
 	}
 	s := h.Get()
-	if s == nil || !s.HasUpgrade || s.Upgrade != meas(9) || !s.ContainsNode(meas(1)) {
+	if s == nil || s.Pairs[meas(1)] != meas(9) || !s.ContainsNode(meas(1)) {
 		t.Fatalf("snapshot = %+v", s)
 	}
 }

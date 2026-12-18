@@ -21,8 +21,7 @@ func TestFileConfigSinkRoundTrip(t *testing.T) {
 		Contract:         common.HexToAddress("0x00000000000000000000000000000000000000a1"),
 		Version:          7,
 		NodeMeasurements: []string{FormatMeasurement(meas(0xa1))},
-		UpgradeTarget:    FormatMeasurement(meas(0xa3)),
-		HasUpgradeTarget: true,
+		UpgradePairs:     map[string]string{FormatMeasurement(meas(0xa1)): FormatMeasurement(meas(0xa3))},
 	}
 	sink := NewFileConfigSink(path)
 	if got, err := sink.Load(ctx); err != nil || got != nil {

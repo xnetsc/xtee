@@ -31,13 +31,12 @@ type fakeContract struct {
 	pccs      string
 	version   uint64
 	db        [][32]byte
-	upgrade   [32]byte
-	hasUp     bool
+	pairs     map[[32]byte][32]byte
 	successor common.Address
 	failLists bool
-	// failTarget makes the upgradeTarget read fail while every
+	// failPairs makes the upgradePairs read fail while every
 	// other read succeeds.
-	failTarget bool
+	failPairs bool
 	// chainIDRaw, when set, is served verbatim as the chainId
 	// config entry (to construct malformed entries).
 	chainIDRaw []byte
@@ -212,11 +211,23 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 				return nil, fmt.Errorf("list read failed")
 			}
 			return m.Outputs.Pack(c.db)
-		case "upgradeTarget":
-			if c.failTarget {
-				return nil, fmt.Errorf("target read failed")
+		case "upgradePairs":
+			if c.failPairs {
+				return nil, fmt.Errorf("pairs read failed")
 			}
-			return m.Outputs.Pack(c.upgrade)
+			olds := make([][32]byte, 0, len(c.pairs))
+			news := make([][32]byte, 0, len(c.pairs))
+			for _, old := range sortedPairKeys(c.pairs) {
+				olds = append(olds, old)
+				news = append(news, c.pairs[old])
+			}
+			return m.Outputs.Pack(olds, news)
+		case "upgradeTargetOf":
+			args, err := m.Inputs.Unpack(data[4:])
+			if err != nil {
+				return nil, err
+			}
+			return m.Outputs.Pack(c.pairs[args[0].([32]byte)])
 		case "getLoginKey":
 			args, err := m.Inputs.Unpack(data[4:])
 			if err != nil {

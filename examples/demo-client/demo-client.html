@@ -263,7 +263,7 @@ private key never leaves this browser.</p></details>
 <details class="fold"><summary>Details</summary>
 <p>The page reads the official list itself, live, from the chain address
 in step 1: the code fingerprint list, the node list entry, the configuration
-version and the upgrade target. It then checks the code fingerprint from
+version and the upgrade pairs. It then checks the code fingerprint from
 step 3 against the list and states the conclusion: in the list, or not in
 the list. Nothing here comes from values baked into the page; the list
 address and the chain address are the only rendered inputs, and every value
@@ -37369,7 +37369,7 @@ $('btn-verify').addEventListener('click', async function () {
 var SELECTOR_NODE_MEASUREMENTS = '35d41d6a';
 var SELECTOR_GET_CONFIG = '6dd5b69d';
 var SELECTOR_CONFIG_VERSION = 'dd64d24d';
-var SELECTOR_UPGRADE_TARGET = 'fe537a82';
+var SELECTOR_UPGRADE_PAIRS = 'f3fedee6';
 var KEY_NODES = '23f73b98319327f6519a16d4c3a55c48a30a5b0d32f0f4825362578a40b33c10';
 
 function rpcEndpoint() { return $('rpc').value.replace(/\/+$/, ''); }
@@ -37406,9 +37406,7 @@ function abiUint(word) {
 // element count, elements). The count of an array is its
 // number of elements, not a byte count; confusing the two
 // reads a one-element list as one byte.
-function abiDynamicArray32(hexResult) {
-  var words = abiWords(hexResult);
-  var offset = Number(abiUint(words[0]));
+function abiDynamicArray32At(hexResult, offset) {
   var b = C.unhex(hexResult.replace(/^0x/, ''));
   var count = Number(abiUint(abiWords('0x' + C.hex(b.slice(offset, offset + 32)))[0]));
   var items = [];
@@ -37416,6 +37414,11 @@ function abiDynamicArray32(hexResult) {
     items.push(b.slice(offset + 32 + i * 32, offset + 64 + i * 32));
   }
   return items;
+}
+
+function abiDynamicArray32(hexResult) {
+  var words = abiWords(hexResult);
+  return abiDynamicArray32At(hexResult, Number(abiUint(words[0])));
 }
 // Decodes an ABI dynamic byte string (offset, byte length,
 // payload) whose head starts at the first word of the result.
@@ -37442,7 +37445,12 @@ $('btn-contract').addEventListener('click', async function () {
     var nodesBytes = abiDynamic(await ethCall(SELECTOR_GET_CONFIG + KEY_NODES));
     var nodesText = new TextDecoder().decode(nodesBytes);
     var version = abiUint(abiWords(await ethCall(SELECTOR_CONFIG_VERSION))[0]);
-    var target = '0x' + C.hex(abiWords(await ethCall(SELECTOR_UPGRADE_TARGET))[0]);
+    var pairsResult = await ethCall(SELECTOR_UPGRADE_PAIRS);
+    var pairHeads = abiWords(pairsResult);
+    var pairOlds = abiDynamicArray32At(pairsResult, Number(abiUint(pairHeads[0])))
+      .map(function (w) { return '0x' + C.hex(w); });
+    var pairNews = abiDynamicArray32At(pairsResult, Number(abiUint(pairHeads[1])))
+      .map(function (w) { return '0x' + C.hex(w); });
     var rows = [
       ['Chain address the contract was read from', mono(rpcEndpoint())],
       ['Smart contract address', mono(contractAddress())],
@@ -37450,7 +37458,8 @@ $('btn-contract').addEventListener('click', async function () {
         measurements.map(function (m) { return mono(m); }).join('')],
       ['getConfig(ratls.config.nodes) returned', nodesText ? mono(nodesText) : '(empty)'],
       ['configVersion() returned', String(version)],
-      ['upgradeTarget() returned', mono(target)]
+      ['upgradePairs() returned', pairOlds.length + ' upgrade pair(s):' +
+        pairOlds.map(function (o, i) { return mono(o) + ' -> ' + mono(pairNews[i]); }).join('')]
     ];
     var html = kv(rows);
     html += '<h4>Code fingerprint check</h4>';

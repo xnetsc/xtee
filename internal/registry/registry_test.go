@@ -20,7 +20,7 @@ func m(b byte) [32]byte {
 
 func TestMemoryRegistryAndClassifier(t *testing.T) {
 	reg := &MemoryRegistry{}
-	reg.Set([][32]byte{m(1)}, m(3), true)
+	reg.Set([][32]byte{m(1)}, map[[32]byte][32]byte{m(1): m(3)})
 	h := NewHolder(reg)
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestMemoryRegistryAndClassifier(t *testing.T) {
 
 func TestFileRegistry(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "registry.json")
-	content := `{"nodeMeasurements": ["0x0101010101010101010101010101010101010101010101010101010101010101"], "upgradeTarget": "0x0303030303030303030303030303030303030303030303030303030303030303"}`
+	content := `{"nodeMeasurements": ["0x0101010101010101010101010101010101010101010101010101010101010101"], "upgradePairs": {"0x0101010101010101010101010101010101010101010101010101010101010101": "0x0303030303030303030303030303030303030303030303030303030303030303"}}`
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -68,9 +68,9 @@ func TestFileRegistry(t *testing.T) {
 	if len(nodes) != 1 || nodes[0] != m(1) {
 		t.Fatalf("node measurements = %v", nodes)
 	}
-	target, has, err := reg.UpgradeTarget(context.Background())
-	if err != nil || !has || target != m(3) {
-		t.Fatalf("upgrade target = %x, %v, %v", target, has, err)
+	pairs, err := reg.UpgradePairs(context.Background())
+	if err != nil || len(pairs) != 1 || pairs[m(1)] != m(3) {
+		t.Fatalf("upgrade pairs = %v, %v", pairs, err)
 	}
 }
 
@@ -140,10 +140,9 @@ func TestResolvedConfigListsRoundTrip(t *testing.T) {
 	base := ResolvedConfig{RPC: "http://127.0.0.1:8545", ChainID: 31337, Contract: common.HexToAddress("0x1000000000000000000000000000000000000001"), Version: 3}
 	withLists := base
 	withLists.NodeMeasurements = []string{FormatMeasurement(m(1))}
-	withLists.UpgradeTarget = FormatMeasurement(m(3))
-	withLists.HasUpgradeTarget = true
+	withLists.UpgradePairs = map[string]string{FormatMeasurement(m(1)): FormatMeasurement(m(3))}
 	// The configuration identity covers the node list and the
-	// upgrade target: the same chain, contract and version with
+	// upgrade pairs: the same chain, contract and version with
 	// different lists is a different configuration.
 	if base.ID() == withLists.ID() {
 		t.Fatal("configuration ID does not depend on the list and target")
@@ -168,7 +167,7 @@ func TestResolvedConfigListsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c == nil || len(c.nodes) != 1 || c.nodes[0] != m(1) || !c.hasUp || c.upgrade != m(3) {
+	if c == nil || len(c.nodes) != 1 || c.nodes[0] != m(1) || len(c.pairs) != 1 || c.pairs[m(1)] != m(3) {
 		t.Fatalf("list cache from persisted config = %+v", c)
 	}
 }
@@ -230,12 +229,12 @@ func TestParseNodeListRequiresAddresses(t *testing.T) {
 }
 
 // The upgrade pairing must be accepted from the target's side as
-// well: a node whose own measurement is the upgrade target accepts
-// the running cluster's measurements (the node list) for data
+// well: a node whose own measurement is an upgrade pair's target
+// accepts the current measurement it is paired with for data
 // synchronisation, and nothing else beyond the usual roles.
 func TestClassifierUpgradeTargetSide(t *testing.T) {
 	reg := &MemoryRegistry{}
-	reg.Set([][32]byte{m(1)}, m(3), true)
+	reg.Set([][32]byte{m(1)}, map[[32]byte][32]byte{m(1): m(3)})
 	h := NewHolder(reg)
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
@@ -263,12 +262,59 @@ func TestClassifierUpgradeTargetSide(t *testing.T) {
 
 	// With no upgrade in progress, the node list alone does not
 	// admit a different measurement.
-	reg.Set([][32]byte{m(1)}, [32]byte{}, false)
+	reg.Set([][32]byte{m(1)}, nil)
 	if err := h.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	c2 := NewNodeClassifier(m(3), h)
 	if got := c2.Classify(m(1)); got != RoleRejected {
 		t.Fatalf("node measurement with no upgrade in progress role = %v, want RoleRejected", got)
+	}
+}
+
+// With two upgrade pairs in force at once, classification is by
+// pair, not by set: cluster A's current node recognises only
+// A's successor, and cluster B's successor node recognises only
+// B's current measurement. A set-based reading (any listed
+// measurement that is not the target is old, any target is a
+// successor) would admit the cross pairs this test rejects.
+func TestClassifierPairsArePerCluster(t *testing.T) {
+	reg := &MemoryRegistry{}
+	reg.Set([][32]byte{m(1), m(2)}, map[[32]byte][32]byte{m(1): m(3), m(2): m(4)})
+	h := NewHolder(reg)
+	if err := h.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Cluster A's current node: only A's successor syncs.
+	aOld := NewNodeClassifier(m(1), h)
+	if got := aOld.Classify(m(3)); got != RoleUpgradeSync {
+		t.Fatalf("own successor role = %v, want RoleUpgradeSync", got)
+	}
+	if got := aOld.Classify(m(4)); got != RoleRejected {
+		t.Fatalf("other cluster's successor role = %v, want RoleRejected", got)
+	}
+	if got := aOld.Classify(m(2)); got != RoleRejected {
+		t.Fatalf("other cluster's current measurement role = %v, want RoleRejected", got)
+	}
+	// Cluster B's successor node: only B's current measurement
+	// syncs with it.
+	bNew := NewNodeClassifier(m(4), h)
+	if got := bNew.Classify(m(2)); got != RoleUpgradeSync {
+		t.Fatalf("own paired current measurement role = %v, want RoleUpgradeSync", got)
+	}
+	if got := bNew.Classify(m(1)); got != RoleRejected {
+		t.Fatalf("other cluster's current measurement from successor side role = %v, want RoleRejected", got)
+	}
+	if got := bNew.Classify(m(3)); got != RoleRejected {
+		t.Fatalf("other cluster's successor from successor side role = %v, want RoleRejected", got)
+	}
+	// Cluster A's successor node likewise recognises only A's
+	// current measurement.
+	aNew := NewNodeClassifier(m(3), h)
+	if got := aNew.Classify(m(1)); got != RoleUpgradeSync {
+		t.Fatalf("own paired current measurement role = %v, want RoleUpgradeSync", got)
+	}
+	if got := aNew.Classify(m(2)); got != RoleRejected {
+		t.Fatalf("other cluster's current measurement role = %v, want RoleRejected", got)
 	}
 }

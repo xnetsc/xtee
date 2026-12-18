@@ -23,22 +23,50 @@ type Registry interface {
 	// NodeMeasurements returns the measurements of the combined
 	// nodes (database and HTTP service in one enclave).
 	NodeMeasurements(ctx context.Context) ([][32]byte, error)
-	// UpgradeTarget returns the single node measurement allowed
-	// to connect for full data synchronisation during an upgrade.
-	// hasTarget is false when no upgrade is in progress.
-	UpgradeTarget(ctx context.Context) (target [32]byte, hasTarget bool, err error)
+	// UpgradePairs returns the upgrade correspondence: a map
+	// from each cluster's current measurement to the measurement
+	// that succeeds it. The pairing is one-to-one in both
+	// directions. An empty map means no upgrade is in progress.
+	UpgradePairs(ctx context.Context) (map[[32]byte][32]byte, error)
 }
 
 // Snapshot is one consistent read of the list.
 type Snapshot struct {
-	Nodes      map[[32]byte]bool
-	Upgrade    [32]byte
-	HasUpgrade bool
-	At         time.Time
+	Nodes map[[32]byte]bool
+	// Pairs is the upgrade correspondence from the same read:
+	// current measurement -> succeeding measurement.
+	Pairs map[[32]byte][32]byte
+	At    time.Time
 }
 
 // ContainsNode reports whether m is a known node measurement.
 func (s *Snapshot) ContainsNode(m [32]byte) bool { return s != nil && s.Nodes[m] }
+
+// UpgradeTargetOf returns the measurement that succeeds old in
+// the snapshot's upgrade correspondence.
+func (s *Snapshot) UpgradeTargetOf(old [32]byte) ([32]byte, bool) {
+	if s == nil {
+		return [32]byte{}, false
+	}
+	t, ok := s.Pairs[old]
+	return t, ok
+}
+
+// UpgradeSourceOf returns the current measurement that the
+// succeeding measurement newM belongs to in the snapshot's
+// upgrade correspondence. The correspondence is one-to-one, so
+// the answer is unique when it exists.
+func (s *Snapshot) UpgradeSourceOf(newM [32]byte) ([32]byte, bool) {
+	if s == nil {
+		return [32]byte{}, false
+	}
+	for old, t := range s.Pairs {
+		if t == newM {
+			return old, true
+		}
+	}
+	return [32]byte{}, false
+}
 
 // Holder keeps the latest snapshot and refreshes it from a Registry.
 type Holder struct {
@@ -50,38 +78,36 @@ type Holder struct {
 func NewHolder(reg Registry) *Holder { return &Holder{reg: reg} }
 
 // snapshotReader is implemented by registries that can produce
-// the node list and the upgrade target from one combined read,
-// so the pair in a Snapshot always coexisted at its source.
+// the node list and the upgrade pairs from one combined read,
+// so the two in a Snapshot always coexisted at its source.
 type snapshotReader interface {
-	ReadSnapshot(ctx context.Context) (nodes [][32]byte, up [32]byte, has bool, err error)
+	ReadSnapshot(ctx context.Context) (nodes [][32]byte, pairs map[[32]byte][32]byte, err error)
 }
 
 // Refresh reads the list once and atomically replaces the snapshot.
 // When the registry offers a combined read it is used, so the
-// snapshot's list and target come from a single resolution; a
-// pair assembled from two sequential reads could name a
+// snapshot's list and pairs come from a single resolution; a
+// snapshot assembled from two sequential reads could name a
 // combination that never coexisted.
 func (h *Holder) Refresh(ctx context.Context) error {
 	var nodes [][32]byte
-	var up [32]byte
-	var has bool
+	var pairs map[[32]byte][32]byte
 	var err error
 	if sr, ok := h.reg.(snapshotReader); ok {
-		nodes, up, has, err = sr.ReadSnapshot(ctx)
+		nodes, pairs, err = sr.ReadSnapshot(ctx)
 	} else {
 		nodes, err = h.reg.NodeMeasurements(ctx)
 		if err == nil {
-			up, has, err = h.reg.UpgradeTarget(ctx)
+			pairs, err = h.reg.UpgradePairs(ctx)
 		}
 	}
 	if err != nil {
 		return err
 	}
 	s := &Snapshot{
-		Nodes:      make(map[[32]byte]bool, len(nodes)),
-		Upgrade:    up,
-		HasUpgrade: has,
-		At:         time.Now(),
+		Nodes: make(map[[32]byte]bool, len(nodes)),
+		Pairs: pairs,
+		At:    time.Now(),
 	}
 	for _, m := range nodes {
 		s.Nodes[m] = true
@@ -114,8 +140,9 @@ const (
 	RoleRejected NodeRole = iota
 	// RolePeer: identical measurement, a full cluster peer.
 	RolePeer
-	// RoleUpgradeSync: the contract's upgrade target; the connection
-	// is for full data synchronisation only.
+	// RoleUpgradeSync: the measurement paired with this node's
+	// measurement in the contract's upgrade correspondence; the
+	// connection is for full data synchronisation only.
 	RoleUpgradeSync
 )
 
@@ -150,38 +177,42 @@ func (c *NodeClassifier) SetOwn(m [32]byte) { c.own.Store(m) }
 
 // Classify returns the role for a verified peer measurement.
 //
-// The upgrade pairing is accepted from both sides. A running node
-// accepts the contract's upgrade target so the target can join it
-// for full data synchronisation. The upgrade target itself accepts
-// the running cluster's measurements (the node list) for the
-// same synchronisation: without that direction the target could not
-// even dial the cluster to join, nor accept the leader's
-// replication connections, because the same policy guards both
-// dialing and listening.
+// The upgrade pairing is accepted from both sides, and the
+// pairing is the only basis: a running node accepts the
+// measurement paired with its own in the contract's upgrade
+// correspondence, so the successor can join it for full data
+// synchronisation; and a successor node accepts exactly the
+// current measurement it is paired with, for the same
+// synchronisation, because the same policy guards both dialing
+// and listening. A measurement that stands in the node list or
+// in some other cluster's pair is not thereby this node's
+// counterpart: with several pairs in force, each node recognises
+// only its own pair.
 func (c *NodeClassifier) Classify(m [32]byte) NodeRole {
 	own := c.Own()
 	if m == own {
 		return RolePeer
 	}
 	s := c.Holder.Get()
-	if s == nil || !s.HasUpgrade {
+	if s == nil {
 		return RoleRejected
 	}
-	if s.Upgrade == m {
+	if t, ok := s.Pairs[own]; ok && t == m {
 		return RoleUpgradeSync
 	}
-	if s.Upgrade == own && s.ContainsNode(m) {
+	if t, ok := s.Pairs[m]; ok && t == own {
 		return RoleUpgradeSync
 	}
 	return RoleRejected
 }
 
-// Policy returns a peer policy accepting full peers and the upgrade
-// target, and rejecting everything else.
+// Policy returns a peer policy accepting full peers and the
+// measurement paired with this node for an upgrade, and
+// rejecting everything else.
 func (c *NodeClassifier) Policy() ratls.PeerPolicy {
 	return func(m [32]byte) error {
 		if c.Classify(m) == RoleRejected {
-			return fmt.Errorf("ratls: peer measurement %x is neither this node's measurement nor the contract upgrade target", m)
+			return fmt.Errorf("ratls: peer measurement %x is neither this node's measurement nor the measurement paired with it in the contract upgrade correspondence", m)
 		}
 		return nil
 	}

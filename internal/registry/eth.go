@@ -16,7 +16,8 @@ import (
 // by this package. It must match contracts/MeasurementRegistry.sol.
 const contractABI = `[
   {"type":"function","name":"nodeMeasurements","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32[]"}]},
-  {"type":"function","name":"upgradeTarget","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32"}]},
+  {"type":"function","name":"upgradePairs","stateMutability":"view","inputs":[],"outputs":[{"name":"olds","type":"bytes32[]"},{"name":"news","type":"bytes32[]"}]},
+  {"type":"function","name":"upgradeTargetOf","stateMutability":"view","inputs":[{"name":"oldM","type":"bytes32"}],"outputs":[{"type":"bytes32"}]},
   {"type":"function","name":"successor","stateMutability":"view","inputs":[],"outputs":[{"type":"address"}]},
   {"type":"function","name":"getConfig","stateMutability":"view","inputs":[{"name":"key","type":"bytes32"}],"outputs":[{"type":"bytes"}]},
   {"type":"function","name":"configVersion","stateMutability":"view","inputs":[],"outputs":[{"type":"uint256"}]},
@@ -128,26 +129,55 @@ func (r *EthRegistry) NodeMeasurements(ctx context.Context) ([][32]byte, error) 
 	return r.callBytes32List(ctx, "nodeMeasurements")
 }
 
-func (r *EthRegistry) UpgradeTarget(ctx context.Context) ([32]byte, bool, error) {
+// UpgradePairs returns the contract's upgrade correspondence:
+// a map from each cluster's current measurement to the
+// measurement that succeeds it. The correspondence is one-to-one
+// in both directions (the contract refuses a successor already
+// paired to another current measurement).
+func (r *EthRegistry) UpgradePairs(ctx context.Context) (map[[32]byte][32]byte, error) {
+	res, err := r.callRaw(ctx, "upgradePairs")
+	if err != nil {
+		return nil, err
+	}
+	if len(res) != 2 {
+		return nil, fmt.Errorf("call upgradePairs: %d results", len(res))
+	}
+	olds, ok := res[0].([][32]byte)
+	if !ok {
+		return nil, fmt.Errorf("call upgradePairs: unexpected olds type %T", res[0])
+	}
+	news, ok := res[1].([][32]byte)
+	if !ok {
+		return nil, fmt.Errorf("call upgradePairs: unexpected news type %T", res[1])
+	}
+	if len(olds) != len(news) {
+		return nil, fmt.Errorf("call upgradePairs: %d olds but %d news", len(olds), len(news))
+	}
+	if len(olds) == 0 {
+		return nil, nil
+	}
+	out := make(map[[32]byte][32]byte, len(olds))
+	for i := range olds {
+		out[olds[i]] = news[i]
+	}
+	return out, nil
+}
+
+// UpgradeTargetOf returns the measurement that succeeds old in
+// the contract's upgrade correspondence; found is false when
+// old has no pair.
+func (r *EthRegistry) UpgradeTargetOf(ctx context.Context, old [32]byte) ([32]byte, bool, error) {
 	var zero [32]byte
-	data, err := r.abi.Pack("upgradeTarget")
-	if err != nil {
-		return zero, false, err
-	}
-	out, err := r.client.CallContract(ctx, ethereum.CallMsg{To: &r.contract, Data: data}, nil)
-	if err != nil {
-		return zero, false, fmt.Errorf("call upgradeTarget: %w", err)
-	}
-	res, err := r.abi.Unpack("upgradeTarget", out)
+	res, err := r.callRaw(ctx, "upgradeTargetOf", old)
 	if err != nil {
 		return zero, false, err
 	}
 	if len(res) != 1 {
-		return zero, false, fmt.Errorf("call upgradeTarget: %d results", len(res))
+		return zero, false, fmt.Errorf("call upgradeTargetOf: %d results", len(res))
 	}
 	m, ok := res[0].([32]byte)
 	if !ok {
-		return zero, false, fmt.Errorf("call upgradeTarget: unexpected type %T", res[0])
+		return zero, false, fmt.Errorf("call upgradeTargetOf: unexpected type %T", res[0])
 	}
 	if m == zero {
 		return zero, false, nil

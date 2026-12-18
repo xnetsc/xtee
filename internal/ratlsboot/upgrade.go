@@ -20,9 +20,10 @@ import (
 )
 
 // This file implements the database old/new transition (upgrade)
-// flow, driven by the contract's upgrade target. The contract
-// names one target measurement; any number of nodes may run it,
-// and the transition hands the cluster over to that successor
+// flow, driven by the contract's upgrade correspondence. The
+// contract pairs this cluster's measurement with one target
+// measurement; any number of nodes may run the target, and the
+// transition hands the cluster over to that successor
 // GENERATION, not to a single node:
 //
 //  1. Sync: new-generation nodes join as non-voters and sync.
@@ -522,11 +523,10 @@ func (d *UpgradeDriver) tick(ctx context.Context) {
 		}
 	}
 
-	snap := d.holder.Get()
-	if snap == nil || !snap.HasUpgrade {
+	target, ok := d.snapshotTarget()
+	if !ok {
 		return
 	}
-	target := snap.Upgrade
 	if target == own {
 		// This node is the contract's upgrade target but has not
 		// applied a marker yet: it only syncs. If it nevertheless
@@ -743,35 +743,41 @@ func (d *UpgradeDriver) targetMeasurement() ([32]byte, bool) {
 	if t := d.markerTarget.Load(); t != nil {
 		return *t, true
 	}
-	if snap := d.holder.Get(); snap != nil && snap.HasUpgrade {
-		return snap.Upgrade, true
+	return d.snapshotTarget()
+}
+
+// snapshotTarget returns the target measurement of this node's
+// own transition from the contract snapshot's upgrade
+// correspondence, judged against this node's own measurement:
+// a node running the current measurement is paired to the
+// measurement that succeeds it, and a node running a successor
+// measurement is its own transition's target. A node that
+// appears in no pair has no transition in progress.
+func (d *UpgradeDriver) snapshotTarget() ([32]byte, bool) {
+	snap := d.holder.Get()
+	if snap == nil {
+		return [32]byte{}, false
+	}
+	own := d.own()
+	if t, ok := snap.UpgradeTargetOf(own); ok {
+		return t, true
+	}
+	if _, ok := snap.UpgradeSourceOf(own); ok {
+		return own, true
 	}
 	return [32]byte{}, false
 }
 
 // oldMeasurement names the old generation's measurement for the
-// transition account lines: a node measurement in the
-// contract snapshot that is not the upgrade target (the
-// smallest, deterministically, when there are several).
+// transition account lines: the current measurement the given
+// target is paired with in the contract snapshot. The pairing
+// is the only basis; there is no derivation from the node list.
 func (d *UpgradeDriver) oldMeasurement(target [32]byte) ([32]byte, bool) {
 	snap := d.holder.Get()
 	if snap == nil {
 		return [32]byte{}, false
 	}
-	var best *[32]byte
-	for m := range snap.Nodes {
-		if m == target {
-			continue
-		}
-		if best == nil || registry.FormatMeasurement(m) < registry.FormatMeasurement(*best) {
-			mm := m
-			best = &mm
-		}
-	}
-	if best == nil {
-		return [32]byte{}, false
-	}
-	return *best, true
+	return snap.UpgradeSourceOf(target)
 }
 
 // logPrecondition reports the unmet marker precondition, once

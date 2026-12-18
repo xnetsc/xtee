@@ -215,7 +215,7 @@ describe("MeasurementRegistry", function () {
 
   it("strangers cannot manage lists", async function () {
     await expect(contract.connect(other).addNodeMeasurements([M(1)])).to.be.revertedWith("only owner or passkey");
-    await expect(contract.connect(other).setUpgradeTarget(M(9))).to.be.revertedWith("only owner or passkey");
+    await expect(contract.connect(other).addUpgradePairs([M(9)], [M(8)])).to.be.revertedWith("only owner or passkey");
     await expect(contract.connect(other).setPasskey(1, 2)).to.be.revertedWith("only owner");
   });
 
@@ -224,9 +224,9 @@ describe("MeasurementRegistry", function () {
     await passkeyCall(contract, relayer, authenticator, data);
     expect(await contract.nodeMeasurements()).to.deep.equal([M(3), M(4)]);
 
-    const data3 = contract.interface.encodeFunctionData("setUpgradeTarget", [M(6)]);
+    const data3 = contract.interface.encodeFunctionData("addUpgradePairs", [[M(5)], [M(6)]]);
     await passkeyCall(contract, relayer, authenticator, data3);
-    expect(await contract.upgradeTarget()).to.equal(M(6));
+    expect(await contract.upgradeTargetOf(M(5))).to.equal(M(6));
   });
 
   it("a passkey assertion cannot be replayed", async function () {
@@ -349,11 +349,11 @@ describe("MeasurementRegistry", function () {
 
   it("owner can do everything the passkey can, directly", async function () {
     await contract.addNodeMeasurements([M(7)]);
-    await contract.setUpgradeTarget(M(8));
+    await contract.addUpgradePairs([M(7)], [M(8)]);
     expect(await contract.isNodeMeasurement(M(7))).to.equal(true);
-    expect(await contract.upgradeTarget()).to.equal(M(8));
-    await contract.clearUpgradeTarget();
-    expect(await contract.upgradeTarget()).to.equal(ethers.ZeroHash);
+    expect(await contract.upgradeTargetOf(M(7))).to.equal(M(8));
+    await contract.removeUpgradePairs([M(7)]);
+    expect(await contract.upgradeTargetOf(M(7))).to.equal(ethers.ZeroHash);
   });
 
   it("owner sets a successor; passkey cannot", async function () {
@@ -388,7 +388,7 @@ describe("MeasurementRegistry", function () {
   it("config version increases on every configuration change", async function () {
     // Every operation that changes state a reader's
     // configuration identity covers bumps the version exactly
-    // once: config entries, the node list, the upgrade target,
+    // once: config entries, the node list, the upgrade pairs,
     // the passkey, and the successor pointer.
     let v = await contract.configVersion();
     const step = async (tx) => {
@@ -403,8 +403,8 @@ describe("MeasurementRegistry", function () {
     const loginHash = ethers.sha256(ethers.toUtf8Bytes("a login public key"));
     await step(contract.setLoginKeys([loginHash], ["ed25519"], [["X25519MLKEM768"]]));
     await step(contract.removeLoginKeys([loginHash]));
-    await step(contract.setUpgradeTarget(M(9)));
-    await step(contract.clearUpgradeTarget());
+    await step(contract.addUpgradePairs([M(1)], [M(9)]));
+    await step(contract.removeUpgradePairs([M(1)]));
     const fresh = makePasskey();
     await step(contract.setPasskey(fresh.x, fresh.y));
     await step(contract.clearPasskey());
@@ -516,7 +516,33 @@ describe("MeasurementRegistry", function () {
 
   it("zero measurements are rejected everywhere", async function () {
     await expect(contract.addNodeMeasurements([ethers.ZeroHash])).to.be.revertedWith("zero measurement");
-    await expect(contract.setUpgradeTarget(ethers.ZeroHash)).to.be.revertedWith("zero measurement");
+    await expect(contract.addUpgradePairs([ethers.ZeroHash], [M(1)])).to.be.revertedWith("zero measurement");
+    await expect(contract.addUpgradePairs([M(1)], [ethers.ZeroHash])).to.be.revertedWith("zero measurement");
+  });
+
+  it("upgrade pairs are one-to-one in both directions", async function () {
+    await contract.addUpgradePairs([M(1), M(2)], [M(3), M(4)]);
+    expect(await contract.upgradeTargetOf(M(1))).to.equal(M(3));
+    expect(await contract.upgradeTargetOf(M(2))).to.equal(M(4));
+    const [olds, news] = await contract.upgradePairs();
+    expect(olds).to.deep.equal([M(1), M(2)]);
+    expect(news).to.deep.equal([M(3), M(4)]);
+    // A target already paired to a different old measurement is
+    // refused: the reverse lookup must have exactly one answer.
+    await expect(contract.addUpgradePairs([M(5)], [M(3)])).to.be.revertedWith("upgrade target already paired");
+    // Re-pairing an old measurement replaces its target and
+    // frees the replaced one.
+    await contract.addUpgradePairs([M(1)], [M(6)]);
+    expect(await contract.upgradeTargetOf(M(1))).to.equal(M(6));
+    await contract.addUpgradePairs([M(5)], [M(3)]);
+    expect(await contract.upgradeTargetOf(M(5))).to.equal(M(3));
+    // Removal frees both directions.
+    await contract.removeUpgradePairs([M(1)]);
+    expect(await contract.upgradeTargetOf(M(1))).to.equal(ethers.ZeroHash);
+    await contract.addUpgradePairs([M(7)], [M(6)]);
+    expect(await contract.upgradeTargetOf(M(7))).to.equal(M(6));
+    // The two arrays must be the same length.
+    await expect(contract.addUpgradePairs([M(1)], [M(2), M(3)])).to.be.revertedWith("length mismatch");
   });
 
   // The hash of a stand-in login public key, computed the way a
