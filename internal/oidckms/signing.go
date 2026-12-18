@@ -14,8 +14,6 @@ import (
 	"fmt"
 	"math/big"
 	"strings"
-
-	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
 // The issuer's signing algorithms. The algorithm is chosen
@@ -73,9 +71,28 @@ type algSpec struct {
 	curve  elliptic.Curve // ECDSA family only
 }
 
+// signingAlgorithmNames is the issuer's algorithm set in
+// canonical order: exactly the contract entry's value set
+// (registry.OIDCSigningAlgorithms in the registry package,
+// which validates contract-carried values against it). The
+// list is carried here rather than imported because this
+// package is linked into the second form's library, whose
+// dependency closure must not reach the registry package's
+// chain client; a package test pins the two lists equal so
+// they cannot drift apart.
+var signingAlgorithmNames = []string{
+	"rsa_pkcs1_sha256",
+	"rsa_pkcs1_sha384",
+	"rsa_pkcs1_sha512",
+	"ecdsa_secp256r1_sha256",
+	"ecdsa_secp384r1_sha384",
+	"ecdsa_secp521r1_sha512",
+	"mldsa65",
+}
+
 // signingSpecs is the issuer's algorithm table, keyed by the
-// TLS-standard name. Its key set is exactly the contract
-// entry's value set (registry.OIDCSigningAlgorithms): the
+// TLS-standard name. Its key set is exactly
+// signingAlgorithmNames: the
 // three RSA PKCS#1 v1.5 names over an RSA-2048 key, the three
 // NIST ECDSA names, and mldsa65. The PS family is not here:
 // the cloud federation documents the design rests on list the
@@ -97,7 +114,7 @@ var signingSpecs = map[string]algSpec{
 func specFor(name string) (algSpec, error) {
 	spec, ok := signingSpecs[name]
 	if !ok {
-		return algSpec{}, fmt.Errorf("signing algorithm %q is not one of the TLS-standard names this issuer creates keys under: %s", name, strings.Join(registry.OIDCSigningAlgorithms, ", "))
+		return algSpec{}, fmt.Errorf("signing algorithm %q is not one of the TLS-standard names this issuer creates keys under: %s", name, strings.Join(signingAlgorithmNames, ", "))
 	}
 	return spec, nil
 }
