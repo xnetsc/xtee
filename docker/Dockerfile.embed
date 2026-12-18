@@ -1,9 +1,11 @@
 # Deployment packaging for the plugin interface's second form
 # (the embedded form): the embedding host program and the
-# framework library it loads, in one enclave whose entrypoint
-# is the host program. This file is the embedded form's own
-# packaging; the combined node's Dockerfile is a separate file
-# and neither refers to the other.
+# framework it carries (a library it loads on the dynamic
+# routes, compiled into it on the import route), in one
+# enclave whose entrypoint is the host program. This file
+# is the embedded form's own packaging; the combined node's
+# Dockerfile is a separate file and neither refers to the
+# other.
 # Build from the repository root:
 #
 #   docker build -f docker/Dockerfile.embed --target embed -t ratls-embed:latest .
@@ -12,14 +14,13 @@
 # measurement artifacts.
 
 # ---------------------------------------------------------------------------
-# Go build: the payload pair, the embedding host program and
-# the framework library it loads, in the one build route the
+# Go build: the payload, in the one build route the
 # mechanism declaration names (EMBED_MECHANISM, passed by
 # docker/build-embed.sh from the deployment configuration):
 #
-#   capi      the library is built from the one entrypoint
-#             package cmd/ratls with the build tags
-#             "ratls_embed ratls_embed_capi" and
+#   capi      the framework library is built from the one
+#             entrypoint package cmd/ratls with the build
+#             tags "ratls_embed ratls_embed_capi" and
 #             -buildmode=c-shared, and the host example
 #             (examples/embed-host/capi) loads it with dlopen
 #   goplugin  the library is built from the same package
@@ -28,17 +29,17 @@
 #             -buildmode=plugin, and the host example
 #             (examples/embed-host/goplugin) loads it with
 #             plugin.Open
+#   import    no library is built: the host example
+#             (examples/embed-host/importgo) imports the
+#             framework package in its own source, so the
+#             framework is compiled into the host program
+#             itself and the payload is that one binary
 #
-# (The third route, the import route, has no library and no
-# place in this packaging: its host imports the framework
-# package in its own source and is built by the host's own
-# build, not by an image build; see
-# examples/embed-host/importgo.)
-#
-# The pair is staged under the uniform names the manifest
-# template names, /app/embed-host and /app/ratls-embed.so,
-# whichever route produced them: the enclave's layout does
-# not depend on the route, only the binaries' contents do.
+# The payload is staged under the uniform names the manifest
+# template names: /app/embed-host and, on the dynamic
+# routes, /app/ratls-embed.so beside it. The enclave's
+# layout does not depend on the route, only the payload's
+# contents do.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/golang:1.27-bookworm AS go-build
 # The archive hosts are swapped for a fast mirror before the
@@ -85,8 +86,10 @@ RUN if [ "$EMBED_MECHANISM" = "capi" ]; then \
     elif [ "$EMBED_MECHANISM" = "goplugin" ]; then \
       go build -tags "ratls_embed ratls_embed_goplugin" -buildmode=plugin -o /out/ratls-embed.so ./cmd/ratls \
       && go build -o /out/embed-host ./examples/embed-host/goplugin; \
+    elif [ "$EMBED_MECHANISM" = "import" ]; then \
+      go build -o /out/embed-host ./examples/embed-host/importgo; \
     else \
-      echo "unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin)" >&2; exit 1; \
+      echo "unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin, import)" >&2; exit 1; \
     fi
 
 # ---------------------------------------------------------------------------
@@ -110,9 +113,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg ca-c
 COPY docker/.gramine/ /
 
 # ---------------------------------------------------------------------------
-# Embedded-form image: the payload pair under /app, the
-# rendered manifest, and the entrypoint that runs the pair
-# under Gramine. The SGX platform libraries the enclave
+# Embedded-form image: the payload under /app (the pair on
+# the dynamic routes, the one host binary on the import
+# route), the rendered manifest, and the entrypoint that
+# runs it under Gramine. The SGX platform libraries the enclave
 # loader itself needs are installed (the untrusted runtime).
 #
 # The AESM service ships inside the image, as it does in the
@@ -147,8 +151,7 @@ ARG DEBUG=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC \
     EMBED_MECHANISM=$EMBED_MECHANISM DEBUG=$DEBUG
 WORKDIR /app
-COPY --from=go-build /out/embed-host /app/embed-host
-COPY --from=go-build /out/ratls-embed.so /app/ratls-embed.so
+COPY --from=go-build /out/ /app/
 COPY docker/manifests/embed.manifest.template /app/embed.manifest.template
 COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
 COPY docker/run-embed.sh /app/run.sh
@@ -156,7 +159,9 @@ COPY docker/run-embed.sh /app/run.sh
 # comes from the base image's ca-certificates package; the
 # trusted-file generator takes it as a named required input,
 # so a build without it fails there, naming the file.
-RUN chmod +x /app/run.sh && mkdir -p /data \
+RUN EMBED_LIBRARY= \
+ && if [ -f /app/ratls-embed.so ]; then EMBED_LIBRARY=/app/ratls-embed.so; fi \
+ && chmod +x /app/run.sh && mkdir -p /data \
  && python3 /tmp/gen-trusted-files.py \
       --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
       --app-dir /app \
@@ -166,7 +171,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
  && cp /tmp/trusted_files.txt /app/trusted-files.txt \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
-      -Dembed_library=/app/ratls-embed.so \
+      -Dembed_library="$EMBED_LIBRARY" \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/embed.manifest.template /app/embed.manifest
@@ -188,19 +193,19 @@ ARG EMBED_MECHANISM=capi
 ARG DEBUG=
 ENV DEBUG=$DEBUG
 WORKDIR /work
-COPY --from=go-build /out/embed-host /work/embed/embed-host
-COPY --from=go-build /out/ratls-embed.so /work/embed/ratls-embed.so
+COPY --from=go-build /out/ /work/embed/
 # The manifest template names the binaries by their runtime
 # paths under /app (see sgx.trusted_files in the template), so
 # the same files must also exist at those paths in this
 # stage, or gramine-manifest cannot hash them when expanding
 # trusted files.
-COPY --from=go-build /out/embed-host /app/embed-host
-COPY --from=go-build /out/ratls-embed.so /app/ratls-embed.so
+COPY --from=go-build /out/ /app/
 COPY docker/manifests/ /work/manifests/
 COPY docker/measure.py /work/measure.py
 COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
-RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
+RUN --mount=type=secret,id=enclave_key EMBED_LIBRARY= \
+ && if [ -f /app/ratls-embed.so ]; then EMBED_LIBRARY=/app/ratls-embed.so; fi \
+ && mkdir -p /work/out \
  && cp /run/secrets/enclave_key /work/enclave-key.pem \
  && cd /work/embed \
  && python3 /tmp/gen-trusted-files.py \
@@ -211,7 +216,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       > /tmp/trusted_files.txt \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
-      -Dembed_library=/app/ratls-embed.so \
+      -Dembed_library="$EMBED_LIBRARY" \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/embed.manifest.template embed.manifest \

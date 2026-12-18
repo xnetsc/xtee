@@ -17,11 +17,13 @@
 # (default capi), and the one declaration drives both sides:
 # this build produces the payload in the named form, staged
 # in the image under the uniform names the manifest template
-# names (/app/embed-host and /app/ratls-embed.so beside it).
-# The import route is not a mechanism of this build: its
-# host imports the framework package in its own source and
-# is produced by the host's own build, not by an image
-# build (see examples/embed-host/importgo).
+# names. On the dynamic routes (capi, goplugin) the payload
+# is the pair: /app/embed-host and /app/ratls-embed.so beside
+# it. On the import route the payload is the one host binary
+# /app/embed-host alone: that host imports the framework
+# package in its own source (examples/embed-host/importgo),
+# so there is no library file, and the manifest renders
+# with no library named.
 #
 # This build does not sign the manifest and produces no
 # measurement: the contract parameters in .env are
@@ -77,9 +79,9 @@ REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
 # around that same payload.
 EMBED_MECHANISM=${EMBED_MECHANISM:-capi}
 case "$EMBED_MECHANISM" in
-  capi|goplugin) ;;
+  capi|goplugin|import) ;;
   *)
-    echo "error: unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin)" >&2
+    echo "error: unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin, import)" >&2
     exit 1
     ;;
 esac
