@@ -87,11 +87,9 @@ func (j *testJWKS) fetchCount() int {
 }
 
 // mintToken signs a JWT with the given key and kid, under
-// PS256: the RSA algorithm of the login signature menu (the
-// RSASSA-PKCS1-v1_5 algorithms are outside the menu and the
-// verifier refuses them; see TestOAuthVerifyRS256Refused).
-// Claims are the
-// full claim set; callers set iss, aud, sub, and exp explicitly.
+// PS256: one of the RSA algorithms of the login signature
+// menu. Claims are the full claim set; callers set iss, aud,
+// sub, and exp explicitly.
 func mintToken(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
 	t.Helper()
 	header, _ := json.Marshal(map[string]any{"alg": "PS256", "kid": kid, "typ": "JWT"})
@@ -106,9 +104,9 @@ func mintToken(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]
 	return input + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
-// mintTokenRS256 signs a JWT the way a provider outside this
-// system's signature menu signs: RS256, a correct
-// RSASSA-PKCS1-v1_5 signature under the given key.
+// mintTokenRS256 signs a JWT the way the real providers
+// sign: RS256, a correct RSASSA-PKCS1-v1_5 signature under
+// the given key.
 func mintTokenRS256(t *testing.T, key *rsa.PrivateKey, kid string, claims map[string]any) string {
 	t.Helper()
 	header, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": kid, "typ": "JWT"})
@@ -665,23 +663,31 @@ func TestOAuthVerifyBogusKidFetchDamping(t *testing.T) {
 	}
 }
 
-// TestOAuthVerifyRS256Refused pins the signature alignment: a
-// token signed correctly under RS256, valid in every other
-// respect (the provider's own published key, the right issuer,
-// audience and expiry), is refused, because RS256 is not in
-// the login signature menu the OAuth path now shares with
-// public-key login. The refusal names the menu, not the
-// signature.
-func TestOAuthVerifyRS256Refused(t *testing.T) {
+// TestOAuthVerifyRS256Accepted pins the signature alignment
+// as corrected on 2026-12-17: a token signed correctly under
+// RS256, valid in every other respect (the provider's own
+// published key, the right issuer, audience and expiry),
+// verifies through the OAuth path, because the login
+// signature menu carries the RSASSA-PKCS1-v1_5 types on
+// every path alike and RS256 is the scheme real providers
+// sign with. The same token signed under a different key
+// still fails: carrying the algorithm is not accepting any
+// signature under it.
+func TestOAuthVerifyRS256Accepted(t *testing.T) {
 	f := newOAuthFixture(t)
 	tok := mintTokenRS256(t, f.googleKey, "google-1",
 		validClaims(googleIssuer, googleClientID, "user-google"))
-	_, _, _, err := f.verifier.Verify(context.Background(), "google", tok)
-	if err == nil {
-		t.Fatal("Verify accepted an RS256 token, want refusal")
+	sub, _, _, err := f.verifier.Verify(context.Background(), "google", tok)
+	if err != nil {
+		t.Fatalf("Verify refused an RS256 token: %v", err)
 	}
-	if !strings.Contains(err.Error(), "not in the login signature menu") {
-		t.Fatalf("Verify error = %q, want the menu refusal", err)
+	if sub != "user-google" {
+		t.Fatalf("Verify subject = %q, want %q", sub, "user-google")
+	}
+	forged := mintTokenRS256(t, f.appleKey, "google-1",
+		validClaims(googleIssuer, googleClientID, "user-google"))
+	if _, _, _, err := f.verifier.Verify(context.Background(), "google", forged); err == nil {
+		t.Fatal("Verify accepted an RS256 token signed under the wrong key")
 	}
 }
 

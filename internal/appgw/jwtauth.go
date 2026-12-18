@@ -217,6 +217,18 @@ func jwsDeclaredKeyType(alg, form string) string {
 		if form == "RSA" {
 			return LoginKeyTypeRSAPSSRSAE512
 		}
+	case "RS256":
+		if form == "RSA" {
+			return LoginKeyTypeRSAPKCS1SHA256
+		}
+	case "RS384":
+		if form == "RSA" {
+			return LoginKeyTypeRSAPKCS1SHA384
+		}
+	case "RS512":
+		if form == "RSA" {
+			return LoginKeyTypeRSAPKCS1SHA512
+		}
 	}
 	return ""
 }
@@ -228,8 +240,9 @@ func jwsDeclaredKeyType(alg, form string) string {
 // joined by a dot) in the JOSE signature encoding of the
 // type's algorithm. The encodings differ from the JSON field
 // form's: an ECDSA signature is the fixed-width r and s
-// concatenated, not ASN.1 DER; the EdDSA and RSA-PSS
-// constructions are the field form's own, over this input.
+// concatenated, not ASN.1 DER; the EdDSA, RSA-PSS and
+// PKCS#1 v1.5 constructions are the field form's own, over
+// this input.
 func verifyLoginTokenSignature(keyType string, pubKey, signingInput, signature []byte) error {
 	switch keyType {
 	case LoginKeyTypeEd25519:
@@ -268,6 +281,12 @@ func verifyLoginTokenSignature(keyType string, pubKey, signingInput, signature [
 		return verifyJWSRSAPSS(pubKey, signingInput, signature, crypto.SHA384, sha384Digest)
 	case LoginKeyTypeRSAPSSRSAE512:
 		return verifyJWSRSAPSS(pubKey, signingInput, signature, crypto.SHA512, sha512Digest)
+	case LoginKeyTypeRSAPKCS1SHA256:
+		return verifyJWSPKCS1v15(pubKey, signingInput, signature, crypto.SHA256, sha256Digest)
+	case LoginKeyTypeRSAPKCS1SHA384:
+		return verifyJWSPKCS1v15(pubKey, signingInput, signature, crypto.SHA384, sha384Digest)
+	case LoginKeyTypeRSAPKCS1SHA512:
+		return verifyJWSPKCS1v15(pubKey, signingInput, signature, crypto.SHA512, sha512Digest)
 	}
 	return fmt.Errorf("registered key type %q cannot sign a login token", keyType)
 }
@@ -306,6 +325,27 @@ func verifyJWSRSAPSS(pubKey, signingInput, signature []byte, hash crypto.Hash, d
 	opts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hash}
 	if err := rsa.VerifyPSS(key, hash, digestOf(signingInput), signature, opts); err != nil {
 		return fmt.Errorf("RSA-PSS signature does not verify: %w", err)
+	}
+	return nil
+}
+
+// verifyJWSPKCS1v15 verifies a JWS RSASSA-PKCS1-v1_5
+// signature under an rsaEncryption key: PKCS#1 v1.5 over the
+// digest of the signing input. The issuers of the tokens this
+// path verifies sign with the scheme their own systems use,
+// and RS256 with its siblings is the scheme real issuers
+// sign with; the menu carries it here exactly as it carries
+// it on the field form (see pubkey.go).
+func verifyJWSPKCS1v15(pubKey, signingInput, signature []byte, hash crypto.Hash, digestOf func([]byte) []byte) error {
+	key, family, err := parseRSALoginKey(pubKey)
+	if err != nil {
+		return err
+	}
+	if family != rsaFamilyRSAE {
+		return fmt.Errorf("public key is an %s key, not an %s key", rsaFamilyName(family), rsaFamilyName(rsaFamilyRSAE))
+	}
+	if err := rsa.VerifyPKCS1v15(key, hash, digestOf(signingInput), signature); err != nil {
+		return fmt.Errorf("RSA PKCS#1 v1.5 signature does not verify: %w", err)
 	}
 	return nil
 }

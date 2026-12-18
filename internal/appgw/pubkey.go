@@ -72,31 +72,40 @@ import (
 // every login path: the field form's signatures, the JWT
 // form's, and the OAuth providers' token signatures are all
 // verified against it, and an algorithm outside it is refused
-// on every path (see oauth.go). Deliberately not wired, by
-// the user's final ruling of 2026-12-17 confirming the
-// morning's exclusions and closing the menu: the rsa_pkcs1_*
-// schemes (TLS 1.3 does not permit PKCS#1 v1.5 for handshake
-// signatures) and the brainpool schemes (no implementation
-// exists and none is to be imported); and mldsa44 and
+// on every path (see oauth.go). The rsa_pkcs1_* schemes
+// stand in the menu on every path alike, by the user's
+// ruling of 2026-12-17 ("要加都拉齐，不区分": added, aligned
+// everywhere, no distinction between surfaces): TLS 1.3
+// does not permit PKCS#1 v1.5 for handshake signatures, but
+// the schemes are a published standard's, real issuers sign
+// their tokens with them, and the menu carries them on the
+// field form, the JWT form and the OAuth token verification
+// without distinction. Deliberately not wired, by the
+// user's rulings of 2026-12-17: the brainpool schemes (no
+// implementation exists and none is to be imported); and
+// mldsa44 and
 // mldsa87 (not called for; mldsa65 is the wired ML-DSA size).
 // Adding a type is adding one verifier and one classifier
 // shape below; registrations, the challenge flow and session
 // establishment do not change.
 const (
-	LoginKeyTypeEd25519       = "ed25519"
-	LoginKeyTypeEd448         = "ed448"
-	LoginKeyTypeECDSAP256     = "ecdsa_secp256r1_sha256"
-	LoginKeyTypeECDSAP384     = "ecdsa_secp384r1_sha384"
-	LoginKeyTypeECDSAP521     = "ecdsa_secp521r1_sha512"
-	LoginKeyTypeECDSAK1       = "ecdsa_secp256k1_sha256"
-	LoginKeyTypeECDSAK1Eth    = "ecdsa_secp256k1_personal_sign"
-	LoginKeyTypeRSAPSSRSAE256 = "rsa_pss_rsae_sha256"
-	LoginKeyTypeRSAPSSRSAE384 = "rsa_pss_rsae_sha384"
-	LoginKeyTypeRSAPSSRSAE512 = "rsa_pss_rsae_sha512"
-	LoginKeyTypeRSAPSSPSS256  = "rsa_pss_pss_sha256"
-	LoginKeyTypeRSAPSSPSS384  = "rsa_pss_pss_sha384"
-	LoginKeyTypeRSAPSSPSS512  = "rsa_pss_pss_sha512"
-	LoginKeyTypeMLDSA65       = "mldsa65"
+	LoginKeyTypeEd25519        = "ed25519"
+	LoginKeyTypeEd448          = "ed448"
+	LoginKeyTypeECDSAP256      = "ecdsa_secp256r1_sha256"
+	LoginKeyTypeECDSAP384      = "ecdsa_secp384r1_sha384"
+	LoginKeyTypeECDSAP521      = "ecdsa_secp521r1_sha512"
+	LoginKeyTypeECDSAK1        = "ecdsa_secp256k1_sha256"
+	LoginKeyTypeECDSAK1Eth     = "ecdsa_secp256k1_personal_sign"
+	LoginKeyTypeRSAPSSRSAE256  = "rsa_pss_rsae_sha256"
+	LoginKeyTypeRSAPSSRSAE384  = "rsa_pss_rsae_sha384"
+	LoginKeyTypeRSAPSSRSAE512  = "rsa_pss_rsae_sha512"
+	LoginKeyTypeRSAPSSPSS256   = "rsa_pss_pss_sha256"
+	LoginKeyTypeRSAPSSPSS384   = "rsa_pss_pss_sha384"
+	LoginKeyTypeRSAPSSPSS512   = "rsa_pss_pss_sha512"
+	LoginKeyTypeRSAPKCS1SHA256 = "rsa_pkcs1_sha256"
+	LoginKeyTypeRSAPKCS1SHA384 = "rsa_pkcs1_sha384"
+	LoginKeyTypeRSAPKCS1SHA512 = "rsa_pkcs1_sha512"
+	LoginKeyTypeMLDSA65        = "mldsa65"
 )
 
 // Session key-negotiation types, named as the TLS named groups
@@ -193,20 +202,23 @@ func SupportedKemTypes() []string {
 type loginKeyVerifier func(pubKey, message, signature []byte) error
 
 var loginKeyVerifiers = map[string]loginKeyVerifier{
-	LoginKeyTypeEd25519:       verifyEd25519Login,
-	LoginKeyTypeEd448:         verifyEd448Login,
-	LoginKeyTypeECDSAP256:     ecdsaLoginVerifier(elliptic.P256(), sha256Digest),
-	LoginKeyTypeECDSAP384:     ecdsaLoginVerifier(elliptic.P384(), sha384Digest),
-	LoginKeyTypeECDSAP521:     ecdsaLoginVerifier(elliptic.P521(), sha512Digest),
-	LoginKeyTypeECDSAK1:       verifySecp256k1Login,
-	LoginKeyTypeECDSAK1Eth:    verifySecp256k1PersonalSignLogin,
-	LoginKeyTypeRSAPSSRSAE256: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA256, sha256Digest),
-	LoginKeyTypeRSAPSSRSAE384: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA384, sha384Digest),
-	LoginKeyTypeRSAPSSRSAE512: rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA512, sha512Digest),
-	LoginKeyTypeRSAPSSPSS256:  rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA256, sha256Digest),
-	LoginKeyTypeRSAPSSPSS384:  rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA384, sha384Digest),
-	LoginKeyTypeRSAPSSPSS512:  rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA512, sha512Digest),
-	LoginKeyTypeMLDSA65:       verifyMLDSA65Login,
+	LoginKeyTypeEd25519:        verifyEd25519Login,
+	LoginKeyTypeEd448:          verifyEd448Login,
+	LoginKeyTypeECDSAP256:      ecdsaLoginVerifier(elliptic.P256(), sha256Digest),
+	LoginKeyTypeECDSAP384:      ecdsaLoginVerifier(elliptic.P384(), sha384Digest),
+	LoginKeyTypeECDSAP521:      ecdsaLoginVerifier(elliptic.P521(), sha512Digest),
+	LoginKeyTypeECDSAK1:        verifySecp256k1Login,
+	LoginKeyTypeECDSAK1Eth:     verifySecp256k1PersonalSignLogin,
+	LoginKeyTypeRSAPSSRSAE256:  rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA256, sha256Digest),
+	LoginKeyTypeRSAPSSRSAE384:  rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA384, sha384Digest),
+	LoginKeyTypeRSAPSSRSAE512:  rsaPSSLoginVerifier(rsaFamilyRSAE, crypto.SHA512, sha512Digest),
+	LoginKeyTypeRSAPSSPSS256:   rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA256, sha256Digest),
+	LoginKeyTypeRSAPSSPSS384:   rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA384, sha384Digest),
+	LoginKeyTypeRSAPSSPSS512:   rsaPSSLoginVerifier(rsaFamilyPSS, crypto.SHA512, sha512Digest),
+	LoginKeyTypeRSAPKCS1SHA256: rsaPKCS1LoginVerifier(crypto.SHA256, sha256Digest),
+	LoginKeyTypeRSAPKCS1SHA384: rsaPKCS1LoginVerifier(crypto.SHA384, sha384Digest),
+	LoginKeyTypeRSAPKCS1SHA512: rsaPKCS1LoginVerifier(crypto.SHA512, sha512Digest),
+	LoginKeyTypeMLDSA65:        verifyMLDSA65Login,
 }
 
 // verifyEd25519Login verifies an Ed25519 login signature. The
@@ -436,6 +448,28 @@ func rsaPSSLoginVerifier(family string, hash crypto.Hash, digestOf func([]byte) 
 	}
 }
 
+// rsaPKCS1LoginVerifier verifies an RSASSA-PKCS1-v1_5 login
+// signature under one hash: the presented key must be an
+// ordinary rsaEncryption key (the one RSA key form that
+// carries no signature-scheme restriction of its own, so the
+// registered type alone names the scheme), and the signature
+// must verify as PKCS#1 v1.5 over the type's digest.
+func rsaPKCS1LoginVerifier(hash crypto.Hash, digestOf func([]byte) []byte) loginKeyVerifier {
+	return func(pubKey, message, signature []byte) error {
+		key, fam, err := parseRSALoginKey(pubKey)
+		if err != nil {
+			return err
+		}
+		if fam != rsaFamilyRSAE {
+			return fmt.Errorf("public key is an %s key, not an %s key", rsaFamilyName(fam), rsaFamilyName(rsaFamilyRSAE))
+		}
+		if err := rsa.VerifyPKCS1v15(key, hash, digestOf(message), signature); err != nil {
+			return fmt.Errorf("RSA PKCS#1 v1.5 signature does not verify: %w", err)
+		}
+		return nil
+	}
+}
+
 func rsaFamilyName(family string) string {
 	if family == rsaFamilyPSS {
 		return "id-RSASSA-PSS"
@@ -453,10 +487,13 @@ func rsaFamilyName(family string) string {
 // family), the DER SubjectPublicKeyInfo carrying the secp256k1
 // curve parameters for secp256k1, and the ML-DSA-65 encoding
 // length with an encoding that parses for ML-DSA. Most shapes
-// name exactly one type; an RSA shape names its family's three
-// hash variants, and a secp256k1 shape names the key's two
-// signature forms, among which the registered type must stand:
-// the signature, verified under that type, is what tells them
+// name exactly one type; an RSA shape names the types of the
+// schemes its family carries (an rsaEncryption shape names
+// six: its three hash variants under RSA-PSS and the same
+// three under PKCS#1 v1.5; an id-RSASSA-PSS shape names its
+// three), and a secp256k1 shape names the key's two signature
+// forms, among which the registered type must stand: the
+// signature, verified under that type, is what tells them
 // apart. The second result is false when the bytes match no
 // supported shape: such a key has no determinable type, and a
 // login presenting it is refused rather than guessed at.
@@ -477,7 +514,7 @@ func classifyLoginKey(pubKey []byte) ([]string, bool) {
 		if family == rsaFamilyPSS {
 			return []string{LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512}, true
 		}
-		return []string{LoginKeyTypeRSAPSSRSAE256, LoginKeyTypeRSAPSSRSAE384, LoginKeyTypeRSAPSSRSAE512}, true
+		return []string{LoginKeyTypeRSAPSSRSAE256, LoginKeyTypeRSAPSSRSAE384, LoginKeyTypeRSAPSSRSAE512, LoginKeyTypeRSAPKCS1SHA256, LoginKeyTypeRSAPKCS1SHA384, LoginKeyTypeRSAPKCS1SHA512}, true
 	}
 	if _, err := parseSecp256k1LoginKey(pubKey); err == nil {
 		return []string{LoginKeyTypeECDSAK1, LoginKeyTypeECDSAK1Eth}, true

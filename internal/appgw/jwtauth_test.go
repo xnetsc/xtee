@@ -117,6 +117,42 @@ func rsaIssuer(t *testing.T, priv *rsa.PrivateKey, keyType string, hash crypto.H
 	}
 }
 
+// rsaPKCS1Issuer builds the issuer material for one
+// RSASSA-PKCS1-v1_5 type over the shared RSA key: the plain
+// rsaEncryption canonical key bytes, the JWK of the key, and
+// a signer producing PKCS#1 v1.5 signatures under the type's
+// hash, the way the real issuers sign their tokens.
+func rsaPKCS1Issuer(t *testing.T, priv *rsa.PrivateKey, keyType string, hash crypto.Hash, alg string) jwtIssuerMaterial {
+	t.Helper()
+	pubKey, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return jwtIssuerMaterial{
+		keyType: keyType,
+		alg:     alg,
+		pubKey:  pubKey,
+		jwk: map[string]any{"kty": "RSA",
+			"n": b64urlBytes(priv.PublicKey.N.Bytes()),
+			"e": b64urlBytes(big.NewInt(int64(priv.PublicKey.E)).Bytes())},
+		sign: func(signingInput []byte) ([]byte, error) {
+			var digest []byte
+			switch hash {
+			case crypto.SHA256:
+				h := sha256.Sum256(signingInput)
+				digest = h[:]
+			case crypto.SHA384:
+				h := sha512.Sum384(signingInput)
+				digest = h[:]
+			case crypto.SHA512:
+				h := sha512.Sum512(signingInput)
+				digest = h[:]
+			}
+			return rsa.SignPKCS1v15(rand.Reader, priv, hash, digest)
+		},
+	}
+}
+
 func secp256k1Issuer(t *testing.T) jwtIssuerMaterial {
 	t.Helper()
 	priv, err := secp256k1.GeneratePrivateKey()
@@ -213,11 +249,14 @@ func TestJWTLoginSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	issuers := map[string]jwtIssuerMaterial{
-		LoginKeyTypeEd25519:       ed25519Issuer(t),
-		LoginKeyTypeECDSAP256:     p256Issuer(t),
-		LoginKeyTypeECDSAK1:       secp256k1Issuer(t),
-		LoginKeyTypeRSAPSSRSAE256: rsaIssuer(t, rsaKey, LoginKeyTypeRSAPSSRSAE256, crypto.SHA256, "PS256"),
-		LoginKeyTypeRSAPSSRSAE384: rsaIssuer(t, rsaKey, LoginKeyTypeRSAPSSRSAE384, crypto.SHA384, "PS384"),
+		LoginKeyTypeEd25519:        ed25519Issuer(t),
+		LoginKeyTypeECDSAP256:      p256Issuer(t),
+		LoginKeyTypeECDSAK1:        secp256k1Issuer(t),
+		LoginKeyTypeRSAPSSRSAE256:  rsaIssuer(t, rsaKey, LoginKeyTypeRSAPSSRSAE256, crypto.SHA256, "PS256"),
+		LoginKeyTypeRSAPSSRSAE384:  rsaIssuer(t, rsaKey, LoginKeyTypeRSAPSSRSAE384, crypto.SHA384, "PS384"),
+		LoginKeyTypeRSAPKCS1SHA256: rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA256, crypto.SHA256, "RS256"),
+		LoginKeyTypeRSAPKCS1SHA384: rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA384, crypto.SHA384, "RS384"),
+		LoginKeyTypeRSAPKCS1SHA512: rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA512, crypto.SHA512, "RS512"),
 	}
 	for keyType, issuer := range issuers {
 		t.Run(keyType, func(t *testing.T) {
@@ -373,6 +412,27 @@ func TestJWTLoginRejections(t *testing.T) {
 		presented := rsaIssuer(t, rsaKey, LoginKeyTypeRSAPSSRSAE256, crypto.SHA256, "PS256")
 		claims, _ := goodJWTClaims(t, f.challenge(t))
 		token := issueToken(t, presented, claims)
+		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
+		if status != http.StatusUnauthorized {
+			t.Fatalf("/auth status = %d, body = %s, want 401", status, raw)
+		}
+	})
+
+	t.Run("token declares RS256 but is signed as PSS", func(t *testing.T) {
+		f := newPubkeyFixture(t)
+		rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registered := rsaPKCS1Issuer(t, rsaKey, LoginKeyTypeRSAPKCS1SHA256, crypto.SHA256, "RS256")
+		f.keys.register(LoginKeyTypeRSAPKCS1SHA256, registered.pubKey, []string{KemTypeX25519MLKEM768})
+		// The token declares RS256 and presents the registered
+		// key, but its signature is an RSA-PSS signature: under
+		// the registered PKCS#1 v1.5 type it does not verify.
+		pssSigned := rsaIssuer(t, rsaKey, LoginKeyTypeRSAPSSRSAE256, crypto.SHA256, "PS256")
+		forged := jwtIssuerMaterial{keyType: registered.keyType, alg: "RS256", pubKey: registered.pubKey, jwk: registered.jwk, sign: pssSigned.sign}
+		claims, _ := goodJWTClaims(t, f.challenge(t))
+		token := issueToken(t, forged, claims)
 		status, raw := postToken(t, f.ts.URL, token, "application/jwt")
 		if status != http.StatusUnauthorized {
 			t.Fatalf("/auth status = %d, body = %s, want 401", status, raw)

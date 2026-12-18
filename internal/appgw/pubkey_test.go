@@ -224,6 +224,37 @@ func rsaPSSLoginKey(t *testing.T, priv *rsa.PrivateKey, keyType string) loginKey
 	}
 }
 
+// rsaPKCS1LoginKey builds the login material for one
+// RSASSA-PKCS1-v1_5 type over the shared RSA key: the plain
+// rsaEncryption SubjectPublicKeyInfo and a signer producing
+// PKCS#1 v1.5 signatures under the type's hash.
+func rsaPKCS1LoginKey(t *testing.T, priv *rsa.PrivateKey, keyType string) loginKeyMaterial {
+	t.Helper()
+	var hash crypto.Hash
+	var digestOf func([]byte) []byte
+	switch keyType {
+	case LoginKeyTypeRSAPKCS1SHA256:
+		hash, digestOf = crypto.SHA256, sha256Digest
+	case LoginKeyTypeRSAPKCS1SHA384:
+		hash, digestOf = crypto.SHA384, sha384Digest
+	case LoginKeyTypeRSAPKCS1SHA512:
+		hash, digestOf = crypto.SHA512, sha512Digest
+	default:
+		t.Fatalf("rsaPKCS1LoginKey called with non-PKCS1 type %q", keyType)
+	}
+	pubKey, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loginKeyMaterial{
+		keyType: keyType,
+		pubKey:  pubKey,
+		sign: func(message []byte) ([]byte, error) {
+			return rsa.SignPKCS1v15(rand.Reader, priv, hash, digestOf(message))
+		},
+	}
+}
+
 func mlDSA65LoginKey(t *testing.T) loginKeyMaterial {
 	t.Helper()
 	priv, err := mldsa.GenerateKey(mldsa.MLDSA65())
@@ -350,9 +381,9 @@ func loginFieldsWithKem(t *testing.T, key loginKeyMaterial, challenge, kemType s
 }
 
 // allLoginKeyMaterials builds one login key pair per wired key
-// type. The six RSA types share one generated RSA key: the
+// type. The nine RSA types share one generated RSA key: the
 // types differ in the public key's canonical form and in the
-// signature's hash, not in the key itself.
+// signature's scheme and hash, not in the key itself.
 func allLoginKeyMaterials(t *testing.T) map[string]loginKeyMaterial {
 	t.Helper()
 	k1Plain, k1Eth := secp256k1LoginKeys(t)
@@ -375,6 +406,11 @@ func allLoginKeyMaterials(t *testing.T) map[string]loginKeyMaterial {
 		LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512,
 	} {
 		out[keyType] = rsaPSSLoginKey(t, priv, keyType)
+	}
+	for _, keyType := range []string{
+		LoginKeyTypeRSAPKCS1SHA256, LoginKeyTypeRSAPKCS1SHA384, LoginKeyTypeRSAPKCS1SHA512,
+	} {
+		out[keyType] = rsaPKCS1LoginKey(t, priv, keyType)
 	}
 	return out
 }
@@ -736,6 +772,25 @@ func TestPubkeyLoginRejections(t *testing.T) {
 		}
 	})
 
+	t.Run("rsa signature under the other scheme of the same family", func(t *testing.T) {
+		materials := allLoginKeyMaterials(t)
+		for _, tc := range []struct{ key, registeredAs string }{
+			{LoginKeyTypeRSAPSSRSAE256, LoginKeyTypeRSAPKCS1SHA256},
+			{LoginKeyTypeRSAPKCS1SHA256, LoginKeyTypeRSAPSSRSAE256},
+		} {
+			f := newPubkeyFixture(t)
+			key := materials[tc.key]
+			// The key is of the registered type's family and
+			// shape, but the material signs under the other
+			// scheme, so verification under the registered
+			// type fails.
+			f.keys.register(tc.registeredAs, key.pubKey, []string{KemTypeX25519MLKEM768})
+			fields, _ := loginFields(t, key, f.challenge(t), KemTypeX25519MLKEM768)
+			status, raw := f.attempt(t, fields)
+			want401(t, f, status, raw)
+		}
+	})
+
 	t.Run("rsa signature under a different hash than registered", func(t *testing.T) {
 		f := newPubkeyFixture(t)
 		materials := allLoginKeyMaterials(t)
@@ -832,7 +887,8 @@ func TestClassifyLoginKey(t *testing.T) {
 	materials := allLoginKeyMaterials(t)
 	// Every wired type's own key classifies to a set holding
 	// that type: the singleton for the raw and point shapes,
-	// the family's three hash variants for the RSA shapes, and
+	// the family's types for the RSA shapes (six for an
+	// rsaEncryption key, three for an id-RSASSA-PSS key), and
 	// the key's two signature forms for the secp256k1 shape.
 	for _, keyType := range SupportedLoginKeyTypes() {
 		key, ok := materials[keyType]
@@ -848,7 +904,11 @@ func TestClassifyLoginKey(t *testing.T) {
 		}
 		switch keyType {
 		case LoginKeyTypeRSAPSSRSAE256, LoginKeyTypeRSAPSSRSAE384, LoginKeyTypeRSAPSSRSAE512,
-			LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512:
+			LoginKeyTypeRSAPKCS1SHA256, LoginKeyTypeRSAPKCS1SHA384, LoginKeyTypeRSAPKCS1SHA512:
+			if len(got) != 6 {
+				t.Fatalf("classifyLoginKey(%s key) = %v, want the rsaEncryption family's six types", keyType, got)
+			}
+		case LoginKeyTypeRSAPSSPSS256, LoginKeyTypeRSAPSSPSS384, LoginKeyTypeRSAPSSPSS512:
 			if len(got) != 3 {
 				t.Fatalf("classifyLoginKey(%s key) = %v, want the family's three types", keyType, got)
 			}

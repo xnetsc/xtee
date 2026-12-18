@@ -44,12 +44,14 @@ type jwksKey struct {
 // of the menu, and the signature is verified by that type's
 // verifier. An algorithm outside the menu is refused here
 // exactly as the other paths refuse it, however good the
-// signature under it would be; in particular the
-// RSASSA-PKCS1-v1_5 algorithms (RS256 and its siblings) are
-// outside the menu, because TLS 1.3 does not permit PKCS#1
-// v1.5 for handshake signatures and the menu does not carry
-// them. The verifier never simply verifies whatever algorithm
-// a token presents.
+// signature under it would be. The menu carries the
+// RSASSA-PKCS1-v1_5 algorithms (RS256 and its siblings) on
+// every path alike, by the same ruling that aligned the menu
+// ("要加都拉齐，不区分"): the providers sign their tokens with
+// the scheme their own systems use, RS256 first among them,
+// and a token correctly signed under a menu algorithm
+// verifies here. The verifier never simply verifies whatever
+// algorithm a token presents.
 //
 // The demo provider is not a public service,
 // so its issuer, audiences and JWKS URL are configuration, set
@@ -179,8 +181,8 @@ func (v *OAuthVerifier) Verify(ctx context.Context, provider, token string) (str
 	// The algorithm the token is verified under is named by
 	// the token's alg together with the key's own form, and
 	// must be a type of the login signature menu: an alg the
-	// menu does not carry (RS256 among them) names no type
-	// and is refused, whatever the signature under it.
+	// menu does not carry names no type and is refused,
+	// whatever the signature under it.
 	keyType := jwsDeclaredKeyType(header.Alg, key.form)
 	if keyType == "" {
 		return "", "", nil, fmt.Errorf("token alg %q with a key of form %q is not in the login signature menu", header.Alg, key.form)

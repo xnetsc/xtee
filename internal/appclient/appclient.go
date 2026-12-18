@@ -214,31 +214,38 @@ func NewEd448PubkeyLogin(key ed448.PrivateKey) *PubkeyLogin {
 }
 
 // NewRSAPubkeyLogin builds the credential for an RSA login key
-// under one of the RSA-PSS types (the appgw.LoginKeyTypeRSAPSS*
-// names). The type fixes both the public key's canonical form
-// and the signature: under an rsa_pss_rsae_* type the key bytes
-// are the ordinary SubjectPublicKeyInfo of the RSA key; under
-// an rsa_pss_pss_* type they are the id-RSASSA-PSS
+// under one of the RSA types (the appgw.LoginKeyTypeRSAPSS*
+// and appgw.LoginKeyTypeRSAPKCS1* names). The type fixes both
+// the public key's canonical form and the signature: under an
+// rsa_pss_rsae_* or rsa_pkcs1_* type the key bytes are the
+// ordinary SubjectPublicKeyInfo of the RSA key; under an
+// rsa_pss_pss_* type they are the id-RSASSA-PSS
 // SubjectPublicKeyInfo restricted to the type's hash
-// (appgw.MarshalRSAPSSPublicKey). Signatures are RSA-PSS over
-// the type's digest with a salt length equal to the digest
-// size, the form the TLS schemes prescribe.
+// (appgw.MarshalRSAPSSPublicKey). Signatures under an
+// rsa_pss_* type are RSA-PSS over the type's digest with a
+// salt length equal to the digest size, the form the TLS
+// schemes prescribe; under an rsa_pkcs1_* type they are
+// RSASSA-PKCS1-v1_5 over the type's digest.
 func NewRSAPubkeyLogin(keyType string, key *rsa.PrivateKey) (*PubkeyLogin, error) {
 	var hash crypto.Hash
 	var pubKey []byte
 	var err error
 	switch keyType {
-	case appgw.LoginKeyTypeRSAPSSRSAE256, appgw.LoginKeyTypeRSAPSSPSS256:
+	case appgw.LoginKeyTypeRSAPSSRSAE256, appgw.LoginKeyTypeRSAPSSPSS256, appgw.LoginKeyTypeRSAPKCS1SHA256:
 		hash = crypto.SHA256
-	case appgw.LoginKeyTypeRSAPSSRSAE384, appgw.LoginKeyTypeRSAPSSPSS384:
+	case appgw.LoginKeyTypeRSAPSSRSAE384, appgw.LoginKeyTypeRSAPSSPSS384, appgw.LoginKeyTypeRSAPKCS1SHA384:
 		hash = crypto.SHA384
-	case appgw.LoginKeyTypeRSAPSSRSAE512, appgw.LoginKeyTypeRSAPSSPSS512:
+	case appgw.LoginKeyTypeRSAPSSRSAE512, appgw.LoginKeyTypeRSAPSSPSS512, appgw.LoginKeyTypeRSAPKCS1SHA512:
 		hash = crypto.SHA512
 	default:
 		return nil, fmt.Errorf("key type %q is not an RSA login key type", keyType)
 	}
+	pkcs1 := keyType == appgw.LoginKeyTypeRSAPKCS1SHA256 ||
+		keyType == appgw.LoginKeyTypeRSAPKCS1SHA384 ||
+		keyType == appgw.LoginKeyTypeRSAPKCS1SHA512
 	switch keyType {
-	case appgw.LoginKeyTypeRSAPSSRSAE256, appgw.LoginKeyTypeRSAPSSRSAE384, appgw.LoginKeyTypeRSAPSSRSAE512:
+	case appgw.LoginKeyTypeRSAPSSRSAE256, appgw.LoginKeyTypeRSAPSSRSAE384, appgw.LoginKeyTypeRSAPSSRSAE512,
+		appgw.LoginKeyTypeRSAPKCS1SHA256, appgw.LoginKeyTypeRSAPKCS1SHA384, appgw.LoginKeyTypeRSAPKCS1SHA512:
 		pubKey, err = x509.MarshalPKIXPublicKey(key.Public())
 		if err != nil {
 			return nil, err
@@ -264,6 +271,9 @@ func NewRSAPubkeyLogin(keyType string, key *rsa.PrivateKey) (*PubkeyLogin, error
 			case crypto.SHA512:
 				h := sha512.Sum512(message)
 				digest = h[:]
+			}
+			if pkcs1 {
+				return rsa.SignPKCS1v15(rand.Reader, key, hash, digest)
 			}
 			return rsa.SignPSS(rand.Reader, key, hash, digest, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hash})
 		},

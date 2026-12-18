@@ -260,7 +260,7 @@ func TestAuthenticatePubkey(t *testing.T) {
 			},
 		},
 	}
-	// The six RSA types share one generated RSA key; the stub
+	// The RSA types share one generated RSA key; the stub
 	// verifies each under its type's hash through the standard
 	// library's own SPKI parser, a different code path from the
 	// gateway's.
@@ -306,6 +306,44 @@ func TestAuthenticatePubkey(t *testing.T) {
 					digest = h[:]
 				}
 				return rsa.VerifyPSS(pub, hash, digest, sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: hash}) == nil
+			},
+		}
+	}
+	pkcs1Hashes := map[string]crypto.Hash{
+		appgw.LoginKeyTypeRSAPKCS1SHA256: crypto.SHA256,
+		appgw.LoginKeyTypeRSAPKCS1SHA384: crypto.SHA384,
+		appgw.LoginKeyTypeRSAPKCS1SHA512: crypto.SHA512,
+	}
+	for keyType, hash := range pkcs1Hashes {
+		cases[keyType] = struct {
+			build  func(t *testing.T) *appclient.PubkeyLogin
+			verify func(pubKey, message, sig []byte) bool
+		}{
+			build: func(t *testing.T) *appclient.PubkeyLogin {
+				login, err := appclient.NewRSAPubkeyLogin(keyType, rsaKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return login
+			},
+			verify: func(pubKey, message, sig []byte) bool {
+				pub := parseRSASPki(pubKey)
+				if pub == nil {
+					return false
+				}
+				var digest []byte
+				switch hash {
+				case crypto.SHA256:
+					h := sha256.Sum256(message)
+					digest = h[:]
+				case crypto.SHA384:
+					h := sha512.Sum384(message)
+					digest = h[:]
+				case crypto.SHA512:
+					h := sha512.Sum512(message)
+					digest = h[:]
+				}
+				return rsa.VerifyPKCS1v15(pub, hash, digest, sig) == nil
 			},
 		}
 	}
