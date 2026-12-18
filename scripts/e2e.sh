@@ -7,8 +7,7 @@ export GOPROXY=https://goproxy.cn,direct
 # Exercises: software-quote RA-TLS between the nodes (WSS),
 # OAuth + X25519MLKEM768 hybrid session establishment at a
 # node's gateway (token bound to the client's combined key,
-# /auth response signed by the node's RA-TLS identity and
-# verified by the client
+# the /auth response's bare quote verified by the client
 # against the one node measurement list), the gateway reaching
 # its own database over the node's internal Unix socket, session
 # storage in the database, plaintext forwarding over a Unix
