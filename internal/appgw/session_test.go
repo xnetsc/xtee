@@ -112,15 +112,16 @@ func TestSessionGetUnknownID(t *testing.T) {
 
 // TestDeriveSessionKeyPBKDF2Vector pins the session key
 // derivation to its known PBKDF2-HMAC-SHA256 answer: password
-// the shared secret, salt the session id, one iteration, 32
-// bytes out. The vector was computed independently of this
-// implementation (Python hashlib.pbkdf2_hmac).
+// the shared secret, salt the session id, SessionKeyIterations
+// iterations (the deliberately slow count of the 2026-12-18
+// ruling), 32 bytes out. The vector was computed independently
+// of this implementation (Python hashlib.pbkdf2_hmac).
 func TestDeriveSessionKeyPBKDF2Vector(t *testing.T) {
 	key, err := DeriveSessionKey([]byte("shared-secret-for-vector"), "session-vector")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "bde6a4e1abcc819395a604e934c61f8d161bde00ae9467053e257ab5301d0438"
+	want := "662676925ad83e73b313690ab02c917f54788c037e5d49c21f84a76b48ab7c53"
 	if hex.EncodeToString(key) != want {
 		t.Fatalf("DeriveSessionKey = %x, want the PBKDF2 vector %s", key, want)
 	}
@@ -132,7 +133,7 @@ func TestDeriveSessionKeyPBKDF2Vector(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want = "c9ed1a31adae1ea3fbf14b0f94cf11b59b04b31d4281391649097e7cc4939c20"
+	want = "99b7a4fb48759b36c4444b5d3d39bc3612ed038e9c61ee60a3a2243e84fe7c44"
 	if hex.EncodeToString(key) != want {
 		t.Fatalf("DeriveSessionKey = %x, want the PBKDF2 vector %s", key, want)
 	}

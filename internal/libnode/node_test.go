@@ -14,9 +14,9 @@ package libnode
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/rand"
-	"crypto/rsa"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -513,8 +513,11 @@ func verifyTokenAgainstDocument(token string, registration []byte, wantKID strin
 	if err := json.Unmarshal(headerRaw, &header); err != nil {
 		return err
 	}
-	if header.Alg != "RS256" || header.KID != wantKID {
-		return fmt.Errorf("the token header = alg %q kid %q, want RS256 / %q", header.Alg, header.KID, wantKID)
+	// The deployment carries no contract value for the
+	// issuer signing algorithm, so the issuer created its
+	// key under the default, ecdsa_secp256r1_sha256 (ES256).
+	if header.Alg != "ES256" || header.KID != wantKID {
+		return fmt.Errorf("the token header = alg %q kid %q, want ES256 / %q", header.Alg, header.KID, wantKID)
 	}
 	claimsRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -534,27 +537,36 @@ func verifyTokenAgainstDocument(token string, registration []byte, wantKID strin
 	var jwks struct {
 		Keys []struct {
 			KID string `json:"kid"`
-			N   string `json:"n"`
-			E   string `json:"e"`
+			Kty string `json:"kty"`
+			Crv string `json:"crv"`
+			X   string `json:"x"`
+			Y   string `json:"y"`
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(jwksRaw, &jwks); err != nil {
 		return err
 	}
-	var pub *rsa.PublicKey
+	var pub *ecdsa.PublicKey
 	for _, k := range jwks.Keys {
 		if k.KID != header.KID {
 			continue
 		}
-		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
+		if k.Kty != "EC" || k.Crv != "P-256" {
+			return fmt.Errorf("the JWKS key form = %s/%s, want EC/P-256", k.Kty, k.Crv)
+		}
+		xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
 		if err != nil {
 			return err
 		}
-		eBytes, err := base64.RawURLEncoding.DecodeString(k.E)
+		yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
 		if err != nil {
 			return err
 		}
-		pub = &rsa.PublicKey{N: new(big.Int).SetBytes(nBytes), E: int(new(big.Int).SetBytes(eBytes).Int64())}
+		pub = &ecdsa.PublicKey{
+			Curve: elliptic.P256(),
+			X:     new(big.Int).SetBytes(xBytes),
+			Y:     new(big.Int).SetBytes(yBytes),
+		}
 	}
 	if pub == nil {
 		return fmt.Errorf("the JWKS carries no key with the token's key id")
@@ -563,6 +575,14 @@ func verifyTokenAgainstDocument(token string, registration []byte, wantKID strin
 	if err != nil {
 		return err
 	}
+	if len(sig) != 64 {
+		return fmt.Errorf("the ES256 signature is %d bytes, want the fixed-width 64", len(sig))
+	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	return rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig)
+	r := new(big.Int).SetBytes(sig[:32])
+	sv := new(big.Int).SetBytes(sig[32:])
+	if !ecdsa.Verify(pub, digest[:], r, sv) {
+		return fmt.Errorf("the token signature does not verify under the JWKS key")
+	}
+	return nil
 }
