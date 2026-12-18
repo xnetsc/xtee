@@ -565,7 +565,7 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expecte
 		}
 	}
 	if !known {
-		return fmt.Errorf("host measurement %s is not in the expected set", registry.FormatMeasurement(m))
+		return &fingerprintMismatchError{m: m}
 	}
 	if wantUserID != "" && r.UserID != wantUserID {
 		return fmt.Errorf("host authenticated user %q, want %q", r.UserID, wantUserID)
