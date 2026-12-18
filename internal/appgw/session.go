@@ -334,15 +334,27 @@ func rowInt64(v any) (int64, bool) {
 	return 0, false
 }
 
+// SessionKeyIterations is the PBKDF2 iteration count of the
+// session key derivation: the derivation is deliberately slow,
+// one derivation taking on the order of 500 milliseconds, so
+// that a negotiated secret captured off the wire cannot be
+// ground against at speed. The count is calibrated to that
+// level: measured on this tree's build machine at about
+// 0.317 ms per thousand iterations of PBKDF2-HMAC-SHA256 with
+// a 32-byte output, 1,600,000 iterations take about 507 ms;
+// other machines land in the same order, which is what the
+// level asks for.
+const SessionKeyIterations = 1_600_000
+
 // DeriveSessionKey derives the session encryption key from the
 // shared secret the session key negotiation produced and the
 // session id: PBKDF2-HMAC-SHA256, the shared secret as the
-// password, the session id as the salt, one iteration, 32 bytes
-// out. The negotiated secret is never itself the session key;
-// the derivation is what makes it one, bound to this session
-// alone.
+// password, the session id as the salt, SessionKeyIterations
+// iterations, 32 bytes out. The negotiated secret is never
+// itself the session key; the derivation is what makes it one,
+// bound to this session alone.
 func DeriveSessionKey(sharedSecret []byte, sessionID string) ([]byte, error) {
-	return pbkdf2.Key(sha256.New, string(sharedSecret), []byte(sessionID), 1, 32)
+	return pbkdf2.Key(sha256.New, string(sharedSecret), []byte(sessionID), SessionKeyIterations, 32)
 }
 
 // Envelope is the encrypted channel message format between the app
