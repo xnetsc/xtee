@@ -350,25 +350,27 @@ func AuthenticateJWT(ctx context.Context, client *http.Client, baseURL string, t
 
 // AuthenticateOAuth performs OAuth login against the gateway
 // at baseURL: it submits the provider name, the ID token the
-// client obtained from that provider, the declared session
-// key-negotiation type (kemType, an appgw.KemType* name) and
-// the encapsulation key of that type. The token must carry
+// client obtained from that provider and the encapsulation
+// key of the flow's one negotiation type, the hybrid
+// X25519MLKEM768 (appgw.GenerateHybridKey builds the pair). OAuth
+// negotiation carries no declared type: the multi-type
+// discipline of public-key login rests on registering the
+// key with its types, OAuth registers no key, and there is
+// nothing a declaration could be judged against, so the flow
+// negotiates the one type it has always used and the request
+// has no type field. The token must carry
 // the key binding for the submitted key (KeyBindingNonce of
 // the encapsulation key, placed in the OAuth flow before the
 // token was issued): the gateway checks the submitted key
 // against the token's signed nonce and refuses a key the
-// token does not bind. The negotiation menu is the same one
-// public-key login uses; a login that declares no type
-// (kemType empty) submits no declaration and the gateway uses
-// X25519MLKEM768, the type this flow has always used. The
+// token does not bind. The
 // caller verifies the response with AuthResponse.Verify
 // before using the session, with the expected user id the
 // token's subject.
-func AuthenticateOAuth(ctx context.Context, client *http.Client, baseURL string, provider, idToken, kemType string, encapsulationKey []byte) (*AuthResponse, error) {
+func AuthenticateOAuth(ctx context.Context, client *http.Client, baseURL string, provider, idToken string, encapsulationKey []byte) (*AuthResponse, error) {
 	reqBody, err := json.Marshal(map[string]any{
 		"provider": provider,
 		"idToken":  idToken,
-		"kemType":  kemType,
 		"kemKey":   base64.StdEncoding.EncodeToString(encapsulationKey),
 	})
 	if err != nil {

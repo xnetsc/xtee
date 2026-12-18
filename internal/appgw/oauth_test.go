@@ -715,16 +715,18 @@ func TestOAuthVerifyES256(t *testing.T) {
 	}
 }
 
-// TestAuthEndpointNegotiationGroups runs the OAuth /auth flow
-// once per sampled group of the negotiation menu beyond the
-// hybrid: the request declares the group, the token's nonce
-// binds the group's key (the binding is over the key bytes,
-// the same for every group), and the session is established
-// under the agreement's key, proven by a sealed round trip.
-// The mismatch legs pin the discipline: a declared type the
-// presented key does not match is refused, as on the
-// public-key path.
-func TestAuthEndpointNegotiationGroups(t *testing.T) {
+// TestAuthEndpointOAuthFixedNegotiation runs the OAuth /auth
+// flow under its one fixed negotiation type, the hybrid
+// X25519MLKEM768: the request carries no negotiation type
+// (none exists on this path), the token's nonce binds the
+// hybrid key, and the session is established under the
+// agreement's key, proven by a sealed round trip. The refusal
+// leg pins the fixed shape: another group's key (a secp256r1
+// point alone) is refused, not as a declared type that does
+// not match, there being no declaration, but as a key that is
+// not the hybrid combined key this flow encapsulates against,
+// and no session is created.
+func TestAuthEndpointOAuthFixedNegotiation(t *testing.T) {
 	f := newOAuthFixture(t)
 	biz := http.NewServeMux()
 	biz.HandleFunc("/whoami", func(w http.ResponseWriter, r *http.Request) {
@@ -737,7 +739,7 @@ func TestAuthEndpointNegotiationGroups(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	post := func(t *testing.T, kemType string, dk kemClientKey) (int, []byte) {
+	post := func(t *testing.T, dk kemClientKey) (int, []byte) {
 		t.Helper()
 		ekBytes := dk.EncapsulationKey()
 		claims := validClaims(googleIssuer, googleClientID, "user-google")
@@ -746,7 +748,6 @@ func TestAuthEndpointNegotiationGroups(t *testing.T) {
 		reqBody, _ := json.Marshal(map[string]any{
 			"provider": "google",
 			"idToken":  token,
-			"kemType":  kemType,
 			"kemKey":   base64.StdEncoding.EncodeToString(ekBytes),
 		})
 		resp, err := http.Post(ts.URL+"/auth", "application/json", strings.NewReader(string(reqBody)))
@@ -758,73 +759,68 @@ func TestAuthEndpointNegotiationGroups(t *testing.T) {
 		return resp.StatusCode, raw
 	}
 
-	for _, kemType := range []string{
-		KemTypeSecp384r1, KemTypeSecp521r1, KemTypeX25519, KemTypeX448,
-		KemTypeSecP256r1MLKEM768, KemTypeSecP384r1MLKEM1024,
-		KemTypeFFDHE2048, KemTypeFFDHE4096,
-	} {
-		t.Run(kemType, func(t *testing.T) {
-			dk := generateKemClientKey(t, kemType)
-			status, raw := post(t, kemType, dk)
-			if status != http.StatusOK {
-				t.Fatalf("/auth status = %d, body = %s", status, raw)
-			}
-			var authResp struct {
-				SessionID      string `json:"sessionId"`
-				NegotiationKey string `json:"negotiationKey"`
-			}
-			if err := json.Unmarshal(raw, &authResp); err != nil {
-				t.Fatal(err)
-			}
-			ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
-			if err != nil {
-				t.Fatal(err)
-			}
-			shared, err := dk.Decapsulate(ct)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sessKey, err := DeriveSessionKey(shared, authResp.SessionID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			env, err := SealRequest(sessKey, 1, http.MethodPost, "/whoami", []byte("ping"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			body, _ := EncodeEnvelope(env)
-			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/whoami", strings.NewReader(string(body)))
-			req.Header.Set("X-Session-Id", authResp.SessionID)
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer resp.Body.Close()
-			respRaw, _ := io.ReadAll(resp.Body)
-			respEnv, err := DecodeEnvelope(respRaw)
-			if err != nil {
-				t.Fatalf("response not an envelope: %v (%s)", err, respRaw)
-			}
-			_, plain, err := OpenResponse(sessKey, respEnv)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if want := "user=user-google provider=google"; string(plain) != want {
-				t.Fatalf("business logic saw %q, want %q", plain, want)
-			}
-		})
-	}
-
-	t.Run("declared secp256r1, presented x25519", func(t *testing.T) {
-		status, raw := post(t, KemTypeSecp256r1, generateKemClientKey(t, KemTypeX25519))
-		if status != http.StatusUnauthorized {
-			t.Fatalf("/auth status = %d, want 401, body = %s", status, raw)
+	t.Run("hybrid key, the fixed type", func(t *testing.T) {
+		dk := generateKemClientKey(t, KemTypeX25519MLKEM768)
+		status, raw := post(t, dk)
+		if status != http.StatusOK {
+			t.Fatalf("/auth status = %d, body = %s", status, raw)
+		}
+		var authResp struct {
+			SessionID      string `json:"sessionId"`
+			NegotiationKey string `json:"negotiationKey"`
+		}
+		if err := json.Unmarshal(raw, &authResp); err != nil {
+			t.Fatal(err)
+		}
+		ct, err := base64.StdEncoding.DecodeString(authResp.NegotiationKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shared, err := dk.Decapsulate(ct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessKey, err := DeriveSessionKey(shared, authResp.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := SealRequest(sessKey, 1, http.MethodPost, "/whoami", []byte("ping"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := EncodeEnvelope(env)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/whoami", strings.NewReader(string(body)))
+		req.Header.Set("X-Session-Id", authResp.SessionID)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		respRaw, _ := io.ReadAll(resp.Body)
+		respEnv, err := DecodeEnvelope(respRaw)
+		if err != nil {
+			t.Fatalf("response not an envelope: %v (%s)", err, respRaw)
+		}
+		_, plain, err := OpenResponse(sessKey, respEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "user=user-google provider=google"; string(plain) != want {
+			t.Fatalf("business logic saw %q, want %q", plain, want)
+		}
+		if len(db.sessions) != 1 {
+			t.Fatalf("sessions created = %d, want 1", len(db.sessions))
 		}
 	})
-	t.Run("declared MLKEM768, presented hybrid", func(t *testing.T) {
-		status, raw := post(t, "MLKEM768", generateKemClientKey(t, KemTypeX25519MLKEM768))
-		if status != http.StatusUnauthorized {
-			t.Fatalf("/auth status = %d, want 401, body = %s", status, raw)
+
+	t.Run("secp256r1 key is not the hybrid combined key", func(t *testing.T) {
+		before := len(db.sessions)
+		status, raw := post(t, generateKemClientKey(t, KemTypeSecp256r1))
+		if status != http.StatusBadRequest {
+			t.Fatalf("/auth status = %d, want 400, body = %s", status, raw)
+		}
+		if len(db.sessions) != before {
+			t.Fatalf("sessions after refusal = %d, want unchanged %d", len(db.sessions), before)
 		}
 	})
 }
