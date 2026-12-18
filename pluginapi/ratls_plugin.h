@@ -56,6 +56,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -74,7 +75,7 @@ typedef int (*RatlsStreamFunc)(uint64_t client_id, const void *data,
                                size_t len);
 
 typedef struct RatlsFrameworkAPI {
-  /* API version. Currently 6. New fields are only ever appended. */
+  /* API version. Currently 9. New fields are only ever appended. */
   uint32_t version;
 
   /* Execute a write SQL statement. params_json is a JSON array of
@@ -258,7 +259,122 @@ typedef struct RatlsFrameworkAPI {
                            const char *client_key_pem,
                            char **result_json_out, char **err_out);
 
+  /* The plugin file capability: eight operations over one
+   * designated directory, the business library's own file
+   * area inside the node's data area. The area is encrypted
+   * by where it sits: the node's data area is the encrypted
+   * mount, and the plugin's directory is a dedicated
+   * subdirectory of it. The deployment designates the
+   * directory; when it does not, the capability does not
+   * exist and every entry fails with an error saying so.
+   *
+   * The operations are the standard ones, in the standard
+   * form (POSIX): open, read, write, lseek, close, unlink,
+   * a directory listing, and the file size fstat reports.
+   * Their parameters keep the standard count, order and
+   * meaning. The deviations are only what carrying them
+   * over this callback table requires, and they are exactly
+   * these: a handle is a uint64_t the host assigns, not an
+   * int file descriptor; errors travel as the table's
+   * err_out string, not as a return of -1 with errno (the
+   * value-returning entries still return -1 on failure,
+   * with *err_out set); file_size returns fstat's st_size
+   * alone, the table carrying no struct; and file_list
+   * returns the whole directory at once as a JSON array of
+   * names, the table's whole-result carriage (as db_query
+   * returns a whole result set), where POSIX iterates
+   * readdir entries. Nothing else differs.
+   *
+   * There is no path in this interface. The library names a
+   * file, never a location: a name is a single plain file
+   * name, and the host joins it to the area's root itself.
+   * Name validation is the fence, and it is a hard boundary:
+   * an empty name, "." or "..", a name carrying a forward or
+   * backward path separator, or a name carrying an embedded
+   * NUL is refused outright. A symbolic link planted inside
+   * the area is refused too: the library has no way to
+   * create one through this interface, so the host does not
+   * follow one found there.
+   *
+   * The entries are plain local file work: they call
+   * nothing back into the library, so they are safe to call
+   * from inside event callbacks, and safe concurrently for
+   * different files (operations on one handle are the
+   * caller's own ordering responsibility, as with client
+   * sends). */
+
+  /* open(2) for the named file inside the plugin data
+   * directory: flags is the standard flag set (the access
+   * mode RATLS_O_RDONLY, RATLS_O_WRONLY or RATLS_O_RDWR,
+   * plus RATLS_O_CREAT, RATLS_O_TRUNC and RATLS_O_APPEND;
+   * no other flags are admitted). Returns the handle, or
+   * -1 on failure with *err_out set. */
+  int64_t (*file_open)(const char *name, int flags,
+                       char **err_out);
+
+  /* read(2): up to count bytes from the handle's current
+   * position into buf. Returns the number of bytes read, 0
+   * at end of file, or -1 on failure with *err_out set. */
+  ssize_t (*file_read)(uint64_t handle, void *buf,
+                       size_t count, char **err_out);
+
+  /* write(2): count bytes from buf at the handle's current
+   * position. Returns the number of bytes written, or -1
+   * on failure with *err_out set. */
+  ssize_t (*file_write)(uint64_t handle, const void *buf,
+                        size_t count, char **err_out);
+
+  /* close(2). The handle is void from this call: further
+   * operations on it fail. Returns 0 on success, -1 on
+   * failure with *err_out set. */
+  int (*file_close)(uint64_t handle, char **err_out);
+
+  /* unlink(2) for the named file in the plugin data
+   * directory. Returns 0 on success, -1 on failure with
+   * *err_out set; deleting a name that does not exist
+   * fails. */
+  int (*file_delete)(const char *name, char **err_out);
+
+  /* The directory listing: on success *result_json_out
+   * holds a JSON array of the file names in the plugin
+   * data directory, names only, sorted, freed with
+   * free_string: ["a.txt","b.txt"]. Returns 0 on success,
+   * -1 on failure with *err_out set. */
+  int (*file_list)(char **result_json_out, char **err_out);
+
+  /* lseek(2): set the handle's read/write position.
+   * whence is RATLS_SEEK_SET, RATLS_SEEK_CUR or
+   * RATLS_SEEK_END. Returns the new position, or -1 on
+   * failure with *err_out set. A seek whose resulting
+   * position would be negative fails and leaves the
+   * position unchanged; a seek past the end of the file
+   * succeeds, a read there returns end of file at once,
+   * and a write there extends the file with a zero-filled
+   * gap. */
+  int64_t (*file_seek)(uint64_t handle, int64_t offset,
+                       int whence, char **err_out);
+
+  /* The handle's file size in bytes: fstat(2)'s st_size.
+   * Returns the size, or -1 on failure with *err_out set. */
+  int64_t (*file_size)(uint64_t handle, char **err_out);
+
 } RatlsFrameworkAPI;
+
+/* The open flags for file_open, at their standard
+ * (Linux) values: the access mode is one of the first
+ * three, combined with any of the rest. */
+#define RATLS_O_RDONLY 0
+#define RATLS_O_WRONLY 1
+#define RATLS_O_RDWR   2
+#define RATLS_O_CREAT  0100
+#define RATLS_O_TRUNC  01000
+#define RATLS_O_APPEND 02000
+
+/* The seek bases for file_seek, at their standard
+ * values: where the offset is taken from. */
+#define RATLS_SEEK_SET 0
+#define RATLS_SEEK_CUR 1
+#define RATLS_SEEK_END 2
 
 /* The event callbacks the business logic returns from
  * RatlsPluginStart. All three must be set. */

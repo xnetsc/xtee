@@ -21,10 +21,18 @@ extern int hostJWTStatus(char **result_json_out, char **err_out);
 extern int hostJWTIssue(char *cloud, char *audience, char **token_out, char **err_out);
 extern int hostJWTIssuerInfo(char **result_json_out, char **err_out);
 extern int hostHTTPRequestFull(char *method, char *url, char *headers_json, void *body, size_t body_len, char *ca_pem, char *client_cert_pem, char *client_key_pem, char **result_json_out, char **err_out);
+extern int64_t hostFileOpen(char *name, int flags, char **err_out);
+extern ssize_t hostFileRead(uint64_t handle, void *buf, size_t count, char **err_out);
+extern ssize_t hostFileWrite(uint64_t handle, void *data, size_t count, char **err_out);
+extern int hostFileClose(uint64_t handle, char **err_out);
+extern int hostFileDelete(char *name, char **err_out);
+extern int hostFileList(char **result_json_out, char **err_out);
+extern int64_t hostFileSeek(uint64_t handle, int64_t offset, int whence, char **err_out);
+extern int64_t hostFileSize(uint64_t handle, char **err_out);
 
 static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	static RatlsFrameworkAPI api;
-	api.version = 6;
+	api.version = 9;
 	api.db_execute = (int (*)(const char *, const char *, char **))hostDBExecute;
 	api.db_query = (int (*)(const char *, const char *, char **, char **))hostDBQuery;
 	api.http_request = (int (*)(const char *, const char *, const char *, const char *, char **, char **))hostHTTPRequest;
@@ -37,6 +45,14 @@ static const RatlsFrameworkAPI *ratlsMakeAPI(void) {
 	api.jwt_issue = (int (*)(const char *, const char *, char **, char **))hostJWTIssue;
 	api.jwt_issuer_info = hostJWTIssuerInfo;
 	api.http_request_full = (int (*)(const char *, const char *, const char *, const void *, size_t, const char *, const char *, const char *, char **, char **))hostHTTPRequestFull;
+	api.file_open = (int64_t (*)(const char *, int, char **))hostFileOpen;
+	api.file_read = (ssize_t (*)(uint64_t, void *, size_t, char **))hostFileRead;
+	api.file_write = (ssize_t (*)(uint64_t, const void *, size_t, char **))hostFileWrite;
+	api.file_close = (int (*)(uint64_t, char **))hostFileClose;
+	api.file_delete = (int (*)(const char *, char **))hostFileDelete;
+	api.file_list = hostFileList;
+	api.file_seek = (int64_t (*)(uint64_t, int64_t, int, char **))hostFileSeek;
+	api.file_size = (int64_t (*)(uint64_t, char **))hostFileSize;
 	return &api;
 }
 
@@ -89,6 +105,11 @@ var frameworkServices struct {
 	// nil is the unconfigured state the suite's entries
 	// answer from (see jwtapi.go).
 	jwt *oidckms.Service
+	// data is the plugin file capability's store, installed
+	// by Run only when the deployment designated a plugin
+	// data directory; nil is the unconfigured state the file
+	// entries refuse from (see plugindata.go).
+	data *pluginDataStore
 	// now supplies the coordinated time for the now_unix_nano
 	// framework callback: the host's coordinated clock.
 	now func() time.Time
@@ -748,4 +769,96 @@ func loadPlugin(path, mechanism string, deps []string) (*LoadedPlugin, error) {
 		return nil, fmt.Errorf("unknown plugin mechanism %q (accepted values: %s, %s)",
 			mechanism, PluginMechanismCAPI, PluginMechanismGoPlugin)
 	}
+}
+
+//export hostFileOpen
+func hostFileOpen(name *C.char, flags C.int, errOut **C.char) C.int64_t {
+	h, err := pluginFileOpen(C.GoString(name), int(flags))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.int64_t(h)
+}
+
+//export hostFileRead
+func hostFileRead(handle C.uint64_t, buf unsafe.Pointer, count C.size_t, errOut **C.char) C.ssize_t {
+	gobuf := make([]byte, int(count))
+	n, err := pluginFileRead(uint64(handle), gobuf)
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	if n > 0 {
+		C.memcpy(buf, unsafe.Pointer(&gobuf[0]), C.size_t(n))
+	}
+	return C.ssize_t(n)
+}
+
+//export hostFileWrite
+func hostFileWrite(handle C.uint64_t, data unsafe.Pointer, count C.size_t, errOut **C.char) C.ssize_t {
+	var gobuf []byte
+	if count > 0 {
+		gobuf = C.GoBytes(data, C.int(count))
+	}
+	n, err := pluginFileWrite(uint64(handle), gobuf)
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.ssize_t(n)
+}
+
+//export hostFileClose
+func hostFileClose(handle C.uint64_t, errOut **C.char) C.int {
+	if err := pluginFileClose(uint64(handle)); err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return 0
+}
+
+//export hostFileDelete
+func hostFileDelete(name *C.char, errOut **C.char) C.int {
+	if err := pluginFileDelete(C.GoString(name)); err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return 0
+}
+
+//export hostFileList
+func hostFileList(resultJSONOut **C.char, errOut **C.char) C.int {
+	names, err := pluginFileList()
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	out, err := json.Marshal(names)
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	*resultJSONOut = C.CString(string(out))
+	return 0
+}
+
+//export hostFileSeek
+func hostFileSeek(handle C.uint64_t, offset C.int64_t, whence C.int, errOut **C.char) C.int64_t {
+	pos, err := pluginFileSeek(uint64(handle), int64(offset), int(whence))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.int64_t(pos)
+}
+
+//export hostFileSize
+func hostFileSize(handle C.uint64_t, errOut **C.char) C.int64_t {
+	size, err := pluginFileSize(uint64(handle))
+	if err != nil {
+		setErr(errOut, err)
+		return -1
+	}
+	return C.int64_t(size)
 }

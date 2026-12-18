@@ -124,6 +124,38 @@ func (goFramework) HTTPRequestFull(method, url string, headers map[string]string
 	return &pluginapi.HTTPResult{Status: status, Headers: respHeaders, Body: respBody}, nil
 }
 
+func (goFramework) FileOpen(name string, flags int) (uint64, error) {
+	return pluginFileOpen(name, flags)
+}
+
+func (goFramework) FileRead(handle uint64, buf []byte) (int, error) {
+	return pluginFileRead(handle, buf)
+}
+
+func (goFramework) FileWrite(handle uint64, data []byte) (int, error) {
+	return pluginFileWrite(handle, data)
+}
+
+func (goFramework) FileClose(handle uint64) error {
+	return pluginFileClose(handle)
+}
+
+func (goFramework) FileDelete(name string) error {
+	return pluginFileDelete(name)
+}
+
+func (goFramework) FileList() ([]string, error) {
+	return pluginFileList()
+}
+
+func (goFramework) FileSeek(handle uint64, offset int64, whence int) (int64, error) {
+	return pluginFileSeek(handle, offset, whence)
+}
+
+func (goFramework) FileSize(handle uint64) (int64, error) {
+	return pluginFileSize(handle)
+}
+
 // goEvents adapts a Go plugin's pluginapi.Events to the
 // transport's return-code form: a non-nil error from open or
 // data becomes the non-zero code that refuses or kills the

@@ -50,6 +50,19 @@
 //	                             so they take priority, and unlisted
 //	                             dependencies resolve at the
 //	                             enclave's own library paths.
+//	RATLS_HOST_PLUGIN_DATA_DIR   the business library's own file
+//	                             area: a dedicated directory inside
+//	                             the node's data area (which is the
+//	                             encrypted mount, so the area is
+//	                             encrypted by where it sits). When
+//	                             set, the framework's file entries
+//	                             (open, read, write, seek, size, close, delete,
+//	                             list) serve the library inside this
+//	                             directory and nowhere else; the
+//	                             library names files, never paths.
+//	                             When unset, the file capability
+//	                             does not exist and its entries
+//	                             refuse by name.
 //	RATLS_HOST_DB_SOCKET         Unix socket of this node's own
 //	                             database HTTP API (a filesystem
 //	                             path, or an abstract address with
@@ -130,6 +143,12 @@ type Config struct {
 	PluginMechanism string
 	PluginsAllowed  []string
 	PluginDeps      []string
+	// PluginDataDir designates the business library's own
+	// file area (RATLS_HOST_PLUGIN_DATA_DIR): a dedicated
+	// directory inside the node's data area, served to the
+	// library through the framework's file entries. Empty
+	// means the file capability does not exist.
+	PluginDataDir   string
 	DBSocket        string
 	ConfigCachePath string
 	SoftNodeFile    string
@@ -188,6 +207,7 @@ func ConfigFromEnv() (*Config, error) {
 		PluginMechanism: os.Getenv("RATLS_HOST_PLUGIN_MECHANISM"),
 		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
 		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
+		PluginDataDir:   os.Getenv("RATLS_HOST_PLUGIN_DATA_DIR"),
 		DBSocket:        os.Getenv("RATLS_HOST_DB_SOCKET"),
 		ConfigCachePath: os.Getenv("RATLS_HOST_CONFIG_CACHE"),
 		SoftNodeFile:    os.Getenv("RATLS_SOFT_NODE_FILE"),
@@ -407,6 +427,21 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	frameworkServices.db = dbClient
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}
 	frameworkServices.now = boot.Clock.Now
+	// The client information query reads through the same
+	// session repository the gateway serves from: a client id
+	// resolves through its recorded binding to its session,
+	// and the answer is read out of that session's record.
+	sessionsRepo := appgw.NewCachedSessions(sessions)
+	frameworkServices.sessions = sessionsRepo
+
+	if cfg.PluginDataDir != "" {
+		store, err := newPluginDataStore(cfg.PluginDataDir)
+		if err != nil {
+			return fmt.Errorf("plugin data directory: %w", err)
+		}
+		frameworkServices.data = store
+		log.Printf("framework host: plugin file capability available: the business library's file area is %s, inside the node's data area", cfg.PluginDataDir)
+	}
 	// The session schema creation above landed through the
 	// SQL channel, so the channel accepts business calls:
 	// from here the framework reports itself initialised to
@@ -438,7 +473,7 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// the database store, so serving a request does not query the
 	// database every time. The database remains the system of
 	// record; the cache only spares the read on the hot path.
-	gw := appgw.NewServer(verifier, appgw.NewCachedSessions(sessions), pluginTransport)
+	gw := appgw.NewServer(verifier, sessionsRepo, pluginTransport)
 	gw.Now = boot.Clock.Now
 	// Public-key login, where the deployment enables it: the
 	// gateway reads the registrations from the same registry

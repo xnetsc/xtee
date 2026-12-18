@@ -173,6 +173,70 @@ type Framework interface {
 	// only. The TLS shape is the general one, not cut to
 	// any one cloud's needs.
 	HTTPRequestFull(method, url string, headers map[string]string, body []byte, caPEM []byte, clientCertPEM []byte, clientKeyPEM []byte) (*HTTPResult, error)
+
+	// FileOpen opens the named file inside the plugin data
+	// directory and returns its handle. It is the Go form of
+	// file_open. The plugin file capability is a handle-style
+	// set of eight operations (FileOpen, FileRead, FileWrite,
+	// FileClose, FileDelete, FileList, FileSeek, FileSize) over one designated
+	// directory, the business library's own file area inside
+	// the node's data area, encrypted by where it sits (the
+	// data area is the encrypted mount). The deployment
+	// designates the directory; when it does not, the
+	// capability does not exist and every method fails with
+	// an error saying so.
+	//
+	// There is no path in this interface: the library names a
+	// file, never a location, and the host joins the name to
+	// the area's root itself. Name validation is the fence,
+	// and it is a hard boundary: an empty name, "." or "..",
+	// a name carrying a forward or backward path separator,
+	// or a name carrying an embedded NUL is refused
+	// outright, and a symbolic link planted inside the area
+	// is not followed. flags carries one access mode
+	// (O_RDONLY, O_WRONLY or O_RDWR) plus any of O_CREAT,
+	// O_TRUNC and O_APPEND, at their standard values.
+	FileOpen(name string, flags int) (uint64, error)
+
+	// FileRead reads up to len(buf) bytes from the handle's
+	// current position into buf and returns the number of
+	// bytes read, 0 at end of file. It is the Go form of
+	// file_read.
+	FileRead(handle uint64, buf []byte) (int, error)
+
+	// FileWrite writes data at the handle's current position
+	// and returns the number of bytes written. It is the Go
+	// form of file_write.
+	FileWrite(handle uint64, data []byte) (int, error)
+
+	// FileClose closes the handle; the handle is void from
+	// this call. It is the Go form of file_close.
+	FileClose(handle uint64) error
+
+	// FileDelete deletes the named file from the plugin data
+	// directory. It is the Go form of file_delete.
+	FileDelete(name string) error
+
+	// FileList lists the plugin data directory: the file
+	// names in it, names only, sorted. It is the Go form of
+	// file_list.
+	FileList() ([]string, error)
+
+	// FileSeek sets the handle's read/write position and
+	// returns the new position. whence is one of the
+	// Seek* constants: the offset is taken from the
+	// start of the file, from the current position, or from
+	// the end of the file. A seek whose resulting position
+	// would be negative fails and leaves the position
+	// unchanged; a seek past the end of the file succeeds, a
+	// read there returns end of file at once, and a write
+	// there extends the file with a zero-filled gap. It is
+	// the Go form of file_seek.
+	FileSeek(handle uint64, offset int64, whence int) (int64, error)
+
+	// FileSize returns the current size of the handle's
+	// file in bytes. It is the Go form of file_size.
+	FileSize(handle uint64) (int64, error)
 }
 
 // ClientInfo is the verified identity information of one
@@ -209,6 +273,28 @@ type PubkeyInfo struct {
 	KeyType  string   `json:"keyType"`
 	KemTypes []string `json:"kemTypes"`
 }
+
+// The open flags for FileOpen, at their standard values:
+// the access mode is one of the first three, combined with
+// any of the rest. They are the os package's flag values,
+// and the RATLS_O_* constants of the C form.
+const (
+	O_RDONLY = 0
+	O_WRONLY = 1
+	O_RDWR   = 2
+	O_CREAT  = 0o100
+	O_TRUNC  = 0o1000
+	O_APPEND = 0o2000
+)
+
+// The seek bases for FileSeek, at their standard values:
+// the io package's SeekStart, SeekCurrent and SeekEnd, and
+// the RATLS_SEEK_* constants of the C form.
+const (
+	SeekStart   = 0
+	SeekCurrent = 1
+	SeekEnd     = 2
+)
 
 // JWTStatus is the status answer of the JWT interface suite:
 // the Go form of the JSON object jwt_status returns.
