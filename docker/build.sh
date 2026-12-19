@@ -114,6 +114,26 @@ CONTRACT_ADDR=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
 REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
 CHAIN_ID=${CHAIN_ID:-31337}
 
+# The proof bundle inputs (Segment 55). The declared
+# declassification list (DECLASSIFICATION) rides the packaging
+# configuration (.env) like every other finalize input, and
+# travels into the build verbatim. The business's own proof
+# artifact, when BUSINESS_PROOF_FILE names one (a path
+# relative to the repository root), is hashed here and only
+# its hash travels into the build. The framework identity the
+# bundle carries is this tree's commit. All of these are
+# operator-side packaging inputs; the business author
+# supplies nothing.
+FRAMEWORK_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+BUSINESS_PROOF_SHA256=""
+if [ -n "${BUSINESS_PROOF_FILE:-}" ]; then
+  if [ ! -f "$BUSINESS_PROOF_FILE" ]; then
+    echo "error: BUSINESS_PROOF_FILE names $BUSINESS_PROOF_FILE, which does not exist" >&2
+    exit 1
+  fi
+  BUSINESS_PROOF_SHA256=$(sha256sum "$BUSINESS_PROOF_FILE" | awk '{print $1}')
+fi
+
 # The plugin loading mechanism is declared once, by
 # RATLS_HOST_PLUGIN_MECHANISM (default capi), and the one
 # declaration drives both sides: this build produces the
@@ -338,7 +358,10 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg NODES="${NODES:-}"
       --build-arg INITIAL_CONFIG_VERSION="${INITIAL_CONFIG_VERSION:-0}"
       --build-arg RATLS_HOST_PLUGIN_MECHANISM="$RATLS_HOST_PLUGIN_MECHANISM"
-      --build-arg RATLS_HOST_PLUGIN_SOURCE="${RATLS_HOST_PLUGIN_SOURCE:-}")
+      --build-arg RATLS_HOST_PLUGIN_SOURCE="${RATLS_HOST_PLUGIN_SOURCE:-}"
+      --build-arg DECLASSIFICATION="${DECLASSIFICATION:-}"
+      --build-arg BUSINESS_PROOF_SHA256="$BUSINESS_PROOF_SHA256"
+      --build-arg FRAMEWORK_COMMIT="$FRAMEWORK_COMMIT")
 
 # Stage the host CA bundle so the image build can verify TLS
 # through the host's egress proxy. The staged inputs (the CA
@@ -426,8 +449,30 @@ if [ "${FINALIZE:-0}" = "1" ]; then
     rm -rf "$SIGCHECK_TMP" "$stage"
     exit 1
   fi
+  # The proof bundle (Segment 55): the artifacts carry the
+  # bundle this finalize generated, and the bundle inside the
+  # node image must be that same bundle (the two stages
+  # generate it from the same inputs, the same key and the
+  # same measurement, so any difference is a stale layer).
+  if [ ! -f "$stage/proof-bundle.json" ]; then
+    echo "error: this finalize's artifacts carry no proof-bundle.json: the bundle generation step did not run in the artifacts stage." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
+  cp "$stage/proof-bundle.json" "$DIST/proof-bundle.json"
+  if ! image_file ratls-node:latest /app/proof-bundle.json "$SIGCHECK_TMP/proof-bundle.json"; then
+    echo "error: the finalized node image does not contain /app/proof-bundle.json: the bundle generation step did not run for this image." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
+  if ! cmp -s "$SIGCHECK_TMP/proof-bundle.json" "$stage/proof-bundle.json"; then
+    echo "error: the proof bundle inside the node image differs from the one this finalize generated in its artifacts stage." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
   rm -rf "$SIGCHECK_TMP"
   echo "finalized node image verified: its signed manifest matches this run's artifacts"
+  echo "finalized node image verified: its proof bundle matches this run's artifacts"
   cp "$stage/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
   # The setup calls exist only when this finalize was given a
   # real contract address; remove any stale file so the dist

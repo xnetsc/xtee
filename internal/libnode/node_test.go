@@ -14,9 +14,9 @@ package libnode
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"

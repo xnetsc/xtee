@@ -88,9 +88,11 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -109,6 +111,7 @@ import (
 	"github.com/rqlite/rqlite/v10/initapi"
 	"github.com/rqlite/rqlite/v10/internal/appclient"
 	"github.com/rqlite/rqlite/v10/internal/appgw"
+	"github.com/rqlite/rqlite/v10/internal/proofbundle"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
@@ -530,6 +533,36 @@ func authenticate(tr *transport, login *appclient.PubkeyLogin) (*session, error)
 	if q.ReportData != sha512.Sum512(negKey) {
 		return nil, fmt.Errorf("the attestation report data does not bind the response's negotiation key")
 	}
+	// The proof bundle (Segment 55): the deployment carries
+	// one, so the response must carry it, and it must verify
+	// against the published spec the scenario pins (held out
+	// of band, from the checkout, never from the node) and
+	// against this response's own quote: the bundle's
+	// measurement and signer against the quote's, its spec
+	// hash against the pinned spec's, its signature under the
+	// signer's key. Its explanation must state the empty
+	// exception list this deployment declares.
+	if os.Getenv("RATLS_PROOF_BUNDLE_FILE") != "" {
+		specPath, err := locateSpec()
+		if err != nil {
+			return nil, err
+		}
+		specBytes, err := os.ReadFile(specPath)
+		if err != nil {
+			return nil, err
+		}
+		pin := appclient.PinnedSpec{Canonical: specBytes}
+		if _, err := resp.VerifyProofBundle(pin); err != nil {
+			return nil, fmt.Errorf("the /auth response's proof bundle does not verify: %w", err)
+		}
+		explanation, err := resp.ExplainProofBundle(pin)
+		if err != nil {
+			return nil, fmt.Errorf("the /auth response's proof bundle does not explain: %w", err)
+		}
+		if len(explanation.Exceptions) != 1 || !strings.Contains(explanation.Exceptions[0], "no exceptions") {
+			return nil, fmt.Errorf("the proof bundle's explanation does not state the deployment's empty exception list: %v", explanation.Exceptions)
+		}
+	}
 	shared, err := dk.Decapsulate(negKey)
 	if err != nil {
 		return nil, err
@@ -584,9 +617,10 @@ func call(tr *transport, sess *session, method, target string, payload []byte) (
 // data mount (/data), emptied the way a fresh deployment's
 // mount starts empty.
 type Deployment struct {
-	srv     *httptest.Server
-	logins  []*appclient.PubkeyLogin
-	softDir string
+	srv      *httptest.Server
+	logins   []*appclient.PubkeyLogin
+	softDir  string
+	proofDir string
 }
 
 // softMeasurement is the measurement the scenario's software
@@ -597,10 +631,25 @@ type Deployment struct {
 // conclusion over the software chain is the stubbed part.
 var softMeasurement = [32]byte{0xE5}
 
+// proofKeyEnv names the scenario scaffolding value that
+// carries the proof bundle's signing key between the
+// example's two halves: the deployment preparation generates
+// the key, and every software node file the scenario issues
+// is stamped with its signer hash, so the quotes the
+// software source issues name the bundle's signer as their
+// MRSIGNER (the software source stamps the file's value
+// verbatim), exactly as a hardware quote names the key that
+// signed the enclave. It is the example's own scaffolding,
+// not a configuration surface.
+const proofKeyEnv = "EMBED_HOST_PROOF_KEY"
+
 // writeSoftNodeFile creates a software quote authority,
 // issues the node's software quote source file for
 // softMeasurement into a fresh directory, and returns the
 // file's path and the directory (the caller's to remove).
+// When the deployment preparation generated a proof bundle
+// key (see prepareProofBundle), the issued file's MRSIGNER
+// is that key's signer hash.
 func writeSoftNodeFile() (string, string, error) {
 	auth, err := ratls.NewSoftAuthority()
 	if err != nil {
@@ -609,6 +658,13 @@ func writeSoftNodeFile() (string, string, error) {
 	nf, err := auth.IssueNodeFile(softMeasurement)
 	if err != nil {
 		return "", "", err
+	}
+	if keyPath := os.Getenv(proofKeyEnv); keyPath != "" {
+		key, err := loadProofKey(keyPath)
+		if err != nil {
+			return "", "", err
+		}
+		nf.MRSIGNER = proofbundle.MRSIGNEROf(&key.PublicKey)
 	}
 	dir, err := os.MkdirTemp("", "embed-host-soft")
 	if err != nil {
@@ -620,6 +676,140 @@ func writeSoftNodeFile() (string, string, error) {
 		return "", "", err
 	}
 	return p, dir, nil
+}
+
+// loadProofKey reads the scenario's proof bundle signing
+// key (a PEM RSA key, as prepareProofBundle wrote it).
+func loadProofKey(path string) (*rsa.PrivateKey, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read the proof bundle key: %w", err)
+	}
+	block, _ := pem.Decode(raw)
+	if block == nil {
+		return nil, fmt.Errorf("the proof bundle key %s is not PEM", path)
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
+		return key, nil
+	}
+	anyKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse the proof bundle key: %w", err)
+	}
+	key, ok := anyKey.(*rsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("the proof bundle key %s is not an RSA key", path)
+	}
+	return key, nil
+}
+
+// locateSpec finds the published universal spec document
+// (docs/proof-spec.json) for the scenario's bundle: the
+// RATLS_PROOF_SPEC value when the caller names it, else the
+// checkout this scenario runs from, found by walking up from
+// the working directory and from this program's own path.
+func locateSpec() (string, error) {
+	if p := os.Getenv("RATLS_PROOF_SPEC"); p != "" {
+		return p, nil
+	}
+	var starts []string
+	if wd, err := os.Getwd(); err == nil {
+		starts = append(starts, wd)
+	}
+	if self, err := os.Executable(); err == nil {
+		starts = append(starts, filepath.Dir(self))
+	}
+	for _, start := range starts {
+		dir := start
+		for i := 0; i < 10; i++ {
+			candidate := filepath.Join(dir, "docs", "proof-spec.json")
+			if _, err := os.Stat(candidate); err == nil {
+				return candidate, nil
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return "", fmt.Errorf("the published spec docs/proof-spec.json was not found from the working directory or this program's path; set RATLS_PROOF_SPEC to name it")
+}
+
+// prepareProofBundle generates the scenario deployment's
+// proof bundle (Segment 55), the way a finalize does: a
+// signing key is generated, a bundle for the scenario's one
+// software measurement is generated over this very program
+// (the host program the deployment runs: the driver code is
+// compiled into each route's host binary, so this program is
+// the artifact the evidence is honestly extracted from), and
+// the bundle file, its core hash and the key's path are
+// returned. The caller puts the bundle file and core hash in
+// the deployment environment under the proof bundle's own
+// names (RATLS_PROOF_BUNDLE_FILE, RATLS_PROOF_BUNDLE_SHA256)
+// and the key path under proofKeyEnv, so every software node
+// file issued afterwards names the bundle's signer. The
+// returned directory is the caller's to remove. The
+// bundle's mechanism field names no route: this driver
+// serves all three routes and the bundle's binding does not
+// depend on it.
+func prepareProofBundle() (dir, bundlePath, coreHashHex, keyPath string, err error) {
+	key, err := rsa.GenerateKey(rand.Reader, 3072)
+	if err != nil {
+		return "", "", "", "", fmt.Errorf("generate the proof bundle key: %w", err)
+	}
+	dir, err = os.MkdirTemp("", "embed-host-proof")
+	if err != nil {
+		return "", "", "", "", err
+	}
+	keyPath = filepath.Join(dir, "bundle-key.pem")
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), 0o600); err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	specPath, err := locateSpec()
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	spec, err := os.ReadFile(specPath)
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	bundle, served, err := proofbundle.Generate(proofbundle.GenerateParams{
+		Spec:            spec,
+		Artifacts:       []string{self},
+		Form:            proofbundle.FormSecond,
+		FrameworkCommit: "embed-host-scenario",
+		Measurement:     "0x" + hex.EncodeToString(softMeasurement[:]),
+		Key:             key,
+	})
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", fmt.Errorf("generate the deployment's proof bundle: %w", err)
+	}
+	core, err := bundle.CoreHash()
+	if err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	bundlePath = filepath.Join(dir, "proof-bundle.json")
+	if err := os.WriteFile(bundlePath, served, 0o644); err != nil {
+		os.RemoveAll(dir)
+		return "", "", "", "", err
+	}
+	return dir, bundlePath, hex.EncodeToString(core[:]), keyPath, nil
 }
 
 // PrepareDeployment puts the deployment surroundings in
@@ -650,6 +840,27 @@ func PrepareDeployment() (*Deployment, error) {
 		return nil, err
 	}
 	if err := os.Setenv("RATLS_CONTRACT_ADDR", chainstub.ContractAddress.Hex()); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	// The deployment's proof bundle, generated before the
+	// software node file is issued, so the file names the
+	// bundle's signer (see writeSoftNodeFile).
+	proofDir, bundlePath, coreHash, keyPath, err := prepareProofBundle()
+	if err != nil {
+		srv.Close()
+		return nil, err
+	}
+	dep.proofDir = proofDir
+	if err := os.Setenv(proofKeyEnv, keyPath); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	if err := os.Setenv("RATLS_PROOF_BUNDLE_FILE", bundlePath); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	if err := os.Setenv("RATLS_PROOF_BUNDLE_SHA256", coreHash); err != nil {
 		srv.Close()
 		return nil, err
 	}
@@ -701,8 +912,14 @@ func (d *Deployment) Close() {
 	os.Unsetenv("RATLS_REGISTRY_RPC")
 	os.Unsetenv("RATLS_CONTRACT_ADDR")
 	os.Unsetenv("RATLS_SOFT_NODE_FILE")
+	os.Unsetenv(proofKeyEnv)
+	os.Unsetenv("RATLS_PROOF_BUNDLE_FILE")
+	os.Unsetenv("RATLS_PROOF_BUNDLE_SHA256")
 	if d.softDir != "" {
 		os.RemoveAll(d.softDir)
+	}
+	if d.proofDir != "" {
+		os.RemoveAll(d.proofDir)
 	}
 	emptyDataArea()
 }
@@ -768,11 +985,32 @@ func Main(load func() (Starter, error)) int {
 		stub := chainstub.New()
 		srv := httptest.NewServer(stub)
 		defer srv.Close()
+		// The deployment's proof bundle, generated in this
+		// half, before any child starts: the children are
+		// issued software node files naming the bundle's
+		// signer (writeSoftNodeFile reads the key path from
+		// this process's environment), and their framework
+		// reads the bundle file and its bound core hash from
+		// the deployment environment under the proof bundle's
+		// own names.
+		proofDir, bundlePath, coreHash, keyPath, err := prepareProofBundle()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+			return 1
+		}
+		defer os.RemoveAll(proofDir)
+		if err := os.Setenv(proofKeyEnv, keyPath); err != nil {
+			fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+			return 1
+		}
+		defer os.Unsetenv(proofKeyEnv)
 		env := os.Environ()
 		env = append(env,
 			"RATLS_REGISTRY_RPC="+srv.URL,
 			"RATLS_CONTRACT_ADDR="+chainstub.ContractAddress.Hex(),
 			deployMarkerEnv+"=1",
+			"RATLS_PROOF_BUNDLE_FILE="+bundlePath,
+			"RATLS_PROOF_BUNDLE_SHA256="+coreHash,
 		)
 		for _, name := range []string{loginSeed1Env, loginSeed2Env} {
 			_, seed, err := newLogin(stub)
@@ -875,6 +1113,7 @@ func Run(dep *Deployment, start Starter) error {
 		return fmt.Errorf("authentication minted client ids %v: the auth stage has no client id", ids)
 	}
 	step("auth: challenge and login ran through the auth entries with no client id anywhere; the session was created, stored and bound to the authenticated identity inside the framework, and what came out is a session id")
+	step("proof bundle: the /auth response carried the deployment's proof bundle next to the attestation; it verified against the pinned published spec and this response's own quote (spec hash, measurement, signer, signature), and its plain-words explanation states the deployment's empty exception list")
 
 	// --- Message-form traffic (the default: no stream
 	// parameter is given anywhere in this leg). ---

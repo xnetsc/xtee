@@ -154,6 +154,8 @@ command -v readelf >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
 command -v zstd >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(zstd)
 command -v xz >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(xz-utils)
 command -v lz4 >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(lz4)
+python3 -c "import cryptography" >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(python3-cryptography)
+python3 -c "import elftools" >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(python3-pyelftools)
 if [ "${#BOOTSTRAP_PKGS[@]}" -gt 0 ]; then
   say "installing the bootstrap tools this script needs: ${BOOTSTRAP_PKGS[*]}"
   apt-get update
@@ -559,6 +561,32 @@ elif [ -f "$SELF_DIR/../../docker/gen-trusted-files.py" ]; then
 else
   GEN_TRUSTED=$LIB_DIR/gen-trusted-files.py
 fi
+# The proof bundle generator and the universal spec document
+# (Segment 55), located exactly as the trusted-file generator
+# above: installed beside the entry, or in the checkout's
+# docker/ and docs/ directories.
+if [ -f "$LIB_DIR/proof-bundle.py" ]; then
+  PROOF_BUNDLE_TOOL=$LIB_DIR/proof-bundle.py
+elif [ -f "$SELF_DIR/../../docker/proof-bundle.py" ]; then
+  PROOF_BUNDLE_TOOL=$SELF_DIR/../../docker/proof-bundle.py
+else
+  PROOF_BUNDLE_TOOL=$LIB_DIR/proof-bundle.py
+fi
+if [ -f "$LIB_DIR/proof-spec.json" ]; then
+  PROOF_SPEC=$LIB_DIR/proof-spec.json
+elif [ -f "$SELF_DIR/../../docs/proof-spec.json" ]; then
+  PROOF_SPEC=$SELF_DIR/../../docs/proof-spec.json
+else
+  PROOF_SPEC=$LIB_DIR/proof-spec.json
+fi
+# The framework identity the proof bundle carries: the
+# installed single file has its tree commit stamped in at
+# generation time (the assignment below is that stamp in the
+# source); a repository checkout reads its own commit.
+FRAMEWORK_COMMIT="8f8ad93bb8ff34f4e4366dd5f466a0230ef50968"
+case "$FRAMEWORK_COMMIT" in
+  '@@'*) FRAMEWORK_COMMIT=$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null || echo unknown) ;;
+esac
 
 CONFIG_FILE=${RATLS_EMBED_HOST_CONFIG:-/etc/ratls-embed-host/config.env}
 # Call-time values win over the configuration file for the
@@ -567,7 +595,7 @@ CONFIG_FILE=${RATLS_EMBED_HOST_CONFIG:-/etc/ratls-embed-host/config.env}
 # and the file is the host's standing default for whatever a
 # call does not carry. Snapshot the call's values first, read
 # the file, then put the call's values back.
-CALLTIME_KEYS="REGISTRY_RPC CONTRACT_ADDR"
+CALLTIME_KEYS="REGISTRY_RPC CONTRACT_ADDR DECLASSIFICATION BUSINESS_PROOF_FILE EMBED_MECHANISM"
 declare -A CALLTIME_ENV=()
 for k in $CALLTIME_KEYS; do
   if [ -n "${!k:-}" ]; then CALLTIME_ENV[$k]=${!k}; fi
@@ -944,6 +972,9 @@ render_and_sign() {
   [ -n "$missing" ] && { log "error: the deployment configuration is incomplete; missing:$missing (pass them with the start call or set them in $CONFIG_FILE)"; return 1; }
   [ -f "$TEMPLATE" ] || { log "error: the manifest template $TEMPLATE is not installed"; return 1; }
   [ -f "$SIGN_KEY" ] || { log "error: the enclave signing key $SIGN_KEY is missing; run the environment preparation (ratls-embed-host.sh) first"; return 1; }
+  [ -f "$PROOF_BUNDLE_TOOL" ] || { log "error: the proof bundle generator $PROOF_BUNDLE_TOOL is not installed; run the environment preparation (ratls-embed-host.sh) first"; return 1; }
+  [ -f "$PROOF_SPEC" ] || { log "error: the universal spec document $PROOF_SPEC is not installed; run the environment preparation (ratls-embed-host.sh) first"; return 1; }
+  python3 -c "import cryptography, elftools" 2>/dev/null || { log "error: python3 lacks the cryptography or pyelftools module the proof bundle generator needs; install python3-cryptography and python3-pyelftools"; return 1; }
   local rt trusted
   rt=$(runtime_dir) || { log "error: no Gramine runtime (ld-linux under a gramine/runtime directory) found under /usr; run the environment preparation first"; return 1; }
   trusted=$(python3 "$GEN_TRUSTED" --runtime-dir "$rt" --app-dir "$APP_DIR" --program embed-host --ca-bundle "$CA_BUNDLE") || {
@@ -951,10 +982,34 @@ render_and_sign() {
     return 1
   }
   mkdir -p "$RUN_DIR"
+  # The proof bundle (Segment 55): its core is hashed before
+  # the render, and the hash is rendered into the manifest,
+  # so the signed manifest binds the bundle to this
+  # deployment's measurement. The business's own proof
+  # artifact, when the configuration names one, is hashed
+  # here and only its hash enters the bundle.
+  local proof_hash=""
+  if [ -n "${BUSINESS_PROOF_FILE:-}" ]; then
+    [ -f "$BUSINESS_PROOF_FILE" ] || { log "error: BUSINESS_PROOF_FILE names $BUSINESS_PROOF_FILE, which does not exist"; return 1; }
+    proof_hash=$(sha256sum "$BUSINESS_PROOF_FILE" | cut -d' ' -f1)
+  fi
+  local corehash
+  corehash=$(python3 "$PROOF_BUNDLE_TOOL" corehash \
+    --spec "$PROOF_SPEC" --declassification "${DECLASSIFICATION:-}" \
+    --artifact "$APP_DIR/embed-host" --form second \
+    --mechanism "${EMBED_MECHANISM:-}" \
+    --framework-commit "$FRAMEWORK_COMMIT" \
+    --business-proof-sha256 "$proof_hash" \
+    --signer-key "$SIGN_KEY") || {
+    log "error: generating the proof bundle core for the payload in $APP_DIR failed (see above)"
+    return 1
+  }
   gramine-manifest \
     -Dregistry_rpc="$REGISTRY_RPC" \
     -Dcontract_addr="$CONTRACT_ADDR" \
     -Dembed_library="$embed_library" \
+    -Dproof_bundle_sha256="$corehash" -Dproof_bundle_path=/proof-bundle.json \
+    -Dproof_bundle_mount="$RUN_DIR/proof-bundle.json" \
     -Dtrusted_files="$trusted" \
     -Darch_libdir="$ARCH_LIBDIR" \
     "$TEMPLATE" "$RUN_DIR/embed.manifest" || {
@@ -962,6 +1017,22 @@ render_and_sign() {
   }
   gramine-sgx-sign --manifest "$RUN_DIR/embed.manifest" --key "$SIGN_KEY" --output "$RUN_DIR/embed.manifest.sgx" >/dev/null 2>&1 || {
     log "error: signing the rendered manifest with $SIGN_KEY failed"; return 1
+  }
+  # The finished proof bundle: the core generated above,
+  # completed with this render's measurement and signed with
+  # the same key, written beside the signed manifest, where
+  # the manifest's mount admits it into the enclave.
+  python3 "$PROOF_BUNDLE_TOOL" sign \
+    --spec "$PROOF_SPEC" --declassification "${DECLASSIFICATION:-}" \
+    --artifact "$APP_DIR/embed-host" --form second \
+    --mechanism "${EMBED_MECHANISM:-}" \
+    --framework-commit "$FRAMEWORK_COMMIT" \
+    --business-proof-sha256 "$proof_hash" \
+    --signer-key "$SIGN_KEY" \
+    --measurement "$(measurement_of "$RUN_DIR/embed.sig")" \
+    --out "$RUN_DIR/proof-bundle.json" || {
+    log "error: generating the proof bundle for the payload in $APP_DIR failed (see above)"
+    return 1
   }
   {
     printf 'REGISTRY_RPC=%s\n' "${REGISTRY_RPC}"
@@ -1777,6 +1848,16 @@ loader.env.TMPDIR = "/data"
 # the host program and the framework, inside the enclave.
 loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
 loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
+# The proof bundle (Segment 55): the bundle core hash the
+# finalize bound into this signed manifest, and the bundle
+# file's path inside the enclave (the container form's bundle
+# sits in /app; the host single-file form's bundle is mounted
+# at /proof-bundle.json below). Both render empty when the
+# package carries no bundle, and the framework then behaves
+# exactly as a framework without one. Assembly refuses a
+# bundle file whose core hash differs from the bound value.
+loader.env.RATLS_PROOF_BUNDLE_SHA256 = "{{ proof_bundle_sha256 }}"
+loader.env.RATLS_PROOF_BUNDLE_FILE = "{{ proof_bundle_path }}"
 
 fs.mounts = [
   { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
@@ -1790,6 +1871,14 @@ fs.mounts = [
   { path = "/data", uri = "file:/data" },
 {% else %}
   { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
+{% if proof_bundle_mount %}
+  # The proof bundle file of the host single-file form: it
+  # lives beside the signed manifest on the host and is
+  # mounted at its own path. The container form carries its
+  # bundle inside /app (mounted above) and renders no such
+  # mount.
+  { path = "/proof-bundle.json", uri = "file:{{ proof_bundle_mount }}" },
 {% endif %}
 ]
 
@@ -1807,6 +1896,20 @@ sgx.trusted_files = [
 # of the runtime environment, not of the measured set.
 sgx.allowed_files = [
   "file:/etc/resolv.conf",
+{% if proof_bundle_sha256 %}
+  # The proof bundle file: admitted for reading, and
+  # deliberately not a trusted file. Its final form (with the
+  # measurement and the signature) only exists after this
+  # manifest is signed, so it cannot itself be measured; the
+  # binding runs the other way: the RATLS_PROOF_BUNDLE_SHA256
+  # value above, inside this signed manifest, covers the
+  # bundle's core, and the framework refuses a bundle whose
+  # core hash differs from it. Both paths are listed because
+  # the two forms place the file differently (see the env
+  # entries above).
+  "file:/app/proof-bundle.json",
+  "file:/proof-bundle.json",
+{% endif %}
 {% if env.get('DIRECT') == '1' %}
   # In direct mode the LibOS applies these lists too: without
   # the entry below the host program can neither create its
@@ -2119,6 +2222,286 @@ if __name__ == "__main__":
 RATLS_EOF_GEN_TRUSTED
 }
 
+write_proof_bundle() {
+  cat > "$1" <<'RATLS_EOF_PROOF_BUNDLE'
+#!/usr/bin/env python3
+"""Generate the proof bundle of a proof-carrying deployment.
+
+This is the generator the packaging paths run: the two
+container builds' artifacts stages, and the two host
+single-file entries (which carry this file as an embedded
+part). The Go generator (tools/proof-bundle, over
+internal/proofbundle) implements the same definitions for
+the Go-side flows and tests; a conformance test keeps the
+two producing identical bytes.
+
+Modes:
+
+  corehash   print the bundle core hash for the given
+             packaging inputs: the SHA-256 of the canonical
+             core form (the bundle object without its
+             measurement and signature). A finalize computes
+             it before the manifest is rendered and passes
+             it to the render, so the signed manifest binds
+             it.
+  sign       write the finished bundle: the core inputs
+             plus the measurement the finalize's signing
+             produced, signed with the enclave signing key.
+  evidence   print the capability evidence extracted from
+             the named artifacts, as JSON.
+  verify     verify a written bundle's signature under its
+             carried signer key; prints OK.
+
+Canonical JSON, the form every hash and signature here is
+computed over: object keys sorted, no whitespace, arrays in
+order, strings minimally escaped, non-ASCII as raw UTF-8,
+integer numbers only. A string carrying a control character
+cannot be canonicalised; the generator refuses it.
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import sys
+
+EGRESS_PRIMITIVES = {"socket", "connect", "sendto", "sendmsg", "sendmmsg"}
+
+FORMS = {
+    "first": ("RatlsPluginStart", "github.com/rqlite/rqlite/v10/pluginapi"),
+    "second": ("RatlsInit", "github.com/rqlite/rqlite/v10/initapi"),
+}
+
+
+def fail(msg):
+    raise SystemExit(f"proof-bundle: {msg}")
+
+
+def check_text(s, what):
+    if not isinstance(s, str):
+        fail(f"{what} is not a string")
+    for ch in s:
+        if ord(ch) < 0x20:
+            fail(f"{what} carries a control character; canonical JSON refuses it")
+
+
+def canonical(obj):
+    def walk(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                check_text(k, "a key")
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str):
+            check_text(o, "a string")
+        elif isinstance(o, float):
+            fail("canonical JSON carries integers only")
+    walk(obj)
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode()
+
+
+def load_spec(path):
+    raw = open(path, "rb").read()
+    # The host single-file forms install this file from a
+    # heredoc, which terminates its last line: an installed
+    # copy carries exactly one trailing newline the published
+    # canonical bytes do not have. That one byte is a fact of
+    # the installation channel, not of the spec; the spec
+    # bytes are the canonical bytes without it, and the hash
+    # is taken over those.
+    if raw.endswith(b"\n") and not raw.endswith(b"\n\n"):
+        raw = raw[:-1]
+    try:
+        obj = json.loads(raw)
+    except Exception as e:
+        fail(f"parse the spec {path}: {e}")
+    if canonical(obj) != raw:
+        fail(f"the spec {path} is not in canonical form; package the published canonical bytes")
+    return obj, hashlib.sha256(raw).hexdigest()
+
+
+def load_declassification(text):
+    if text is None or text.strip() == "":
+        return []
+    try:
+        obj = json.loads(text)
+    except Exception as e:
+        fail(f"parse the declassification declaration: {e}")
+    if not isinstance(obj, list):
+        fail("the declassification declaration is not a JSON array")
+    out = []
+    for entry in obj:
+        if not isinstance(entry, dict) or set(entry) != {"data", "recipient", "trigger"}:
+            fail("a declassification entry states exactly three fields: data, recipient, trigger")
+        for field in ("data", "recipient", "trigger"):
+            check_text(entry[field], f"declassification entry {field}")
+            if entry[field] == "":
+                fail(f"a declassification entry carries an empty {field}; an entry states what data, to whom, and on what trigger")
+        out.append({"data": entry["data"], "recipient": entry["recipient"],
+                    "trigger": entry["trigger"]})
+    return out
+
+
+def extract_evidence(path, entry_symbol, contract_pkg):
+    from elftools.elf.elffile import ELFFile
+    import os
+    try:
+        f = ELFFile(open(path, "rb"))
+    except Exception as e:
+        fail(f"inspect the business artifact {path}: {e}")
+    ev = {"artifact": os.path.basename(path), "contractLinked": False,
+          "egressPrimitives": [], "entryExported": False, "undefinedSymbols": []}
+    undefined = set()
+    dynsym = f.get_section_by_name(".dynsym")
+    if dynsym is not None:
+        for s in dynsym.iter_symbols():
+            if not s.name:
+                continue
+            if s["st_shndx"] == "SHN_UNDEF":
+                undefined.add(s.name)
+            elif s.name == entry_symbol or s.name.endswith("." + entry_symbol):
+                ev["entryExported"] = True
+    symtab = f.get_section_by_name(".symtab")
+    if symtab is not None:
+        for s in symtab.iter_symbols():
+            if not s.name:
+                continue
+            if s.name == entry_symbol or s.name.endswith("." + entry_symbol):
+                ev["entryExported"] = True
+            if s.name == "go:link.pkghash." + contract_pkg:
+                ev["contractLinked"] = True
+    ev["undefinedSymbols"] = sorted(undefined)
+    ev["egressPrimitives"] = sorted(undefined & EGRESS_PRIMITIVES)
+    return ev
+
+
+def cross_check(evidence, declass):
+    shown = [f"{ev['artifact']} imports {p}" for ev in evidence for p in ev["egressPrimitives"]]
+    if shown and not declass:
+        fail("the packaging declares no declassification entry, but the capability "
+             "evidence shows direct network egress in the business artifact "
+             f"({'; '.join(shown)}): declare the egress in the packaging "
+             "configuration, or remove it from the artifact")
+
+
+def load_key(path):
+    from cryptography.hazmat.primitives.serialization import load_pem_private_key
+    try:
+        return load_pem_private_key(open(path, "rb").read(), password=None)
+    except Exception as e:
+        fail(f"read the enclave signing key {path}: {e}")
+
+
+def public_der_b64(key):
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    return base64.b64encode(
+        key.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    ).decode()
+
+
+def build_core(args):
+    spec, spec_hash = load_spec(args.spec)
+    declass = load_declassification(args.declassification)
+    entry_symbol, contract_pkg = FORMS[args.form]
+    evidence = [extract_evidence(p, entry_symbol, contract_pkg) for p in args.artifact]
+    cross_check(evidence, declass)
+    key = load_key(args.signer_key)
+    core = {
+        "businessProofHash": args.business_proof_sha256 or "",
+        "capabilityEvidence": evidence,
+        "declassification": declass,
+        "form": args.form,
+        "framework": {"commit": args.framework_commit or ""},
+        "mechanism": args.mechanism or "",
+        "signerPublicKey": public_der_b64(key),
+        "specHash": spec_hash,
+        "specId": spec["specId"],
+        "specVersion": spec["specVersion"],
+    }
+    return core, key
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="proof-bundle.py")
+    ap.add_argument("mode", choices=["corehash", "sign", "evidence", "verify"])
+    ap.add_argument("--spec")
+    ap.add_argument("--declassification", default="")
+    ap.add_argument("--artifact", action="append", default=[])
+    ap.add_argument("--form", choices=["first", "second"])
+    ap.add_argument("--mechanism", default="")
+    ap.add_argument("--framework-commit", default="")
+    ap.add_argument("--business-proof-sha256", default="")
+    ap.add_argument("--signer-key")
+    ap.add_argument("--measurement")
+    ap.add_argument("--bundle")
+    ap.add_argument("--out")
+    args = ap.parse_args()
+
+    if args.mode == "evidence":
+        if not args.form or not args.artifact:
+            fail("evidence mode needs --form and at least one --artifact")
+        entry_symbol, contract_pkg = FORMS[args.form]
+        out = [extract_evidence(p, entry_symbol, contract_pkg) for p in args.artifact]
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return
+
+    if args.mode == "verify":
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.serialization import load_der_public_key
+        raw = open(args.bundle, "rb").read()
+        try:
+            obj = json.loads(raw)
+        except Exception as e:
+            fail(f"parse the bundle: {e}")
+        if canonical(obj) != raw:
+            fail("the bundle is not in canonical form")
+        sig = base64.b64decode(obj.pop("signature"))
+        pub = load_der_public_key(base64.b64decode(obj["signerPublicKey"]))
+        try:
+            pub.verify(sig, canonical(obj), padding.PKCS1v15(), hashes.SHA256())
+        except Exception:
+            fail("the bundle's signature does not verify under its signer key")
+        print("OK")
+        return
+
+    if not args.spec or not args.form or not args.artifact or not args.signer_key:
+        fail(f"{args.mode} mode needs --spec, --form, --signer-key and at least one --artifact")
+    core, key = build_core(args)
+
+    if args.mode == "corehash":
+        print(hashlib.sha256(canonical(core)).hexdigest())
+        return
+
+    # sign mode
+    from cryptography.hazmat.primitives.asymmetric import padding, utils
+    from cryptography.hazmat.primitives import hashes
+    if not args.measurement or not args.out:
+        fail("sign mode needs --measurement and --out")
+    bundle = dict(core)
+    bundle["measurement"] = args.measurement
+    digest = hashlib.sha256(canonical(bundle)).digest()
+    sig = key.sign(digest, padding.PKCS1v15(), utils.Prehashed(hashes.SHA256()))
+    bundle["signature"] = base64.b64encode(sig).decode()
+    with open(args.out, "wb") as fh:
+        fh.write(canonical(bundle))
+    print(f"proof-bundle: wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()
+RATLS_EOF_PROOF_BUNDLE
+}
+
+write_spec() {
+  cat > "$1" <<'RATLS_EOF_SPEC'
+{"classes":[{"id":"user-bound","recipients":"the one user it belongs to; data about several users belongs to all of them together and may go to no single one of them","statement":"Data that belongs to a user may go back to that user and to no one else. Data that belongs to several users at once may go to none of them on its own; it can only go out under an exception listed for it."},{"id":"framework-common-secret","recipients":"no one","statement":"Some things belong to the framework itself and to no user: its own keys, and the small state a node keeps to know who it is and what it last agreed to run. They are given to no one and they never leave the node they belong to. Only things made with them may go out, and each thing made with them is judged on its own: a public document anyone may read is public, and a token signed for one identity belongs to that identity and is delivered only into that identity's hands."},{"id":"public","recipients":"anyone","statement":"Some things are public: documents published for anyone to read, what is written on the public chain for anyone to read, and this document itself. They may go to anyone."},{"id":"business-own","recipients":"the business itself","statement":"The business's own settings and its own keys belong to the business. What happens to them is the business's own affair. This document governs user data and the framework's own things."},{"id":"sealed-user-data","recipients":"The store that holds it, as unreadable bytes, while the key stays inside or is made from the owner's own password. If anyone outside holds the key, that holder is a recipient like any other, and the sending must be a declared exception.","statement":"Your things can be stored outside in sealed form. The key that opens them is not outside, so the copy outside can be read by nobody. What comes back is still yours."}],"clauses":[{"id":"first-principle","statement":"Things are never just given out. Whatever goes out goes through one of the exits written down here, and whatever goes through a written-down exit is within the rules. Outside the written-down exits there is nothing: a leak is a flow that goes any other way."},{"id":"whose-data","statement":"Whose data something is does not depend on what is written in it. It depends on where it came from: who it was made for, and in whose hands it was made."},{"id":"three-origins","statement":"Data counts as yours in three ways: what you hand over while you are signed in; what the service works out about you or makes for you while it serves you, such as a result it computes, or an address or a credential it makes for you; and what the framework itself makes for you while it serves you, such as your session record and the tokens it signs for you."},{"id":"produced-for-you","statement":"Data produced for you counts as your data too."},{"id":"made-secrets","statement":"A secret made for you, like a new key or a recovery phrase, counts as yours from the moment it is made. What decides whose it is is not the secret itself: it is whose work was being done when it was made, and where it is kept afterwards. When the framework itself makes it, as it does when it signs a token, the framework writes down that it is yours, and it only ever comes out into your own flow, or by a handle you hold."},{"id":"made-secrets-presumption","statement":"When business code makes a secret while working for you, it counts as yours because the work was yours. That counting is a presumption, not something anyone checked: what business code passes from hand to hand inside its own memory cannot be seen from outside."},{"id":"scope","statement":"Everything the service does for the business, it does while serving one signed-in user at a time. Anything made during that work counts as that user's data. Records the framework keeps count as the data of the user they were made for."},{"id":"sign-in-first","statement":"You count as you only once you have signed in successfully. Before that there is no you for the service to send anything to, and nothing of yours is sent anywhere."},{"id":"marks-stick","statement":"Once data counts as yours, it stays yours. It is kept as yours while it is stored, and if it is picked up later while serving someone else, it still counts as yours, not as theirs."},{"id":"shared-data","statement":"Data made from several users' data at once counts as all of theirs together. It may not be sent to any one of them, and it may go out only under an exception listed for it."},{"id":"sealed-storage","statement":"A sealed copy of your data may be stored outside. That sending is a real way out and is always counted, never invisible. What decides whether it counts as giving your data away is who holds the key that opens it: while the key stays inside, or is made from your own password, the outside store holds bytes it cannot read, and nothing has been given away. If the store, or anyone else outside, holds the key, it counts as given to them, and it must be listed as an exception."},{"id":"sealed-binding","statement":"Sealing changes a thing's shape, not its owner. The stored copy carries whose it is as part of what the seal checks: a swapped copy, or one carrying the wrong name, will not open. When the right copy opens, what is inside is yours again, exactly as it was before it left."},{"id":"sealed-disposition","statement":"What comes back can be sent to you, or used only inside, or both, and each way is judged on its own. Sending it to you is the ordinary case. Using it inside is not a sending at all, and what that use makes counts by its own content, not by the standing of the secret that was used: a signature made with a key counts by the message it signs, and opening a sealed copy inside gives back the thing itself, with its own standing. Anything sent on to someone else is judged by the exception rules."},{"id":"exits","statement":"There are six ways anything can leave: replies to the user being served, the deployment's own store, the business's files, requests to outside services (first form only), sealed copies sent to an outside store (first form only), and signed tokens. There is no seventh way."},{"id":"owner-only","statement":"Your data only ever comes back to you. It is never sent to anyone else, except for the exceptions listed below."},{"id":"exceptions-are-all","statement":"The exceptions listed for a deployment are the whole list. Anything not listed there does not happen."},{"id":"framework-keys","statement":"The framework's own keys are given to no one. Only what is made with a key may go out, and what is made with it belongs to the person it was made for."},{"id":"premise-session","statement":"All of this holds while your sign-in and your session stay yours. If someone else gets hold of your session, the service cannot tell them apart from you."},{"id":"premise-signature","statement":"One thing this spec takes as given, alongside the workings of login and sessions: a signature does not give away the key that made it. What is signed can be checked by anyone, and the key stays secret."},{"id":"premise-patterns","statement":"Whoever runs the machine this runs on can see when it is used, how often, and how much data moves. This document promises things about the data itself, not about those patterns."}],"declassification":{"fields":["data","recipient","trigger"],"statement":"An exception says three things, in plain words: what data goes out, who it goes to, and what you do that makes it go. A deployment with no exceptions has an empty list, and an empty list means nothing of yours is sent to anyone else."},"egress":[{"forms":["first","second"],"id":"client-reply","recipients":"the signed-in user being served","statement":"The reply to the person being served goes to that person. A reply may carry that person's own data back to them."},{"forms":["first","second"],"id":"node-store","recipients":"the deployment itself, inside the boundary","statement":"The service's own store sits inside the boundary, on the deployment's own nodes. Writing there is not sending out, and what is written keeps the name of the user it belongs to."},{"forms":["first","second"],"id":"business-files","recipients":"the deployment itself, inside the boundary","statement":"The files the service keeps for the business sit inside the boundary, in the deployment's own data area. Writing there is not sending out."},{"forms":["first"],"id":"outbound-requests","recipients":"the outside service the business logic names","statement":"In the first form the service can make requests to outside services. This is the one way a user's data could reach someone else, and it may carry a user's data only under an exception listed for this deployment."},{"forms":["first","second"],"id":"signed-tokens","recipients":"the business logic, in the flow of the identity the token was issued for","statement":"The framework signs tokens and hands them to the business logic. A token counts as the data of the identity it was issued for, and it is handed over only in that identity's flow."},{"forms":["first"],"id":"sealed-storage","recipients":"The outside store the business logic names, holding bytes it cannot read while the key stays inside. If the store holds the key, the store is a real recipient, and the sending must be a declared exception.","statement":"Sealed copies sent to an outside store: your data may be kept outside in sealed form and fetched back for use. The key that opens it is not outside. Each such sending is declared with where it is stored, who holds the key, how its record says whose it is, and how it is fetched back."}],"frameworkStores":[{"class":"user-bound","name":"session records","statement":"Each record was made for one signed-in user and counts as that user's data."},{"class":"framework-common-secret","name":"the issuer signing key state","statement":"The key the node signs its tokens with, kept as shared state of the deployment's nodes. The key itself never goes out. The public document that goes with it is public, and each token it signs belongs to the identity it was signed for."},{"class":"framework-common-secret","name":"the node identity key","statement":"The key one node proves itself with to the other nodes. It is kept in memory only and never goes out."},{"class":"framework-common-secret","name":"the node identity file and the configuration cache","statement":"What a node keeps in its own data area to know who it is and what it last agreed to run. It stays on that node."},{"class":"public","name":"configuration read from the contract","statement":"Read from the public chain, where anyone can read the same."}],"generatedSecrets":{"forms":[{"determination":"determined","form":"framework-capability","statement":"When the framework itself makes a secret for you, as it does when it signs a token, the framework writes down that it is yours, and it only ever comes out into your own flow, or by a handle you hold."},{"determination":"presumed","form":"business-code","statement":"When business code makes a secret while working for you, it counts as yours because the work was yours. That counting is a presumption, not something anyone checked: what business code passes from hand to hand inside its own memory cannot be seen from outside."}],"rule":"The class of a secret made on the spot is fixed by the scope of the event that made it and by the custody path of the product afterwards, never by the secret's bytes."},"sealedStorage":{"binding":"The stored record carries its binding, the owner identity or the artifact id, as authenticated metadata: the seal uses the binding as AEAD additional data. A swapped or misattributed ciphertext fails to open, or fails the binding check on return. On opening, the plaintext resumes its original class. Sealing is a transformation, not a re-birth.","blindCustodian":"While the key is held only inside the enclave, or is derived from the owner's own credential, the store is a blind custodian: the transfer is not a disclosure and needs no exception entry.","declarationFields":["destination store","key holder class","binding metadata form","retrieval path"],"disclosure":"If the store operator or any other third party holds the key, the transfer is a disclosure and must appear in the deployment's exception list.","disposition":"After a sealed artifact is fetched back and opened, it may be sent to its owner, used inside the enclave, or both. The opened data resumes its class, and each disposition is judged by the ordinary rules: return to the owner is the normal recipient case; use in place is not an egress, and the products of an in-place use are classed by their own content, not by the used secret's class (a signature's class is the signed message's class; a decryption performed inside yields plaintext carrying the plaintext's own original class). Any leg toward a non-owner falls back to the exception rules.","keyHolderClasses":["enclave-only","owner-credential","store-operator","third-party"],"rule":"A sealed copy is classed by who holds the key that opens it, never by where the bytes sit.","statement":"Your things can be stored outside in sealed form and brought back when needed. The key that opens them is not outside, so the copy outside can be read by nobody, and what comes back is still yours. It can be sent to you, or used only inside, or both. What a use inside makes counts by its own content, not by the key's standing."},"specId":"ratls-universal-data-handling","specVersion":"1"}
+RATLS_EOF_SPEC
+}
+
 # ---------------------------------------------------------------------------
 # Step 1, host preparation: the Intel SGX runtime. The
 # package set mirrors the container image's gramine-base and
@@ -2271,6 +2654,9 @@ chmod 0755 "$INSTALL_DIR/bin/ratls-embed-host"
 write_template "$INSTALL_DIR/lib/embed.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
+write_proof_bundle "$INSTALL_DIR/lib/proof-bundle.py"
+chmod 0755 "$INSTALL_DIR/lib/proof-bundle.py"
+write_spec "$INSTALL_DIR/lib/proof-spec.json"
 ln -sfn "$INSTALL_DIR/bin/ratls-embed-host" "$PATH_LINK"
 say "installed the entry program at $INSTALL_DIR/bin/ratls-embed-host (PATH link $PATH_LINK)"
 
@@ -2289,6 +2675,7 @@ CONFIG_FILE=$CONFIG_DIR/config.env
 touch "$CONFIG_FILE"
 CONFIG_KEYS=(
   REGISTRY_RPC CONTRACT_ADDR
+  DECLASSIFICATION BUSINESS_PROOF_FILE EMBED_MECHANISM
 )
 SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
@@ -2344,6 +2731,9 @@ command -v gramine-manifest >/dev/null 2>&1 && command -v gramine-sgx-sign >/dev
 [ -x "$PATH_LINK" ]; check $? "entry program callable by bare name ($PATH_LINK)" "rerun this script"
 [ -r "$SIGN_KEY" ]; check $? "signing key $SIGN_KEY readable" "point SIGN_KEY at the operator key"
 [ -f "$INSTALL_DIR/lib/embed.manifest.template" ]; check $? "manifest template installed at $INSTALL_DIR/lib/" "rerun this script"
+[ -f "$INSTALL_DIR/lib/proof-bundle.py" ]; check $? "proof bundle generator installed at $INSTALL_DIR/lib/" "rerun this script"
+[ -f "$INSTALL_DIR/lib/proof-spec.json" ]; check $? "universal spec document installed at $INSTALL_DIR/lib/" "rerun this script"
+python3 -c "import cryptography, elftools" >/dev/null 2>&1; check $? "python3 modules cryptography and pyelftools (the proof bundle generator's needs)" "install python3-cryptography and python3-pyelftools"
 [ -d "$APP_DIR" ] && [ ! -L "$APP_DIR" ]; check $? "payload run location $APP_DIR is a real directory" "the run location is the environment's own directory, not a symlink: remove the symlink and rerun"
 if [ "$FAIL" != "0" ]; then
   echo "$PROG: the self-check found missing pieces (above); the preparation is incomplete" >&2

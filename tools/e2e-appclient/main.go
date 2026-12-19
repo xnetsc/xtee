@@ -25,6 +25,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -59,6 +60,8 @@ func run() error {
 		note    = flag.String("note", "", "note text to store")
 		replay  = flag.Bool("replay", false, "run the replay check instead of the normal flow: one sealed POST /notes is submitted twice verbatim, the second submission must be rejected, and the note must be stored exactly once")
 		hdrRead = flag.Bool("header-read", false, "carry GET request envelopes in the X-Envelope header with an empty body (the only form a browser can send) instead of in the request body; POSTs keep the body carrier")
+		spec    = flag.String("spec", "", "path to the pinned universal spec (docs/proof-spec.json) for proof bundle verification: when set, the /auth response's proof bundle must verify against it and its explanation is printed")
+		dhash   = flag.String("declass-hash", "", "hex SHA-256 of the declassification list to pin alongside -spec (the empty list's hash pins a no-exceptions deployment)")
 		stream  = flag.Bool("stream", false, "use the streaming envelope mode (X-Envelope-Stream) for the session's calls instead of the whole-envelope message mode")
 	)
 	flag.Parse()
@@ -122,6 +125,36 @@ func run() error {
 	// authenticated by the session password alone.
 	if err := auth.Verify(rootPEM, *collat, expected, *user, policy); err != nil {
 		return fmt.Errorf("auth response verification failed: %w", err)
+	}
+	// The proof bundle (Segment 55), when the caller pinned a
+	// spec: verified against the same response's quote and
+	// the pinned spec, then explained from the pinned bytes.
+	if *spec != "" {
+		specBytes, err := os.ReadFile(*spec)
+		if err != nil {
+			return fmt.Errorf("read the pinned spec: %w", err)
+		}
+		pin := appclient.PinnedSpec{Canonical: specBytes}
+		if *dhash != "" {
+			h, err := hex.DecodeString(*dhash)
+			if err != nil || len(h) != 32 {
+				return fmt.Errorf("-declass-hash is not a SHA-256 hash: %q", *dhash)
+			}
+			var pinHash [32]byte
+			copy(pinHash[:], h)
+			pin.DeclassificationHash = &pinHash
+		}
+		bundle, err := auth.VerifyProofBundle(pin)
+		if err != nil {
+			return fmt.Errorf("proof bundle verification failed: %w", err)
+		}
+		explanation, err := auth.ExplainProofBundle(pin)
+		if err != nil {
+			return fmt.Errorf("proof bundle explanation failed: %w", err)
+		}
+		fmt.Println("proof bundle: verified against the pinned spec (spec", bundle.SpecID,
+			"version", bundle.SpecVersion+", measurement", bundle.Measurement+")")
+		fmt.Print(explanation.String())
 	}
 	ct, err := base64.StdEncoding.DecodeString(auth.NegotiationKey)
 	if err != nil {

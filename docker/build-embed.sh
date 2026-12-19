@@ -237,9 +237,27 @@ if [ "${FINALIZE:-0}" = "1" ]; then
   cp "$DIST/enclave-key.pem" "$DIST/secrets/enclave_key"
   SECRET_FLAGS=(--secret id=enclave_key,src="$DIST/secrets/enclave_key")
 fi
+# The proof bundle inputs (Segment 55): the declared
+# declassification list rides the packaging configuration
+# (.env) verbatim; the business's own proof artifact, when
+# BUSINESS_PROOF_FILE names one, is hashed here and only its
+# hash travels into the build; the framework identity is this
+# tree's commit. All operator-side packaging inputs.
+FRAMEWORK_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+BUSINESS_PROOF_SHA256=""
+if [ -n "${BUSINESS_PROOF_FILE:-}" ]; then
+  if [ ! -f "$BUSINESS_PROOF_FILE" ]; then
+    echo "error: BUSINESS_PROOF_FILE names $BUSINESS_PROOF_FILE, which does not exist" >&2
+    exit 1
+  fi
+  BUSINESS_PROOF_SHA256=$(sha256sum "$BUSINESS_PROOF_FILE" | awk '{print $1}')
+fi
 ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg REGISTRY_RPC="$REGISTRY_RPC"
-      --build-arg EMBED_MECHANISM="$EMBED_MECHANISM")
+      --build-arg EMBED_MECHANISM="$EMBED_MECHANISM"
+      --build-arg DECLASSIFICATION="${DECLASSIFICATION:-}"
+      --build-arg BUSINESS_PROOF_SHA256="$BUSINESS_PROOF_SHA256"
+      --build-arg FRAMEWORK_COMMIT="$FRAMEWORK_COMMIT")
 
 # Stage the host CA bundle so the image build can verify TLS
 # through the host's egress proxy. The staged inputs (the CA
@@ -296,8 +314,28 @@ if [ "${FINALIZE:-0}" = "1" ]; then
     rm -rf "$SIGCHECK_TMP" "$stage"
     exit 1
   fi
+  # The proof bundle (Segment 55): the artifacts carry the
+  # bundle this finalize generated, and the bundle inside the
+  # embed image must be that same bundle.
+  if [ ! -f "$stage/proof-bundle.json" ]; then
+    echo "error: this finalize's artifacts carry no proof-bundle.json: the bundle generation step did not run in the artifacts stage." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
+  cp "$stage/proof-bundle.json" "$DIST/proof-bundle.json"
+  if ! image_file ratls-embed:latest /app/proof-bundle.json "$SIGCHECK_TMP/proof-bundle.json"; then
+    echo "error: the finalized embed image does not contain /app/proof-bundle.json: the bundle generation step did not run for this image." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
+  if ! cmp -s "$SIGCHECK_TMP/proof-bundle.json" "$stage/proof-bundle.json"; then
+    echo "error: the proof bundle inside the embed image differs from the one this finalize generated in its artifacts stage." >&2
+    rm -rf "$SIGCHECK_TMP" "$stage"
+    exit 1
+  fi
   rm -rf "$SIGCHECK_TMP"
   echo "finalized embed image verified: its signed manifest matches this run's artifacts"
+  echo "finalized embed image verified: its proof bundle matches this run's artifacts"
   rm -rf "$stage"
 fi
 

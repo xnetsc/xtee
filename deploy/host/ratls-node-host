@@ -124,6 +124,32 @@ elif [ -f "$SELF_DIR/../../docker/gen-trusted-files.py" ]; then
 else
   GEN_TRUSTED=$LIB_DIR/gen-trusted-files.py
 fi
+# The proof bundle generator and the universal spec document
+# (Segment 55), located exactly as the trusted-file generator
+# above: installed beside the entry, or in the checkout's
+# docker/ and docs/ directories.
+if [ -f "$LIB_DIR/proof-bundle.py" ]; then
+  PROOF_BUNDLE_TOOL=$LIB_DIR/proof-bundle.py
+elif [ -f "$SELF_DIR/../../docker/proof-bundle.py" ]; then
+  PROOF_BUNDLE_TOOL=$SELF_DIR/../../docker/proof-bundle.py
+else
+  PROOF_BUNDLE_TOOL=$LIB_DIR/proof-bundle.py
+fi
+if [ -f "$LIB_DIR/proof-spec.json" ]; then
+  PROOF_SPEC=$LIB_DIR/proof-spec.json
+elif [ -f "$SELF_DIR/../../docs/proof-spec.json" ]; then
+  PROOF_SPEC=$SELF_DIR/../../docs/proof-spec.json
+else
+  PROOF_SPEC=$LIB_DIR/proof-spec.json
+fi
+# The framework identity the proof bundle carries: the
+# installed single file has its tree commit stamped in at
+# generation time (the assignment below is that stamp in the
+# source); a repository checkout reads its own commit.
+FRAMEWORK_COMMIT="@@FRAMEWORK_COMMIT@@"
+case "$FRAMEWORK_COMMIT" in
+  '@@'*) FRAMEWORK_COMMIT=$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null || echo unknown) ;;
+esac
 
 CONFIG_FILE=${RATLS_HOST_CONFIG:-/etc/ratls-host/config.env}
 # Call-time values win over the configuration file for the
@@ -132,7 +158,7 @@ CONFIG_FILE=${RATLS_HOST_CONFIG:-/etc/ratls-host/config.env}
 # and the file is the host's standing default for whatever a
 # call does not carry. Snapshot the call's values first, read
 # the file, then put the call's values back.
-CALLTIME_KEYS="REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM"
+CALLTIME_KEYS="REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM DECLASSIFICATION BUSINESS_PROOF_FILE"
 declare -A CALLTIME_ENV=()
 for k in $CALLTIME_KEYS; do
   if [ -n "${!k:-}" ]; then CALLTIME_ENV[$k]=${!k}; fi
@@ -597,6 +623,9 @@ render_and_sign() {
   [ -r "$SIGN_KEY" ] || { log "error: the signing key $SIGN_KEY is not readable; ratls-node-host.sh installs one, or point SIGN_KEY at the operator key"; return 1; }
   [ -f "$TEMPLATE" ] || { log "error: the manifest template $TEMPLATE is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
   [ -f "$GEN_TRUSTED" ] || { log "error: the trusted-file generator $GEN_TRUSTED is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
+  [ -f "$PROOF_BUNDLE_TOOL" ] || { log "error: the proof bundle generator $PROOF_BUNDLE_TOOL is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
+  [ -f "$PROOF_SPEC" ] || { log "error: the universal spec document $PROOF_SPEC is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
+  python3 -c "import cryptography, elftools" 2>/dev/null || { log "error: python3 lacks the cryptography or pyelftools module the proof bundle generator needs; install python3-cryptography and python3-pyelftools"; return 1; }
   [ -f "$CA_BUNDLE" ] || { log "error: the CA root bundle $CA_BUNDLE is missing; install the ca-certificates package"; return 1; }
   if [ "$APP_DIR" != "/app" ]; then
     log "warning: APP_DIR is $APP_DIR, but the installed manifest template mounts the payload at the host path /app; the deployment path must be /app for this template"
@@ -634,6 +663,28 @@ render_and_sign() {
   local eff_collateral_url=${COLLATERAL_URL:-$DEFAULT_COLLATERAL_URL}
   local eff_pccs_url=${PCCS_URL:-$DEFAULT_PCCS_URL}
   mkdir -p "$RUN_DIR"
+  # The proof bundle (Segment 55): its core is hashed before
+  # the render, and the hash is rendered into the manifest,
+  # so the signed manifest binds the bundle to this
+  # deployment's measurement. The business's own proof
+  # artifact, when the configuration names one, is hashed
+  # here and only its hash enters the bundle.
+  local proof_hash=""
+  if [ -n "${BUSINESS_PROOF_FILE:-}" ]; then
+    [ -f "$BUSINESS_PROOF_FILE" ] || { log "error: BUSINESS_PROOF_FILE names $BUSINESS_PROOF_FILE, which does not exist"; return 1; }
+    proof_hash=$(sha256sum "$BUSINESS_PROOF_FILE" | cut -d' ' -f1)
+  fi
+  local corehash
+  corehash=$(python3 "$PROOF_BUNDLE_TOOL" corehash \
+    --spec "$PROOF_SPEC" --declassification "${DECLASSIFICATION:-}" \
+    --artifact "$APP_DIR/$PLUGIN_FILE" --form first \
+    --mechanism "$PLUGIN_MECHANISM" \
+    --framework-commit "$FRAMEWORK_COMMIT" \
+    --business-proof-sha256 "$proof_hash" \
+    --signer-key "$SIGN_KEY") || {
+    log "error: generating the proof bundle core for the payload in $APP_DIR failed (see above)"
+    return 1
+  }
   gramine-manifest \
     -Dregistry_rpc="$eff_registry_rpc" \
     -Dcontract_addr="$eff_contract_addr" \
@@ -647,6 +698,8 @@ render_and_sign() {
     -Dnodes="${NODES:-}" \
     -Dplugin="/app/$PLUGIN_FILE" \
     -Dplugin_deps="$plugin_deps" -Dplugin_mechanism="$PLUGIN_MECHANISM" \
+    -Dproof_bundle_sha256="$corehash" -Dproof_bundle_path=/proof-bundle.json \
+    -Dproof_bundle_mount="$RUN_DIR/proof-bundle.json" \
     -Dtrusted_files="$trusted" \
     -Darch_libdir="$ARCH_LIBDIR" \
     "$TEMPLATE" "$RUN_DIR/node.manifest" || {
@@ -667,7 +720,23 @@ render_and_sign() {
     log "error: signing the rendered manifest failed (see above)"
     return 1
   }
-  log "rendered and signed the manifest for the payload in $APP_DIR (measurement $(measurement_of "$RUN_DIR/node.sig"))"
+  # The finished proof bundle: the core generated above,
+  # completed with this render's measurement and signed with
+  # the same key. It is written beside the signed manifest,
+  # where the manifest's mount admits it into the enclave.
+  python3 "$PROOF_BUNDLE_TOOL" sign \
+    --spec "$PROOF_SPEC" --declassification "${DECLASSIFICATION:-}" \
+    --artifact "$APP_DIR/$PLUGIN_FILE" --form first \
+    --mechanism "$PLUGIN_MECHANISM" \
+    --framework-commit "$FRAMEWORK_COMMIT" \
+    --business-proof-sha256 "$proof_hash" \
+    --signer-key "$SIGN_KEY" \
+    --measurement "$(measurement_of "$RUN_DIR/node.sig")" \
+    --out "$RUN_DIR/proof-bundle.json" || {
+    log "error: generating the proof bundle for the payload in $APP_DIR failed (see above)"
+    return 1
+  }
+  log "rendered and signed the manifest for the payload in $APP_DIR (measurement $(measurement_of "$RUN_DIR/node.sig")); proof bundle written to $RUN_DIR/proof-bundle.json"
 }
 
 # ---------------------------------------------------------------------------

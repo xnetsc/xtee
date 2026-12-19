@@ -568,6 +568,12 @@ type AuthResponse struct {
 	// carrier. Its report data is the SHA-512 hash of the
 	// NegotiationKey bytes.
 	Attestation string `json:"attestation"`
+	// ProofBundle is the deployment's proof bundle document
+	// (Segment 55), verbatim canonical JSON as a string, when
+	// the deployment package carries one; empty otherwise.
+	// VerifyProofBundle checks it; Verify above does not look
+	// at it, so behaviour without a bundle is unchanged.
+	ProofBundle string `json:"proofBundle,omitempty"`
 }
 
 // Verify checks the response's attestation binding, in full:

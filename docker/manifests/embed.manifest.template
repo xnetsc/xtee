@@ -117,6 +117,16 @@ loader.env.TMPDIR = "/data"
 # the host program and the framework, inside the enclave.
 loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
 loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
+# The proof bundle (Segment 55): the bundle core hash the
+# finalize bound into this signed manifest, and the bundle
+# file's path inside the enclave (the container form's bundle
+# sits in /app; the host single-file form's bundle is mounted
+# at /proof-bundle.json below). Both render empty when the
+# package carries no bundle, and the framework then behaves
+# exactly as a framework without one. Assembly refuses a
+# bundle file whose core hash differs from the bound value.
+loader.env.RATLS_PROOF_BUNDLE_SHA256 = "{{ proof_bundle_sha256 }}"
+loader.env.RATLS_PROOF_BUNDLE_FILE = "{{ proof_bundle_path }}"
 
 fs.mounts = [
   { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
@@ -130,6 +140,14 @@ fs.mounts = [
   { path = "/data", uri = "file:/data" },
 {% else %}
   { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
+{% endif %}
+{% if proof_bundle_mount %}
+  # The proof bundle file of the host single-file form: it
+  # lives beside the signed manifest on the host and is
+  # mounted at its own path. The container form carries its
+  # bundle inside /app (mounted above) and renders no such
+  # mount.
+  { path = "/proof-bundle.json", uri = "file:{{ proof_bundle_mount }}" },
 {% endif %}
 ]
 
@@ -147,6 +165,20 @@ sgx.trusted_files = [
 # of the runtime environment, not of the measured set.
 sgx.allowed_files = [
   "file:/etc/resolv.conf",
+{% if proof_bundle_sha256 %}
+  # The proof bundle file: admitted for reading, and
+  # deliberately not a trusted file. Its final form (with the
+  # measurement and the signature) only exists after this
+  # manifest is signed, so it cannot itself be measured; the
+  # binding runs the other way: the RATLS_PROOF_BUNDLE_SHA256
+  # value above, inside this signed manifest, covers the
+  # bundle's core, and the framework refuses a bundle whose
+  # core hash differs from it. Both paths are listed because
+  # the two forms place the file differently (see the env
+  # entries above).
+  "file:/app/proof-bundle.json",
+  "file:/proof-bundle.json",
+{% endif %}
 {% if env.get('DIRECT') == '1' %}
   # In direct mode the LibOS applies these lists too: without
   # the entry below the host program can neither create its

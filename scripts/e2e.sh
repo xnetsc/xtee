@@ -33,6 +33,7 @@ go build -o "$W/ratls-softauth" ./cmd/ratls-softauth
 go build -o "$W/e2e-jwks" ./tools/e2e-jwks
 go build -o "$W/e2e-appclient" ./tools/e2e-appclient
 go build -o "$W/e2e-dbclient" ./tools/e2e-dbclient
+go build -o "$W/proof-bundle" ./tools/proof-bundle
 
 # The business library is built in the form the plugin
 # mechanism configuration names (RATLS_HOST_PLUGIN_MECHANISM,
@@ -63,6 +64,36 @@ case "$PLUGIN_MECHANISM" in
 esac
 
 "$W/ratls-softauth" -out "$W/auth" -measurements "$M" -names node
+
+# The proof bundle (Segment 55), a finalize in miniature: a
+# bundle signing key is generated, the software node file is
+# stamped with its signer hash (the software authority's
+# quotes carry the file's MRSIGNER verbatim, so the client
+# chain closes exactly as it will against a hardware quote),
+# and a bundle for the run's one measurement is generated
+# over the packaged business library. The gateways below are
+# started with the bundle file and the core hash its manifest
+# would bind, and the app client verifies the bundle it is
+# served against the pinned published spec.
+openssl genrsa -3 -out "$W/bundle-key.pem" 3072 2>/dev/null
+BUNDLE_MRSIGNER=$("$W/proof-bundle" mrsigner --signer-key "$W/bundle-key.pem")
+python3 - "$W/auth/node-node.json" "$BUNDLE_MRSIGNER" <<'PYEOF'
+import json, sys
+path, mr = sys.argv[1], sys.argv[2]
+doc = json.load(open(path))
+doc["mrsigner"] = list(bytes.fromhex(mr))
+json.dump(doc, open(path, "w"))
+PYEOF
+COREHASH=$("$W/proof-bundle" corehash \
+  --spec docs/proof-spec.json \
+  --artifact "$W/business.so" --form first --mechanism "$PLUGIN_MECHANISM" \
+  --framework-commit e2e --signer-key "$W/bundle-key.pem")
+"$W/proof-bundle" sign \
+  --spec docs/proof-spec.json \
+  --artifact "$W/business.so" --form first --mechanism "$PLUGIN_MECHANISM" \
+  --framework-commit e2e --signer-key "$W/bundle-key.pem" \
+  --measurement "$M" --out "$W/proof-bundle.json"
+EMPTY_LIST_HASH=$(python3 -c "import hashlib; print(hashlib.sha256(b'[]').hexdigest())")
 
 # The authority's constructed collateral documents are served at
 # the collateral URL every process in this run is configured with,
@@ -108,6 +139,8 @@ start_host() { # $1 = port, $2 = db data dir, $3 = log
   RATLS_HOST_DB_SOCKET="$2/db.sock" \
   RATLS_SOFT_NODE_FILE="$W/auth/node-node.json" \
   RATLS_REGISTRY_FILE="$W/registry.json" \
+  RATLS_HOST_PROOF_BUNDLE="$W/proof-bundle.json" \
+  RATLS_PROOF_BUNDLE_SHA256="$COREHASH" \
   RATLS_GOOGLE_CLIENT_IDS=test-client-id \
   RATLS_GOOGLE_JWKS_URL="http://127.0.0.1:18080/jwks.json" \
   "$W/ratls-host" > "$3" 2>&1 &
@@ -128,7 +161,10 @@ echo "node2 gateway: business library started"
   -root "$W/auth/root.pem" \
   -expect "$M" \
   -user user-123 \
-  -note "hello-from-e2e"
+  -note "hello-from-e2e" \
+  -spec docs/proof-spec.json \
+  -declass-hash "$EMPTY_LIST_HASH"
+echo "proof bundle: /auth carried a bundle the client verified and explained"
 
 # The same data is served through node2's gateway (its database
 # was synchronised over RA-TLS): the note written through node1

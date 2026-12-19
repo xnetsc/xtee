@@ -102,6 +102,7 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"github.com/rqlite/rqlite/v10/internal/plugindata"
+	"github.com/rqlite/rqlite/v10/internal/proofbundle"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/proxy"
 	"github.com/rqlite/rqlite/v10/store"
@@ -212,11 +213,25 @@ type sessionDetails struct {
 //     environment under the first form's own name
 //     (RATLS_SESSION_TTL_SECONDS), with the first form's
 //     default of 86400 seconds.
+//
+// The proof bundle (Segment 55) rides the same channels: the
+// bundle file's path and the manifest-bound core hash are
+// read from the process environment under the proof bundle's
+// own names (RATLS_PROOF_BUNDLE_FILE, RATLS_PROOF_BUNDLE_
+// SHA256), the names the deployment's manifest carries in
+// both forms.
 type deployment struct {
 	dataDir      string
 	registryRPC  string
 	contractAddr string
 	sessionTTL   time.Duration
+	// proofBundleFile and proofBundleSHA256 carry the proof
+	// bundle wiring (Segment 55): the bundle file the
+	// deployment package carries, and the core hash the
+	// signed manifest binds. Both empty means the deployment
+	// carries no bundle.
+	proofBundleFile   string
+	proofBundleSHA256 string
 }
 
 // resolveDeployment reads the node's deployment configuration
@@ -225,10 +240,12 @@ type deployment struct {
 // malformed value by name).
 func resolveDeployment() (deployment, error) {
 	d := deployment{
-		dataDir:      "/data",
-		registryRPC:  os.Getenv("RATLS_REGISTRY_RPC"),
-		contractAddr: os.Getenv("RATLS_CONTRACT_ADDR"),
-		sessionTTL:   24 * time.Hour,
+		dataDir:           "/data",
+		registryRPC:       os.Getenv("RATLS_REGISTRY_RPC"),
+		contractAddr:      os.Getenv("RATLS_CONTRACT_ADDR"),
+		sessionTTL:        24 * time.Hour,
+		proofBundleFile:   os.Getenv("RATLS_PROOF_BUNDLE_FILE"),
+		proofBundleSHA256: os.Getenv("RATLS_PROOF_BUNDLE_SHA256"),
 	}
 	if v := os.Getenv("RATLS_SESSION_TTL_SECONDS"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -398,6 +415,20 @@ func (n *node) assemble(d deployment) error {
 		soft = src
 	}
 	gw.QuoteSource = &ratls.HardwareFirstSource{Hardware: ratls.GramineQuoteSource{}, Software: soft}
+	// The proof bundle (Segment 55), loaded and checked
+	// exactly as the first form's host loads its own: the
+	// bundle file against the core hash the signed manifest
+	// binds. A bundle that does not belong to this
+	// deployment's measurement fails assembly, so nothing is
+	// left running; a deployment without a bundle leaves the
+	// gateway exactly as it was.
+	proofBundle, err := proofbundle.LoadBundle(d.proofBundleFile, d.proofBundleSHA256)
+	if err != nil {
+		return fmt.Errorf("embedded form: load the deployment's proof bundle: %w", err)
+	}
+	if proofBundle != nil {
+		gw.ProofBundle = proofBundle
+	}
 	if d.registryRPC != "" {
 		reg, err := newRPCLoginKeys(d.registryRPC, common.HexToAddress(d.contractAddr))
 		if err != nil {

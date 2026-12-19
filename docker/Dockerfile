@@ -271,6 +271,15 @@ ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
 ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG DEBUG=
+# The proof bundle inputs (Segment 55): the declared
+# declassification list (the packaging configuration's
+# DECLASSIFICATION value, verbatim), the hash of the
+# business's own proof artifact when one was packaged, and
+# the framework identity. All three are packaging inputs;
+# the business author supplies nothing.
+ARG DECLASSIFICATION=
+ARG BUSINESS_PROOF_SHA256=
+ARG FRAMEWORK_COMMIT=
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
     TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL PCCS_URL=$PCCS_URL NTP_SERVERS=$NTP_SERVERS \
@@ -283,6 +292,9 @@ COPY --from=go-build /out/business.so /app/business.so
 COPY --from=go-build /out/deps /tmp/plugin-deps
 COPY docker/manifests/node.manifest.template /app/node.manifest.template
 COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
+COPY docker/proof-bundle.py /tmp/proof-bundle.py
+COPY docker/measure.py /tmp/measure.py
+COPY docs/proof-spec.json /tmp/proof-spec.json
 COPY docker/run-node.sh /app/run.sh
 # When PLUGIN_SHA256 is configured, the library packaged here must
 # hash to it; this pins the library between the writing of the
@@ -296,7 +308,7 @@ COPY docker/run-node.sh /app/run.sh
 # from the base image's ca-certificates package; the trusted-file
 # generator takes it as a named required input, so a build
 # without it fails there, naming the file.
-RUN chmod +x /app/run.sh && mkdir -p /data \
+RUN --mount=type=secret,id=enclave_key chmod +x /app/run.sh && mkdir -p /data \
  && if [ -n "$PLUGIN_SHA256" ]; then \
       actual=$(sha256sum $PLUGIN | awk '{print $1}'); \
       if [ "$actual" != "$PLUGIN_SHA256" ]; then \
@@ -319,6 +331,18 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       --ca-bundle /etc/ssl/certs/ca-certificates.crt \
       > /tmp/trusted_files.txt \
  && cp /tmp/trusted_files.txt /app/trusted-files.txt \
+ && COREHASH="" \
+ && BUNDLE_PATH="" \
+ && if [ -f /run/secrets/enclave_key ]; then \
+      COREHASH=$(python3 /tmp/proof-bundle.py corehash \
+        --spec /tmp/proof-spec.json --declassification "$DECLASSIFICATION" \
+        --artifact "$PLUGIN" --form first \
+        --mechanism "$RATLS_HOST_PLUGIN_MECHANISM" \
+        --framework-commit "$FRAMEWORK_COMMIT" \
+        --business-proof-sha256 "$BUSINESS_PROOF_SHA256" \
+        --signer-key /run/secrets/enclave_key) \
+      && BUNDLE_PATH=/app/proof-bundle.json; \
+    fi \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
@@ -327,13 +351,23 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
+      -Dproof_bundle_sha256=$COREHASH -Dproof_bundle_path=$BUNDLE_PATH \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/node.manifest.template /app/node.manifest
 RUN --mount=type=secret,id=enclave_key \
     if [ -f /run/secrets/enclave_key ]; then \
       gramine-sgx-sign --manifest /app/node.manifest --key /run/secrets/enclave_key \
-        --output /app/node.manifest.sgx; \
+        --output /app/node.manifest.sgx \
+      && MEASUREMENT=$(python3 /tmp/measure.py /app/node.sig | python3 -c "import json,sys; print(json.load(sys.stdin)['node'])") \
+      && python3 /tmp/proof-bundle.py sign \
+           --spec /tmp/proof-spec.json --declassification "$DECLASSIFICATION" \
+           --artifact "$PLUGIN" --form first \
+           --mechanism "$RATLS_HOST_PLUGIN_MECHANISM" \
+           --framework-commit "$FRAMEWORK_COMMIT" \
+           --business-proof-sha256 "$BUSINESS_PROOF_SHA256" \
+           --signer-key /run/secrets/enclave_key \
+           --measurement "$MEASUREMENT" --out /app/proof-bundle.json; \
     fi
 EXPOSE 3000 4002
 ENTRYPOINT ["/app/run.sh"]
@@ -421,6 +455,9 @@ ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
 ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG DEBUG=
+ARG DECLASSIFICATION=
+ARG BUSINESS_PROOF_SHA256=
+ARG FRAMEWORK_COMMIT=
 ENV DEBUG=$DEBUG
 WORKDIR /work
 COPY --from=go-build /out/ratls-node /work/node/ratls-node
@@ -435,6 +472,8 @@ COPY --from=go-build /out/business.so /app/business.so
 COPY --from=go-build /out/deps /work/node-deps
 COPY docker/manifests/ /work/manifests/
 COPY docker/measure.py /work/measure.py
+COPY docker/proof-bundle.py /work/proof-bundle.py
+COPY docs/proof-spec.json /work/proof-spec.json
 COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
 COPY --from=contracts-build /out/MeasurementRegistry.json /work/out/MeasurementRegistry.json
 RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
@@ -462,6 +501,13 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       --app-dir /app \
       --ca-bundle /etc/ssl/certs/ca-certificates.crt \
       > /tmp/trusted_files.txt \
+ && COREHASH=$(python3 /work/proof-bundle.py corehash \
+      --spec /work/proof-spec.json --declassification "$DECLASSIFICATION" \
+      --artifact /app/business.so --form first \
+      --mechanism "$RATLS_HOST_PLUGIN_MECHANISM" \
+      --framework-commit "$FRAMEWORK_COMMIT" \
+      --business-proof-sha256 "$BUSINESS_PROOF_SHA256" \
+      --signer-key /work/enclave-key.pem) \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
       -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
@@ -470,6 +516,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
+      -Dproof_bundle_sha256=$COREHASH -Dproof_bundle_path=/app/proof-bundle.json \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/node.manifest.template node.manifest \
@@ -477,6 +524,15 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
  && cp /work/node/node.manifest.sgx /work/node/node.sig /work/out/ \
  && python3 /work/measure.py /work/node/node.sig > /work/out/measurements.json \
  && cat /work/out/measurements.json \
+ && MEASUREMENT=$(python3 -c "import json; print(json.load(open('/work/out/measurements.json'))['node'])") \
+ && python3 /work/proof-bundle.py sign \
+      --spec /work/proof-spec.json --declassification "$DECLASSIFICATION" \
+      --artifact /app/business.so --form first \
+      --mechanism "$RATLS_HOST_PLUGIN_MECHANISM" \
+      --framework-commit "$FRAMEWORK_COMMIT" \
+      --business-proof-sha256 "$BUSINESS_PROOF_SHA256" \
+      --signer-key /work/enclave-key.pem \
+      --measurement "$MEASUREMENT" --out /work/out/proof-bundle.json \
  # The setup calls the operator broadcasts after this finalize
  # (through the contract-deploy tool) are rendered only when the
  # run was given a real contract address; with the placeholder
