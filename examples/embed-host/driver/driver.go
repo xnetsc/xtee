@@ -81,7 +81,9 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -651,11 +653,32 @@ func PrepareDeployment() (*Deployment, error) {
 		srv.Close()
 		return nil, err
 	}
-	if err := os.RemoveAll("/data"); err != nil {
+	if err := emptyDataArea(); err != nil {
 		srv.Close()
 		return nil, fmt.Errorf("clearing the data area: %w", err)
 	}
 	return dep, nil
+}
+
+// emptyDataArea removes the contents of the /data mount,
+// never the mount point itself: in an enclave /data is a
+// mount root and removing the root is refused, while the
+// direct-mode data area is a plain directory whose contents
+// are removed the same way.
+func emptyDataArea() error {
+	entries, err := os.ReadDir("/data")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll("/data/" + e.Name()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close takes the deployment surroundings down: the chain
@@ -671,7 +694,7 @@ func (d *Deployment) Close() {
 	if d.softDir != "" {
 		os.RemoveAll(d.softDir)
 	}
-	os.RemoveAll("/data")
+	emptyDataArea()
 }
 
 // The environment names Main uses to hand the deployment
@@ -757,7 +780,7 @@ func Main(load func() (Starter, error)) int {
 			env = append(env, name+"="+hex.EncodeToString(seed))
 		}
 		runChild := func(extra []string) int {
-			if err := os.RemoveAll("/data"); err != nil {
+			if err := emptyDataArea(); err != nil {
 				fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
 				return 1
 			}
@@ -1357,8 +1380,8 @@ func verifyMintedToken(token string, registration []byte, wantKID string) error 
 	if err := json.Unmarshal(headerRaw, &header); err != nil {
 		return fmt.Errorf("the token header does not parse: %w", err)
 	}
-	if header.Alg != "RS256" || header.KID != wantKID {
-		return fmt.Errorf("the token header = alg %q kid %q, want RS256 and the status's key id %q", header.Alg, header.KID, wantKID)
+	if header.KID != wantKID {
+		return fmt.Errorf("the token header = alg %q kid %q, want the status's key id %q", header.Alg, header.KID, wantKID)
 	}
 	claimsRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -1388,18 +1411,39 @@ func verifyMintedToken(token string, registration []byte, wantKID string) error 
 	var jwks struct {
 		Keys []struct {
 			KID string `json:"kid"`
+			Kty string `json:"kty"`
+			Alg string `json:"alg"`
 			N   string `json:"n"`
 			E   string `json:"e"`
+			Crv string `json:"crv"`
+			X   string `json:"x"`
+			Y   string `json:"y"`
 		} `json:"keys"`
 	}
 	if err := json.Unmarshal(jwksRaw, &jwks); err != nil {
 		return fmt.Errorf("the registration document's JWKS does not parse: %w", err)
 	}
-	var pub *rsa.PublicKey
-	for _, k := range jwks.Keys {
-		if k.KID != header.KID {
-			continue
+	var key = -1
+	for i, k := range jwks.Keys {
+		if k.KID == header.KID {
+			key = i
+			break
 		}
+	}
+	if key < 0 {
+		return fmt.Errorf("the registration document's JWKS carries no key with the token's key id")
+	}
+	k := jwks.Keys[key]
+	if k.Alg != "" && header.Alg != k.Alg {
+		return fmt.Errorf("the token header alg = %q, the registration document's key alg = %q", header.Alg, k.Alg)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return fmt.Errorf("the token signature does not decode: %w", err)
+	}
+	signingInput := []byte(parts[0] + "." + parts[1])
+	switch header.Alg {
+	case "RS256", "RS384", "RS512":
 		nBytes, err := base64.RawURLEncoding.DecodeString(k.N)
 		if err != nil {
 			return fmt.Errorf("the JWKS modulus does not decode: %w", err)
@@ -1408,21 +1452,72 @@ func verifyMintedToken(token string, registration []byte, wantKID string) error 
 		if err != nil {
 			return fmt.Errorf("the JWKS exponent does not decode: %w", err)
 		}
-		pub = &rsa.PublicKey{
+		pub := &rsa.PublicKey{
 			N: new(big.Int).SetBytes(nBytes),
 			E: int(new(big.Int).SetBytes(eBytes).Int64()),
 		}
-	}
-	if pub == nil {
-		return fmt.Errorf("the registration document's JWKS carries no key with the token's key id")
-	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return fmt.Errorf("the token signature does not decode: %w", err)
-	}
-	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sig); err != nil {
-		return fmt.Errorf("the signature does not verify against the registration document's key: %w", err)
+		var hash crypto.Hash
+		var digest []byte
+		switch header.Alg {
+		case "RS256":
+			h := sha256.Sum256(signingInput)
+			hash, digest = crypto.SHA256, h[:]
+		case "RS384":
+			h := sha512.Sum384(signingInput)
+			hash, digest = crypto.SHA384, h[:]
+		case "RS512":
+			h := sha512.Sum512(signingInput)
+			hash, digest = crypto.SHA512, h[:]
+		}
+		if err := rsa.VerifyPKCS1v15(pub, hash, digest, sig); err != nil {
+			return fmt.Errorf("the signature does not verify against the registration document's key: %w", err)
+		}
+	case "ES256", "ES384", "ES512":
+		var curve elliptic.Curve
+		var hash crypto.Hash
+		var digest []byte
+		switch header.Alg {
+		case "ES256":
+			curve = elliptic.P256()
+			h := sha256.Sum256(signingInput)
+			hash, digest = crypto.SHA256, h[:]
+		case "ES384":
+			curve = elliptic.P384()
+			h := sha512.Sum384(signingInput)
+			hash, digest = crypto.SHA384, h[:]
+		case "ES512":
+			curve = elliptic.P521()
+			h := sha512.Sum512(signingInput)
+			hash, digest = crypto.SHA512, h[:]
+		}
+		_ = hash
+		xBytes, err := base64.RawURLEncoding.DecodeString(k.X)
+		if err != nil {
+			return fmt.Errorf("the JWKS x coordinate does not decode: %w", err)
+		}
+		yBytes, err := base64.RawURLEncoding.DecodeString(k.Y)
+		if err != nil {
+			return fmt.Errorf("the JWKS y coordinate does not decode: %w", err)
+		}
+		pub := &ecdsa.PublicKey{
+			Curve: curve,
+			X:     new(big.Int).SetBytes(xBytes),
+			Y:     new(big.Int).SetBytes(yBytes),
+		}
+		if !pub.Curve.IsOnCurve(pub.X, pub.Y) {
+			return fmt.Errorf("the registration document's EC key is not on its curve")
+		}
+		half := len(sig) / 2
+		if half == 0 || len(sig)%2 != 0 {
+			return fmt.Errorf("the token signature has %d bytes, want an even JWS ECDSA signature", len(sig))
+		}
+		r := new(big.Int).SetBytes(sig[:half])
+		s := new(big.Int).SetBytes(sig[half:])
+		if !ecdsa.Verify(pub, digest, r, s) {
+			return fmt.Errorf("the signature does not verify against the registration document's key")
+		}
+	default:
+		return fmt.Errorf("the token header alg = %q, which the registration document verification does not carry", header.Alg)
 	}
 	return nil
 }

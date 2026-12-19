@@ -1,48 +1,66 @@
 # xtee
 
-xtee is a general purpose trusted execution environment framework. A node is one enclave running two programs together: a distributed SQLite database service and a stable framework host, both under Gramine on Intel SGX. The actual business logic ships as a replaceable shared library that the framework loads. The framework stays stable and provides the business library with a trusted environment: attested network channels, database storage through SQL, and authenticated app client traffic. The business library can change at any time without changing the framework.
-
-The framework is the shell. The business library is the application.
+xtee is a general purpose trusted execution environment framework. Its core is a node that runs inside one Intel SGX enclave under Gramine: a Raft-replicated SQLite database and the framework host in one program, serving application clients over an attested, session-encrypted channel, with the actual business logic loaded as a replaceable library. A registry contract on a chain is the node's trust anchor: it holds the node measurement list, the upgrade pairs, the shared configuration and the login key registrations, and a node takes its peers, its configuration and its login authority from that contract. The framework comes in two forms with the same capabilities: in the first form the framework is the executable and loads the business library; in the second, embedded form the framework is itself a library that an external host program loads. The one capability difference between the forms is generic outbound HTTP, which only the first form provides.
 
 ## Components
 
-**Combined node** (`cmd/ratls`, built with no `ratls_embed` build tags, starts `cmd/rqlited` and `cmd/ratls-host` in one enclave). There is one node type, one manifest, one measurement, one deployment unit.
+**Combined node** (`cmd/ratls`, built with no `ratls_embed` build tags). One program, one process, one manifest, one measurement, one deployment unit. The single process assembles the node's two halves in-process: the database half (`internal/rqlitedsvc`, rqlite with RA-TLS wiring) and the framework host (`internal/host`); no child process is created anywhere.
 
-The database service is rqlite (Raft replicated SQLite) extended with RA-TLS. Nodes authenticate each other with RA-TLS certificates that carry a DCAP quote; a node only accepts peers whose enclave measurement is identical to its own, plus, during upgrades, the measurement paired with its own in the registry contract's upgrade correspondence, which may join for full data synchronisation only and never as a voter. Node to node synchronisation runs over WSS (WebSocket over RA-TLS), because plain TCP is hard to route in complex networks. The database HTTP API is served on a Unix socket inside the enclave and has no external listener; the only consumer is the node's own gateway.
+The database service is rqlite (Raft replicated SQLite) extended with RA-TLS. Nodes authenticate each other with RA-TLS certificates that carry a DCAP quote; a node only accepts peers whose enclave measurement is identical to its own, plus, during an upgrade, the measurement paired with its own in the registry contract's upgrade correspondence (see the upgrade flow under the registry contract below). Node to node synchronisation runs over WSS (WebSocket over RA-TLS), because plain TCP is hard to route in complex networks. The database HTTP API is served on a Unix socket inside the enclave and has no external listener; the only consumer is the node's own gateway.
 
-The framework host is the node's gateway to the application clients. It authenticates app clients with Google or Apple OAuth and performs an X25519MLKEM768 hybrid key agreement (RFC 10024) during authentication. The client's combined key-negotiation public key participates in the OAuth flow itself: its SHA-256 hash rides in the ID token's nonce claim, under the provider's signature, and the host verifies the token and that binding before any session is created, so a key that did not go through the OAuth flow has no relation to the credential and a substituted key is rejected. The /auth response is signed with the node's RA-TLS identity and carries the identity certificate; the client verifies the quote chain, the measurement against the contract's node list, and the response signature before using the session, so the return values of session establishment are attestation-bound. The resulting session key, its expiry, and the user id are stored in the database, so any node can serve any session. Later traffic is authenticated by the session password alone, with no further attestation: only the TEE knows the session password, so a response that decrypts under it is thereby proven to come from the TEE. Every application request is decrypted with the session key and handed to the business library in the same process, as a raw byte stream through the event callbacks, and the response travels back through the same interface. The host is also the database client for the business library: it reaches its own node's database over the internal Unix socket and exposes a generic SQL interface to the library, so the library gets data storage without holding database credentials of its own.
+The framework host is the node's gateway to the application clients. It serves exactly two login methods:
 
-**Business library** (a `.so` you provide). Loaded by the host at startup in one of two forms, selected by configuration (`RATLS_HOST_PLUGIN_MECHANISM`): a library implementing the stable C interface in `pluginapi/ratls_plugin.h`, or a Go plugin built with `-buildmode=plugin` against the Go contract in the `pluginapi` package, sharing the host's Go runtime. Both forms present the same event model and the same framework services to the business logic. `examples/business-plugin-go` is a complete reference implementation, an independent Go project carrying one business logic in both build forms, written so that authors of real business libraries can copy its shape.
+- OAuth. The host verifies an OIDC ID token from a configured provider (Google, Apple, or a deployment's own demo provider). The client's key-negotiation key participates in the OAuth flow itself: the SHA-256 hash of its key bytes rides in the token's nonce claim, under the provider's signature, and the host verifies the token and that binding before any session is created, so a key that did not go through the OAuth flow has no relation to the credential and a substituted key is rejected. Negotiation on this path is the one fixed type, the hybrid X25519MLKEM768 (RFC 10024); the path declares no negotiation type, there being no registered key to declare one against.
+- Public-key login, served where the deployment enables it (the host's `RATLS_PUBKEY_LOGIN` environment switch). The client takes a one-time challenge from `/auth/challenge` and presents a signature over that challenge alone, with a key whose registration stands in the registry contract. The registration is keyed by the SHA-256 hash of the key's raw bytes and records the key's type and the list of negotiation types the key may use; the negotiation type a login presents must be in that list, and a presented key whose type judged from its bytes differs from the registered type is refused.
 
-**Registry contract** (`contracts/`). A Solidity contract that is the highest trust anchor of the system. It holds the one node measurement list (the same list nodes check each other against and app clients check the node they open a session with against), the upgrade pairs (each current measurement paired with the measurement that succeeds it), and the shared configuration (RPC endpoint, chain id, node list, and further keys) with a version number that only increases. The contract owner delegates day to day management to a passkey (simulated here with a local P-256 key); the owner private key stays in cold storage and is only used to replace the passkey or in an emergency.
+A login's content has two shapes, told apart by the body's own form: a JSON field form, and a JWT form, a JWS compact serialization of a token an external issuer signed. In the JWT form the client first takes the challenge, composes the login nonce from the negotiation type, the negotiation key and the challenge, and carries the composed nonce to the issuer as the nonce of its login there; the issuer signs the composed nonce into the token's nonce claim. A public-key-signed token is verified against the issuer's registered login key, the session's user id is the token's subject and the provider is its issuer. An HMAC-signed token names the session whose key signed it in its `kid` header and is verified against that session's key, so the first session that can root such tokens is one a public-key-signed login established.
+
+Every successful login ends in the same session establishment. The `/auth` response carries the session id, the negotiation key, the expiry, the user id, and a bare DCAP quote obtained for this exchange, whose report data is the SHA-512 hash of the negotiation key bytes. The negotiation key is the node's ephemeral negotiation public key itself for the Diffie-Hellman groups, and the encapsulation ciphertext for ML-KEM and the hybrid groups. No certificate and no response signature are involved: the client verifies the quote, compares its measurement against the contract's node list, and compares the report data against the hash of the negotiation key it received, so a negotiation key substituted on the way cannot match the report data the hardware signed. The session key is derived from the negotiated shared secret by PBKDF2-HMAC-SHA256, with the session id as the salt and 1,600,000 iterations; the negotiated secret itself is never used as the session key. The session record (key, expiry, user id, and the login details of its creation) is stored in the database, so any node can serve any session. Later traffic travels in envelopes sealed under the session key, each request carrying a per-session sequence number; a sequence that was already used is refused before the request reaches the business logic. Every application request is decrypted with the session key and handed to the business library in the same process, as a raw byte stream through the event callbacks, and the response travels back through the same interface.
+
+The host is also the node's OIDC identity provider. It keeps the cluster's signing key as replicated database state (deleting the state row yields a new key at the next leader start), generates the issuer documents once at the key's creation (the discovery document, the JWKS, and the cloud registration material) and stores them in the state row; the document outlets serve the stored originals. The signing algorithm is read at the key's creation from the contract configuration entry `ratls.config.oidcSigningAlg` and defaults to `ecdsa_secp256r1_sha256`. The host's whole part in the feature is providing the registration documents, signing tokens locally and maintaining the signing key and the TLS chain; what a token is spent on (exchanging it for cloud credentials, calling a KMS, using keys) is the business library's own work, through the JWT interface suite and the generic HTTP callback.
+
+The host is also the database client for the business library: it reaches its own node's database over the internal Unix socket and exposes a generic SQL interface to the library, so the library gets data storage without holding database credentials of its own.
+
+**Business library** (a `.so` you provide). Loaded by the host at startup in one of two build forms, selected by configuration (`RATLS_HOST_PLUGIN_MECHANISM`): a library implementing the stable C interface in `pluginapi/ratls_plugin.h`, or a Go plugin built with `-buildmode=plugin` against the Go contract in the `pluginapi` package, sharing the host's Go runtime. Both build forms present the same event model and the same framework services to the business logic. `examples/business-plugin-go` is a complete reference implementation, an independent Go project carrying one business logic in both build forms, written so that authors of real business libraries can copy its shape.
+
+**Registry contract** (`contracts/`). A Solidity contract that is the highest trust anchor of the system. It holds the one node measurement list (the same list nodes check each other against and app clients check the node they open a session with against), the upgrade pairs (each current measurement paired with the measurement that succeeds it), the login key registrations of the public-key login, and the shared configuration (RPC endpoint, chain id, node list, and further keys) with a version number that only increases. The upgrade pairs drive the cluster handover: nodes of the successor measurement join as non-voters and synchronise, each is promoted to voter once it has replicated through the leader's commit index, and the transition completes when the successor generation holds at least as many fully synced voters as the old generation, after which the old generation shuts down. Day to day management is delegated to a passkey, a P-256 key that acts by presenting a signature to the contract's `executeWithPasskey` entry; the passkey cannot replace itself, cannot transfer ownership and cannot set a successor. The owner key can perform every operation, including replacing the passkey; it stays in cold storage and is used only to replace the passkey or in an emergency.
 
 ## Trust and configuration rules
 
 - Peers connect only when both sides use the same resolved configuration. The configuration identity is bound into every RA-TLS certificate, and a mismatch refuses the connection.
 - Configuration resolution starts from the manifest or, where the manifest has no entry, from the unsafe environment (`.env`). Once the contract holds a value, the contract wins permanently; nodes keep following the contract, including contract migration to a successor address. The resolved configuration is cached as a JSON file in the node's own encrypted directory, one cache file per node; the cache is the first dial pointer and the version comparison party, never a substitute for a live contract connection: a node whose first contract resolution fails (after retries) exits before serving. The configuration version comes from the contract and can only increase, which prevents rollback.
-- Algorithms we control are post-quantum: node identity keys and certificates use ML-DSA-65, TLS key agreement uses X25519MLKEM768, and app session establishment uses X25519MLKEM768. The exceptions are the parts we do not control: the SGX attestation signature, the OAuth providers' signatures, the passkey (P-256), and the contract owner's on-chain signature.
+- Algorithms we control are post-quantum where the carrying standard provides them: node identity keys and certificates use ML-DSA-65, TLS key agreement uses X25519MLKEM768, and OAuth session establishment uses the fixed hybrid X25519MLKEM768. Public-key login negotiates a type the client chooses from the list registered for its key; the negotiation menu is drawn from the TLS standards (the three RFC 10024 hybrids, the named elliptic curves including secp256k1, x25519, x448, and the ffdhe groups). The exceptions are the parts we do not control: the SGX attestation signature, the OAuth providers' signatures, the passkey (P-256), and the contract owner's on-chain signature.
 - The node stores its data on one encrypted filesystem path; its remaining paths are protected files. Which business library may be loaded, and which of its dependency libraries are packaged next to it, is decided by configuration protected in the manifest.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
-| `cmd/ratls` | the framework's one entrypoint package: with no `ratls_embed` build tags it builds the combined node (starts the node's two programs in the enclave); with `-tags "ratls_embed ratls_embed_capi"` and `-buildmode=c-shared`, or `-tags "ratls_embed ratls_embed_goplugin"` and `-buildmode=plugin`, it builds the embedded form's library |
-| `cmd/rqlited` | database service binary (rqlite with RA-TLS wiring) |
-| `cmd/ratls-host` | framework host (gateway) binary |
+| `cmd/ratls` | the framework's one entrypoint package: with no `ratls_embed` build tags it builds the combined node (one process assembling the database half and the framework host in-process); with `-tags "ratls_embed ratls_embed_capi"` and `-buildmode=c-shared`, or `-tags "ratls_embed ratls_embed_goplugin"` and `-buildmode=plugin`, it builds the embedded form's library; the third route imports the same packages in source |
+| `cmd/rqlited` | the upstream rqlite server command, retained from the rqlite tree; the node's database half is `internal/rqlitedsvc`, run in-process by `cmd/ratls` |
+| `cmd/ratls-host` | the framework host as a standalone binary; the combined node runs the same host in-process, and the standalone binary is what the end to end scripts drive |
 | `cmd/ratls-softauth` | issues software quote material for testing without SGX hardware |
 | `internal/ratls` | RA-TLS: quote parsing and verification, in-memory ML-DSA identity, TLS configuration |
 | `internal/registry` | the node measurement list and contract following configuration resolution |
-| `internal/ratlsboot` | bootstrap shared by the node's programs |
+| `internal/ratlsboot` | bootstrap shared by the node's programs, including the upgrade handover |
+| `internal/rqlitedsvc` | the database half of the combined node: rqlite with RA-TLS wiring, run in-process |
 | `internal/wstransport` | WSS node to node transport |
-| `internal/appgw` | app gateway: OAuth verification, session store, database client over the node's internal Unix socket |
+| `internal/appgw` | app gateway: OAuth and public-key login verification, the JWT login forms, session store, database client over the node's internal Unix socket |
+| `internal/appclient` | the app client side of session establishment: login, quote verification against the contract record, session key derivation |
 | `internal/host` | framework host: plugin loading, framework API for the library |
+| `internal/libnode` | the framework's embedded form: the node assembled as a library behind the `initapi` contract |
+| `internal/oidckms` | the node's own OIDC identity provider: the cluster signing key, the stored issuer documents, local JWT signing |
+| `internal/plugindata` | the business library's file capability store behind the host's file entries |
 | `pluginapi` | the plugin contracts between host and business library: the C interface header and the Go contract module |
+| `initapi` | the embedded form's contract between an embedding host program and the framework library: the C interface header (`ratls_init.h`) and the Go contract module; the bootstrap is the zero-parameter `Init` (symbol `RatlsInit`), teardown the zero-parameter `Finit` |
 | `examples/business-plugin-go` | reference business library: an independent Go project, one logic in both build forms |
+| `examples/embed-host` | reference embedding host programs for the embedded form's three routes, with the driver that runs the full scenario against each |
+| `examples/demo-client` | the hardware demo's client page |
 | `contracts` | the registry contract and its Hardhat tests |
-| `docker` | image packaging for both forms: the combined node's Dockerfile, build and finalize scripts, manifest and start scripts, and the embedded form's own parallel set (Dockerfile.embed, build-embed, finalize-embed, start-embed and start-embed-direct, and its own manifest template under `docker/manifests`) |
+| `docker` | image packaging for both forms: the combined node's Dockerfile, build and finalize scripts, manifest and start scripts, the embedded form's own parallel set (Dockerfile.embed, build-embed, finalize-embed, start-embed, start-embed-direct and run-embed, and its own manifest template under `docker/manifests`), and the hardware demo's pack and run scripts (demo-pack, demo-run) |
+| `deploy` | the host deployment forms without containers: `deploy/host` (the combined node's single file `ratls-node-host.sh`) and `deploy/host-embed` (the embedded form's single file `ratls-embed-host.sh`), each with the `build-single.sh` that generates it, and `deploy/kernel` with the host kernel step |
 | `scripts` | end to end tests and performance tests |
-| `tools` | test and benchmark helpers, and the operator tools of a deployment: `contract-calls` renders the unsigned contract payloads during the build, `contract-deploy` deploys the contract and broadcasts its setup calls with the operator's key |
+| `tools` | test and benchmark helpers, and the operator tools of a deployment: `contract-calls` renders the unsigned contract payloads during the build (including the login key setup calls, its `login-keys` subcommand), `contract-deploy` deploys the contract and broadcasts its setup calls with the operator's key, `demo-oauth` and `demo-collateral` are the hardware demo's servers |
 
 ## Local test mode
 
@@ -183,6 +201,8 @@ One command produces every build artifact in `docker/dist/`:
 | `contract-deploy` | the deployment tool binary used by the deployment steps below |
 | `contract-calls` | the setup-call rendering tool the build itself uses (the local test mode's driver uses it too) |
 | `ratls-softauth` | the software quote authority tool (used by the local test mode) |
+| `demo-oauth` | the hardware demo's OAuth server (see "Hardware demo") |
+| `demo-collateral` | the hardware demo's collateral service (see "Hardware demo") |
 | `start-node.sh` | production start script |
 | `update-kernel.sh` | the host kernel step the start script runs first (see "Run a node") |
 | `start-node-direct.sh` | the local test mode's start script (see "Local test mode") |
@@ -220,6 +240,8 @@ docker/dist/contract-deploy apply --rpc https://... --chain-id 1 \
     --calls docker/dist/contract-calls.json --key-file /path/to/owner-key
 ```
 
+The login key registrations of the public-key login are rendered by the `contract-calls` tool's `login-keys` subcommand and broadcast the same way, with the manager's key.
+
 #### Change the node list later
 
 The `.env` file stays the operator-side home of the node list after deployment. To change the list, edit `NODES` in `.env` and run the tool once more; it reads the chain configuration start and the list from `.env`, compares the list with the one the contract holds, and writes the new list through the contract's configuration path at a higher configuration version. The contract is not redeployed, and every running node picks the new list up through configuration following; no node ever reads a local list at runtime beyond its initialization values.
@@ -256,7 +278,49 @@ The script verifies the image file against `ratls-node.tar.sha256`, loads it wit
 
 The start script requires SGX hardware and refuses to start without it.
 
-### Hardware demo
+## Host deployment without containers
+
+Both forms also deploy without a container, as one self-contained file per form that operations receives: `deploy/host/ratls-node-host.sh` for the combined node and `deploy/host-embed/ratls-embed-host.sh` for the embedded form. Each file embeds its entry program, its manifest template and its trusted-file generator, and downloads everything else it needs from this repository's releases with SHA-256 verification; no other file from this repository is needed to run it. Run once on a fresh SGX host, the file prepares the environment: the kernel step, the Intel SGX runtime and the AESM service, the QCNL configuration with the initial PCCS URL, the patched Gramine, the entry program, the signing key and the seeded configuration. The preparation is idempotent. The deployment payload is only the program binaries: for the combined node, `ratls-node` and the business library with its packaged dependencies; for the embedded form, the host program and, on the pair routes, `ratls-embed.so`. The entry program renders and signs the manifest and starts and supervises the enclave from that payload. `deploy/host/README.md` and `deploy/host-embed/README.md` state each form's full configuration set and operating flow; each single file is generated by the `build-single.sh` beside it.
+
+## The embedded form
+
+In the embedded form the framework itself is the plugin: an external host program (the deployment's own HTTP service) owns the process and the network, loads the framework library, and drives it by function calls. The framework in this form opens no client-facing listener, loads no business library and calls no start entry point; its database and cluster connections remain its own, exactly as in the first form, and the bytes it produces reach the network only because the host sends what its handlers hand it.
+
+The contract is the `initapi` package, in two forms with identical semantics: the C header `ratls_init.h` for the library built with `-buildmode=c-shared` and loaded with dlopen, and the Go contract module for the other routes. The host resolves the one symbol, `RatlsInit`, and calls `Init` once. The bootstrap takes no parameters, and everything the host may ever call comes back from that call in the returned API value; there is no other host-callable entry. Configuration reaches the framework through the framework's own channels (the chain RPC endpoint and the contract address from the process environment, the session lifetime likewise, the data directory fixed at `/data`), never through the bootstrap. Teardown is the returned set's `Finit`, likewise with no parameters.
+
+The event set mirrors the first form's client flow. `OnClientChallenge` and `OnClientAuth` carry a login through the same challenge, authentication and session establishment as the first form's gateway; what a successful authentication produces is a session id, carried inside the authentication response. The client id belongs to the data stage alone: at a flow's first data the host brings the session id to `OnClientConnect`, which returns the client id that addresses the flow from then on. `OnClientData` verifies and decrypts the data it is given and delivers the plaintext through the handler the call carries; `SendData` seals a response, and an empty `SendData` ends the client; `OnClientClose` reports that the client disconnected. The capability set is the first form's with one exception: this form has no generic HTTP entry. Client information, the JWT suite and the file capability are present in both forms.
+
+Three build routes produce the library from the one entrypoint package `cmd/ratls`, selected by Go build tags, the language's own mechanism: the C API route (`-tags "ratls_embed ratls_embed_capi"`, `-buildmode=c-shared`), the Go plugin route (`-tags "ratls_embed ratls_embed_goplugin"`, `-buildmode=plugin`), and the source import route, in which the host program imports the framework packages (`internal/libnode` and `initapi`) in its own source. On the first two routes the deployment payload is a pair, the host program and `ratls-embed.so` beside it; on the import route it is the single host binary. `examples/embed-host` is the reference host: one example per route (capi, goplugin, importgo), plus the driver that runs the full scenario against each.
+
+The embedded form has its own deployment sets, parallel to the combined node's. The container set:
+
+1. Build, with `EMBED_MECHANISM` naming the route (`capi`, `goplugin` or `import`; the default is `capi`):
+
+   ```sh
+   EMBED_MECHANISM=capi bash docker/build-embed.sh
+   ```
+
+   This produces `docker/dist-embed/`: the unsigned image `ratls-embed.tar` with its checksum, the paired start scripts and the kernel step. The contract parameters are still placeholders at this point.
+
+2. Deploy the registry contract as in the combined node's flow, then finalize:
+
+   ```sh
+   bash docker/finalize-embed.sh
+   ```
+
+   Finalize writes the parameters into `.env` (the flags `--contract-addr` and `--rpc` override the `.env` values for the run), rebuilds with signing enabled, produces `docker/dist-embed/measurements.json` with the deployment's one measurement, and assembles the delivery bundle `docker/dist-embed/ratls-embed-bundle.tar.gz` (with its `.sha256` beside it).
+
+3. On the run machine, from the bundle, start the deployment:
+
+   ```sh
+   ./start-embed.sh --data-dir /path/to/data
+   ```
+
+   `--data-dir` is required and is mounted at `/data` in the enclave; `--name` names the container (default `ratls-embed`). The script runs the bundle's kernel step on the host first, as the combined node's start script does, and refuses to start without SGX hardware. It publishes no ports and joins no container network: the form carries no listener of its own, and what the host program does with the network is the host program's own business.
+
+For local testing, `start-embed-direct.sh` runs the same image under gramine-direct with no SGX protection of any kind, and `bash examples/embed-host/build.sh` builds all three routes and runs each route's scenario end to end on the host. The host set without containers is `deploy/host-embed` (see "Host deployment without containers").
+
+## Hardware demo
 
 The demo runs in two stages, because the demo machine is small and builds do not belong on it: a pack stage on the build machine, a copy, and a run stage on the demo machine. Followed step by step, the flow needs no manual intervention at any point, with one exception stated up front: starting the node runs the delivery bundle's kernel step, and on a demo machine whose kernel does not yet carry the SGX race fix, the step installs the fixed kernel and stops for a reboot, and the run script stops with it, printing the reboot demand. Reboot the machine and run the same command again, and the flow then completes with no further manual step: every mid-flow action (starting the chain, deploying the registry, registering the measurement, broadcasting the setup calls, generating the OAuth signing key, wiring the OAuth endpoints into the node and the page) is performed by the scripts themselves, and no step asks for a file to be edited, a value to be written by hand, a contract to be called by hand, or a tool to be installed by hand.
 
@@ -296,13 +360,13 @@ Prerequisites, the only ones: the build machine has Docker and network access to
 
    Every field is prefilled for this deployment, and the page is organised as the numbered flow itself, one section per step with its own status badge. Generate the key, sign in (the demo OAuth server's page asks you to choose a demo account and authorize), send `/auth`, verify the quote, read the registry contract from the page (it fetches the measurement list, the node list, the configuration version and the upgrade pairs from the chain RPC rendered into it, and compares the quote's measurement against the contract's list, showing both and the conclusion), establish the session, write a note, read it back. Long values on the page (HTTP bodies, envelopes, documents) are shown folded with a preview and expand to the full text; the folding is display only. The gateway is on port `13000`, the OAuth server on `13080`, the collateral service on `13091`, the page on `13088` and the chain on `8545` of the demo machine. The running demo's only external dependency is the Intel PCS endpoint, which is where DCAP collateral belongs; closing the build machine down does not affect it.
 
-The node is the production form with nothing substituted: the finalized, signed image (its measurement is the production measurement), running under gramine-sgx on real SGX hardware, with the AESM service inside the container and the quote provider's baked-in Intel PCS endpoint. Its attestation is a real SGX quote, and the collateral the page and the app client verify it against comes from the Intel PCS endpoint. There is no software quote authority, no software node file and no local collateral endpoint in this flow. What is local test material is the deployment's surroundings, stated in the scripts' own headers: the chain is a local Hardhat node (chain id `31337`), not a public chain; the deployment key is that node's published test account key; and the OAuth server is the demo's own, with demo accounts. The page's rendered values are: gateway and OAuth server at `--public-host`, collateral at the Intel PCS endpoint, no extra trusted root, and the TCB policy preset to accept `ConfigurationAndSWHardeningNeeded`. The run stage's state lives in `demo-package/run/`; stop the pieces with `docker rm -f demo-node ratls-demo-page ratls-demo-oauth ratls-demo-chain`.
+The node is the production form with nothing substituted: the finalized, signed image (its measurement is the production measurement), running under gramine-sgx on real SGX hardware, with the AESM service inside the container and the quote provider's baked-in Intel PCS endpoint. Its attestation is a real SGX quote, and the collateral the page and the app client verify it against comes from the Intel PCS endpoint. There is no software quote authority, no software node file and no local collateral endpoint in this flow. What is local test material is the deployment's surroundings, stated in the scripts' own headers: the chain is a local Hardhat node (chain id `31337`), not a public chain; the deployment key is that node's published test account key; and the OAuth server is the demo's own, with demo accounts. The page's rendered values are: gateway and OAuth server at `--public-host`, collateral at the Intel PCS endpoint, no extra trusted root, and the TCB policy preset to accept `ConfigurationAndSWHardeningNeeded`. The run stage's state lives in `demo-package/run/`; stop the pieces with `docker rm -f demo-node ratls-demo-page ratls-demo-oauth ratls-demo-collateral ratls-demo-chain`.
 
 ## Writing a business library
 
-The host loads exactly one business library at startup. The library can take two forms, a C API form and a Go plugin form; both forms present the same event model and the same framework services to the business logic, and only the contract surface and the build differ. Which form a deployment uses is one declaration, described at the end of this section. `examples/business-plugin-go` is the reference implementation: an independent Go project that implements one notes service once and builds it in both forms.
+The host loads exactly one business library at startup. The library can take two build forms, a C API form and a Go plugin form; both build forms present the same event model and the same framework services to the business logic, and only the contract surface and the build differ. Which build form a deployment uses is one declaration, described at the end of this section. `examples/business-plugin-go` is the reference implementation: an independent Go project that implements one notes service once and builds it in both build forms.
 
-### The event model (both forms)
+### The event model (both build forms)
 
 There is no socket between the host and the business library. The host calls the library's start entry once; through that call the library receives the framework services and hands back three event callbacks. Application requests then reach the library as an in-process, connection-style event stream:
 
@@ -314,7 +378,7 @@ There is no socket between the host and the business library. The host calls the
 
 Event order is guaranteed per client id. Events for different clients may arrive concurrently, so the callbacks must be safe under concurrent calls.
 
-The framework services are the same in both forms: execute a write SQL statement, query with a read SQL statement (parameters bound to `?` placeholders; a query returns column names and rows), perform an outbound HTTP request, read the coordinated time (business logic that needs absolute time takes it from here, never from the system clock), ask whether the framework is initialised (the database is started and the SQL channel can accept business calls), and the client send entry above. The library holds no database credentials; the SQL interface is its storage.
+The framework services are the same in both build forms: execute a write SQL statement, query with a read SQL statement (parameters bound to `?` placeholders; a query returns column names and rows), perform an outbound HTTP request (a simple form, and a full form that carries the complete request and response, a per-request CA bundle, and a per-request client certificate and key for mTLS), read the coordinated time (business logic that needs absolute time takes it from here, never from the system clock), ask whether the framework is initialised (the database is started and the SQL channel can accept business calls), ask what the framework knows about the client behind a client id (the login details recorded at that session's creation), the JWT suite of the node's own OIDC issuer (the issuer's status, a token signed by the issuer for a named cloud and audience, and the issuer information the registration documents carry), a file capability of eight handle operations (open, read, write, seek, close, delete, list, size) over names in the library's own data area, and the client send entry above. The library holds no database credentials; the SQL interface is its storage.
 
 ### The C API form
 
@@ -328,7 +392,7 @@ The contract is the Go package in `pluginapi` (`contract.go`), a module of its o
 
 ### Selecting the mechanism
 
-`RATLS_HOST_PLUGIN_MECHANISM` in the deployment configuration names the form: `capi` (the default when unset) or `goplugin`; any other value is refused at build time and at host startup. The one declaration drives both sides: the build produces the packaged library in the named form, and the same value is rendered into the manifest, where the host reads it to choose its loader. Directory contents never select the mechanism.
+`RATLS_HOST_PLUGIN_MECHANISM` in the deployment configuration names the build form: `capi` (the default when unset) or `goplugin`; any other value is refused at build time and at host startup. The one declaration drives both sides: the build produces the packaged library in the named form, and the same value is rendered into the manifest, where the host reads it to choose its loader. Directory contents never select the mechanism.
 
 The Go plugin form additionally requires `RATLS_HOST_PLUGIN_SOURCE`, a build-side setting that names the plugin project's source directory relative to the repository root; the build compiles that project with the same Go toolchain that builds the host. Which library is packaged, and which of its dependencies are packaged next to it, is configuration protected by the manifest, as described above (`PLUGIN_SHA256`, `PLUGIN_DEPS`).
 
@@ -343,6 +407,16 @@ bash scripts/e2e-contract.sh           # contract mode against a local chain: de
 bash scripts/e2e-upgrade.sh            # upgrade transition between node generations, end to end
 bash scripts/e2e-attest.sh             # app client refuses a node whose measurement is not in its expected set
 bash scripts/e2e-oauth-dns.sh          # OAuth via the production JWKS URLs, provider hostnames hijacked to a local real-shaped JWKS
+bash scripts/e2e-replay.sh             # a sealed request submitted twice verbatim is refused as a replay
+bash scripts/e2e-recovery.sh           # node id and cold-restart recovery against a local chain
+bash scripts/e2e-whitelist.sh          # single-list admission in file-registry mode
+bash scripts/e2e-collateral.sh        # a node whose platform TCB level is out of date cannot join
+bash scripts/e2e-logscan.sh            # printed service logs contain no sensitive information
+bash scripts/e2e-onefollower.sh        # the node's halves share one configuration cache file
+bash scripts/e2e-ntp.sh                # coordinated clock against a local fake SNTP server
+bash scripts/e2e-ntp-reinit.sh         # the clock re-initialises when the contract's NTP server set changes
+bash scripts/e2e-migration-stall.sh    # a contract level that can never be adopted stalls the migration
+bash examples/embed-host/build.sh      # embedded form: all three routes built and run end to end
 bash scripts/perf-db.sh                # database performance: writes, batched writes, linearizable reads
 bash scripts/perf-http.sh              # HTTP service performance: auth and application requests
 ```

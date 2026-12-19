@@ -56,13 +56,23 @@ go build -o "$OUT/embed-host-goplugin" ./examples/embed-host/goplugin
 echo "== building the import-route host example (the framework package compiles into it)"
 go build -o "$OUT/embed-host-importgo" ./examples/embed-host/importgo
 
-echo "== running the scenario on the C route"
-"$OUT/embed-host-capi" "$OUT/ratls-embed-capi.so" 2>&1 | tee "$LOGS/capi.log"
+run_route() {
+  name=$1; shift
+  echo "== running the scenario on the $name route"
+  if "$@" > "$LOGS/$name.log" 2>&1; then
+    cat "$LOGS/$name.log"
+  else
+    rc=$?
+    cat "$LOGS/$name.log"
+    echo "== the $name route FAILED (exit $rc, log $LOGS/$name.log)" >&2
+    exit 1
+  fi
+}
 
-echo "== running the scenario on the Go plugin route"
-"$OUT/embed-host-goplugin" "$OUT/ratls-embed-goplugin.so" 2>&1 | tee "$LOGS/goplugin.log"
+run_route capi "$OUT/embed-host-capi" "$OUT/ratls-embed-capi.so"
 
-echo "== running the scenario on the import route"
-"$OUT/embed-host-importgo" 2>&1 | tee "$LOGS/import.log"
+run_route goplugin "$OUT/embed-host-goplugin" "$OUT/ratls-embed-goplugin.so"
+
+run_route import "$OUT/embed-host-importgo"
 
 echo "== all routes passed"
