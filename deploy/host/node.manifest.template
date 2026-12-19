@@ -209,9 +209,18 @@ sgx.allowed_files = [
   # bundle's core, and the node refuses a bundle whose core
   # hash differs from it. Both paths are listed because the
   # two forms place the file differently (see the env entries
-  # above).
+  # above): the container form's bundle sits inside /app,
+  # whose host path is /app itself; the host form's bundle is
+  # opened through its mount, whose host path is the mount's
+  # own value, so that entry names the mount variable rather
+  # than the enclave path (allowed_files are matched against
+  # host paths).
   "file:/app/proof-bundle.json",
+{% if proof_bundle_mount %}
+  "file:{{ proof_bundle_mount }}",
+{% else %}
   "file:/proof-bundle.json",
+{% endif %}
 {% endif %}
 {% if env.get('DIRECT') != '1' %}
   # The PCCS control channel: the node must be able to create

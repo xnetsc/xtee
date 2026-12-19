@@ -351,7 +351,7 @@ RUN --mount=type=secret,id=enclave_key chmod +x /app/run.sh && mkdir -p /data \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
-      -Dproof_bundle_sha256=$COREHASH -Dproof_bundle_path=$BUNDLE_PATH \
+      -Dproof_bundle_sha256=$COREHASH -Dproof_bundle_path=$BUNDLE_PATH -Dproof_bundle_mount= \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/node.manifest.template /app/node.manifest
@@ -516,7 +516,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
       -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
       -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
       -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
-      -Dproof_bundle_sha256=$COREHASH -Dproof_bundle_path=/app/proof-bundle.json \
+      -Dproof_bundle_sha256=$COREHASH -Dproof_bundle_path=/app/proof-bundle.json -Dproof_bundle_mount= \
       -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /work/manifests/node.manifest.template node.manifest \

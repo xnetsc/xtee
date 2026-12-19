@@ -583,7 +583,7 @@ fi
 # installed single file has its tree commit stamped in at
 # generation time (the assignment below is that stamp in the
 # source); a repository checkout reads its own commit.
-FRAMEWORK_COMMIT="8f8ad93bb8ff34f4e4366dd5f466a0230ef50968"
+FRAMEWORK_COMMIT="ab75ffd3950ab8f211d0914714db54ae83b75eda"
 case "$FRAMEWORK_COMMIT" in
   '@@'*) FRAMEWORK_COMMIT=$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null || echo unknown) ;;
 esac
@@ -1010,6 +1010,7 @@ render_and_sign() {
     -Dembed_library="$embed_library" \
     -Dproof_bundle_sha256="$corehash" -Dproof_bundle_path=/proof-bundle.json \
     -Dproof_bundle_mount="$RUN_DIR/proof-bundle.json" \
+    -Dproof_spec_mount="$PROOF_SPEC" \
     -Dtrusted_files="$trusted" \
     -Darch_libdir="$ARCH_LIBDIR" \
     "$TEMPLATE" "$RUN_DIR/embed.manifest" || {
@@ -1858,6 +1859,14 @@ loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
 # bundle file whose core hash differs from the bound value.
 loader.env.RATLS_PROOF_BUNDLE_SHA256 = "{{ proof_bundle_sha256 }}"
 loader.env.RATLS_PROOF_BUNDLE_FILE = "{{ proof_bundle_path }}"
+{% if proof_spec_mount %}
+# The published universal spec document is mounted at
+# /proof-spec.json (see fs.mounts below), and this entry
+# names that mounted path: the host program's own client-side
+# check of the proof bundle pins the spec from this file, by
+# configuration, never by searching the filesystem.
+loader.env.RATLS_PROOF_SPEC = "/proof-spec.json"
+{% endif %}
 
 fs.mounts = [
   { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
@@ -1879,6 +1888,14 @@ fs.mounts = [
   # bundle inside /app (mounted above) and renders no such
   # mount.
   { path = "/proof-bundle.json", uri = "file:{{ proof_bundle_mount }}" },
+{% endif %}
+{% if proof_spec_mount %}
+  # The published universal spec document: it lives with the
+  # deployment's own files on the host (the host form's
+  # installed library directory; the container form's build
+  # files) and is mounted read-only at its own path, where
+  # the RATLS_PROOF_SPEC entry above names it.
+  { path = "/proof-spec.json", uri = "file:{{ proof_spec_mount }}" },
 {% endif %}
 ]
 
@@ -1906,9 +1923,23 @@ sgx.allowed_files = [
   # bundle's core, and the framework refuses a bundle whose
   # core hash differs from it. Both paths are listed because
   # the two forms place the file differently (see the env
-  # entries above).
+  # entries above): the container form's bundle sits inside
+  # /app, whose host path is /app itself; the host form's
+  # bundle is opened through its mount, whose host path is
+  # the mount's own value, so that entry names the mount
+  # variable rather than the enclave path (allowed_files are
+  # matched against host paths).
   "file:/app/proof-bundle.json",
+{% if proof_bundle_mount %}
+  "file:{{ proof_bundle_mount }}",
+{% else %}
   "file:/proof-bundle.json",
+{% endif %}
+{% endif %}
+{% if proof_spec_mount %}
+  # The mounted spec document (see fs.mounts above), named
+  # by the host path the mount opens, for the same reason.
+  "file:{{ proof_spec_mount }}",
 {% endif %}
 {% if env.get('DIRECT') == '1' %}
   # In direct mode the LibOS applies these lists too: without

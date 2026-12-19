@@ -676,7 +676,7 @@ fi
 # installed single file has its tree commit stamped in at
 # generation time (the assignment below is that stamp in the
 # source); a repository checkout reads its own commit.
-FRAMEWORK_COMMIT="8f8ad93bb8ff34f4e4366dd5f466a0230ef50968"
+FRAMEWORK_COMMIT="ab75ffd3950ab8f211d0914714db54ae83b75eda"
 case "$FRAMEWORK_COMMIT" in
   '@@'*) FRAMEWORK_COMMIT=$(git -C "$SELF_DIR" rev-parse HEAD 2>/dev/null || echo unknown) ;;
 esac
@@ -2156,9 +2156,18 @@ sgx.allowed_files = [
   # bundle's core, and the node refuses a bundle whose core
   # hash differs from it. Both paths are listed because the
   # two forms place the file differently (see the env entries
-  # above).
+  # above): the container form's bundle sits inside /app,
+  # whose host path is /app itself; the host form's bundle is
+  # opened through its mount, whose host path is the mount's
+  # own value, so that entry names the mount variable rather
+  # than the enclave path (allowed_files are matched against
+  # host paths).
   "file:/app/proof-bundle.json",
+{% if proof_bundle_mount %}
+  "file:{{ proof_bundle_mount }}",
+{% else %}
   "file:/proof-bundle.json",
+{% endif %}
 {% endif %}
 {% if env.get('DIRECT') != '1' %}
   # The PCCS control channel: the node must be able to create

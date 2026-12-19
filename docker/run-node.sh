@@ -41,6 +41,7 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dnodes="${NODES:-}" \
     -Dplugin="$PLUGIN_FILE" \
     -Dplugin_deps="$PLUGIN_DEPS" -Dplugin_mechanism="${RATLS_HOST_PLUGIN_MECHANISM:-capi}" \
+    -Dproof_bundle_sha256= -Dproof_bundle_path= -Dproof_bundle_mount= \
     -Dtrusted_files="$TRUSTED_FILES" \
     -Darch_libdir=/lib/x86_64-linux-gnu \
     /app/node.manifest.template /app/node.direct.manifest

@@ -583,6 +583,7 @@ render_and_sign() {
     -Dembed_library="$embed_library" \
     -Dproof_bundle_sha256="$corehash" -Dproof_bundle_path=/proof-bundle.json \
     -Dproof_bundle_mount="$RUN_DIR/proof-bundle.json" \
+    -Dproof_spec_mount="$PROOF_SPEC" \
     -Dtrusted_files="$trusted" \
     -Darch_libdir="$ARCH_LIBDIR" \
     "$TEMPLATE" "$RUN_DIR/embed.manifest" || {
