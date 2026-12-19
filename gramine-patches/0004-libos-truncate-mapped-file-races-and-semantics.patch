@@ -1,5 +1,5 @@
 diff --git a/libos/include/libos_fs.h b/libos/include/libos_fs.h
-index a6fecbb..800fdc2 100644
+index a6fecbb1..800fdc22 100644
 --- a/libos/include/libos_fs.h
 +++ b/libos/include/libos_fs.h
 @@ -336,6 +336,14 @@ struct libos_inode {
@@ -18,7 +18,7 @@ index a6fecbb..800fdc2 100644
  };
  
 diff --git a/libos/include/libos_fs_encrypted.h b/libos/include/libos_fs_encrypted.h
-index 3584a77..143020d 100644
+index 3584a77d..143020d8 100644
 --- a/libos/include/libos_fs_encrypted.h
 +++ b/libos/include/libos_fs_encrypted.h
 @@ -14,6 +14,7 @@
@@ -53,7 +53,7 @@ index 3584a77..143020d 100644
      pf_context_t* pf;
      PAL_HANDLE pal_handle;
 diff --git a/libos/include/libos_vma.h b/libos/include/libos_vma.h
-index 152fd36..2f12615 100644
+index 152fd364..2f126158 100644
 --- a/libos/include/libos_vma.h
 +++ b/libos/include/libos_vma.h
 @@ -132,6 +132,7 @@ int lookup_vma(void* addr, struct libos_vma_info* vma_info);
@@ -80,7 +80,7 @@ index 152fd36..2f12615 100644
  void debug_print_all_vmas(void);
  
 diff --git a/libos/src/bookkeep/libos_signal.c b/libos/src/bookkeep/libos_signal.c
-index 105510c..b84bba4 100644
+index 105510c9..b84bba4b 100644
 --- a/libos/src/bookkeep/libos_signal.c
 +++ b/libos/src/bookkeep/libos_signal.c
 @@ -369,7 +369,18 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
@@ -118,7 +118,7 @@ index 105510c..b84bba4 100644
              info.si_signo = SIGSEGV;
              info.si_code = SEGV_ACCERR;
 diff --git a/libos/src/bookkeep/libos_vma.c b/libos/src/bookkeep/libos_vma.c
-index 45be8ac..48ae0c4 100644
+index 45be8ac0..bcd78b73 100644
 --- a/libos/src/bookkeep/libos_vma.c
 +++ b/libos/src/bookkeep/libos_vma.c
 @@ -1419,6 +1419,29 @@ bool is_in_adjacent_user_vmas(const void* addr, size_t length, int prot) {
@@ -151,7 +151,7 @@ index 45be8ac..48ae0c4 100644
  static size_t dump_vmas_with_buf(struct libos_vma_info* infos, size_t max_count,
                                   uintptr_t begin, uintptr_t end,
                                   bool (*vma_filter)(struct libos_vma* vma, void* arg), void* arg) {
-@@ -1671,27 +1694,44 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
+@@ -1671,53 +1694,101 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
      return true;
  }
  
@@ -168,6 +168,10 @@ index 45be8ac..48ae0c4 100644
 -    uintptr_t read_end = (uintptr_t)vma_info->addr + vma_info->valid_length;
 -    assert(IS_ALLOC_ALIGNED(read_begin));
 -    assert(IS_ALLOC_ALIGNED(read_end));
+-
+-    size_t size = read_end - read_begin;
+-    size_t read = 0;
+-    file_off_t pos = (file_off_t)vma_info->file_offset;
 +
 +    /* Only the intersection of the VMA's valid part with the range the write
 +     * changed is reloaded. Reloading the whole mapping on every write would keep
@@ -187,24 +191,86 @@ index 45be8ac..48ae0c4 100644
 +    /* The protection change operates on whole pages; the copy itself is exact. */
 +    uintptr_t prot_begin = ALLOC_ALIGN_DOWN(read_begin);
 +    uintptr_t prot_end = ALLOC_ALIGN_UP(read_end);
- 
-     size_t size = read_end - read_begin;
-     size_t read = 0;
--    file_off_t pos = (file_off_t)vma_info->file_offset;
++
 +    file_off_t pos = (file_off_t)copy_begin;
      pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(vma_info->prot, vma_info->flags);
      pal_prot_flags_t pal_prot_writable = pal_prot | PAL_PROT_WRITE;
  
++    /* The file contents are not read into the mapping directly. A read through
++     * the filesystem layers (decryption included) is slow, and while it runs
++     * into the mapping, a concurrent reader of the mapping samples the page
++     * mid-copy: part old contents, part new. Instead, each page slice is first
++     * read into a bounce buffer, where the slow read is invisible to mapping
++     * readers (they keep seeing the previous, whole contents), and then
++     * published into the mapping with a single memory copy. A page is then
++     * under copy only for the duration of one memory copy of at most a page,
++     * the same exposure as a Linux write publishing into the page cache; in
++     * particular, a reader that verifies a whole page twice in a row cannot
++     * find it torn both times, because its own first verification pass over
++     * the page takes longer than the copy that publishes it. */
++    uint8_t* bounce = malloc(PAGE_SIZE);
++    if (!bounce)
++        return -ENOMEM;
++
      if (pal_prot != pal_prot_writable) {
          /* make the area writable so that it can be reloaded */
 -        ret = PalVirtualMemoryProtect((void*)read_begin, size, pal_prot_writable);
+-        if (ret < 0)
 +        ret = PalVirtualMemoryProtect((void*)prot_begin, prot_end - prot_begin,
 +                                      pal_prot_writable);
-         if (ret < 0)
++        if (ret < 0) {
++            free(bounce);
              return pal_to_unix_errno(ret);
++        }
      }
-@@ -1717,7 +1757,8 @@ static int reload_vma(struct libos_vma_info* vma_info) {
+ 
+-    while (read < size) {
+-        size_t to_read = size - read;
+-        ssize_t count = file->fs->fs_ops->read(file, (void*)(read_begin + read), to_read, &pos);
+-        if (count < 0) {
+-            if (count == -EINTR || count == -EAGAIN) {
+-                continue;
++    ret = 0;
++    uintptr_t cur = read_begin;
++    while (cur < read_end) {
++        uintptr_t slice_end = MIN(read_end, ALLOC_ALIGN_UP(cur + 1));
++        size_t slice_size = slice_end - cur;
++        size_t got = 0;
++        while (got < slice_size) {
++            ssize_t count = file->fs->fs_ops->read(file, bounce + got, slice_size - got,
++                                                   &pos);
++            if (count < 0) {
++                if (count == -EINTR || count == -EAGAIN) {
++                    continue;
++                }
++                ret = count;
++                goto out;
++            } else if (count == 0) {
++                /* it's possible that the underlying file contents do not cover the whole
++                 * VMA region */
++                break;
+             }
+-            ret = count;
+-            goto out;
+-        } else if (count == 0) {
+-            /* it's possible that the underlying file contents do not cover the whole VMA region */
+-            break;
++            assert((size_t)count <= slice_size - got);
++            got += count;
+         }
+-        assert((size_t)count <= to_read);
+-        read += count;
++
++        /* Publish this slice in a single copy (see the comment above). */
++        memcpy((void*)cur, bounce, got);
++        if (got < slice_size)
++            break;
++        cur = slice_end;
+     }
+ 
+-    ret = 0;
  out:
++    free(bounce);
      if (pal_prot != pal_prot_writable) {
          /* the area was made writable above; restore the original permissions */
 -        int protect_ret = PalVirtualMemoryProtect((void*)read_begin, size, pal_prot);
@@ -213,7 +279,7 @@ index 45be8ac..48ae0c4 100644
          if (protect_ret < 0) {
              log_error("restore original permissions failed: %s", pal_strerror(protect_ret));
              BUG();
-@@ -1733,7 +1774,8 @@ out:
+@@ -1733,7 +1804,8 @@ out:
   * `mmap(MAP_FIXED_NOREPLACE)` and `msync()`) via the `msync` callback, so blindly reloading the VMA
   * contents on e.g. `munmap()` can be inefficient (but unmapping file-backed memory regions
   * shouldn't be a frequent operation). */
@@ -223,7 +289,7 @@ index 45be8ac..48ae0c4 100644
      struct libos_vma_info* vma_infos;
      size_t count;
  
-@@ -1743,7 +1785,7 @@ static int reload_mmaped_from_file_handle(struct libos_handle* hdl) {
+@@ -1743,7 +1815,7 @@ static int reload_mmaped_from_file_handle(struct libos_handle* hdl) {
          return ret;
  
      for (size_t i = 0; i < count; i++) {
@@ -232,7 +298,7 @@ index 45be8ac..48ae0c4 100644
          if (ret < 0)
              goto out;
      }
-@@ -1851,6 +1893,106 @@ out:
+@@ -1851,6 +1923,106 @@ out:
      return ret;
  }
  
@@ -339,7 +405,7 @@ index 45be8ac..48ae0c4 100644
  static bool vma_filter_needs_msync(struct libos_vma* vma, void* arg) {
      assert(spinlock_is_locked(&vma_tree_lock));
  
-@@ -1900,8 +2042,14 @@ static int msync_all(uintptr_t begin, uintptr_t end, struct libos_handle* hdl) {
+@@ -1900,8 +2072,14 @@ static int msync_all(uintptr_t begin, uintptr_t end, struct libos_handle* hdl) {
          assert(IS_ALLOC_ALIGNED(msync_begin));
          assert(IS_ALLOC_ALIGNED(msync_end));
  
@@ -355,7 +421,7 @@ index 45be8ac..48ae0c4 100644
          if (ret < 0)
              goto out;
      }
-@@ -1921,18 +2069,44 @@ int msync_handle(struct libos_handle* hdl) {
+@@ -1921,18 +2099,44 @@ int msync_handle(struct libos_handle* hdl) {
  }
  
  void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
@@ -402,7 +468,7 @@ index 45be8ac..48ae0c4 100644
      int refresh_ret = prot_refresh_mmaped_from_file_handle(hdl, new_file_size);
      if (refresh_ret < 0) {
          log_error("refreshing page protections of mmapped regions of file failed: %s",
-@@ -1940,14 +2114,18 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
+@@ -1940,14 +2144,18 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
          BUG();
      }
  
@@ -424,7 +490,7 @@ index 45be8ac..48ae0c4 100644
  
  BEGIN_CP_FUNC(vma) {
 diff --git a/libos/src/fs/chroot/encrypted.c b/libos/src/fs/chroot/encrypted.c
-index 4330073..6601290 100644
+index 43300732..6601290f 100644
 --- a/libos/src/fs/chroot/encrypted.c
 +++ b/libos/src/fs/chroot/encrypted.c
 @@ -512,7 +512,8 @@ static ssize_t chroot_encrypted_write(struct libos_handle* hdl, const void* buf,
@@ -448,7 +514,7 @@ index 4330073..6601290 100644
  }
  
 diff --git a/libos/src/fs/chroot/fs.c b/libos/src/fs/chroot/fs.c
-index be40b41..ee1b210 100644
+index be40b41a..ee1b210c 100644
 --- a/libos/src/fs/chroot/fs.c
 +++ b/libos/src/fs/chroot/fs.c
 @@ -720,7 +720,8 @@ static ssize_t chroot_write(struct libos_handle* hdl, const void* buf, size_t co
@@ -462,7 +528,7 @@ index be40b41..ee1b210 100644
  }
  
 diff --git a/libos/src/fs/libos_dcache.c b/libos/src/fs/libos_dcache.c
-index e1b5937..81305cf 100644
+index e1b59376..81305cf7 100644
 --- a/libos/src/fs/libos_dcache.c
 +++ b/libos/src/fs/libos_dcache.c
 @@ -424,6 +424,12 @@ struct libos_inode* get_new_inode(struct libos_mount* mount, mode_t type, mode_t
@@ -498,7 +564,7 @@ index e1b5937..81305cf 100644
          assert(inode->data);
          CP_REBASE(inode->data);
 diff --git a/libos/src/fs/libos_fs_encrypted.c b/libos/src/fs/libos_fs_encrypted.c
-index 47e7847..bc95a28 100644
+index 47e78471..bc95a28f 100644
 --- a/libos/src/fs/libos_fs_encrypted.c
 +++ b/libos/src/fs/libos_fs_encrypted.c
 @@ -502,8 +502,14 @@ static int encrypted_file_alloc(const char* uri, struct libos_encrypted_files_ke
@@ -594,7 +660,7 @@ index 47e7847..bc95a28 100644
      free(new_uri_copy);
      return ret;
 diff --git a/libos/src/fs/libos_fs_util.c b/libos/src/fs/libos_fs_util.c
-index ac5fbfe..b10e1cc 100644
+index ac5fbfee..b10e1ccd 100644
 --- a/libos/src/fs/libos_fs_util.c
 +++ b/libos/src/fs/libos_fs_util.c
 @@ -270,6 +270,7 @@ int generic_truncate(struct libos_handle* hdl, file_off_t size) {
@@ -607,7 +673,7 @@ index ac5fbfe..b10e1cc 100644
      return 0;
  }
 diff --git a/libos/src/fs/libos_page_cache.c b/libos/src/fs/libos_page_cache.c
-index 1403df6..ed1006a 100644
+index 1403df6c..ed1006a4 100644
 --- a/libos/src/fs/libos_page_cache.c
 +++ b/libos/src/fs/libos_page_cache.c
 @@ -186,6 +186,29 @@ static void entry_free_locked(struct page_cache_entry* entry) {
@@ -687,7 +753,7 @@ index 1403df6..ed1006a 100644
                  uint64_t to = MIN(end, page_end);
                  if (to_pages) {
 diff --git a/libos/src/fs/tmpfs/fs.c b/libos/src/fs/tmpfs/fs.c
-index 2fd00cf..a3143bf 100644
+index 2fd00cf3..a3143bff 100644
 --- a/libos/src/fs/tmpfs/fs.c
 +++ b/libos/src/fs/tmpfs/fs.c
 @@ -275,7 +275,8 @@ static ssize_t tmpfs_write(struct libos_handle* hdl, const void* buf, size_t siz
@@ -711,7 +777,7 @@ index 2fd00cf..a3143bf 100644
  }
  
 diff --git a/libos/src/sys/libos_mmap.c b/libos/src/sys/libos_mmap.c
-index cfd8140..d43eaee 100644
+index cfd8140f..d43eaee4 100644
 --- a/libos/src/sys/libos_mmap.c
 +++ b/libos/src/sys/libos_mmap.c
 @@ -563,7 +563,12 @@ long libos_syscall_msync(unsigned long start, size_t len_orig, int flags) {
