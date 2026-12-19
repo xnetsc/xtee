@@ -65,10 +65,11 @@ jobs:
           cp "$XTEE_RELEASE_TEST_DIR/trust.json" releaseproof/wire/trust.json
           go test -v -count=1 -run 'Test(ProverCompatibility|ReleaseLogin|ReleasePeerPolicy)$' ./releaseproof ./internal/appclient ./internal/ratlsboot
           go build -o "$RUNNER_TEMP/e2e-appclient" ./tools/e2e-appclient
-          if "$RUNNER_TEMP/e2e-appclient" -base http://example.invalid -note x -user test -expect 01 2>"$RUNNER_TEMP/error"; then
+          if "$RUNNER_TEMP/e2e-appclient" -base https://example.invalid -mint https://example.invalid/token -note x -user test -expect 01 2>"$RUNNER_TEMP/error"; then
             exit 1
           fi
-          grep -F "invalid registry configuration" "$RUNNER_TEMP/error"
+          cat "$RUNNER_TEMP/error"
+          grep -Fq "invalid registry configuration" "$RUNNER_TEMP/error"
       - name: Check the finalize hook and contract record
         run: |
           export XTEE_RELEASE_DIR="$RUNNER_TEMP/finalize"
