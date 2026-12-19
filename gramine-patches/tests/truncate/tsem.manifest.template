@@ -1,0 +1,48 @@
+# Manifest for the truncate/mmap semantics comparison tests (see README.md
+# in this directory).
+#
+# Render with the patched Gramine's manifest tool, e.g.:
+#   gramine-manifest -Dentrypoint=tsem \
+#       -Dexecdir=<dir with tsem> tsem.manifest.template tsem.manifest
+# For SGX, sign afterwards with gramine-sgx-sign as usual.
+#
+# The SGX1 comparison leg renders the same manifest with sgx.edmm_enable
+# and sgx.use_exinfo set to false (the rendered lines read "edmm_enable"
+# and "use_exinfo" under the [sgx] table): the page cache then stays off
+# and the emulated mapping path is exercised. With patch 0004 applied, the
+# EDMM leg must agree with native Linux on every case. The SGX1 leg must
+# agree on every case except beyond-eof-read-sigbus and
+# beyond-eof-write-sigbus: under SGX1 the PAL cannot revoke access to a
+# committed page (PalVirtualMemoryProtect is a no-op there and enclave
+# memory cannot be unmapped), so a touch past the truncated end of file
+# generates no fault and no signal can be delivered for it.
+
+libos.entrypoint = "{{ entrypoint }}"
+
+loader.env.LD_LIBRARY_PATH = "/lib"
+loader.insecure__use_cmdline_argv = true
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir(libc) }}" },
+  { path = "/{{ entrypoint }}", uri = "file:{{ execdir }}/{{ entrypoint }}" },
+  { type = "encrypted", path = "/tmp_enc", uri = "file:tmp_enc", key_name = "tsem_test_key" },
+]
+
+# Test-only key provision so the same manifest runs in direct mode (where no
+# enclave keys exist) and on SGX. Never use insecure keys outside tests.
+fs.insecure__keys.tsem_test_key = "00112233445566778899aabbccddeeff"
+
+libos.page_cache_pages = 64
+
+sgx.enclave_size = "256M"
+# 16, not the usual 4: with EDMM off (the SGX1 leg) the thread slots are
+# fixed at enclave init, and LibOS init itself needs more than 4.
+sgx.max_threads = 16
+sgx.debug = true
+sgx.edmm_enable = true
+sgx.use_exinfo = true
+
+sgx.trusted_files = [
+  "file:{{ gramine.runtimedir(libc) }}/",
+  "file:{{ execdir }}/{{ entrypoint }}",
+]

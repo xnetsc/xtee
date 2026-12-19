@@ -1,0 +1,730 @@
+diff --git a/libos/include/libos_fs.h b/libos/include/libos_fs.h
+index a6fecbb..800fdc2 100644
+--- a/libos/include/libos_fs.h
++++ b/libos/include/libos_fs.h
+@@ -336,6 +336,14 @@ struct libos_inode {
+     uint64_t num_mmapped;
+ 
+     struct libos_lock lock;
++
++    /* Serializes `refresh_mappings_on_file()` for this inode: refreshing a file's
++     * mappings rewrites their contents and page protections, which must not interleave
++     * with another refresh of the same file (e.g. a `write` reload racing a `truncate`
++     * protection refresh would copy file contents into pages whose writability the
++     * other refresh just revoked). */
++    struct libos_lock refresh_lock;
++
+     refcount_t ref_count;
+ };
+ 
+diff --git a/libos/include/libos_fs_encrypted.h b/libos/include/libos_fs_encrypted.h
+index 3584a77..143020d 100644
+--- a/libos/include/libos_fs_encrypted.h
++++ b/libos/include/libos_fs_encrypted.h
+@@ -14,6 +14,7 @@
+ 
+ #include <stddef.h>
+ 
++#include "libos_lock.h"
+ #include "libos_types.h"
+ #include "list.h"
+ #include "pal.h"
+@@ -43,14 +44,20 @@ struct libos_encrypted_files_key {
+  * Represents a specific encrypted file. The file is open as long as `use_count` is greater than 0.
+  * Note that the file can be open and closed multiple times before it's destroyed.
+  *
+- * Operations on a single `libos_encrypted_file` are NOT thread-safe, it is intended to be protected
+- * by a lock.
++ * The protected-files context (`pf`) is NOT thread-safe: every operation on it must be
++ * serialized. The operation wrappers in libos_fs_encrypted.c take `lock` around their
++ * protected-files calls, so all callers are serialized on the file itself, whether or not
++ * they hold any other lock (in particular, the page cache operates on files without
++ * holding the inode lock).
+  */
+ struct libos_encrypted_file {
+     size_t use_count;
+     char* uri;
+     struct libos_encrypted_files_key* key;
+ 
++    /* Serializes operations on `pf` (see the note above). */
++    struct libos_lock lock;
++
+     /* `pf` and `pal_handle` are non-null as long as `use_count` is greater than 0 */
+     pf_context_t* pf;
+     PAL_HANDLE pal_handle;
+diff --git a/libos/include/libos_vma.h b/libos/include/libos_vma.h
+index 152fd36..2f12615 100644
+--- a/libos/include/libos_vma.h
++++ b/libos/include/libos_vma.h
+@@ -132,6 +132,7 @@ int lookup_vma(void* addr, struct libos_vma_info* vma_info);
+ /* Returns true if the whole range [`addr`, `addr` + `length`) is mapped as user memory and allows
+  * for `prot` type of access. */
+ bool is_in_adjacent_user_vmas(const void* addr, size_t length, int prot);
++bool is_in_adjacent_user_vmas_full_range(const void* addr, size_t length, int prot);
+ 
+ /*
+  * Dumps all non-internal and mapped VMAs.
+@@ -157,9 +158,12 @@ int msync_range(uintptr_t begin, uintptr_t end);
+ int msync_handle(struct libos_handle* hdl);
+ 
+ /* Refresh page protections and optionally reload file contents of file mappings of `hdl`. Reloading
+- * of file contents is performed by reading data from `hdl` and only on MAP_SHARED mappings. */
++ * of file contents is performed by reading data from `hdl` and only on MAP_SHARED mappings.
++ * The reload covers only the file range [`reload_begin`, `reload_end`) (the range the
++ * triggering write changed); the range is ignored when `reload_file_contents` is false. */
+ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
+-                              bool reload_file_contents);
++                              bool reload_file_contents, uint64_t reload_begin,
++                              uint64_t reload_end);
+ 
+ void debug_print_all_vmas(void);
+ 
+diff --git a/libos/src/bookkeep/libos_signal.c b/libos/src/bookkeep/libos_signal.c
+index 105510c..b84bba4 100644
+--- a/libos/src/bookkeep/libos_signal.c
++++ b/libos/src/bookkeep/libos_signal.c
+@@ -369,7 +369,18 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
+              * there) is SIGBUS, like on Linux. */
+             info.si_signo = SIGBUS;
+             info.si_code = BUS_ADRERR;
+-        } else if (file && file->type == TYPE_CHROOT) {
++        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
++                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
++            /* Cache-managed mappings keep their full valid length, so the EOF check
++             * below cannot fire for them; the cache knows the file's current size.
++             * This check must precede the file-type check below: a cache-managed
++             * mapping of an encrypted file has a handle of a type listed there, and
++             * that check would misclassify the fault as SIGSEGV. A fault on a page
++             * beyond the current end of file is SIGBUS, like on Linux. */
++            info.si_signo = SIGBUS;
++            info.si_code = BUS_ADRERR;
++        } else if (file && (file->type == TYPE_CHROOT || file->type == TYPE_CHROOT_ENCRYPTED
++                            || file->type == TYPE_TMPFS || file->type == TYPE_SHM)) {
+             /* If the mapping exceeds end of a file then return a SIGBUS. */
+             uintptr_t eof_in_vma = (uintptr_t)vma_info.addr + vma_info.valid_length;
+             if (addr >= eof_in_vma) {
+@@ -379,13 +390,6 @@ static void memfault_upcall(bool is_in_pal, uintptr_t addr, PAL_CONTEXT* context
+                 info.si_signo = SIGSEGV;
+                 info.si_code = SEGV_ACCERR;
+             }
+-        } else if (file && (vma_info.flags & VMA_PAGECACHE) &&
+-                   page_cache_addr_beyond_eof(file, &vma_info, addr)) {
+-            /* Cache-managed mappings keep their full valid length, so the EOF check
+-             * above cannot fire for them; the cache knows the file's current size.
+-             * A fault on a page beyond it is SIGBUS, like on Linux. */
+-            info.si_signo = SIGBUS;
+-            info.si_code = BUS_ADRERR;
+         } else {
+             info.si_signo = SIGSEGV;
+             info.si_code = SEGV_ACCERR;
+diff --git a/libos/src/bookkeep/libos_vma.c b/libos/src/bookkeep/libos_vma.c
+index 45be8ac..48ae0c4 100644
+--- a/libos/src/bookkeep/libos_vma.c
++++ b/libos/src/bookkeep/libos_vma.c
+@@ -1419,6 +1419,29 @@ bool is_in_adjacent_user_vmas(const void* addr, size_t length, int prot) {
+     return is_continuous && ctx.is_ok;
+ }
+ 
++/* Same as `is_in_adjacent_user_vmas`, but the whole extent of each VMA counts as
++ * covering the range, including a part past the VMA's current valid end (e.g. pages
++ * of a file mapping that are past the file's current end of file after a truncate).
++ * For callers whose Linux counterpart validates the range against the mappings
++ * themselves, not against the current file size (msync). */
++bool is_in_adjacent_user_vmas_full_range(const void* addr, size_t length, int prot) {
++    uintptr_t begin = (uintptr_t)addr;
++    uintptr_t end = begin + length;
++    assert(begin <= end);
++
++    struct adj_visitor_ctx ctx = {
++        .prot = prot,
++        .is_ok = true,
++    };
++
++    spinlock_lock(&vma_tree_lock);
++    bool is_continuous = _traverse_vmas_in_range(begin, end, /*use_only_valid_part=*/false,
++                                                 adj_visitor, &ctx);
++    spinlock_unlock(&vma_tree_lock);
++
++    return is_continuous && ctx.is_ok;
++}
++
+ static size_t dump_vmas_with_buf(struct libos_vma_info* infos, size_t max_count,
+                                  uintptr_t begin, uintptr_t end,
+                                  bool (*vma_filter)(struct libos_vma* vma, void* arg), void* arg) {
+@@ -1671,27 +1694,44 @@ static bool vma_filter_needs_reload(struct libos_vma* vma, void* arg) {
+     return true;
+ }
+ 
+-static int reload_vma(struct libos_vma_info* vma_info) {
++static int reload_vma(struct libos_vma_info* vma_info, uint64_t reload_begin,
++                      uint64_t reload_end) {
+     int ret;
+     struct libos_handle* file = vma_info->file;
+     assert(file && file->fs && file->fs->fs_ops && file->fs->fs_ops->read);
+ 
+     /* NOTE: Unfortunately there's a data race here: the memory can be unmapped, or remapped, by
+      * another thread by the time we get to `read`. */
+-    uintptr_t read_begin = (uintptr_t)vma_info->addr;
+-    uintptr_t read_end = (uintptr_t)vma_info->addr + vma_info->valid_length;
+-    assert(IS_ALLOC_ALIGNED(read_begin));
+-    assert(IS_ALLOC_ALIGNED(read_end));
++
++    /* Only the intersection of the VMA's valid part with the range the write
++     * changed is reloaded. Reloading the whole mapping on every write would keep
++     * every page of the mapping almost permanently under re-copy under write
++     * traffic, so a concurrent reader of the mapping would routinely catch pages
++     * mid-copy (torn between the old and the new contents); on Linux a page is
++     * under copy only while its own write is being published. */
++    uint64_t vma_file_begin = vma_info->file_offset;
++    uint64_t vma_file_end = vma_file_begin + vma_info->valid_length;
++    uint64_t copy_begin = MAX(vma_file_begin, reload_begin);
++    uint64_t copy_end = MIN(vma_file_end, reload_end);
++    if (copy_begin >= copy_end)
++        return 0;
++
++    uintptr_t read_begin = (uintptr_t)vma_info->addr + (copy_begin - vma_file_begin);
++    uintptr_t read_end = (uintptr_t)vma_info->addr + (copy_end - vma_file_begin);
++    /* The protection change operates on whole pages; the copy itself is exact. */
++    uintptr_t prot_begin = ALLOC_ALIGN_DOWN(read_begin);
++    uintptr_t prot_end = ALLOC_ALIGN_UP(read_end);
+ 
+     size_t size = read_end - read_begin;
+     size_t read = 0;
+-    file_off_t pos = (file_off_t)vma_info->file_offset;
++    file_off_t pos = (file_off_t)copy_begin;
+     pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(vma_info->prot, vma_info->flags);
+     pal_prot_flags_t pal_prot_writable = pal_prot | PAL_PROT_WRITE;
+ 
+     if (pal_prot != pal_prot_writable) {
+         /* make the area writable so that it can be reloaded */
+-        ret = PalVirtualMemoryProtect((void*)read_begin, size, pal_prot_writable);
++        ret = PalVirtualMemoryProtect((void*)prot_begin, prot_end - prot_begin,
++                                      pal_prot_writable);
+         if (ret < 0)
+             return pal_to_unix_errno(ret);
+     }
+@@ -1717,7 +1757,8 @@ static int reload_vma(struct libos_vma_info* vma_info) {
+ out:
+     if (pal_prot != pal_prot_writable) {
+         /* the area was made writable above; restore the original permissions */
+-        int protect_ret = PalVirtualMemoryProtect((void*)read_begin, size, pal_prot);
++        int protect_ret = PalVirtualMemoryProtect((void*)prot_begin, prot_end - prot_begin,
++                                                  pal_prot);
+         if (protect_ret < 0) {
+             log_error("restore original permissions failed: %s", pal_strerror(protect_ret));
+             BUG();
+@@ -1733,7 +1774,8 @@ out:
+  * `mmap(MAP_FIXED_NOREPLACE)` and `msync()`) via the `msync` callback, so blindly reloading the VMA
+  * contents on e.g. `munmap()` can be inefficient (but unmapping file-backed memory regions
+  * shouldn't be a frequent operation). */
+-static int reload_mmaped_from_file_handle(struct libos_handle* hdl) {
++static int reload_mmaped_from_file_handle(struct libos_handle* hdl, uint64_t reload_begin,
++                                          uint64_t reload_end) {
+     struct libos_vma_info* vma_infos;
+     size_t count;
+ 
+@@ -1743,7 +1785,7 @@ static int reload_mmaped_from_file_handle(struct libos_handle* hdl) {
+         return ret;
+ 
+     for (size_t i = 0; i < count; i++) {
+-        ret = reload_vma(&vma_infos[i]);
++        ret = reload_vma(&vma_infos[i], reload_begin, reload_end);
+         if (ret < 0)
+             goto out;
+     }
+@@ -1851,6 +1893,106 @@ out:
+     return ret;
+ }
+ 
++struct zero_dropped_range_args {
++    struct libos_handle* hdl;
++    size_t file_size;
++};
++
++static bool vma_filter_needs_zeroing(struct libos_vma* vma, void* arg) {
++    assert(spinlock_is_locked(&vma_tree_lock));
++
++    struct zero_dropped_range_args* args = arg;
++
++    /* Page-cache-managed and trusted-page VMAs enforce the end of file per page and
++     * handle dropped contents themselves; private mappings are copies whose stored
++     * content is the mapping's own (Linux copy-on-write semantics), so only shared
++     * emulated mappings are zeroed here. */
++    if (vma->flags & (VMA_UNMAPPED | VMA_INTERNAL | VMA_PAGECACHE | MAP_ANONYMOUS
++                      | MAP_PRIVATE))
++        return false;
++
++    if (vma->trusted_page)
++        return false;
++
++    assert(vma->file);
++
++    if (!vma->file->inode || vma->file->inode != args->hdl->inode)
++        return false;
++
++    return true;
++}
++
++/* Zero the part of a shared emulated mapping that a truncate dropped, i.e. the
++ * currently accessible range at or past the new end of file. On Linux the dropped
++ * pages are discarded: the tail of the partial page at the new end of file reads as
++ * zeros, and if the file grows again the regrown range reads as zeros, never as the
++ * pre-truncate contents. The emulated mapping keeps its own copy of the contents,
++ * so the copy must be zeroed explicitly. Pages already revoked by an earlier
++ * truncate are not touched (their contents cannot be observed, and they were
++ * zeroed when they were dropped). */
++static int zero_dropped_range_vma(struct libos_vma_info* vma_info, size_t file_size) {
++    if (file_size >= vma_info->file_offset + vma_info->length)
++        return 0; /* the whole VMA is within the file */
++
++    uintptr_t zero_begin = (uintptr_t)vma_info->addr;
++    if (file_size > vma_info->file_offset)
++        zero_begin += file_size - vma_info->file_offset;
++    uintptr_t zero_end = (uintptr_t)vma_info->addr + vma_info->valid_length;
++    if (zero_begin >= zero_end)
++        return 0;
++
++    pal_prot_flags_t pal_prot = LINUX_PROT_TO_PAL(vma_info->prot, vma_info->flags);
++    pal_prot_flags_t pal_prot_writable = pal_prot | PAL_PROT_WRITE;
++
++    int ret = 0;
++    if (pal_prot != pal_prot_writable) {
++        ret = PalVirtualMemoryProtect((void*)zero_begin, zero_end - zero_begin,
++                                      pal_prot_writable);
++        if (ret < 0)
++            return pal_to_unix_errno(ret);
++    }
++
++    memset((void*)zero_begin, 0, zero_end - zero_begin);
++
++    if (pal_prot != pal_prot_writable) {
++        /* The protection refresh that follows in `refresh_mappings_on_file` derives
++         * the final protections from the new file size; restoring the VMA's own
++         * protection here is only the interim state until it runs. */
++        int protect_ret = PalVirtualMemoryProtect((void*)zero_begin, zero_end - zero_begin,
++                                                  pal_prot);
++        if (protect_ret < 0) {
++            log_error("restore original permissions failed: %s", pal_strerror(protect_ret));
++            BUG();
++        }
++    }
++
++    return ret;
++}
++
++static int zero_dropped_range_mmaped_from_file_handle(struct libos_handle* hdl,
++                                                      size_t file_size) {
++    struct libos_vma_info* vma_infos;
++    size_t count;
++
++    struct zero_dropped_range_args args = { .hdl = hdl, .file_size = file_size };
++
++    int ret = dump_vmas(&vma_infos, &count, /*begin=*/0, /*end=*/UINTPTR_MAX,
++                        vma_filter_needs_zeroing, &args);
++    if (ret < 0)
++        return ret;
++
++    for (size_t i = 0; i < count; i++) {
++        ret = zero_dropped_range_vma(&vma_infos[i], file_size);
++        if (ret < 0)
++            goto out;
++    }
++
++    ret = 0;
++out:
++    free_vma_info_array(vma_infos, count);
++    return ret;
++}
++
+ static bool vma_filter_needs_msync(struct libos_vma* vma, void* arg) {
+     assert(spinlock_is_locked(&vma_tree_lock));
+ 
+@@ -1900,8 +2042,14 @@ static int msync_all(uintptr_t begin, uintptr_t end, struct libos_handle* hdl) {
+         assert(IS_ALLOC_ALIGNED(msync_begin));
+         assert(IS_ALLOC_ALIGNED(msync_end));
+ 
++        /* The fs msync op takes the file offset of the first byte it is given;
++         * for a range starting inside the VMA that is the VMA's own offset plus
++         * the distance from the VMA's start (passing the VMA's offset unchanged
++         * writes a partial range back at the start of the VMA's file range). */
+         ret = file->fs->fs_ops->msync(file, (void*)msync_begin, msync_end - msync_begin,
+-                                      vma_info->prot, vma_info->flags, vma_info->file_offset);
++                                      vma_info->prot, vma_info->flags,
++                                      vma_info->file_offset
++                                          + (msync_begin - (uintptr_t)vma_info->addr));
+         if (ret < 0)
+             goto out;
+     }
+@@ -1921,18 +2069,44 @@ int msync_handle(struct libos_handle* hdl) {
+ }
+ 
+ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
+-                              bool reload_file_contents) {
++                              bool reload_file_contents, uint64_t reload_begin,
++                              uint64_t reload_end) {
+     assert(hdl->type == TYPE_TMPFS || hdl->type == TYPE_SHM || hdl->type == TYPE_CHROOT
+                || hdl->type == TYPE_CHROOT_ENCRYPTED);
+ 
+-    if (__atomic_load_n(&hdl->inode->num_mmapped, __ATOMIC_ACQUIRE) == 0)
++    /* The steps below rewrite the contents and the page protections of the file's
++     * mappings (a reload first widens a mapping to writable, copies the file contents
++     * in, then restores the mapping's protection; a protection refresh revokes access
++     * to pages past the new end of file). Two refreshes of the same file must not run
++     * concurrently: one refresh restoring a mapping's protection (or revoking its
++     * past-EOF pages) while another is still copying into it makes the copy store into
++     * pages that are no longer writable. Serialize refreshes per inode. Note the lock
++     * is not the inode lock: the reload's file reads take the inode lock themselves. */
++    lock(&hdl->inode->refresh_lock);
++
++    if (__atomic_load_n(&hdl->inode->num_mmapped, __ATOMIC_ACQUIRE) == 0) {
++        unlock(&hdl->inode->refresh_lock);
+         return;
++    }
+ 
+     /* Page-cache-managed VMAs of this inode are not reloaded or re-protected by the
+      * generic logic below (their filters skip them): coherence is the cache's own
+      * property, and the only effect of a size change on them is EOF invalidation. */
+     page_cache_refresh_inode(hdl->inode, new_file_size);
+ 
++    if (!reload_file_contents) {
++        /* A truncate (the `reload_file_contents == false` callers) drops the file
++         * contents at or past the new size; shared emulated mappings hold their own
++         * copies and must drop them too, before the protection refresh below
++         * revokes access to the dropped range. */
++        int zero_ret = zero_dropped_range_mmaped_from_file_handle(hdl, new_file_size);
++        if (zero_ret < 0) {
++            log_error("zeroing dropped mmapped regions of file failed: %s",
++                      unix_strerror(zero_ret));
++            BUG();
++        }
++    }
++
+     int refresh_ret = prot_refresh_mmaped_from_file_handle(hdl, new_file_size);
+     if (refresh_ret < 0) {
+         log_error("refreshing page protections of mmapped regions of file failed: %s",
+@@ -1940,14 +2114,18 @@ void refresh_mappings_on_file(struct libos_handle* hdl, size_t new_file_size,
+         BUG();
+     }
+ 
+-    if (!reload_file_contents)
++    if (!reload_file_contents) {
++        unlock(&hdl->inode->refresh_lock);
+         return;
++    }
+ 
+-    int reload_ret = reload_mmaped_from_file_handle(hdl);
++    int reload_ret = reload_mmaped_from_file_handle(hdl, reload_begin, reload_end);
+     if (reload_ret < 0) {
+         log_error("reload mmapped regions of file failed: %s", unix_strerror(reload_ret));
+         BUG();
+     }
++
++    unlock(&hdl->inode->refresh_lock);
+ }
+ 
+ BEGIN_CP_FUNC(vma) {
+diff --git a/libos/src/fs/chroot/encrypted.c b/libos/src/fs/chroot/encrypted.c
+index 4330073..6601290 100644
+--- a/libos/src/fs/chroot/encrypted.c
++++ b/libos/src/fs/chroot/encrypted.c
+@@ -512,7 +512,8 @@ static ssize_t chroot_encrypted_write(struct libos_handle* hdl, const void* buf,
+     size_t new_size = hdl->inode->size;
+     unlock(&hdl->inode->lock);
+ 
+-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
++    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
++                             (uint64_t)actual_pos, (uint64_t)(actual_pos + actual_count));
+     return (ssize_t)actual_count;
+ }
+ 
+@@ -537,7 +538,8 @@ static int chroot_encrypted_truncate(struct libos_handle* hdl, file_off_t size)
+     hdl->inode->size = size;
+     unlock(&hdl->inode->lock);
+ 
+-    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false);
++    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false, /*reload_begin=*/0,
++                             /*reload_end=*/0);
+     return 0;
+ }
+ 
+diff --git a/libos/src/fs/chroot/fs.c b/libos/src/fs/chroot/fs.c
+index be40b41..ee1b210 100644
+--- a/libos/src/fs/chroot/fs.c
++++ b/libos/src/fs/chroot/fs.c
+@@ -720,7 +720,8 @@ static ssize_t chroot_write(struct libos_handle* hdl, const void* buf, size_t co
+         unlock(&hdl->inode->lock);
+     }
+ 
+-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
++    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
++                             (uint64_t)actual_pos, (uint64_t)(actual_pos + count));
+     return (ssize_t)count;
+ }
+ 
+diff --git a/libos/src/fs/libos_dcache.c b/libos/src/fs/libos_dcache.c
+index e1b5937..81305cf 100644
+--- a/libos/src/fs/libos_dcache.c
++++ b/libos/src/fs/libos_dcache.c
+@@ -424,6 +424,12 @@ struct libos_inode* get_new_inode(struct libos_mount* mount, mode_t type, mode_t
+         return NULL;
+     }
+ 
++    if (!create_lock(&inode->refresh_lock)) {
++        destroy_lock(&inode->lock);
++        free(inode);
++        return NULL;
++    }
++
+     inode->type = type;
+     inode->perm = perm;
+     inode->size = 0;
+@@ -461,6 +467,7 @@ void put_inode(struct libos_inode* inode) {
+ 
+         put_mount(inode->mount);
+ 
++        destroy_lock(&inode->refresh_lock);
+         destroy_lock(&inode->lock);
+         free(inode);
+     }
+@@ -747,6 +754,10 @@ BEGIN_RS_FUNC(inode) {
+         return -ENOMEM;
+     }
+ 
++    if (!create_lock(&inode->refresh_lock)) {
++        return -ENOMEM;
++    }
++
+     if (inode->fs->d_ops && inode->fs->d_ops->irestore) {
+         assert(inode->data);
+         CP_REBASE(inode->data);
+diff --git a/libos/src/fs/libos_fs_encrypted.c b/libos/src/fs/libos_fs_encrypted.c
+index 47e7847..bc95a28 100644
+--- a/libos/src/fs/libos_fs_encrypted.c
++++ b/libos/src/fs/libos_fs_encrypted.c
+@@ -502,8 +502,14 @@ static int encrypted_file_alloc(const char* uri, struct libos_encrypted_files_ke
+     if (!enc)
+         return -ENOMEM;
+ 
++    if (!create_lock(&enc->lock)) {
++        free(enc);
++        return -ENOMEM;
++    }
++
+     enc->uri = strdup(uri);
+     if (!enc->uri) {
++        destroy_lock(&enc->lock);
+         free(enc);
+         return -ENOMEM;
+     }
+@@ -559,6 +565,7 @@ void encrypted_file_destroy(struct libos_encrypted_file* enc) {
+     assert(!enc->pf);
+     assert(!enc->pal_handle);
+     assert(!enc->recovery_file_pal_handle);
++    destroy_lock(&enc->lock);
+     free(enc->uri);
+     free(enc);
+ }
+@@ -590,7 +597,9 @@ void encrypted_file_put(struct libos_encrypted_file* enc) {
+ int encrypted_file_flush(struct libos_encrypted_file* enc) {
+     assert(enc->pf);
+ 
++    lock(&enc->lock);
+     pf_status_t pfs = pf_flush(enc->pf);
++    unlock(&enc->lock);
+     if (PF_FAILURE(pfs)) {
+         log_warning("pf_flush failed: %s", pf_strerror(pfs));
+         return -EACCES;
+@@ -608,7 +617,9 @@ int encrypted_file_read(struct libos_encrypted_file* enc, void* buf, size_t buf_
+         return -EOVERFLOW;
+ 
+     size_t count;
++    lock(&enc->lock);
+     pf_status_t pfs = pf_read(enc->pf, offset, buf_size, buf, &count);
++    unlock(&enc->lock);
+     if (PF_FAILURE(pfs)) {
+         log_warning("pf_read failed: %s", pf_strerror(pfs));
+         return -EACCES;
+@@ -626,7 +637,9 @@ int encrypted_file_write(struct libos_encrypted_file* enc, const void* buf, size
+     if (OVERFLOWS(uint64_t, offset))
+         return -EOVERFLOW;
+ 
++    lock(&enc->lock);
+     pf_status_t pfs = pf_write(enc->pf, offset, buf_size, buf);
++    unlock(&enc->lock);
+     if (PF_FAILURE(pfs)) {
+         log_warning("pf_write failed: %s", pf_strerror(pfs));
+         return -EACCES;
+@@ -640,7 +653,9 @@ int encrypted_file_get_size(struct libos_encrypted_file* enc, file_off_t* out_si
+     assert(enc->pf);
+ 
+     uint64_t size;
++    lock(&enc->lock);
+     pf_status_t pfs = pf_get_size(enc->pf, &size);
++    unlock(&enc->lock);
+     if (PF_FAILURE(pfs)) {
+         log_warning("pf_get_size failed: %s", pf_strerror(pfs));
+         return -EACCES;
+@@ -659,7 +674,9 @@ int encrypted_file_set_size(struct libos_encrypted_file* enc, file_off_t size) {
+     if (OVERFLOWS(uint64_t, size))
+         return -EOVERFLOW;
+ 
++    lock(&enc->lock);
+     pf_status_t pfs = pf_set_size(enc->pf, size);
++    unlock(&enc->lock);
+     if (PF_FAILURE(pfs)) {
+         log_warning("pf_set_size failed: %s", pf_strerror(pfs));
+         return -EACCES;
+@@ -677,6 +694,10 @@ int encrypted_file_rename(struct libos_encrypted_file* enc, const char* new_uri)
+     if (!new_uri_copy)
+         return -ENOMEM;
+ 
++    /* Held for the whole rename: the protected-files rename, the stream rename and
++     * the `enc->uri` swap must not interleave with operations on the same file. */
++    lock(&enc->lock);
++
+     assert(strstartswith(enc->uri, URI_PREFIX_FILE));
+     const char* old_path = enc->uri + static_strlen(URI_PREFIX_FILE);
+ 
+@@ -723,6 +744,7 @@ int encrypted_file_rename(struct libos_encrypted_file* enc, const char* new_uri)
+     ret = 0;
+ 
+ out:
++    unlock(&enc->lock);
+     free(new_normpath);
+     free(new_uri_copy);
+     return ret;
+diff --git a/libos/src/fs/libos_fs_util.c b/libos/src/fs/libos_fs_util.c
+index ac5fbfe..b10e1cc 100644
+--- a/libos/src/fs/libos_fs_util.c
++++ b/libos/src/fs/libos_fs_util.c
+@@ -270,6 +270,7 @@ int generic_truncate(struct libos_handle* hdl, file_off_t size) {
+     hdl->inode->size = size;
+     unlock(&hdl->inode->lock);
+ 
+-    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false);
++    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false, /*reload_begin=*/0,
++                             /*reload_end=*/0);
+     return 0;
+ }
+diff --git a/libos/src/fs/libos_page_cache.c b/libos/src/fs/libos_page_cache.c
+index 1403df6..ed1006a 100644
+--- a/libos/src/fs/libos_page_cache.c
++++ b/libos/src/fs/libos_page_cache.c
+@@ -186,6 +186,29 @@ static void entry_free_locked(struct page_cache_entry* entry) {
+     free(entry);
+ }
+ 
++/*
++ * Whether the page at `addr` is currently committed (present) in the enclave.
++ *
++ * A resident entry's page is not necessarily present: the PAL publishes a filled
++ * page only after the fill upcall returns, so a page whose fill is in flight is
++ * still pending, and a page whose publication failed returns to the lazy state,
++ * while in both cases the entry already reads resident. `PalVirtualMemoryProtect`
++ * does not detect this (it silently succeeds on a not-yet-committed page), so
++ * LibOS's own copies to or from such a page would fault inside LibOS. The paths
++ * below that copy between LibOS and a resident page therefore skip pages that
++ * are not currently committed: a page being filled receives its contents from
++ * the backing (a syscall write racing the fill is overlaid by the next sync of
++ * the settled page, and the fill itself zeroes the tail of a partial page at
++ * end of file), and a dirty page whose write-back is skipped keeps its dirty
++ * state so a later write-back retries it. Outside EDMM every page reports
++ * committed, so this is a no-op there and in direct mode.
++ */
++static bool page_cache_page_committed(uintptr_t addr) {
++    uint8_t bits = 0;
++    PalGetLazyCommitPages(addr, PAGE_SIZE, &bits);
++    return !(bits & 0x1);
++}
++
+ /*
+  * Write back the in-file part of a dirty resident page. Bytes at or beyond the current
+  * end of file are never written: like Linux, stores beyond EOF live only in the mapping
+@@ -195,6 +218,9 @@ static int write_back_page_locked(struct page_cache_entry* entry) {
+     if (entry->state != PAGE_CACHE_RESIDENT_DIRTY)
+         return 0;
+ 
++    if (!page_cache_page_committed(entry->addr))
++        return -EAGAIN;
++
+     file_off_t file_size = entry->inode->size;
+     uint64_t page_start = entry->page_index * PAGE_SIZE;
+     if (page_start >= (uint64_t)file_size) {
+@@ -522,14 +548,17 @@ void page_cache_refresh_inode(struct libos_inode* inode, size_t new_file_size) {
+              * state is kept; `write_back_page_locked` already clamps write-back to the
+              * (new) file size, so the zeroed tail never reaches the backing. The
+              * zeroing is a LibOS store into a possibly read-only mapping: widen and
+-             * restore around it. */
+-            pal_prot_flags_t restore_prot;
+-            int widened = page_cache_widen_for_store(entry, &restore_prot);
+-            if (widened >= 0) {
+-                memset((void*)(entry->addr + (new_file_size - page_start)), 0,
+-                       page_start + PAGE_SIZE - new_file_size);
+-                if (widened > 0)
+-                    page_cache_restore_prot(entry, restore_prot);
++             * restore around it. A page that is not currently committed is skipped:
++             * the fill publishes it with the tail already zeroed. */
++            if (page_cache_page_committed(entry->addr)) {
++                pal_prot_flags_t restore_prot;
++                int widened = page_cache_widen_for_store(entry, &restore_prot);
++                if (widened >= 0) {
++                    memset((void*)(entry->addr + (new_file_size - page_start)), 0,
++                           page_start + PAGE_SIZE - new_file_size);
++                    if (widened > 0)
++                        page_cache_restore_prot(entry, restore_prot);
++                }
+             }
+         }
+         entry = next;
+@@ -554,7 +583,8 @@ static void sync_resident_pages(struct libos_inode* inode, void* buf, size_t cou
+         if (entry->inode == inode && entry->state != PAGE_CACHE_EVICTED) {
+             uint64_t page_start = entry->page_index * PAGE_SIZE;
+             uint64_t page_end = page_start + PAGE_SIZE;
+-            if (page_start < end && begin < page_end) {
++            if (page_start < end && begin < page_end &&
++                    page_cache_page_committed(entry->addr)) {
+                 uint64_t from = MAX(begin, page_start);
+                 uint64_t to = MIN(end, page_end);
+                 if (to_pages) {
+diff --git a/libos/src/fs/tmpfs/fs.c b/libos/src/fs/tmpfs/fs.c
+index 2fd00cf..a3143bf 100644
+--- a/libos/src/fs/tmpfs/fs.c
++++ b/libos/src/fs/tmpfs/fs.c
+@@ -275,7 +275,8 @@ static ssize_t tmpfs_write(struct libos_handle* hdl, const void* buf, size_t siz
+     size_t new_size = inode->size;
+     unlock(&inode->lock);
+ 
+-    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true);
++    refresh_mappings_on_file(hdl, new_size, /*reload_file_contents=*/true,
++                             (uint64_t)actual_pos, (uint64_t)(actual_pos + ret));
+     return ret;
+ }
+ 
+@@ -299,7 +300,8 @@ static int tmpfs_truncate(struct libos_handle* hdl, file_off_t size) {
+     hdl->inode->size = size;
+     unlock(&hdl->inode->lock);
+ 
+-    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false);
++    refresh_mappings_on_file(hdl, size, /*reload_file_contents=*/false, /*reload_begin=*/0,
++                             /*reload_end=*/0);
+     return 0;
+ }
+ 
+diff --git a/libos/src/sys/libos_mmap.c b/libos/src/sys/libos_mmap.c
+index cfd8140..d43eaee 100644
+--- a/libos/src/sys/libos_mmap.c
++++ b/libos/src/sys/libos_mmap.c
+@@ -563,7 +563,12 @@ long libos_syscall_msync(unsigned long start, size_t len_orig, int flags) {
+         flags |= MS_ASYNC;
+     }
+ 
+-    if (!is_user_memory_readable((void*)start, len)) {
++    /* Linux validates the range against the mappings covering it, not against the
++     * current end of file: pages of a mapping that are past the file's size (after
++     * a truncate) are still mapped, they just have nothing to write back
++     * (`msync_range` clamps the write-back to the valid part of each VMA). Checking
++     * the readable (valid) part instead would fail such a range with ENOMEM. */
++    if (!is_in_adjacent_user_vmas_full_range((void*)start, len, /*prot=*/0)) {
+         return -ENOMEM;
+     }
+ 
