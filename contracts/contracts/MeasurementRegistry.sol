@@ -32,6 +32,32 @@ import {WebAuthn} from "@openzeppelin/contracts/utils/cryptography/WebAuthn.sol"
 ///   on a one-time challenge. The public key itself never enters
 ///   the contract, and no private key is ever recorded anywhere
 ///   in this system.
+/// - audit reports: reports filed by registered audit
+///   institutions against specific node measurements. An
+///   auditor is a wallet address the manager class (the owner,
+///   or the passkey through executeWithPasskey) places on the
+///   active auditor list; while active it maintains its own
+///   public profile and files reports, each naming the
+///   measurement it covers, the report's URL and the report
+///   file's hash. Deprecating an auditor removes it from the
+///   active list and appends a permanent record of the
+///   deprecation, with its reason, to the deprecation history;
+///   joining (first registration and every reactivation alike)
+///   appends to a parallel join history. Both histories are
+///   append-only, allow the same address many times, and are
+///   written by the contract itself inside the entry points
+///   that cause them; no history field is ever a caller
+///   parameter. Reports are never deleted: a deprecated
+///   auditor's reports stay readable, by measurement and by
+///   the filing auditor's address, alongside the auditor's
+///   current status. The reports by auditor form the third
+///   history table, an append-only list indexed by the
+///   auditor's wallet address. Every list read of the
+///   registry (the active auditor list, both histories, the
+///   reports by measurement and the reports by auditor) is
+///   paginated in the same shape: a read takes an offset and
+///   a limit and returns that page of records together with
+///   the list's total count.
 ///
 /// Authority model:
 /// - the owner key is a cold key. It can perform every operation,
@@ -120,6 +146,75 @@ contract MeasurementRegistry {
 
     mapping(bytes32 => LoginKey) private _loginKeys;
 
+    // One registered audit institution. The profile (name,
+    // description, website, contact) is written by the
+    // auditor's own wallet and only while the auditor is
+    // active; contact is a single free-text field, with no
+    // type split. joinedBlock and joinedAt are the block the
+    // auditor most recently joined in and its time, taken by
+    // the contract itself at that moment, never supplied by a
+    // caller; a reactivation refreshes them. The profile and
+    // the joined record are kept after deprecation, so a
+    // deprecated auditor still reads with its identity and its
+    // status.
+    struct Auditor {
+        bool registered;
+        bool active;
+        uint256 joinedBlock;
+        uint256 joinedAt;
+        string name;
+        string description;
+        string website;
+        string contact;
+    }
+
+    // One entry of the deprecation history: the auditor, the
+    // block the deprecation happened in and its time (both
+    // taken by the contract itself), and the reason the
+    // manager gave. The history is append-only and holds the
+    // same address once per deprecation, so an institution
+    // deprecated more than once has its complete history here.
+    struct Deprecation {
+        address auditor;
+        uint256 blockNumber;
+        uint256 blockTime;
+        string reason;
+    }
+
+    // One entry of the join history: the auditor and the block
+    // it joined in, with its time, both taken by the contract
+    // itself inside addAuditor. Append-only, one entry per
+    // join (first registration and every reactivation alike),
+    // so it stands parallel to the deprecation history.
+    struct JoinRecord {
+        address auditor;
+        uint256 blockNumber;
+        uint256 blockTime;
+    }
+
+    // One audit report, filed by an active auditor against the
+    // measurement it covers: the report's URL and the report
+    // file's hash, with the block the report was filed in and
+    // its time, taken by the contract itself. Reports are
+    // never deleted.
+    struct AuditReport {
+        address auditor;
+        bytes32 measurement;
+        string reportUrl;
+        bytes32 reportHash;
+        uint256 blockNumber;
+        uint256 blockTime;
+    }
+
+    address[] private _auditorList;
+    mapping(address => uint256) private _auditorIndex;
+    mapping(address => Auditor) private _auditors;
+    Deprecation[] private _deprecations;
+    JoinRecord[] private _joinHistory;
+    AuditReport[] private _reports;
+    mapping(bytes32 => uint256[]) private _reportIdxByMeasurement;
+    mapping(address => uint256[]) private _reportIdxByAuditor;
+
     bool private _passkeyCall;
 
     event OwnerChanged(address indexed newOwner);
@@ -128,6 +223,10 @@ contract MeasurementRegistry {
     event NodeMeasurementsRemoved(bytes32[] measurements);
     event LoginKeysSet(bytes32[] pubKeyHashes);
     event LoginKeysRemoved(bytes32[] pubKeyHashes);
+    event AuditorAdded(address indexed auditor);
+    event AuditorDeprecated(address indexed auditor, string reason);
+    event AuditorProfileSet(address indexed auditor);
+    event AuditReportFiled(bytes32 indexed measurement, address indexed auditor, bytes32 reportHash);
     event UpgradePairsAdded(bytes32[] olds, bytes32[] news);
     event UpgradePairsRemoved(bytes32[] olds);
     event SuccessorSet(address indexed successor);
@@ -356,6 +455,239 @@ contract MeasurementRegistry {
     {
         LoginKey storage k = _loginKeys[pubKeyHash];
         return (k.keyType, k.kemTypes);
+    }
+
+    // ----- auditors and audit reports -----
+
+    /// @notice Place an address on the active auditor list.
+    /// Manager operation: the owner, or the passkey through
+    /// executeWithPasskey. The contract records the join
+    /// itself: the joined block and its time are this block,
+    /// never caller parameters, and the same moment appends
+    /// the join to the join history. Registering an address
+    /// that is already active is refused, so the history holds
+    /// one entry per actual join. Re-adding a deprecated
+    /// auditor reactivates it, refreshing its joined block and
+    /// time and appending a further join entry; its profile
+    /// and its filed reports are as it left them.
+    function addAuditor(address auditor) external onlyManager {
+        require(auditor != address(0), "zero address");
+        Auditor storage a = _auditors[auditor];
+        require(!a.active, "auditor already active");
+        a.registered = true;
+        a.active = true;
+        a.joinedBlock = block.number;
+        a.joinedAt = block.timestamp;
+        _auditorIndex[auditor] = _auditorList.length;
+        _auditorList.push(auditor);
+        _joinHistory.push(JoinRecord(auditor, block.number, block.timestamp));
+        emit AuditorAdded(auditor);
+    }
+
+    /// @notice Remove an auditor from the active list.
+    /// Manager operation. The deprecation is appended to the
+    /// deprecation history with the block it happens in, its
+    /// time (both taken by the contract itself) and the reason
+    /// given here; the history is never rewritten, so an
+    /// auditor deprecated more than once appears once per
+    /// deprecation. Deprecation deletes nothing else: the
+    /// auditor's profile, its joined record and every report
+    /// it filed stay readable.
+    function deprecateAuditor(address auditor, string calldata reason) external onlyManager {
+        Auditor storage a = _auditors[auditor];
+        require(a.active, "not an active auditor");
+        a.active = false;
+        uint256 idx = _auditorIndex[auditor];
+        address last = _auditorList[_auditorList.length - 1];
+        _auditorList[idx] = last;
+        _auditorIndex[last] = idx;
+        _auditorList.pop();
+        delete _auditorIndex[auditor];
+        _deprecations.push(Deprecation(auditor, block.number, block.timestamp, reason));
+        emit AuditorDeprecated(auditor, reason);
+    }
+
+    /// @notice Write the caller's own auditor profile. Only an
+    /// active auditor has a profile to write, and the profile
+    /// written is always the caller's own: there is no way to
+    /// write another auditor's. Contact is one free-text
+    /// field: one contact or several, written as the auditor
+    /// pleases.
+    function setAuditorProfile(
+        string calldata name,
+        string calldata description,
+        string calldata website,
+        string calldata contact
+    ) external {
+        Auditor storage a = _auditors[msg.sender];
+        require(a.active, "not an active auditor");
+        a.name = name;
+        a.description = description;
+        a.website = website;
+        a.contact = contact;
+        emit AuditorProfileSet(msg.sender);
+    }
+
+    /// @notice File an audit report against a measurement.
+    /// Only an active auditor files, always under its own
+    /// address. The report names the measurement it covers,
+    /// the report's URL and the report file's hash; the
+    /// contract adds the block it is filed in and its time.
+    /// Reports are never deleted, and deprecating the auditor
+    /// afterwards does not remove them.
+    function addAuditReport(bytes32 measurement, string calldata reportUrl, bytes32 reportHash) external {
+        require(_auditors[msg.sender].active, "not an active auditor");
+        require(measurement != bytes32(0), "zero measurement");
+        uint256 idx = _reports.length;
+        _reports.push(AuditReport(msg.sender, measurement, reportUrl, reportHash, block.number, block.timestamp));
+        _reportIdxByMeasurement[measurement].push(idx);
+        _reportIdxByAuditor[msg.sender].push(idx);
+        emit AuditReportFiled(measurement, msg.sender, reportHash);
+    }
+
+    /// @notice Read one page of the active auditor list.
+    /// Public: anyone may read who the registered auditors
+    /// are. Like every list read of the auditor registry, it
+    /// takes an offset and a limit and returns the page with
+    /// the total count.
+    function auditors(uint256 offset, uint256 limit) external view returns (address[] memory page, uint256 total) {
+        total = _auditorList.length;
+        uint256 n = _pageSize(total, offset, limit);
+        page = new address[](n);
+        for (uint256 i = 0; i < n; i++) {
+            page[i] = _auditorList[offset + i];
+        }
+        return (page, total);
+    }
+
+    /// @notice Read one address's auditor record: whether it
+    /// is registered at all, whether it is currently active
+    /// (a registered address that is not active is deprecated),
+    /// its profile and the block and time of its most recent
+    /// join. An address that was never registered reads as
+    /// unregistered, inactive, with an empty profile and zero
+    /// joined values.
+    function auditorInfo(address auditor)
+        external
+        view
+        returns (
+            bool registered,
+            bool active,
+            string memory name,
+            string memory description,
+            string memory website,
+            string memory contact,
+            uint256 joinedBlock,
+            uint256 joinedAt
+        )
+    {
+        Auditor storage a = _auditors[auditor];
+        return (a.registered, a.active, a.name, a.description, a.website, a.contact, a.joinedBlock, a.joinedAt);
+    }
+
+    /// @notice Read one page of the deprecation history,
+    /// oldest first, duplicates included: one entry per
+    /// deprecation that ever happened, each with the block it
+    /// happened in, its time and the reason recorded for it.
+    /// The read takes an offset and a limit and returns the
+    /// page with the history's total count.
+    function deprecations(uint256 offset, uint256 limit)
+        external
+        view
+        returns (Deprecation[] memory page, uint256 total)
+    {
+        total = _deprecations.length;
+        uint256 n = _pageSize(total, offset, limit);
+        page = new Deprecation[](n);
+        for (uint256 i = 0; i < n; i++) {
+            page[i] = _deprecations[offset + i];
+        }
+        return (page, total);
+    }
+
+    /// @notice Read one page of the join history, oldest first,
+    /// duplicates included: one entry per join that ever
+    /// happened (first registrations and reactivations alike),
+    /// each with the block it happened in and its time. The
+    /// read takes an offset and a limit and returns the page
+    /// with the history's total count.
+    function joinHistory(uint256 offset, uint256 limit)
+        external
+        view
+        returns (JoinRecord[] memory page, uint256 total)
+    {
+        total = _joinHistory.length;
+        uint256 n = _pageSize(total, offset, limit);
+        page = new JoinRecord[](n);
+        for (uint256 i = 0; i < n; i++) {
+            page[i] = _joinHistory[offset + i];
+        }
+        return (page, total);
+    }
+
+    /// @notice Read one page of the audit reports filed
+    /// against one measurement, oldest first, each with the
+    /// address of the auditor that filed it. One measurement
+    /// carries many reports: reports from different auditors,
+    /// and repeated reports from one auditor, all coexist and
+    /// nothing overwrites. The read takes an offset and a
+    /// limit and returns the page with the total count of
+    /// reports on the measurement.
+    function auditReports(bytes32 measurement, uint256 offset, uint256 limit)
+        external
+        view
+        returns (AuditReport[] memory page, uint256 total)
+    {
+        return _reportsPage(_reportIdxByMeasurement[measurement], offset, limit);
+    }
+
+    /// @notice Read one page of the audit reports one auditor
+    /// address has ever filed, oldest first, across
+    /// deprecations and reactivations: deprecating an auditor
+    /// never removes its reports from this history. The
+    /// history is the third of the contract's history tables
+    /// (with the join history and the deprecation history),
+    /// an append-only list indexed by the filing auditor's
+    /// wallet address, and it is read by pages: offset and
+    /// limit select the page, and the total count for the
+    /// address comes back with it, so a caller can page
+    /// through an institution's complete report history. An
+    /// offset at or past the total reads as an empty page
+    /// with the total still reported.
+    function auditReportsByAuditor(address auditor, uint256 offset, uint256 limit)
+        external
+        view
+        returns (AuditReport[] memory page, uint256 total)
+    {
+        return _reportsPage(_reportIdxByAuditor[auditor], offset, limit);
+    }
+
+    // _pageSize is the number of entries a page holds: the
+    // entries from offset on, capped at limit, and zero when
+    // the offset is at or past the total.
+    function _pageSize(uint256 total, uint256 offset, uint256 limit) private pure returns (uint256) {
+        if (offset >= total) {
+            return 0;
+        }
+        uint256 n = total - offset;
+        if (n > limit) {
+            n = limit;
+        }
+        return n;
+    }
+
+    function _reportsPage(uint256[] storage idxs, uint256 offset, uint256 limit)
+        private
+        view
+        returns (AuditReport[] memory page, uint256 total)
+    {
+        total = idxs.length;
+        uint256 n = _pageSize(total, offset, limit);
+        page = new AuditReport[](n);
+        for (uint256 i = 0; i < n; i++) {
+            page[i] = _reports[idxs[offset + i]];
+        }
+        return (page, total);
     }
 
     // ----- upgrade pairs -----

@@ -43,6 +43,25 @@
 //	        contract owner's key (or, once set, through the
 //	        passkey), like every management call.
 //
+//	auditors
+//	        Print the calls of the contract's auditor registry:
+//	        placing addresses on the active auditor list and
+//	        deprecating auditors (management calls, broadcast
+//	        with the contract owner's key or through the
+//	        passkey), an auditor writing its own public profile
+//	        and an auditor filing audit reports against
+//	        measurements (broadcast from the auditor's own
+//	        wallet, and accepted only while it is active).
+//
+//	audit-read
+//	        Read the auditor registry back from a deployed
+//	        contract over RPC: the active auditor list, one
+//	        auditor's record, the deprecation history, the join
+//	        history, the reports on a measurement and the
+//	        reports one auditor has filed. Every list read is
+//	        paginated: --offset and --limit select the page,
+//	        and the result carries the list's total count.
+//
 // The build runs this tool inside the image build (see
 // docker/Dockerfile): deploy on every build, calls during
 // finalize, and only when finalize was given a real contract
@@ -50,6 +69,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -73,7 +93,11 @@ const registryABI = `[
   {"type":"function","name":"addNodeMeasurements","stateMutability":"nonpayable","inputs":[{"name":"ms","type":"bytes32[]"}],"outputs":[]},
   {"type":"function","name":"setConfig","stateMutability":"nonpayable","inputs":[{"name":"keys","type":"bytes32[]"},{"name":"values","type":"bytes[]"}],"outputs":[]},
   {"type":"function","name":"setLoginKeys","stateMutability":"nonpayable","inputs":[{"name":"pubKeyHashes","type":"bytes32[]"},{"name":"keyTypes","type":"string[]"},{"name":"kemTypes","type":"string[][]"}],"outputs":[]},
-  {"type":"function","name":"removeLoginKeys","stateMutability":"nonpayable","inputs":[{"name":"pubKeyHashes","type":"bytes32[]"}],"outputs":[]}
+  {"type":"function","name":"removeLoginKeys","stateMutability":"nonpayable","inputs":[{"name":"pubKeyHashes","type":"bytes32[]"}],"outputs":[]},
+  {"type":"function","name":"addAuditor","stateMutability":"nonpayable","inputs":[{"name":"auditor","type":"address"}],"outputs":[]},
+  {"type":"function","name":"deprecateAuditor","stateMutability":"nonpayable","inputs":[{"name":"auditor","type":"address"},{"name":"reason","type":"string"}],"outputs":[]},
+  {"type":"function","name":"setAuditorProfile","stateMutability":"nonpayable","inputs":[{"name":"name","type":"string"},{"name":"description","type":"string"},{"name":"website","type":"string"},{"name":"contact","type":"string"}],"outputs":[]},
+  {"type":"function","name":"addAuditReport","stateMutability":"nonpayable","inputs":[{"name":"measurement","type":"bytes32"},{"name":"reportUrl","type":"string"},{"name":"reportHash","type":"bytes32"}],"outputs":[]}
 ]`
 
 const contractName = "MeasurementRegistry"
@@ -688,6 +712,453 @@ func runLoginKeys(args []string) error {
 	return printJSON(doc)
 }
 
+const (
+	addAuditorDescription = "Place the address on the contract's active auditor list. The " +
+		"contract records the join itself: the joined block and its time are the block this " +
+		"call lands in, never parameters of the call, and the join is appended to the join " +
+		"history. Only an active auditor can write its profile and file audit reports. " +
+		"Broadcast with the contract owner's key (or, once set, through the passkey), like " +
+		"every management call."
+	deprecateAuditorDescription = "Remove the auditor from the active list and append the " +
+		"deprecation to the deprecation history, with the block it happens in, its time (both " +
+		"recorded by the contract itself) and the reason given here. The history is never " +
+		"rewritten, and the auditor's profile and filed reports stay readable. Broadcast " +
+		"with the contract owner's key (or, once set, through the passkey)."
+	setAuditorProfileDescription = "Write the calling auditor's own public profile: its " +
+		"name, description, website and contact (one free-text field, one contact or " +
+		"several). The profile written is always the caller's own. Broadcast from the " +
+		"auditor's own wallet; the call succeeds only while that wallet is an active auditor."
+	addAuditReportDescription = "File an audit report against a measurement: the report's " +
+		"URL and the report file's hash, recorded under the filing auditor's own address " +
+		"with the block and time the contract itself records. A measurement carries many " +
+		"reports and reports are never deleted. Broadcast from the auditor's own wallet; " +
+		"the call succeeds only while that wallet is an active auditor."
+)
+
+// auditorDeprecationInput is one deprecation of the auditors
+// --deprecate input: the auditor's address and the reason
+// recorded with the deprecation.
+type auditorDeprecationInput struct {
+	Auditor string `json:"auditor"`
+	Reason  string `json:"reason"`
+}
+
+// auditorProfileInput is the auditors --profile input: the
+// caller's own auditor profile.
+type auditorProfileInput struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Website     string `json:"website"`
+	Contact     string `json:"contact"`
+}
+
+// auditReportInput is one report of the auditors --reports
+// input: the measurement it covers (0x-prefixed hex), the
+// report's URL and the report file's hash (0x-prefixed hex).
+type auditReportInput struct {
+	Measurement string `json:"measurement"`
+	ReportURL   string `json:"reportUrl"`
+	ReportHash  string `json:"reportHash"`
+}
+
+type addAuditorParameters struct {
+	Auditor string `json:"auditor"`
+}
+
+type deprecateAuditorParameters struct {
+	Auditor string `json:"auditor"`
+	Reason  string `json:"reason"`
+}
+
+type auditReportAnnotation struct {
+	Measurement string `json:"measurement"`
+	ReportURL   string `json:"reportUrl"`
+	ReportHash  string `json:"reportHash"`
+}
+
+type addAuditReportParameters struct {
+	Report auditReportAnnotation `json:"report"`
+}
+
+// parseAddressArg validates one address input.
+func parseAddressArg(s, what string) (common.Address, error) {
+	if !common.IsHexAddress(s) {
+		return common.Address{}, fmt.Errorf("%s %q is not an address", what, s)
+	}
+	return common.HexToAddress(s), nil
+}
+
+// parseBytes32Arg validates one 0x-prefixed 32-byte input.
+func parseBytes32Arg(s, what string) ([32]byte, error) {
+	var out [32]byte
+	b := common.FromHex(s)
+	if len(b) != 32 {
+		return out, fmt.Errorf("%s %q is %d bytes, want 32 (0x-prefixed hex)", what, s, len(b))
+	}
+	copy(out[:], b)
+	return out, nil
+}
+
+// auditorCalls builds the auditors document: one addAuditor
+// call per added address, one deprecateAuditor call per
+// deprecation, the setAuditorProfile call for the caller's own
+// profile when given, and one addAuditReport call per report,
+// each only when its input is non-empty.
+func auditorCalls(contract common.Address, chainID *big.Int, add []string, deprecate []auditorDeprecationInput, profile *auditorProfileInput, reports []auditReportInput) (*callsJSON, error) {
+	if len(add) == 0 && len(deprecate) == 0 && profile == nil && len(reports) == 0 {
+		return nil, fmt.Errorf("nothing to do: give --add, --deprecate, --profile, --reports, or several")
+	}
+	parsed, err := parseABI()
+	if err != nil {
+		return nil, err
+	}
+	to := contract.Hex()
+	doc := &callsJSON{
+		ChainID:         json.RawMessage(chainID.String()),
+		Contract:        contractName,
+		ContractAddress: to,
+	}
+	appendCall := func(label, description string, params interface{}, data []byte) {
+		doc.Calls = append(doc.Calls, callJSON{
+			Label:       label,
+			Contract:    contractName,
+			Function:    parsed.Methods[label].Sig,
+			Description: description,
+			Parameters:  params,
+			To:          to,
+			Value:       "0",
+			Data:        "0x" + common.Bytes2Hex(data),
+		})
+	}
+	for _, s := range add {
+		addr, err := parseAddressArg(s, "auditor address")
+		if err != nil {
+			return nil, err
+		}
+		data, err := parsed.Pack("addAuditor", addr)
+		if err != nil {
+			return nil, fmt.Errorf("encoding addAuditor: %w", err)
+		}
+		appendCall("addAuditor", addAuditorDescription, addAuditorParameters{Auditor: addr.Hex()}, data)
+	}
+	for _, d := range deprecate {
+		addr, err := parseAddressArg(d.Auditor, "auditor address")
+		if err != nil {
+			return nil, err
+		}
+		data, err := parsed.Pack("deprecateAuditor", addr, d.Reason)
+		if err != nil {
+			return nil, fmt.Errorf("encoding deprecateAuditor: %w", err)
+		}
+		appendCall("deprecateAuditor", deprecateAuditorDescription,
+			deprecateAuditorParameters{Auditor: addr.Hex(), Reason: d.Reason}, data)
+	}
+	if profile != nil {
+		data, err := parsed.Pack("setAuditorProfile", profile.Name, profile.Description, profile.Website, profile.Contact)
+		if err != nil {
+			return nil, fmt.Errorf("encoding setAuditorProfile: %w", err)
+		}
+		appendCall("setAuditorProfile", setAuditorProfileDescription, *profile, data)
+	}
+	for _, rep := range reports {
+		m, err := parseBytes32Arg(rep.Measurement, "measurement")
+		if err != nil {
+			return nil, err
+		}
+		if m == [32]byte{} {
+			return nil, fmt.Errorf("measurement %q is zero; a report covers a real measurement", rep.Measurement)
+		}
+		h, err := parseBytes32Arg(rep.ReportHash, "report hash")
+		if err != nil {
+			return nil, err
+		}
+		data, err := parsed.Pack("addAuditReport", m, rep.ReportURL, h)
+		if err != nil {
+			return nil, fmt.Errorf("encoding addAuditReport: %w", err)
+		}
+		appendCall("addAuditReport", addAuditReportDescription, addAuditReportParameters{Report: auditReportAnnotation{
+			Measurement: "0x" + common.Bytes2Hex(m[:]),
+			ReportURL:   rep.ReportURL,
+			ReportHash:  "0x" + common.Bytes2Hex(h[:]),
+		}}, data)
+	}
+	return doc, nil
+}
+
+func runAuditors(args []string) error {
+	fs := flag.NewFlagSet("auditors", flag.ContinueOnError)
+	addr := fs.String("contract-addr", "", "deployed registry contract address")
+	chainID := fs.String("chain-id", "", "chain id of the deployment (decimal)")
+	addJSON := fs.String("add", "", "auditor addresses to place on the active list, a JSON array of addresses")
+	deprecateJSON := fs.String("deprecate", "", `auditors to deprecate, a JSON array of {"auditor","reason"} objects`)
+	profileJSON := fs.String("profile", "", `the caller's own auditor profile, a JSON {"name","description","website","contact"} object`)
+	reportsJSON := fs.String("reports", "", `audit reports to file, a JSON array of {"measurement","reportUrl","reportHash"} objects`)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !common.IsHexAddress(*addr) {
+		return fmt.Errorf("--contract-addr %q is not an address", *addr)
+	}
+	chain, err := parseDecimal(*chainID, "chain id")
+	if err != nil {
+		return err
+	}
+	var add []string
+	if *addJSON != "" {
+		if err := json.Unmarshal([]byte(*addJSON), &add); err != nil {
+			return fmt.Errorf("--add is not a JSON array of addresses: %w", err)
+		}
+	}
+	var deprecate []auditorDeprecationInput
+	if *deprecateJSON != "" {
+		if err := json.Unmarshal([]byte(*deprecateJSON), &deprecate); err != nil {
+			return fmt.Errorf("--deprecate is not a JSON array of {\"auditor\",\"reason\"} objects: %w", err)
+		}
+	}
+	var profile *auditorProfileInput
+	if *profileJSON != "" {
+		profile = &auditorProfileInput{}
+		if err := json.Unmarshal([]byte(*profileJSON), profile); err != nil {
+			return fmt.Errorf("--profile is not a JSON {\"name\",\"description\",\"website\",\"contact\"} object: %w", err)
+		}
+	}
+	var reports []auditReportInput
+	if *reportsJSON != "" {
+		if err := json.Unmarshal([]byte(*reportsJSON), &reports); err != nil {
+			return fmt.Errorf("--reports is not a JSON array of {\"measurement\",\"reportUrl\",\"reportHash\"} objects: %w", err)
+		}
+	}
+	doc, err := auditorCalls(common.HexToAddress(*addr), chain, add, deprecate, profile, reports)
+	if err != nil {
+		return err
+	}
+	return printJSON(doc)
+}
+
+// auditorInfoJSON is one auditor record as audit-read prints
+// it.
+type auditorInfoJSON struct {
+	Address     string `json:"address"`
+	Registered  bool   `json:"registered"`
+	Active      bool   `json:"active"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Website     string `json:"website"`
+	Contact     string `json:"contact"`
+	JoinedBlock uint64 `json:"joinedBlock"`
+	JoinedAt    uint64 `json:"joinedAt"`
+}
+
+// deprecationJSON is one deprecation history entry as
+// audit-read prints it.
+type deprecationJSON struct {
+	Auditor     string `json:"auditor"`
+	BlockNumber uint64 `json:"blockNumber"`
+	BlockTime   uint64 `json:"blockTime"`
+	Reason      string `json:"reason"`
+}
+
+// joinJSON is one join history entry as audit-read prints it.
+type joinJSON struct {
+	Auditor     string `json:"auditor"`
+	BlockNumber uint64 `json:"blockNumber"`
+	BlockTime   uint64 `json:"blockTime"`
+}
+
+// auditReportJSON is one audit report as audit-read prints it.
+type auditReportJSON struct {
+	Auditor     string `json:"auditor"`
+	Measurement string `json:"measurement"`
+	ReportURL   string `json:"reportUrl"`
+	ReportHash  string `json:"reportHash"`
+	BlockNumber uint64 `json:"blockNumber"`
+	BlockTime   uint64 `json:"blockTime"`
+}
+
+// auditReadJSON is the audit-read result document: the query
+// that was run and exactly the entries it returned, with the
+// list's total count for the paginated queries.
+type auditReadJSON struct {
+	Contract        string            `json:"contract"`
+	ContractAddress string            `json:"contractAddress"`
+	Query           string            `json:"query"`
+	Offset          uint64            `json:"offset,omitempty"`
+	Limit           uint64            `json:"limit,omitempty"`
+	Total           *uint64           `json:"total,omitempty"`
+	Auditors        []string          `json:"auditors,omitempty"`
+	Auditor         *auditorInfoJSON  `json:"auditor,omitempty"`
+	Deprecations    []deprecationJSON `json:"deprecations,omitempty"`
+	Joins           []joinJSON        `json:"joins,omitempty"`
+	Reports         []auditReportJSON `json:"reports,omitempty"`
+}
+
+func renderAuditorInfo(addr common.Address, info registry.AuditorInfo) auditorInfoJSON {
+	return auditorInfoJSON{
+		Address:     addr.Hex(),
+		Registered:  info.Registered,
+		Active:      info.Active,
+		Name:        info.Name,
+		Description: info.Description,
+		Website:     info.Website,
+		Contact:     info.Contact,
+		JoinedBlock: info.JoinedBlock,
+		JoinedAt:    info.JoinedAt,
+	}
+}
+
+func renderDeprecations(in []registry.Deprecation) []deprecationJSON {
+	out := make([]deprecationJSON, len(in))
+	for i, d := range in {
+		out[i] = deprecationJSON{
+			Auditor:     d.Auditor.Hex(),
+			BlockNumber: d.BlockNumber,
+			BlockTime:   d.BlockTime,
+			Reason:      d.Reason,
+		}
+	}
+	return out
+}
+
+func renderJoins(in []registry.JoinRecord) []joinJSON {
+	out := make([]joinJSON, len(in))
+	for i, j := range in {
+		out[i] = joinJSON{
+			Auditor:     j.Auditor.Hex(),
+			BlockNumber: j.BlockNumber,
+			BlockTime:   j.BlockTime,
+		}
+	}
+	return out
+}
+
+func renderReports(in []registry.AuditReport) []auditReportJSON {
+	out := make([]auditReportJSON, len(in))
+	for i, rep := range in {
+		out[i] = auditReportJSON{
+			Auditor:     rep.Auditor.Hex(),
+			Measurement: "0x" + common.Bytes2Hex(rep.Measurement[:]),
+			ReportURL:   rep.ReportURL,
+			ReportHash:  "0x" + common.Bytes2Hex(rep.ReportHash[:]),
+			BlockNumber: rep.BlockNumber,
+			BlockTime:   rep.BlockTime,
+		}
+	}
+	return out
+}
+
+func runAuditRead(args []string) error {
+	fs := flag.NewFlagSet("audit-read", flag.ContinueOnError)
+	rpc := fs.String("rpc", "", "chain RPC endpoint")
+	addr := fs.String("contract-addr", "", "deployed registry contract address")
+	offset := fs.Uint64("offset", 0, "page offset for the list queries")
+	limit := fs.Uint64("limit", 100, "page size for the list queries")
+	listAuditors := fs.Bool("auditors", false, "read one page of the active auditor list")
+	auditorInfo := fs.String("auditor", "", "read this auditor address's record")
+	listDeprecations := fs.Bool("deprecations", false, "read one page of the deprecation history")
+	listJoins := fs.Bool("joins", false, "read one page of the join history")
+	measurement := fs.String("measurement", "", "read one page of the reports on this measurement (0x-prefixed hex)")
+	reportsBy := fs.String("reports-by", "", "read one page of the reports this auditor address has filed")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *rpc == "" {
+		return fmt.Errorf("--rpc is required")
+	}
+	if !common.IsHexAddress(*addr) {
+		return fmt.Errorf("--contract-addr %q is not an address", *addr)
+	}
+	queries := 0
+	for _, chosen := range []bool{*listAuditors, *auditorInfo != "", *listDeprecations, *listJoins, *measurement != "", *reportsBy != ""} {
+		if chosen {
+			queries++
+		}
+	}
+	if queries != 1 {
+		return fmt.Errorf("choose exactly one query: --auditors, --auditor, --deprecations, --joins, --measurement or --reports-by")
+	}
+	reg, err := registry.NewEthRegistry(*rpc, common.HexToAddress(*addr))
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	doc := &auditReadJSON{
+		Contract:        contractName,
+		ContractAddress: common.HexToAddress(*addr).Hex(),
+	}
+	paged := func() { doc.Offset, doc.Limit = *offset, *limit }
+	switch {
+	case *listAuditors:
+		doc.Query = "auditors"
+		paged()
+		page, total, err := reg.Auditors(ctx, *offset, *limit)
+		if err != nil {
+			return err
+		}
+		doc.Total = &total
+		doc.Auditors = make([]string, len(page))
+		for i, a := range page {
+			doc.Auditors[i] = a.Hex()
+		}
+	case *auditorInfo != "":
+		doc.Query = "auditorInfo"
+		target, err := parseAddressArg(*auditorInfo, "auditor address")
+		if err != nil {
+			return err
+		}
+		info, err := reg.AuditorInfo(ctx, target)
+		if err != nil {
+			return err
+		}
+		rendered := renderAuditorInfo(target, info)
+		doc.Auditor = &rendered
+	case *listDeprecations:
+		doc.Query = "deprecations"
+		paged()
+		page, total, err := reg.Deprecations(ctx, *offset, *limit)
+		if err != nil {
+			return err
+		}
+		doc.Total = &total
+		doc.Deprecations = renderDeprecations(page)
+	case *listJoins:
+		doc.Query = "joinHistory"
+		paged()
+		page, total, err := reg.JoinHistory(ctx, *offset, *limit)
+		if err != nil {
+			return err
+		}
+		doc.Total = &total
+		doc.Joins = renderJoins(page)
+	case *measurement != "":
+		doc.Query = "auditReports"
+		paged()
+		m, err := parseBytes32Arg(*measurement, "measurement")
+		if err != nil {
+			return err
+		}
+		page, total, err := reg.AuditReports(ctx, m, *offset, *limit)
+		if err != nil {
+			return err
+		}
+		doc.Total = &total
+		doc.Reports = renderReports(page)
+	case *reportsBy != "":
+		doc.Query = "auditReportsByAuditor"
+		paged()
+		target, err := parseAddressArg(*reportsBy, "auditor address")
+		if err != nil {
+			return err
+		}
+		page, total, err := reg.AuditReportsByAuditor(ctx, target, *offset, *limit)
+		if err != nil {
+			return err
+		}
+		doc.Total = &total
+		doc.Reports = renderReports(page)
+	}
+	return printJSON(doc)
+}
+
 func main() {
 	var err error
 	switch {
@@ -697,8 +1168,12 @@ func main() {
 		err = runCalls(os.Args[2:])
 	case len(os.Args) >= 2 && os.Args[1] == "login-keys":
 		err = runLoginKeys(os.Args[2:])
+	case len(os.Args) >= 2 && os.Args[1] == "auditors":
+		err = runAuditors(os.Args[2:])
+	case len(os.Args) >= 2 && os.Args[1] == "audit-read":
+		err = runAuditRead(os.Args[2:])
 	default:
-		err = fmt.Errorf("usage: contract-calls deploy|calls|login-keys [flags]")
+		err = fmt.Errorf("usage: contract-calls deploy|calls|login-keys|auditors|audit-read [flags]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "contract-calls:", err)

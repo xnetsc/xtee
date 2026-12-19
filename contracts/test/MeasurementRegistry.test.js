@@ -623,3 +623,374 @@ describe("MeasurementRegistry", function () {
     expect(keyType).to.equal("");
   });
 });
+
+describe("MeasurementRegistry auditors and audit reports", function () {
+  let owner, auditorA, auditorB, stranger, relayer;
+  let contract, passkey, authenticator;
+
+  beforeEach(async function () {
+    [owner, auditorA, auditorB, stranger, relayer] = await ethers.getSigners();
+    const Factory = await ethers.getContractFactory("MeasurementRegistry");
+    contract = await Factory.deploy(0);
+    passkey = makePasskey();
+    authenticator = makeAuthenticator(passkey);
+    await contract.setPasskey(passkey.x, passkey.y);
+  });
+
+  // The block number a transaction landed in and that block's
+  // timestamp: the values the contract itself records for the
+  // state changes the transaction makes.
+  async function txBlock(txPromise) {
+    const receipt = await (await txPromise).wait();
+    const block = await ethers.provider.getBlock(receipt.blockNumber);
+    return { number: BigInt(receipt.blockNumber), time: BigInt(block.timestamp) };
+  }
+
+  const REPORT_HASH = (n) => ethers.zeroPadValue(ethers.toBeHex(n), 32);
+
+  it("owner adds an auditor; the contract records the join block and time itself", async function () {
+    const at = await txBlock(contract.addAuditor(auditorA.address));
+    expect((await contract.auditors(0, 10))[0]).to.deep.equal([auditorA.address]);
+    const info = await contract.auditorInfo(auditorA.address);
+    expect(info.registered).to.equal(true);
+    expect(info.active).to.equal(true);
+    expect(info.joinedBlock).to.equal(at.number);
+    expect(info.joinedAt).to.equal(at.time);
+    expect(info.name).to.equal("");
+    // The join was appended to the join history by the
+    // contract, with the same block and time.
+    const [joins, joinsTotal] = await contract.joinHistory(0, 10);
+    expect(joinsTotal).to.equal(1n);
+    expect(joins.length).to.equal(1);
+    expect(joins[0].auditor).to.equal(auditorA.address);
+    expect(joins[0].blockNumber).to.equal(at.number);
+    expect(joins[0].blockTime).to.equal(at.time);
+    // An address that was never registered reads as such.
+    const none = await contract.auditorInfo(stranger.address);
+    expect(none.registered).to.equal(false);
+    expect(none.active).to.equal(false);
+    expect(none.joinedBlock).to.equal(0n);
+    expect(none.joinedAt).to.equal(0n);
+  });
+
+  it("adding an auditor emits AuditorAdded, and the passkey adds auditors too", async function () {
+    await expect(contract.addAuditor(auditorA.address))
+      .to.emit(contract, "AuditorAdded")
+      .withArgs(auditorA.address);
+    const data = contract.interface.encodeFunctionData("addAuditor", [auditorB.address]);
+    await passkeyCall(contract, relayer, authenticator, data);
+    expect((await contract.auditors(0, 10))[0]).to.deep.equal([auditorA.address, auditorB.address]);
+    expect((await contract.joinHistory(0, 10))[1]).to.equal(2n);
+  });
+
+  it("strangers cannot manage auditors, and an active auditor cannot be added twice", async function () {
+    await expect(contract.connect(stranger).addAuditor(auditorA.address)).to.be.revertedWith(
+      "only owner or passkey"
+    );
+    await expect(contract.addAuditor(ethers.ZeroAddress)).to.be.revertedWith("zero address");
+    await contract.addAuditor(auditorA.address);
+    await expect(contract.addAuditor(auditorA.address)).to.be.revertedWith("auditor already active");
+    await expect(
+      contract.connect(stranger).deprecateAuditor(auditorA.address, "no standing")
+    ).to.be.revertedWith("only owner or passkey");
+    // The refused second add appended no join record.
+    expect((await contract.joinHistory(0, 10))[1]).to.equal(1n);
+  });
+
+  it("an auditor writes its own profile, and only its own, and only while active", async function () {
+    // A wallet that is not an active auditor has no profile
+    // to write.
+    await expect(
+      contract.connect(stranger).setAuditorProfile("X", "d", "https://x.example", "x@example.com")
+    ).to.be.revertedWith("not an active auditor");
+    await contract.addAuditor(auditorA.address);
+    await contract.addAuditor(auditorB.address);
+    await contract
+      .connect(auditorA)
+      .setAuditorProfile(
+        "Audit Firm A",
+        "Smart contract and enclave audits",
+        "https://a.example",
+        "a@example.com, +1 555 0100"
+      );
+    const info = await contract.auditorInfo(auditorA.address);
+    expect(info.name).to.equal("Audit Firm A");
+    expect(info.description).to.equal("Smart contract and enclave audits");
+    expect(info.website).to.equal("https://a.example");
+    expect(info.contact).to.equal("a@example.com, +1 555 0100");
+    // Auditor B writing its profile leaves A's untouched:
+    // the profile written is always the caller's own.
+    await contract.connect(auditorB).setAuditorProfile("Firm B", "", "", "");
+    expect((await contract.auditorInfo(auditorA.address)).name).to.equal("Audit Firm A");
+    expect((await contract.auditorInfo(auditorB.address)).name).to.equal("Firm B");
+    // Once deprecated, the auditor can no longer write.
+    await contract.deprecateAuditor(auditorA.address, "retired");
+    await expect(
+      contract.connect(auditorA).setAuditorProfile("New Name", "", "", "")
+    ).to.be.revertedWith("not an active auditor");
+  });
+
+  it("an active auditor files reports, read back by measurement and by auditor", async function () {
+    await contract.addAuditor(auditorA.address);
+    const filed = await txBlock(
+      contract.connect(auditorA).addAuditReport(M(1), "https://a.example/report-1.pdf", REPORT_HASH(0xf1))
+    );
+    await expect(
+      contract.connect(auditorA).addAuditReport(M(2), "https://a.example/report-2.pdf", REPORT_HASH(0xf2))
+    )
+      .to.emit(contract, "AuditReportFiled")
+      .withArgs(M(2), auditorA.address, REPORT_HASH(0xf2));
+
+    const [forM1, forM1Total] = await contract.auditReports(M(1), 0, 10);
+    expect(forM1Total).to.equal(1n);
+    expect(forM1.length).to.equal(1);
+    expect(forM1[0].auditor).to.equal(auditorA.address);
+    expect(forM1[0].measurement).to.equal(M(1));
+    expect(forM1[0].reportUrl).to.equal("https://a.example/report-1.pdf");
+    expect(forM1[0].reportHash).to.equal(REPORT_HASH(0xf1));
+    // The filing block and time are the contract's own record
+    // of the filing transaction.
+    expect(forM1[0].blockNumber).to.equal(filed.number);
+    expect(forM1[0].blockTime).to.equal(filed.time);
+
+    const [byAuditor, byAuditorTotal] = await contract.auditReportsByAuditor(auditorA.address, 0, 10);
+    expect(byAuditorTotal).to.equal(2n);
+    expect(byAuditor.length).to.equal(2);
+    expect(byAuditor[0].measurement).to.equal(M(1));
+    expect(byAuditor[1].measurement).to.equal(M(2));
+    // A measurement with no reports reads empty.
+    const [noReportsM, noReportsMTotal] = await contract.auditReports(M(9), 0, 10);
+    expect(noReportsM).to.deep.equal([]);
+    expect(noReportsMTotal).to.equal(0n);
+  });
+
+  it("filing is rejected from a non-auditor, from a deprecated auditor, and for a zero measurement", async function () {
+    await expect(
+      contract.connect(stranger).addAuditReport(M(1), "https://x.example/r.pdf", REPORT_HASH(1))
+    ).to.be.revertedWith("not an active auditor");
+    await contract.addAuditor(auditorA.address);
+    await expect(
+      contract.connect(auditorA).addAuditReport(ethers.ZeroHash, "https://a.example/r.pdf", REPORT_HASH(1))
+    ).to.be.revertedWith("zero measurement");
+    await contract.deprecateAuditor(auditorA.address, "compromised key");
+    await expect(
+      contract.connect(auditorA).addAuditReport(M(1), "https://a.example/r.pdf", REPORT_HASH(1))
+    ).to.be.revertedWith("not an active auditor");
+    const [noReports, noTotal] = await contract.auditReportsByAuditor(auditorA.address, 0, 10);
+    expect(noReports).to.deep.equal([]);
+    expect(noTotal).to.equal(0n);
+  });
+
+  it("deprecating an address that is not an active auditor is refused", async function () {
+    await expect(contract.deprecateAuditor(auditorA.address, "never joined")).to.be.revertedWith(
+      "not an active auditor"
+    );
+    await contract.addAuditor(auditorA.address);
+    await contract.deprecateAuditor(auditorA.address, "first");
+    await expect(contract.deprecateAuditor(auditorA.address, "second")).to.be.revertedWith(
+      "not an active auditor"
+    );
+    expect((await contract.deprecations(0, 10))[1]).to.equal(1n);
+  });
+
+  it("add, deprecate, re-add, deprecate again: two joins and two deprecations, each with its own block, time and reason", async function () {
+    // First cycle: join, profile, one report, deprecation.
+    const join1 = await txBlock(contract.addAuditor(auditorA.address));
+    await contract.connect(auditorA).setAuditorProfile("Firm A", "desc", "https://a.example", "a@example.com");
+    await contract.connect(auditorA).addAuditReport(M(1), "https://a.example/r1.pdf", REPORT_HASH(0xa1));
+    const dep1 = await txBlock(contract.deprecateAuditor(auditorA.address, "first deprecation"));
+    expect((await contract.auditors(0, 10))[0]).to.deep.equal([]);
+    let info = await contract.auditorInfo(auditorA.address);
+    expect(info.registered).to.equal(true);
+    expect(info.active).to.equal(false);
+    // Deprecation deleted nothing: the profile and the report
+    // of the first cycle still read back.
+    expect(info.name).to.equal("Firm A");
+    expect((await contract.auditReports(M(1), 0, 10))[1]).to.equal(1n);
+    const [firstCycleReports, firstCycleTotal] = await contract.auditReportsByAuditor(
+      auditorA.address,
+      0,
+      10
+    );
+    expect(firstCycleTotal).to.equal(1n);
+    expect(firstCycleReports.length).to.equal(1);
+
+    // Second cycle: reactivation refreshes the joined record,
+    // a second report is filed, and a second deprecation lands.
+    const join2 = await txBlock(contract.addAuditor(auditorA.address));
+    expect(join2.number).to.be.greaterThan(join1.number);
+    info = await contract.auditorInfo(auditorA.address);
+    expect(info.active).to.equal(true);
+    expect(info.joinedBlock).to.equal(join2.number);
+    expect(info.joinedAt).to.equal(join2.time);
+    await contract.connect(auditorA).addAuditReport(M(2), "https://a.example/r2.pdf", REPORT_HASH(0xa2));
+    const dep2 = await txBlock(contract.deprecateAuditor(auditorA.address, "second deprecation"));
+
+    // The join history holds both joins, each with its own
+    // block and time. It is read back by pages: two pages of
+    // one entry each, every page carrying the total.
+    const [joinPage1, joinTotal1] = await contract.joinHistory(0, 1);
+    const [joinPage2, joinTotal2] = await contract.joinHistory(1, 1);
+    expect(joinTotal1).to.equal(2n);
+    expect(joinTotal2).to.equal(2n);
+    expect(joinPage1.length).to.equal(1);
+    expect(joinPage2.length).to.equal(1);
+    const joins = [...joinPage1, ...joinPage2];
+    expect(joins[0].auditor).to.equal(auditorA.address);
+    expect(joins[0].blockNumber).to.equal(join1.number);
+    expect(joins[0].blockTime).to.equal(join1.time);
+    expect(joins[1].auditor).to.equal(auditorA.address);
+    expect(joins[1].blockNumber).to.equal(join2.number);
+    expect(joins[1].blockTime).to.equal(join2.time);
+
+    // The deprecation history holds both deprecations, in
+    // order, each with its own block, time and reason, read
+    // back by pages the same way.
+    const [depPage1, depTotal1] = await contract.deprecations(0, 1);
+    const [depPage2, depTotal2] = await contract.deprecations(1, 1);
+    expect(depTotal1).to.equal(2n);
+    expect(depTotal2).to.equal(2n);
+    const deps = [...depPage1, ...depPage2];
+    expect(deps.length).to.equal(2);
+    expect(deps[0].auditor).to.equal(auditorA.address);
+    expect(deps[0].blockNumber).to.equal(dep1.number);
+    expect(deps[0].blockTime).to.equal(dep1.time);
+    expect(deps[0].reason).to.equal("first deprecation");
+    expect(deps[1].auditor).to.equal(auditorA.address);
+    expect(deps[1].blockNumber).to.equal(dep2.number);
+    expect(deps[1].blockTime).to.equal(dep2.time);
+    expect(deps[1].reason).to.equal("second deprecation");
+
+    // The reports by auditor are complete across both cycles,
+    // and each measurement still finds its report.
+    const [byAuditor, byAuditorTotal] = await contract.auditReportsByAuditor(auditorA.address, 0, 10);
+    expect(byAuditorTotal).to.equal(2n);
+    expect(byAuditor.length).to.equal(2);
+    expect(byAuditor[0].reportUrl).to.equal("https://a.example/r1.pdf");
+    expect(byAuditor[1].reportUrl).to.equal("https://a.example/r2.pdf");
+    expect((await contract.auditReports(M(2), 0, 10))[0][0].auditor).to.equal(auditorA.address);
+  });
+
+  it("the passkey deprecates an auditor through executeWithPasskey", async function () {
+    await contract.addAuditor(auditorA.address);
+    const data = contract.interface.encodeFunctionData("deprecateAuditor", [
+      auditorA.address,
+      "via passkey",
+    ]);
+    await expect(passkeyCall(contract, relayer, authenticator, data))
+      .to.emit(contract, "AuditorDeprecated")
+      .withArgs(auditorA.address, "via passkey");
+    expect((await contract.auditors(0, 10))[0]).to.deep.equal([]);
+    const [deps] = await contract.deprecations(0, 10);
+    expect(deps.length).to.equal(1);
+    expect(deps[0].reason).to.equal("via passkey");
+  });
+
+  it("one measurement carries many reports: several auditors, and repeats by one auditor, all coexist", async function () {
+    await contract.addAuditor(auditorA.address);
+    await contract.addAuditor(auditorB.address);
+    // Two different auditors file on the same measurement,
+    // and one of them files a second report on it later.
+    // Nothing overwrites: the by-measurement read returns all
+    // three, each with its own auditor, URL, hash and filing
+    // block and time.
+    const first = await txBlock(
+      contract.connect(auditorA).addAuditReport(M(7), "https://a.example/m7-first.pdf", REPORT_HASH(0xc1))
+    );
+    const second = await txBlock(
+      contract.connect(auditorB).addAuditReport(M(7), "https://b.example/m7.pdf", REPORT_HASH(0xc2))
+    );
+    const third = await txBlock(
+      contract.connect(auditorA).addAuditReport(M(7), "https://a.example/m7-second.pdf", REPORT_HASH(0xc3))
+    );
+
+    // The three reports are read back through pages: a first
+    // page of two and a second of one, each carrying the
+    // total of three.
+    const [repPage1, repTotal1] = await contract.auditReports(M(7), 0, 2);
+    const [repPage2, repTotal2] = await contract.auditReports(M(7), 2, 2);
+    expect(repTotal1).to.equal(3n);
+    expect(repTotal2).to.equal(3n);
+    expect(repPage1.length).to.equal(2);
+    expect(repPage2.length).to.equal(1);
+    const reports = [...repPage1, ...repPage2];
+    expect(reports.length).to.equal(3);
+    expect(reports[0].auditor).to.equal(auditorA.address);
+    expect(reports[0].reportUrl).to.equal("https://a.example/m7-first.pdf");
+    expect(reports[0].reportHash).to.equal(REPORT_HASH(0xc1));
+    expect(reports[0].blockNumber).to.equal(first.number);
+    expect(reports[0].blockTime).to.equal(first.time);
+    expect(reports[1].auditor).to.equal(auditorB.address);
+    expect(reports[1].reportUrl).to.equal("https://b.example/m7.pdf");
+    expect(reports[1].reportHash).to.equal(REPORT_HASH(0xc2));
+    expect(reports[1].blockNumber).to.equal(second.number);
+    expect(reports[1].blockTime).to.equal(second.time);
+    expect(reports[2].auditor).to.equal(auditorA.address);
+    expect(reports[2].reportUrl).to.equal("https://a.example/m7-second.pdf");
+    expect(reports[2].reportHash).to.equal(REPORT_HASH(0xc3));
+    expect(reports[2].blockNumber).to.equal(third.number);
+    expect(reports[2].blockTime).to.equal(third.time);
+    for (const r of reports) {
+      expect(r.measurement).to.equal(M(7));
+    }
+    // Each auditor's own history holds exactly its filings.
+    const [aReports, aTotal] = await contract.auditReportsByAuditor(auditorA.address, 0, 10);
+    expect(aTotal).to.equal(2n);
+    expect(aReports.map((r) => r.reportUrl)).to.deep.equal([
+      "https://a.example/m7-first.pdf",
+      "https://a.example/m7-second.pdf",
+    ]);
+    const [bReports, bTotal] = await contract.auditReportsByAuditor(auditorB.address, 0, 10);
+    expect(bTotal).to.equal(1n);
+    expect(bReports[0].reportUrl).to.equal("https://b.example/m7.pdf");
+  });
+
+  it("reports by auditor are read by pages, each page carrying the total", async function () {
+    await contract.addAuditor(auditorA.address);
+    // Seven reports under one auditor: more than one page at
+    // a page size of three.
+    for (let i = 0; i < 7; i++) {
+      await contract
+        .connect(auditorA)
+        .addAuditReport(M(0x100 + i), `https://a.example/p${i}.pdf`, REPORT_HASH(0xb0 + i));
+    }
+    const urls = (page) => page.map((r) => r.reportUrl);
+
+    const [page1, total1] = await contract.auditReportsByAuditor(auditorA.address, 0, 3);
+    expect(total1).to.equal(7n);
+    expect(urls(page1)).to.deep.equal([
+      "https://a.example/p0.pdf",
+      "https://a.example/p1.pdf",
+      "https://a.example/p2.pdf",
+    ]);
+
+    const [page2, total2] = await contract.auditReportsByAuditor(auditorA.address, 3, 3);
+    expect(total2).to.equal(7n);
+    expect(urls(page2)).to.deep.equal([
+      "https://a.example/p3.pdf",
+      "https://a.example/p4.pdf",
+      "https://a.example/p5.pdf",
+    ]);
+
+    // The last page is short; the total is unchanged.
+    const [page3, total3] = await contract.auditReportsByAuditor(auditorA.address, 6, 3);
+    expect(total3).to.equal(7n);
+    expect(urls(page3)).to.deep.equal(["https://a.example/p6.pdf"]);
+    expect(page3[0].measurement).to.equal(M(0x106));
+    expect(page3[0].auditor).to.equal(auditorA.address);
+
+    // A page starting at the total is empty, with the total
+    // still reported; a limit past the end returns the rest.
+    const [pastEnd, totalPast] = await contract.auditReportsByAuditor(auditorA.address, 7, 3);
+    expect(totalPast).to.equal(7n);
+    expect(pastEnd).to.deep.equal([]);
+    const [all, totalAll] = await contract.auditReportsByAuditor(auditorA.address, 0, 100);
+    expect(totalAll).to.equal(7n);
+    expect(all.length).to.equal(7);
+
+    // Another auditor's history is independent and empty.
+    const [none, totalNone] = await contract.auditReportsByAuditor(auditorB.address, 0, 3);
+    expect(totalNone).to.equal(0n);
+    expect(none).to.deep.equal([]);
+  });
+});

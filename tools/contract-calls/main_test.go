@@ -13,6 +13,8 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
 // roundTrip marshals a document to JSON and back, so the tests
@@ -501,5 +503,138 @@ func TestReadMeasurements(t *testing.T) {
 	}
 	if _, err := readMeasurements(path); err == nil {
 		t.Error("short measurement accepted, want an error")
+	}
+}
+
+func TestAuditorCalls(t *testing.T) {
+	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	auditorA := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+	auditorB := common.HexToAddress("0x00000000000000000000000000000000000000b2")
+	var m, h [32]byte
+	for i := range m {
+		m[i] = byte(0x11)
+		h[i] = byte(0xf0 + i)
+	}
+	hexOf := func(b [32]byte) string { return "0x" + common.Bytes2Hex(b[:]) }
+	profile := &auditorProfileInput{
+		Name:        "Firm A",
+		Description: "Enclave audits",
+		Website:     "https://a.example",
+		Contact:     "a@example.com",
+	}
+	reports := []auditReportInput{{Measurement: hexOf(m), ReportURL: "https://a.example/r.pdf", ReportHash: hexOf(h)}}
+	doc, err := auditorCalls(addr, big.NewInt(31337),
+		[]string{auditorA.Hex(), auditorB.Hex()},
+		[]auditorDeprecationInput{{Auditor: auditorB.Hex(), Reason: "key compromised"}},
+		profile, reports)
+	if err != nil {
+		t.Fatalf("auditorCalls: %v", err)
+	}
+	out := roundTrip(t, doc)
+	if len(out.Calls) != 5 {
+		t.Fatalf("calls = %d, want 5", len(out.Calls))
+	}
+	parsed, err := parseABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFunctions := []string{
+		"addAuditor(address)",
+		"addAuditor(address)",
+		"deprecateAuditor(address,string)",
+		"setAuditorProfile(string,string,string,string)",
+		"addAuditReport(bytes32,string,bytes32)",
+	}
+	for i, want := range wantFunctions {
+		if out.Calls[i].Function != want {
+			t.Errorf("call %d function = %q, want %q", i, out.Calls[i].Function, want)
+		}
+		if out.Calls[i].Description == "" || out.Calls[i].To != addr.Hex() || out.Calls[i].Value != "0" {
+			t.Errorf("call %d annotation incomplete: %+v", i, out.Calls[i])
+		}
+	}
+	// The decoded arguments equal the inputs.
+	_, args := decodeCall(t, parsed, out.Calls[0].Data)
+	if args[0].(common.Address) != auditorA {
+		t.Errorf("addAuditor arg = %v, want %v", args[0], auditorA)
+	}
+	_, args = decodeCall(t, parsed, out.Calls[2].Data)
+	if args[0].(common.Address) != auditorB || args[1].(string) != "key compromised" {
+		t.Errorf("deprecateAuditor args = %v", args)
+	}
+	_, args = decodeCall(t, parsed, out.Calls[3].Data)
+	if args[0].(string) != "Firm A" || args[3].(string) != "a@example.com" {
+		t.Errorf("setAuditorProfile args = %v", args)
+	}
+	_, args = decodeCall(t, parsed, out.Calls[4].Data)
+	if args[0].([32]byte) != m || args[1].(string) != "https://a.example/r.pdf" || args[2].([32]byte) != h {
+		t.Errorf("addAuditReport args = %v", args)
+	}
+}
+
+func TestAuditorCallsValidation(t *testing.T) {
+	addr := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	chain := big.NewInt(31337)
+	if _, err := auditorCalls(addr, chain, nil, nil, nil, nil); err == nil {
+		t.Error("empty inputs accepted, want an error")
+	}
+	if _, err := auditorCalls(addr, chain, []string{"not-an-address"}, nil, nil, nil); err == nil {
+		t.Error("bad auditor address accepted, want an error")
+	}
+	if _, err := auditorCalls(addr, chain, nil,
+		[]auditorDeprecationInput{{Auditor: "0x123", Reason: "x"}}, nil, nil); err == nil {
+		t.Error("bad deprecation address accepted, want an error")
+	}
+	short := "0x" + common.Bytes2Hex(make([]byte, 16))
+	if _, err := auditorCalls(addr, chain, nil, nil, nil,
+		[]auditReportInput{{Measurement: short, ReportURL: "https://a.example/r.pdf", ReportHash: short}}); err == nil {
+		t.Error("short measurement accepted, want an error")
+	}
+	zero := "0x" + common.Bytes2Hex(make([]byte, 32))
+	if _, err := auditorCalls(addr, chain, nil, nil, nil,
+		[]auditReportInput{{Measurement: zero, ReportURL: "https://a.example/r.pdf", ReportHash: zero}}); err == nil {
+		t.Error("zero measurement accepted, want an error")
+	}
+}
+
+func TestAuditReadRendering(t *testing.T) {
+	auditor := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+	var m, h [32]byte
+	for i := range m {
+		m[i] = byte(0x11)
+		h[i] = byte(0xe0 + i)
+	}
+	info := renderAuditorInfo(auditor, registry.AuditorInfo{
+		Registered: true, Active: false, Name: "Firm A", Description: "d",
+		Website: "https://a.example", Contact: "a@example.com", JoinedBlock: 42, JoinedAt: 1700000042,
+	})
+	if info.Address != auditor.Hex() || info.Active || info.JoinedBlock != 42 || info.Name != "Firm A" {
+		t.Errorf("rendered info = %+v", info)
+	}
+	deps := renderDeprecations([]registry.Deprecation{
+		{Auditor: auditor, BlockNumber: 50, BlockTime: 1700000050, Reason: "retired"},
+	})
+	if len(deps) != 1 || deps[0].Reason != "retired" || deps[0].Auditor != auditor.Hex() {
+		t.Errorf("rendered deprecations = %+v", deps)
+	}
+	joins := renderJoins([]registry.JoinRecord{{Auditor: auditor, BlockNumber: 42, BlockTime: 1700000042}})
+	if len(joins) != 1 || joins[0].BlockNumber != 42 {
+		t.Errorf("rendered joins = %+v", joins)
+	}
+	reports := renderReports([]registry.AuditReport{
+		{Auditor: auditor, Measurement: m, ReportURL: "https://a.example/r.pdf", ReportHash: h, BlockNumber: 60, BlockTime: 1700000060},
+	})
+	if len(reports) != 1 || reports[0].Measurement != "0x"+common.Bytes2Hex(m[:]) ||
+		reports[0].ReportHash != "0x"+common.Bytes2Hex(h[:]) || reports[0].BlockNumber != 60 {
+		t.Errorf("rendered reports = %+v", reports)
+	}
+	// The document round-trips with the paginated fields set.
+	total := uint64(3)
+	doc := roundTrip(t, &auditReadJSON{
+		Contract: contractName, ContractAddress: auditor.Hex(), Query: "auditReports",
+		Offset: 0, Limit: 2, Total: &total, Reports: reports,
+	})
+	if doc.Total == nil || *doc.Total != 3 || len(doc.Reports) != 1 {
+		t.Errorf("round-tripped doc = %+v", doc)
 	}
 }
