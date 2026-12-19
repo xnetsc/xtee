@@ -779,12 +779,16 @@ func Main(load func() (Starter, error)) int {
 			}
 			env = append(env, name+"="+hex.EncodeToString(seed))
 		}
+		self, err := os.Executable()
+		if err != nil || self == "" {
+			self = os.Args[0]
+		}
 		runChild := func(extra []string) int {
 			if err := emptyDataArea(); err != nil {
 				fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
 				return 1
 			}
-			cmd := exec.Command(os.Args[0], os.Args[1:]...)
+			cmd := exec.Command(self, os.Args[1:]...)
 			cmd.Env = append(append([]string{}, env...), extra...)
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
