@@ -758,17 +758,10 @@ func Main(load func() (Starter, error)) int {
 		stub := chainstub.New()
 		srv := httptest.NewServer(stub)
 		defer srv.Close()
-		softPath, softDir, err := writeSoftNodeFile()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
-			return 1
-		}
-		defer os.RemoveAll(softDir)
 		env := os.Environ()
 		env = append(env,
 			"RATLS_REGISTRY_RPC="+srv.URL,
 			"RATLS_CONTRACT_ADDR="+chainstub.ContractAddress.Hex(),
-			"RATLS_SOFT_NODE_FILE="+softPath,
 			deployMarkerEnv+"=1",
 		)
 		for _, name := range []string{loginSeed1Env, loginSeed2Env} {
@@ -788,8 +781,14 @@ func Main(load func() (Starter, error)) int {
 				fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
 				return 1
 			}
+			softPath, softDir, err := writeSoftNodeFile()
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "embed-host: preparing the deployment:", err)
+				return 1
+			}
+			defer os.RemoveAll(softDir)
 			cmd := exec.Command(self, os.Args[1:]...)
-			cmd.Env = append(append([]string{}, env...), extra...)
+			cmd.Env = append(append(append([]string{}, env...), "RATLS_SOFT_NODE_FILE="+softPath), extra...)
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 			if err := cmd.Run(); err != nil {
