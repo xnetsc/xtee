@@ -17,13 +17,6 @@
 #   docker/manifests/embed.manifest.template
 #                                     embedded as: template
 #   docker/gen-trusted-files.py       embedded as: gen-trusted
-#   docker/proof-bundle.py            embedded as: proof-bundle
-#   docs/proof-spec.json              embedded as: spec
-#
-# The entry's framework-commit stamp (@@FRAMEWORK_COMMIT@@)
-# is replaced with this tree's commit at generation time:
-# the identity the generated deployment's proof bundles
-# carry.
 #
 # The kernel step and the trusted-file generator are the
 # product's shared parts, embedded unchanged; the entry and
@@ -40,7 +33,6 @@ GLUE=deploy/host-embed/single/glue.sh
 OUT=deploy/host-embed/ratls-embed-host.sh
 
 python3 - "$REPO" "$GLUE" "$OUT" <<'PYEOF'
-import subprocess
 import sys
 
 repo, glue_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -49,8 +41,6 @@ parts = {
     "entry": ("deploy/host-embed/ratls-embed-host", "RATLS_EOF_ENTRY"),
     "template": ("docker/manifests/embed.manifest.template", "RATLS_EOF_TEMPLATE"),
     "gen-trusted": ("docker/gen-trusted-files.py", "RATLS_EOF_GEN_TRUSTED"),
-    "proof-bundle": ("docker/proof-bundle.py", "RATLS_EOF_PROOF_BUNDLE"),
-    "spec": ("docs/proof-spec.json", "RATLS_EOF_SPEC"),
 }
 
 glue = open(f"{repo}/{glue_path}").read()
@@ -64,15 +54,6 @@ for ident, (rel, delim) in parts.items():
     if glue.count(marker) != 1:
         sys.exit(f"build-single: marker {marker} occurs {glue.count(marker)} times in the glue")
     glue = glue.replace(marker, content.rstrip("\n"))
-
-try:
-    commit = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
-                            capture_output=True, text=True, check=True).stdout.strip()
-except Exception:
-    commit = "unknown"
-if glue.count("@@FRAMEWORK_COMMIT@@") != 1:
-    sys.exit(f"build-single: the framework-commit stamp occurs {glue.count('@@FRAMEWORK_COMMIT@@')} times, want 1")
-glue = glue.replace("@@FRAMEWORK_COMMIT@@", commit)
 
 open(f"{repo}/{out_path}", "w").write(glue)
 print(f"build-single: wrote {out_path} ({len(glue)} bytes)")

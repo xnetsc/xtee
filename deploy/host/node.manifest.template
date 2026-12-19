@@ -143,17 +143,6 @@ loader.env.RATLS_APPLE_JWKS_URL = "{{ apple_jwks_url }}"
 loader.env.RATLS_DEMO_CLIENT_IDS = "{{ demo_ids }}"
 loader.env.RATLS_DEMO_JWKS_URL = "{{ demo_jwks_url }}"
 loader.env.RATLS_DEMO_ISSUER = "{{ demo_issuer }}"
-# The proof bundle (Segment 55): the bundle core hash the
-# finalize bound into this signed manifest, and the bundle
-# file's path inside the enclave (the container form's bundle
-# sits in /app; the host single-file form's bundle is mounted
-# at /proof-bundle.json below). Both render empty when the
-# package carries no bundle, and the node then behaves
-# exactly as a node without one. The host refuses to start
-# when a bundle file is named whose core hash differs from
-# the bound value.
-loader.env.RATLS_PROOF_BUNDLE_SHA256 = "{{ proof_bundle_sha256 }}"
-loader.env.RATLS_HOST_PROOF_BUNDLE = "{{ proof_bundle_path }}"
 {% if env.get('DIRECT') == '1' %}
 loader.env.RATLS_SOFT_NODE_FILE = "/app/node.json"
 {% endif %}
@@ -174,14 +163,6 @@ fs.mounts = [
 {% else %}
   { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
 {% endif %}
-{% if proof_bundle_mount %}
-  # The proof bundle file of the host single-file form: it
-  # lives beside the signed manifest on the host and is
-  # mounted at its own path. The container form carries its
-  # bundle inside /app (mounted above) and renders no such
-  # mount.
-  { path = "/proof-bundle.json", uri = "file:{{ proof_bundle_mount }}" },
-{% endif %}
 ]
 
 sgx.trusted_files = [
@@ -199,29 +180,6 @@ sgx.trusted_files = [
 # a property of the container runtime, not of the node.
 sgx.allowed_files = [
   "file:/etc/resolv.conf",
-{% if proof_bundle_sha256 %}
-  # The proof bundle file: admitted for reading, and
-  # deliberately not a trusted file. Its final form (with the
-  # measurement and the signature) only exists after this
-  # manifest is signed, so it cannot itself be measured; the
-  # binding runs the other way: the RATLS_PROOF_BUNDLE_SHA256
-  # value above, inside this signed manifest, covers the
-  # bundle's core, and the node refuses a bundle whose core
-  # hash differs from it. Both paths are listed because the
-  # two forms place the file differently (see the env entries
-  # above): the container form's bundle sits inside /app,
-  # whose host path is /app itself; the host form's bundle is
-  # opened through its mount, whose host path is the mount's
-  # own value, so that entry names the mount variable rather
-  # than the enclave path (allowed_files are matched against
-  # host paths).
-  "file:/app/proof-bundle.json",
-{% if proof_bundle_mount %}
-  "file:{{ proof_bundle_mount }}",
-{% else %}
-  "file:/proof-bundle.json",
-{% endif %}
-{% endif %}
 {% if env.get('DIRECT') != '1' %}
   # The PCCS control channel: the node must be able to create
   # and replace the request file (and read the entrypoint's

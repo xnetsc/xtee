@@ -78,22 +78,6 @@
 //	                             anti-rollback floor, so the two
 //	                             halves of the node resolve one
 //	                             configuration.
-//	RATLS_HOST_PROOF_BUNDLE      path of the deployment's proof
-//	                             bundle file (Segment 55), as the
-//	                             finalize step of the deployment
-//	                             package wrote it. Together with
-//	                             RATLS_PROOF_BUNDLE_SHA256 below:
-//	                             both unset means the package
-//	                             carries no bundle and /auth
-//	                             responses carry no bundle field.
-//	RATLS_PROOF_BUNDLE_SHA256    the proof bundle core hash the
-//	                             signed manifest binds (rendered
-//	                             into the manifest at finalize).
-//	                             The host refuses to start when a
-//	                             bundle file is named whose core
-//	                             hash differs from this value, or
-//	                             when exactly one of the two is
-//	                             set.
 //	RATLS_SOFT_NODE_FILE         software quote source file
 //	RATLS_REGISTRY_FILE          measurement lists JSON file
 //	RATLS_REGISTRY_RPC           registry contract JSON-RPC URL
@@ -137,7 +121,6 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"github.com/rqlite/rqlite/v10/internal/plugindata"
-	"github.com/rqlite/rqlite/v10/internal/proofbundle"
 	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
 )
 
@@ -196,13 +179,6 @@ type Config struct {
 	// state.
 	OIDCKMS    *oidckms.Config
 	SessionTTL time.Duration
-	// ProofBundleFile and ProofBundleSHA256 carry the proof
-	// bundle wiring (Segment 55): the bundle file the
-	// deployment package carries, and the core hash the signed
-	// manifest binds. Both empty means the deployment carries
-	// no bundle.
-	ProofBundleFile   string
-	ProofBundleSHA256 string
 }
 
 func splitCSV(s string) []string {
@@ -222,24 +198,22 @@ func splitCSV(s string) []string {
 // ConfigFromEnv reads the configuration from the environment.
 func ConfigFromEnv() (*Config, error) {
 	c := &Config{
-		Port:              3000,
-		Plugin:            os.Getenv("RATLS_HOST_PLUGIN"),
-		PluginMechanism:   os.Getenv("RATLS_HOST_PLUGIN_MECHANISM"),
-		PluginsAllowed:    splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
-		PluginDeps:        splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
-		PluginDataDir:     os.Getenv("RATLS_HOST_PLUGIN_DATA_DIR"),
-		DBSocket:          os.Getenv("RATLS_HOST_DB_SOCKET"),
-		ConfigCachePath:   os.Getenv("RATLS_HOST_CONFIG_CACHE"),
-		ProofBundleFile:   os.Getenv("RATLS_HOST_PROOF_BUNDLE"),
-		ProofBundleSHA256: os.Getenv("RATLS_PROOF_BUNDLE_SHA256"),
-		SoftNodeFile:      os.Getenv("RATLS_SOFT_NODE_FILE"),
-		RegistryFile:      os.Getenv("RATLS_REGISTRY_FILE"),
-		RegistryRPC:       os.Getenv("RATLS_REGISTRY_RPC"),
-		ContractAddr:      os.Getenv("RATLS_CONTRACT_ADDR"),
-		TCBPolicy:         os.Getenv("RATLS_TCB_POLICY"),
-		CollateralURL:     os.Getenv("RATLS_COLLATERAL_URL"),
-		NTPServers:        splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
-		NodesJSON:         os.Getenv("RATLS_NODES"),
+		Port:            3000,
+		Plugin:          os.Getenv("RATLS_HOST_PLUGIN"),
+		PluginMechanism: os.Getenv("RATLS_HOST_PLUGIN_MECHANISM"),
+		PluginsAllowed:  splitCSV(os.Getenv("RATLS_HOST_PLUGINS_ALLOWED")),
+		PluginDeps:      splitCSV(os.Getenv("RATLS_HOST_PLUGIN_DEPS")),
+		PluginDataDir:   os.Getenv("RATLS_HOST_PLUGIN_DATA_DIR"),
+		DBSocket:        os.Getenv("RATLS_HOST_DB_SOCKET"),
+		ConfigCachePath: os.Getenv("RATLS_HOST_CONFIG_CACHE"),
+		SoftNodeFile:    os.Getenv("RATLS_SOFT_NODE_FILE"),
+		RegistryFile:    os.Getenv("RATLS_REGISTRY_FILE"),
+		RegistryRPC:     os.Getenv("RATLS_REGISTRY_RPC"),
+		ContractAddr:    os.Getenv("RATLS_CONTRACT_ADDR"),
+		TCBPolicy:       os.Getenv("RATLS_TCB_POLICY"),
+		CollateralURL:   os.Getenv("RATLS_COLLATERAL_URL"),
+		NTPServers:      splitCSV(os.Getenv("RATLS_NTP_SERVERS")),
+		NodesJSON:       os.Getenv("RATLS_NODES"),
 
 		GoogleClientIDs: splitCSV(os.Getenv("RATLS_GOOGLE_CLIENT_IDS")),
 		AppleClientIDs:  splitCSV(os.Getenv("RATLS_APPLE_CLIENT_IDS")),
@@ -522,20 +496,6 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// same source the boot object generated the host's RA-TLS
 	// identity from.
 	gw.QuoteSource = boot.QuoteSource()
-	// The proof bundle (Segment 55): the deployment package's
-	// bundle file, checked here against the core hash the
-	// signed manifest binds, before anything serves. A bundle
-	// that does not belong to this deployment's measurement
-	// fails startup with the reason; a package without a
-	// bundle leaves the gateway exactly as it was.
-	proofBundle, err := proofbundle.LoadBundle(cfg.ProofBundleFile, cfg.ProofBundleSHA256)
-	if err != nil {
-		return fmt.Errorf("load the deployment's proof bundle: %w", err)
-	}
-	if proofBundle != nil {
-		gw.ProofBundle = proofBundle
-		log.Printf("framework host: proof bundle loaded from %s: every /auth response carries it alongside the attestation", cfg.ProofBundleFile)
-	}
 	handler := gw.Handler()
 	if oidcIssuer != nil {
 		handler = oidcIssuer.Handler(handler)

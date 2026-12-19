@@ -37,7 +37,6 @@ if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
     -Dregistry_rpc="${REGISTRY_RPC:-http://127.0.0.1:8545}" \
     -Dcontract_addr="${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}" \
     -Dembed_library="$EMBED_LIBRARY" \
-    -Dproof_bundle_sha256= -Dproof_bundle_path= -Dproof_bundle_mount= -Dproof_spec_mount=/tmp/proof-spec.json \
     -Dtrusted_files="$TRUSTED_FILES" \
     -Darch_libdir=/lib/x86_64-linux-gnu \
     /app/embed.manifest.template /app/embed.direct.manifest

@@ -257,8 +257,6 @@ command -v readelf >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(binutils)
 command -v zstd >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(zstd)
 command -v xz >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(xz-utils)
 command -v lz4 >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(lz4)
-python3 -c "import cryptography" >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(python3-cryptography)
-python3 -c "import elftools" >/dev/null 2>&1 || BOOTSTRAP_PKGS+=(python3-pyelftools)
 if [ "${#BOOTSTRAP_PKGS[@]}" -gt 0 ]; then
   say "installing the bootstrap tools this script needs: ${BOOTSTRAP_PKGS[*]}"
   apt-get update
@@ -293,18 +291,6 @@ write_gen_trusted() {
   cat > "$1" <<'RATLS_EOF_GEN_TRUSTED'
 @@CONTENT:gen-trusted@@
 RATLS_EOF_GEN_TRUSTED
-}
-
-write_proof_bundle() {
-  cat > "$1" <<'RATLS_EOF_PROOF_BUNDLE'
-@@CONTENT:proof-bundle@@
-RATLS_EOF_PROOF_BUNDLE
-}
-
-write_spec() {
-  cat > "$1" <<'RATLS_EOF_SPEC'
-@@CONTENT:spec@@
-RATLS_EOF_SPEC
 }
 
 # ---------------------------------------------------------------------------
@@ -459,9 +445,6 @@ chmod 0755 "$INSTALL_DIR/bin/ratls-node-host"
 write_template "$INSTALL_DIR/lib/node.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
-write_proof_bundle "$INSTALL_DIR/lib/proof-bundle.py"
-chmod 0755 "$INSTALL_DIR/lib/proof-bundle.py"
-write_spec "$INSTALL_DIR/lib/proof-spec.json"
 ln -sfn "$INSTALL_DIR/bin/ratls-node-host" "$PATH_LINK"
 say "installed the entry program at $INSTALL_DIR/bin/ratls-node-host (PATH link $PATH_LINK)"
 
@@ -484,7 +467,6 @@ CONFIG_KEYS=(
   DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER
   TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS
   PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM
-  DECLASSIFICATION BUSINESS_PROOF_FILE
 )
 SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
@@ -543,9 +525,6 @@ command -v gramine-manifest >/dev/null 2>&1 && command -v gramine-sgx-sign >/dev
 [ -x "$PATH_LINK" ]; check $? "entry program callable by bare name ($PATH_LINK)" "rerun this script"
 [ -r "$SIGN_KEY" ]; check $? "signing key $SIGN_KEY readable" "point SIGN_KEY at the operator key"
 [ -f "$INSTALL_DIR/lib/node.manifest.template" ]; check $? "manifest template installed at $INSTALL_DIR/lib/" "rerun this script"
-[ -f "$INSTALL_DIR/lib/proof-bundle.py" ]; check $? "proof bundle generator installed at $INSTALL_DIR/lib/" "rerun this script"
-[ -f "$INSTALL_DIR/lib/proof-spec.json" ]; check $? "universal spec document installed at $INSTALL_DIR/lib/" "rerun this script"
-python3 -c "import cryptography, elftools" >/dev/null 2>&1; check $? "python3 modules cryptography and pyelftools (the proof bundle generator's needs)" "install python3-cryptography and python3-pyelftools"
 [ -d "$APP_DIR" ] && [ ! -L "$APP_DIR" ]; check $? "payload run location $APP_DIR is a real directory" "the run location is the environment's own directory, not a symlink: remove the symlink and rerun"
 if [ "$FAIL" != "0" ]; then
   echo "$PROG: the self-check found missing pieces (above); the preparation is incomplete" >&2

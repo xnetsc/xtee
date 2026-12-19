@@ -67,14 +67,6 @@ type Server struct {
 	// The framework host supplies the plugin event transport; a nil
 	// Transport makes forwarding fail closed.
 	Transport http.RoundTripper
-	// ProofBundle is the deployment's proof bundle (Segment 55),
-	// the canonical signed bytes the host loaded at startup from
-	// the deployment package and checked against the value its
-	// signed manifest binds. When set, every /auth response
-	// carries it alongside the attestation; when nil, the
-	// response is exactly what it was before proof bundles
-	// existed.
-	ProofBundle []byte
 
 	httpClient *http.Client
 	challenges *challengeStore
@@ -248,12 +240,6 @@ type authResponse struct {
 	// certificate carrier. Its report data is the SHA-512 hash
 	// of the NegotiationKey bytes above.
 	Attestation string `json:"attestation"`
-	// ProofBundle is the deployment's proof bundle document,
-	// verbatim: the canonical JSON the finalize step signed,
-	// carried as a string so its bytes reach the client
-	// exactly as generated. Absent when the deployment package
-	// carries no bundle.
-	ProofBundle string `json:"proofBundle,omitempty"`
 }
 
 // handleAuth performs one login and establishes the session it
@@ -440,9 +426,6 @@ func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, pr
 		ExpiresAt:      sess.ExpiresAt,
 		UserID:         userID,
 		Attestation:    base64.StdEncoding.EncodeToString(quote),
-	}
-	if s.ProofBundle != nil {
-		resp.ProofBundle = string(s.ProofBundle)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
