@@ -1,0 +1,42 @@
+name: Release proof checks
+
+on:
+  push:
+    branches: [feature/release-proofs]
+  pull_request:
+    paths:
+      - 'internal/releaseproof/**'
+      - 'internal/appclient/**'
+      - 'internal/appgw/**'
+      - 'internal/ratlsboot/**'
+      - 'tools/releaseproof/**'
+      - '.github/workflows/release-proofs.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check formatting and packages
+        run: |
+          go vet ./...
+          if [ -d internal/releaseproof ]; then
+            test -z "$(gofmt -l internal/releaseproof internal/appclient internal/appgw internal/ratlsboot)"
+            go test ./internal/releaseproof ./internal/appclient ./internal/appgw ./internal/registry ./internal/ratlsboot
+          fi
+      - name: Check the offline prover
+        if: hashFiles('tools/releaseproof/go.mod') != ''
+        working-directory: tools/releaseproof
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet -mod=mod ./...
+          go test -mod=mod ./...
