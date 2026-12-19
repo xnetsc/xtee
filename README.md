@@ -2,6 +2,8 @@
 
 xtee is a general purpose trusted execution environment framework. Its core is a node that runs inside one Intel SGX enclave under Gramine: a Raft-replicated SQLite database and the framework host in one program, serving application clients over an attested, session-encrypted channel, with the actual business logic loaded as a replaceable library. A registry contract on a chain is the node's trust anchor: it holds the node measurement list, the upgrade pairs, the shared configuration and the login key registrations, and a node takes its peers, its configuration and its login authority from that contract. The framework comes in two forms with the same capabilities: in the first form the framework is the executable and loads the business library; in the second, embedded form the framework is itself a library that an external host program loads. The one capability difference between the forms is generic outbound HTTP, which only the first form provides.
 
+[Release proofs](tools/releaseproof/README.md) are an opt-in check for closed-source deployments. A build can pin a policy, a Groth16 verification key and two review keys. The app checks the release certificate and the current contract membership before using a session. The certificate covers an independently reviewed flow model of the framework and the business code.
+
 ## Components
 
 **Combined node** (`cmd/ratls`, built with no `ratls_embed` build tags). One program, one process, one manifest, one measurement, one deployment unit. The single process assembles the node's two halves in-process: the database half (`internal/rqlitedsvc`, rqlite with RA-TLS wiring) and the framework host (`internal/host`); no child process is created anywhere.

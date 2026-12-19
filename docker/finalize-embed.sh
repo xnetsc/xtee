@@ -51,6 +51,7 @@ while [ $# -gt 0 ]; do
 done
 
 FINALIZE=1 bash docker/build-embed.sh
+bash docker/release-proof.sh "$DIST/measurements.json"
 
 # Assemble the delivery bundle: the one file a run machine
 # receives. It carries exactly the finalized image file and

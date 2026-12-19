@@ -65,6 +65,7 @@ if ! grep -q '^CONTRACT_ADDR=0x' .env || grep -q '^CONTRACT_ADDR=0x0000000000000
 fi
 
 FINALIZE=1 bash docker/build.sh
+bash docker/release-proof.sh docker/dist/measurements.json
 
 # Assemble the delivery bundle: the one file a run machine
 # receives. It carries exactly the finalized image file and its

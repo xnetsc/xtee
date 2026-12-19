@@ -37,7 +37,7 @@ func main() {
 	flag.StringVar(&o.out, "out", "", "new output file")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: releaseproof [flags] setup|prove|review|assemble|verify|record")
+		fmt.Fprintln(os.Stderr, "usage: releaseproof [flags] setup|prove|check|review|assemble|verify|record")
 		os.Exit(2)
 	}
 	if err := o.run(flag.Arg(0)); err != nil {
@@ -181,7 +181,7 @@ func (o options) run(mode string) error {
 	}
 	m := [32]byte(mb)
 	var g model
-	if mode == "prove" || mode == "review" {
+	if mode == "prove" || mode == "review" || mode == "check" {
 		if _, err := readJSON(o.model, &g); err != nil {
 			return err
 		}
@@ -220,13 +220,16 @@ func (o options) run(mode string) error {
 		return err
 	}
 	switch mode {
-	case "review":
+	case "review", "check":
 		_, commitment, err := p.witness(m, g)
 		if err != nil || !bytes.Equal(commitment, e.Commitment) {
 			return errors.New("reviewed model differs from proof commitment")
 		}
 		if err := v.CheckProof(m, e); err != nil {
 			return err
+		}
+		if mode == "check" {
+			return nil
 		}
 		msg, err := v.ReviewMessage(o.role, m, e)
 		if err != nil {

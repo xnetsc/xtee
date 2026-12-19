@@ -106,6 +106,28 @@ func TestRelease(t *testing.T) {
 	run("setup")
 	o.out = o.evidence
 	run("prove")
+	run("check")
+	var changed model
+	if _, err := readJSON(o.model, &changed); err != nil {
+		t.Fatal(err)
+	}
+	changed.Framework[1] = 0
+	altered := o
+	altered.model = file("changed.json")
+	if err := writeJSON(altered.model, changed); err != nil {
+		t.Fatal(err)
+	}
+	if altered.run("check") == nil {
+		t.Fatal("reused a proof with a different model")
+	}
+	altered = o
+	altered.measurements = file("other.json")
+	if err := writeJSON(altered.measurements, map[string]string{"node": "0x0202030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"}); err != nil {
+		t.Fatal(err)
+	}
+	if altered.run("check") == nil {
+		t.Fatal("reused a proof with a different measurement")
+	}
 	for role, k := range map[string]ed25519.PrivateKey{"framework": f, "business": b} {
 		o.role, o.out = role, file(role+".msg")
 		run("review")

@@ -37,7 +37,11 @@ jobs:
             tools/releaseproof/go.sum
       - name: Check formatting and packages
         run: |
-          gofmt -d releaseproof releaseclient tools/releaseproof internal/appclient internal/appgw internal/ratlsboot internal/registry/release*.go internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go
+          for script in docker/finalize{,-embed}.sh docker/release-proof.sh; do bash -n "$script"; done
+          gofmt -l .
+          files=(releaseproof releaseclient tools/releaseproof internal/appclient internal/appgw internal/ratlsboot internal/registry/release*.go internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go)
+          gofmt -d "${files[@]}"
+          test -z "$(gofmt -l "${files[@]}")"
           go vet ./...
           go test ./releaseproof/... ./releaseclient ./internal/appclient ./internal/appgw ./internal/ratls ./internal/registry ./internal/ratlsboot
       - name: Build a certificate with the offline prover
@@ -52,3 +56,29 @@ jobs:
           export XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release"
           cp "$XTEE_RELEASE_TEST_DIR/trust.json" releaseproof/wire/trust.json
           go test -v -count=1 -run 'Test(ProverCompatibility|ReleaseLogin|ReleasePeerPolicy)$' ./releaseproof ./internal/appclient ./internal/ratlsboot
+      - name: Check the finalize hook and contract record
+        run: |
+          export XTEE_RELEASE_DIR="$RUNNER_TEMP/finalize"
+          mkdir "$XTEE_RELEASE_DIR"
+          cp tools/releaseproof/testdata/*.json "$XTEE_RELEASE_DIR/"
+          go -C tools/releaseproof build -o "$XTEE_RELEASE_DIR/releaseproof" .
+          (
+            cd "$XTEE_RELEASE_DIR"
+            for role in framework business; do
+              openssl genpkey -algorithm Ed25519 -out "$role.pem"
+              openssl pkey -in "$role.pem" -pubout -out "$role.pub"
+            done
+            ./releaseproof -framework framework.pub -business business.pub setup
+          )
+          cp "$XTEE_RELEASE_DIR/trust.json" releaseproof/wire/trust.json
+          bash docker/release-proof.sh "$XTEE_RELEASE_DIR/measurements.json"
+          bash docker/release-proof.sh "$XTEE_RELEASE_DIR/measurements.json"
+          cd "$XTEE_RELEASE_DIR"
+          for role in framework business; do
+            ./releaseproof -role "$role" -out "$role.msg" review
+            openssl pkeyutl -sign -rawin -inkey "$role.pem" -in "$role.msg" -out "$role.sig"
+          done
+          ./releaseproof -framework framework.sig -business business.sig -out signed.json assemble
+          ./releaseproof -evidence signed.json verify
+          ./releaseproof -evidence signed.json -out record.json record
+
