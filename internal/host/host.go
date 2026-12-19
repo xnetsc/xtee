@@ -169,12 +169,6 @@ type Config struct {
 	DemoClientIDs   []string
 	DemoJWKSURL     string
 	DemoIssuer      string
-	// PubKeyLogin enables public-key login at the gateway: the
-	// login method for deployments without an OAuth provider.
-	// The registrations it authenticates against live in the
-	// registry contract this node follows, read through the boot
-	// object's contract channel.
-	PubKeyLogin bool
 	// OIDCKMS, when non-nil, enables the node's OIDC issuer and
 	// KMS credential chain (the RATLS_OIDC_KMS switch and its
 	// companion variables, parsed by the oidckms package): the
@@ -229,13 +223,6 @@ func ConfigFromEnv() (*Config, error) {
 		DemoJWKSURL:     os.Getenv("RATLS_DEMO_JWKS_URL"),
 		DemoIssuer:      os.Getenv("RATLS_DEMO_ISSUER"),
 		SessionTTL:      24 * time.Hour,
-	}
-	if v := os.Getenv("RATLS_PUBKEY_LOGIN"); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
-			return nil, fmt.Errorf("RATLS_PUBKEY_LOGIN: %w", err)
-		}
-		c.PubKeyLogin = b
 	}
 	oidcCfg, err := oidckms.ConfigFromEnv()
 	if err != nil {
@@ -487,14 +474,14 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 	// record; the cache only spares the read on the hot path.
 	gw := appgw.NewServer(verifier, sessionsRepo, pluginTransport)
 	gw.Now = boot.Clock.Now
-	// Public-key login, where the deployment enables it: the
-	// gateway reads the registrations from the same registry
-	// contract this node follows, through the boot object's
-	// contract channel — the channel every other contract fact
-	// reaches this process through.
-	if cfg.PubKeyLogin {
-		gw.LoginKeys = boot
-	}
+	// Public-key login is always served: the gateway reads
+	// the registrations from the same registry contract this
+	// node follows, through the boot object's contract channel
+	// — the channel every other contract fact reaches this
+	// process through. A key with no registration in the
+	// contract cannot log in; the contract's registration
+	// state is the whole of the method's availability.
+	gw.LoginKeys = boot
 	// The gateway refuses every app request until the coordinated
 	// clock has adopted an anchor: all time on its serving path is
 	// coordinated time (the session store and the OAuth verifier
