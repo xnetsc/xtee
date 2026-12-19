@@ -30,14 +30,13 @@
 # id, message-form and streaming-form traffic, context round
 # trips, replay and binding refusals, ordered and disconnect
 # ends, the surface audit, close). Each run's output lands
-# in a log next to this script's directory, in seg30-logs/
-# at the repository's scratch root when run from the segment
-# worktree.
+# in a log under this example's own directory (.logs/
+# beside this script).
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OUT=${SEG30_OUT:-$HOME/workspace/sgx-test/seg30-build}
-LOGS=${SEG30_LOGS:-$HOME/workspace/sgx-test/seg30-logs}
+OUT=${SEG30_OUT:-$ROOT/examples/embed-host/.build}
+LOGS=${SEG30_LOGS:-$ROOT/examples/embed-host/.logs}
 mkdir -p "$OUT" "$LOGS"
 
 export CGO_ENABLED=1

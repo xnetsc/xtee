@@ -64,7 +64,7 @@ The host is also the database client for the business library: it reaches its ow
 
 ## Local test mode
 
-This mode runs one node of this repository on a single machine, for local testing only. The node runs under gramine-direct, Gramine's non-SGX runner: no SGX hardware is involved, there is no SGX protection of any kind, and the run's behaviour and performance say nothing about a production deployment. One command drives the whole flow, and it takes no operator input at all: the chain, the key, the quote material and the start parameters are all local test material the scripts supply and manage themselves (the production mode's chain and key are the operator's own; nothing in this section applies to it).
+This mode runs one node of this repository on a single machine, for local testing only. The node runs under gramine-direct, Gramine's non-SGX runner: no SGX hardware is involved, there is no SGX protection of any kind, and the run's behaviour and performance say nothing about a production deployment. One command drives the whole flow, and it takes no operator input at all: the chain, the key, the quote material and the start parameters are all local test material the scripts supply and manage themselves (the production mode's chain and key are the operator's own; nothing in this section applies to it). The driver covers the combined node only; the embedded form's local testing is its own pair of flows, described under "The embedded form".
 
 ### Prerequisites
 
@@ -276,17 +276,19 @@ Before anything is started, the script runs the bundle's `update-kernel.sh` on t
 
 The script verifies the image file against `ratls-node.tar.sha256`, loads it with `docker load` (the loaded image's tag is `ratls-node:latest`, exactly what the tar carries), and creates the `ratls-net` docker network when missing. Nothing is built, rendered or signed on the run machine: the signed manifest is inside the image. The image also carries the AESM service: the entrypoint starts it inside the container before the node, so the run machine provides the SGX devices only and no host AESM service is expected. The image also carries the DCAP quote provider library and its QCNL configuration, baked in pointing at the Intel PCS endpoint (see `PCCS_URL` above for how a deployment, and then the contract, replace that endpoint). One boundary is worth knowing: the AESM service reads the QCNL configuration only when it starts, so an adopted contract endpoint takes effect through an entrypoint restart of the service, and the node waits for the entrypoint to confirm the restart before issuing the identity that follows an adoption; a quote requested in the interval before the restart lands is still generated against the previous endpoint. One bundle serves every node of the deployment, with the same measurement: repeat the same start on each node, with that node's own `--raft-adv` and `--data-dir` (and its own `--port` and `--name` when several nodes share one host).
 
+Stop a node with `docker rm -f <container name>` (the default name is `ratls-node`). The start script runs its container in the foreground, so interrupting the script stops the node the same way.
+
 The start script requires SGX hardware and refuses to start without it.
 
 ## Host deployment without containers
 
 Both forms also deploy without a container, as one self-contained file per form that operations receives: `deploy/host/ratls-node-host.sh` for the combined node and `deploy/host-embed/ratls-embed-host.sh` for the embedded form. Each file is generated from its parts by the `build-single.sh` beside it (`bash deploy/host/build-single.sh`, `bash deploy/host-embed/build-single.sh`) and committed in that generated form. The file embeds its entry program, its manifest template and its trusted-file generator, and downloads everything else it needs from this repository's releases with SHA-256 verification; no other file from this repository is needed to run it, and nothing is built on the host.
 
-Run once on a fresh SGX host, the file prepares the environment and starts nothing: the kernel step (a host whose kernel lacks the SGX race fix receives the fixed kernel and ends the run with a reboot demand; nothing needs to be run again after the reboot), the Intel SGX runtime and the AESM service, the QCNL configuration with the initial PCCS URL, the patched Gramine, the entry program linked into `/usr/local/bin`, the signing key, and the seeded configuration. The preparation is idempotent: a second run changes nothing. The two forms then differ in configuration and payload, as follows. `deploy/host/README.md` and `deploy/host-embed/README.md` state each form's full configuration set, installed layout and operating flow.
+Run once on a fresh SGX host, the file prepares the environment and starts nothing: the kernel step (a host whose kernel lacks the SGX race fix receives the fixed kernel and ends the run with a reboot demand; nothing needs to be run again after the reboot), the Intel SGX runtime and the AESM service, the QCNL configuration with the initial PCCS URL, the patched Gramine, the entry program linked into `/usr/local/bin`, the signing key, and the seeded configuration. The preparation is idempotent: a second run changes nothing. Both single-file sets run on SGX hosts only, and neither has a local test variant; local testing uses the container sets described in this document. The two forms then differ in configuration and payload, as follows. `deploy/host/README.md` and `deploy/host-embed/README.md` state each form's full configuration set, installed layout and operating flow.
 
 ### The combined node on a host
 
-The operator configuration is `/etc/ratls-host/config.env`, written by the preparation on its first run and filled in by the operator: `REGISTRY_RPC`, `CONTRACT_ADDR`, `CHAIN_ID`, `NODES` (a JSON array of node addresses), `RATLS_RAFT_ADV` (this node's advertised raft address; it is passed through at start time and never enters the signed manifest, so all nodes of a deployment share one measurement), the OAuth values, `TCB_POLICY`, `COLLATERAL_URL`, `PCCS_URL`, `NTP_SERVERS`, and optionally `PLUGIN_SHA256` and `RATLS_HOST_PLUGIN_MECHANISM`. The entry's own locations (`APP_DIR`, `STATE_DIR`, `DATA_DIR`, `SIGN_KEY`) are configuration of the same file or of the start command's environment, with the prepared layout as their default.
+The operator configuration is `/etc/ratls-host/config.env`, written by the preparation on its first run and filled in by the operator: `REGISTRY_RPC`, `CONTRACT_ADDR`, `CHAIN_ID`, `NODES` (a JSON array of node addresses), `RATLS_RAFT_ADV` (this node's advertised raft address; it is passed through at start time and never enters the signed manifest, so all nodes of a deployment share one measurement), the OAuth values, `TCB_POLICY`, `COLLATERAL_URL`, `PCCS_URL`, `NTP_SERVERS`, and optionally `PLUGIN_SHA256` and `RATLS_HOST_PLUGIN_MECHANISM`. The entry's own locations (`APP_DIR`, `STATE_DIR`, `DATA_DIR`, `SIGN_KEY`) are configuration of the same file or of the start command's environment, with the prepared layout as their default. The registry contract a host deployment names is deployed with the production mode's deployment tool (see "Deploy and finalize"); its address is one of the values the operator writes into this file.
 
 The deployment payload is only the program binaries: `ratls-node` and the business library with its packaged dependency libraries. Nothing else is delivered: no template, no scripts, no keys. The entry program is the whole runtime surface:
 
@@ -334,27 +336,57 @@ The embedded form has its own deployment sets, parallel to the combined node's. 
 
    This produces `docker/dist-embed/`: the unsigned image `ratls-embed.tar` with its checksum, the paired start scripts and the kernel step. The contract parameters are still placeholders at this point.
 
-2. Deploy the registry contract as in the combined node's flow, then finalize:
+2. Deploy the registry contract with the combined node's deployment tool (the command in step 1 of "Deploy and finalize" above; the tool writes the deployed address, the RPC endpoint and the chain id back into `.env`), then finalize:
 
    ```sh
    bash docker/finalize-embed.sh
    ```
 
-   Finalize writes the parameters into `.env` (the flags `--contract-addr` and `--rpc` override the `.env` values for the run), rebuilds with signing enabled, produces `docker/dist-embed/measurements.json` with the deployment's one measurement, and assembles the delivery bundle `docker/dist-embed/ratls-embed-bundle.tar.gz` (with its `.sha256` beside it).
+   Finalize writes the parameters into `.env` (the flags `--contract-addr` and `--rpc` override the `.env` values for the run), rebuilds with signing enabled, produces `docker/dist-embed/measurements.json` with the deployment's one measurement, and assembles the delivery bundle `docker/dist-embed/ratls-embed-bundle.tar.gz` (with its `.sha256` beside it). The finalize honours the build's route declaration: `EMBED_MECHANISM` names the same route for both scripts.
 
-3. On the run machine, from the bundle, start the deployment:
+3. Register the measurement. This form's finalize produces no setup-calls file of its own, so the operator renders the calls with the combined build's `contract-calls` tool (in `docker/dist/`, produced by `bash docker/build.sh`), naming this form's measurements file, and broadcasts them with the deployment tool, as in the combined node's step 3:
 
    ```sh
+   docker/dist/contract-calls calls --contract-addr 0x... --chain-id 1 \
+       --measurements docker/dist-embed/measurements.json \
+       --rpc https://... --nodes '["node1.example:4002"]' \
+       > docker/dist-embed/contract-calls.json
+   docker/dist/contract-deploy apply --rpc https://... --chain-id 1 \
+       --calls docker/dist-embed/contract-calls.json --key-file /path/to/owner-key
+   ```
+
+   The rendered calls register the measurement in the contract's node list and write the deployment configuration, exactly as the combined node's do.
+
+4. On the run machine, verify and unpack the bundle, and start the deployment from inside it:
+
+   ```sh
+   sha256sum -c ratls-embed-bundle.tar.gz.sha256
+   tar -xzf ratls-embed-bundle.tar.gz
+   cd ratls-embed-bundle
    ./start-embed.sh --data-dir /path/to/data
    ```
 
-   `--data-dir` is required and is mounted at `/data` in the enclave; `--name` names the container (default `ratls-embed`). The script runs the bundle's kernel step on the host first, as the combined node's start script does, and refuses to start without SGX hardware. It publishes no ports and joins no container network: the form carries no listener of its own, and what the host program does with the network is the host program's own business.
+   `--data-dir` is required and is mounted at `/data` in the enclave; `--name` names the container (default `ratls-embed`). The script runs the bundle's kernel step on the host first. If the step installs the fixed kernel, the script stops there with the step's reboot demand and registers no autostart of its own, unlike the combined node's start script; after the reboot, run the same start command again (or have the deployment's own autostart run it), and the deployment starts. The script refuses to start without SGX hardware. It publishes no ports and joins no container network: the form carries no listener of its own, and what the host program does with the network is the host program's own business. Stop the deployment with `docker rm -f <container name>` (the default name is `ratls-embed`); the start script runs its container in the foreground, so interrupting the script stops it the same way.
 
-For local testing, `start-embed-direct.sh` runs the same image under gramine-direct with no SGX protection of any kind, and `bash examples/embed-host/build.sh` builds all three routes and runs each route's scenario end to end on the host. The host set without containers is `deploy/host-embed` (see "Host deployment without containers").
+The host set without containers is `deploy/host-embed` (see "Host deployment without containers").
+
+### Local testing
+
+Two local flows exist; neither involves SGX hardware, signing or a measurement.
+
+The reference hosts, on this machine: `bash examples/embed-host/build.sh` builds all three routes' libraries and host examples with the machine's Go toolchain and runs each route's full scenario end to end on the host itself, in the host's own processes. No container and no Gramine are involved, and the scenario's chain is the driver's own in-process stub, so no chain runs and no contract is deployed. The script's build output and per-route logs land in the scratch directories it names, overridable through its `SEG30_OUT` and `SEG30_LOGS` environment variables.
+
+The deployment image under gramine-direct: build the image for the chosen route with `bash docker/build-embed.sh` (the unsigned build is enough; the build leaves the image loaded under the name `ratls-embed:latest`, the name the start script runs, and the image carries the contract address and RPC endpoint from `.env` at build time), then start it from `docker/dist-embed`:
+
+```sh
+./start-embed-direct.sh --data-dir /path/to/data [--name NAME]
+```
+
+`--data-dir` is required and is mounted at `/data`; `--name` defaults to `ratls-embed`. The deployment runs under gramine-direct, with no SGX protection of any kind. Stop it with `docker rm -f <container name>`.
 
 ## Hardware demo
 
-The demo runs in two stages, because the demo machine is small and builds do not belong on it: a pack stage on the build machine, a copy, and a run stage on the demo machine. Followed step by step, the flow needs no manual intervention at any point, with one exception stated up front: starting the node runs the delivery bundle's kernel step, and on a demo machine whose kernel does not yet carry the SGX race fix, the step installs the fixed kernel and stops for a reboot, and the run script stops with it, printing the reboot demand. Reboot the machine and run the same command again, and the flow then completes with no further manual step: every mid-flow action (starting the chain, deploying the registry, registering the measurement, broadcasting the setup calls, generating the OAuth signing key, wiring the OAuth endpoints into the node and the page) is performed by the scripts themselves, and no step asks for a file to be edited, a value to be written by hand, a contract to be called by hand, or a tool to be installed by hand.
+The demo covers the combined node only; the embedded form has no demo. The demo runs in two stages, because the demo machine is small and builds do not belong on it: a pack stage on the build machine, a copy, and a run stage on the demo machine. Followed step by step, the flow needs no manual intervention at any point, with one exception stated up front: starting the node runs the delivery bundle's kernel step, and on a demo machine whose kernel does not yet carry the SGX race fix, the step installs the fixed kernel and stops for a reboot, and the run script stops with it, printing the reboot demand. Reboot the machine and run the same command again, and the flow then completes with no further manual step: every mid-flow action (starting the chain, deploying the registry, registering the measurement, broadcasting the setup calls, generating the OAuth signing key, wiring the OAuth endpoints into the node and the page) is performed by the scripts themselves, and no step asks for a file to be edited, a value to be written by hand, a contract to be called by hand, or a tool to be installed by hand.
 
 Prerequisites, the only ones: the build machine has Docker and network access to the image registries, the module proxies and this repository's Gramine release (the build arranges everything else itself, as in production mode). The demo machine has SGX hardware (the run script refuses to start without `/dev/sgx_enclave`) and network access to the image registries (for the chain's Hardhat dependencies, which the run script installs itself; the chain's runtime image travels inside the package, so no registry is needed for it) and to the Intel PCS endpoint; Docker itself is installed by the run script when absent. The operator's own input is exactly two things: the address a browser uses to reach the demo machine (the `--public-host` value in step 3) and the copy in step 2.
 
@@ -414,19 +446,21 @@ The framework services are the same in both build forms: execute a write SQL sta
 
 ### The C API form
 
-The contract is the header `pluginapi/ratls_plugin.h`. The library is built with `-buildmode=c-shared` and loaded with dlopen. It exports the entry point `RatlsPluginStart` with the header's `RatlsPluginStartFunc` shape: the call receives the framework API table (`RatlsFrameworkAPI`, valid for the lifetime of the process) and stores a pointer to its event table (`RatlsPluginEvents`, which must likewise stay valid for the lifetime of the process) in the out parameter; a non-zero return aborts the host's startup. SQL parameters and results cross this surface as JSON text, and strings the framework returns are released with the table's `free_string` entry. A library written in Go in this form carries its own Go runtime; a library written in another language needs only to export the C ABI the header declares.
+The contract is the header `pluginapi/ratls_plugin.h`. The library is built with `-buildmode=c-shared` and loaded with dlopen. It exports the entry point `RatlsPluginStart` with the header's `RatlsPluginStartFunc` shape: the call receives the framework API table (`RatlsFrameworkAPI`, valid for the lifetime of the process) and stores a pointer to its event table (`RatlsPluginEvents`, which must likewise stay valid for the lifetime of the process) in the out parameter; a non-zero return aborts the host's startup. SQL parameters and results cross this surface as JSON text, and strings the framework returns are released with the table's `free_string` entry. A library written in Go in this form carries its own Go runtime; a library written in another language needs only to export the C ABI the header declares. The reference project builds its C API form with `go build -buildmode=c-shared -o business.so ./cmd/capi`, run in `examples/business-plugin-go`.
 
 ### The Go plugin form
 
 The contract is the Go package in `pluginapi` (`contract.go`), a module of its own with no dependencies; a plugin project depends on exactly that module and on nothing else of the host's tree. The plugin is an independent Go project, built with `-buildmode=plugin` and loaded with `plugin.Open`, and it runs in the host's own Go runtime rather than bringing a second one. Its entry point is an exported variable or function named `RatlsPluginStart` of the contract's `StartFunc` type in the plugin's package main: the host calls it once with the framework interface, the plugin returns its events implementation, and a non-nil error aborts the host's startup.
 
-`plugin.Open` admits a plugin only when every package the host and the plugin share was built from the same source, with the same Go toolchain and the same build settings, and refuses the load with an error naming the package otherwise. Both sides therefore reference the contract module's source identically (in this repository, by a replace directive to the `pluginapi` directory), and the plugin must be built with the same Go toolchain that built the host.
+`plugin.Open` admits a plugin only when every package the host and the plugin share was built from the same source, with the same Go toolchain and the same build settings, and refuses the load with an error naming the package otherwise. Both sides therefore reference the contract module's source identically (in this repository, by a replace directive to the `pluginapi` directory), and the plugin must be built with the same Go toolchain that built the host. The reference project builds its Go plugin form with `go build -buildmode=plugin -o business.so .`, run in the project's root.
 
 ### Selecting the mechanism
 
 `RATLS_HOST_PLUGIN_MECHANISM` in the deployment configuration names the build form: `capi` (the default when unset) or `goplugin`; any other value is refused at build time and at host startup. The one declaration drives both sides: the build produces the packaged library in the named form, and the same value is rendered into the manifest, where the host reads it to choose its loader. Directory contents never select the mechanism.
 
 The Go plugin form additionally requires `RATLS_HOST_PLUGIN_SOURCE`, a build-side setting that names the plugin project's source directory relative to the repository root; the build compiles that project with the same Go toolchain that builds the host. Which library is packaged, and which of its dependencies are packaged next to it, is configuration protected by the manifest, as described above (`PLUGIN_SHA256`, `PLUGIN_DEPS`).
+
+In a deployment the image build compiles the library itself under this declaration: with `capi` it builds the reference project's C API form (its `cmd/capi` entry, with the command above); with `goplugin` it builds the project `RATLS_HOST_PLUGIN_SOURCE` names, the reference project being one such project. The standalone builds above are the author's own check that a library builds in its form; no separately built library artifact is handed to the deployment build. The declaration lives in `.env`, so the local test mode and the production mode select the form the same way, before the same build command.
 
 ## Tests
 

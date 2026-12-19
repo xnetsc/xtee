@@ -75,3 +75,5 @@ contracts/artifacts/
 contracts/cache/
 .e2e.*/
 .perf.*/
+examples/embed-host/.build/
+examples/embed-host/.logs/

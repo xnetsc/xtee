@@ -501,7 +501,7 @@ func runCalls(args []string) error {
 	chainID := fs.String("chain-id", "", "chain id of the deployment (decimal)")
 	measurementsPath := fs.String("measurements", "", "path to measurements.json from the finalize run")
 	rpc := fs.String("rpc", "", "chain RPC endpoint (ratls.config.rpc)")
-	nodes := fs.String("nodes", "", "node list, a JSON array of {\"id\",\"raft\"} entries (the ratls.config.nodes entry; the NODES build input)")
+	nodes := fs.String("nodes", "", "node list, a JSON array of raft address strings (the ratls.config.nodes entry; the NODES build input)")
 	tcbPolicy := fs.String("tcb-policy", "", "TCB policy JSON (ratls.config.tcbPolicy); skipped when empty")
 	ntpServers := fs.String("ntp-servers", "", "comma-separated NTP servers (ratls.config.ntpServers); skipped when empty")
 	collateralURL := fs.String("collateral-url", "", "PCS base URL (ratls.config.collateralUrl); skipped when empty")
