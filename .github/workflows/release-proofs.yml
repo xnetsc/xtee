@@ -14,6 +14,7 @@ on:
       - 'internal/libnode/**'
       - 'internal/ratlsboot/**'
       - 'tools/releaseproof/**'
+      - 'tools/e2e-appclient/**'
       - 'docker/*release*.sh'
       - 'docker/finalize*.sh'
       - '.github/workflows/release-proofs.yml'
@@ -39,11 +40,11 @@ jobs:
         run: |
           for script in docker/finalize{,-embed}.sh docker/release-proof.sh; do bash -n "$script"; done
           gofmt -l .
-          files=(releaseproof releaseclient tools/releaseproof internal/appclient internal/appgw internal/ratlsboot internal/registry/release*.go internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go)
+          files=(releaseproof releaseclient tools/releaseproof tools/e2e-appclient internal/appclient internal/appgw internal/ratlsboot internal/registry/release*.go internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go)
           gofmt -d "${files[@]}"
           test -z "$(gofmt -l "${files[@]}")"
           go vet ./...
-          go test ./releaseproof/... ./releaseclient ./internal/appclient ./internal/appgw ./internal/ratls ./internal/registry ./internal/ratlsboot
+          go test ./releaseproof/... ./releaseclient ./internal/appclient ./internal/appgw ./internal/ratls ./internal/registry ./internal/ratlsboot ./internal/libnode ./tools/e2e-appclient
       - name: Build a certificate with the offline prover
         working-directory: tools/releaseproof
         run: |
@@ -56,6 +57,11 @@ jobs:
           export XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release"
           cp "$XTEE_RELEASE_TEST_DIR/trust.json" releaseproof/wire/trust.json
           go test -v -count=1 -run 'Test(ProverCompatibility|ReleaseLogin|ReleasePeerPolicy)$' ./releaseproof ./internal/appclient ./internal/ratlsboot
+          go build -o "$RUNNER_TEMP/e2e-appclient" ./tools/e2e-appclient
+          if "$RUNNER_TEMP/e2e-appclient" -base http://example.invalid -note x -user test -expect 01 2>"$RUNNER_TEMP/error"; then
+            exit 1
+          fi
+          grep -F "invalid registry configuration" "$RUNNER_TEMP/error"
       - name: Check the finalize hook and contract record
         run: |
           export XTEE_RELEASE_DIR="$RUNNER_TEMP/finalize"

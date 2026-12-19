@@ -167,6 +167,13 @@ if err != nil {
 // Use session.NegotiationKey and session.ID to complete this exchange.
 ```
 
+The existing `tools/e2e-appclient` helper uses the public API when built
+with embedded pins. Pass `-rpc`, `-chain-id`, `-contract`, one baseline
+in `-expect`, and the expected `-user` alongside its normal login inputs.
+It refuses these registry flags on an unpinned build. Release mode uses
+the default Intel collateral endpoint and ignores the legacy `-collateral`
+setting. No software test root is accepted.
+
 The public API uses the Intel root and strict TCB policy. A bare login
 response cannot provide its own trust configuration or challenge. The
 64-byte REPORTDATA is SHA-512 over the following concatenation.

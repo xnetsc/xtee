@@ -7,12 +7,9 @@
 //     SHA-256 hash rides in the token's nonce claim, under the
 //     provider's signature);
 //   - it submits token and key to /auth;
-//   - it verifies the /auth response's attestation binding before
-//     using the session: the host's RA-TLS identity certificate
-//     (quote chain to the configured roots, report-data binding of
-//     the certificate key, measurement in the expected set) and
-//     the host's signature over the response. Any failure refuses
-//     the session.
+//   - it verifies the DCAP quote and key binding before using the
+//     session. With embedded release pins it also checks the contract
+//     membership, release certificate and complete login transcript.
 //
 // Later traffic uses only the session envelope: only the TEE knows
 // the session password, so responses that decrypt under it are
@@ -38,6 +35,8 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
+	"github.com/rqlite/rqlite/v10/releaseclient"
+	"github.com/rqlite/rqlite/v10/releaseproof/wire"
 )
 
 func main() {
@@ -54,7 +53,10 @@ func run() error {
 		prov    = flag.String("provider", "google", "OAuth provider the token is for: google or apple")
 		root    = flag.String("root", "", "path to an extra quote-verification root PEM (the software authority root in tests)")
 		collat  = flag.String("collateral", os.Getenv("RATLS_COLLATERAL_URL"), "base URL of the PCS endpoint collateral is fetched from (default: the RATLS_COLLATERAL_URL environment variable, or the Intel PCS endpoint when both are empty)")
-		expect  = flag.String("expect", "", "comma-separated expected host measurements (hex)")
+		expect  = flag.String("expect", "", "expected measurements (hex), one baseline in a release build")
+		rpc     = flag.String("rpc", "", "registry RPC endpoint for a release build")
+		chainID = flag.Uint64("chain-id", 0, "registry chain ID for a release build")
+		addr    = flag.String("contract", "", "registry address for a release build")
 		user    = flag.String("user", "", "expected authenticated user id (the token subject)")
 		note    = flag.String("note", "", "note text to store")
 		replay  = flag.Bool("replay", false, "run the replay check instead of the normal flow: one sealed POST /notes is submitted twice verbatim, the second submission must be rejected, and the note must be stored exactly once")
@@ -85,7 +87,22 @@ func run() error {
 		}
 		policy = &p
 	}
-	expected := strings.Split(*expect, ",")
+	var releases *releaseclient.Client
+	if wire.Required() {
+		if *user == "" || len(rootPEM) != 0 || (policy != nil && policy.AllowDebug) {
+			return fmt.Errorf("a release login requires -user, the Intel root and a production enclave")
+		}
+		var err error
+		releases, err = releaseclient.New(releaseclient.Config{
+			RPC: *rpc, ChainID: *chainID, Contract: *addr,
+			Baseline: *expect, TrustJSON: wire.Pins(),
+		})
+		if err != nil {
+			return err
+		}
+	} else if *rpc != "" || *chainID != 0 || *addr != "" {
+		return fmt.Errorf("release registry flags require a build with pinned trust")
+	}
 
 	client := &http.Client{Timeout: 15 * time.Second}
 	ctx := context.Background()
@@ -113,29 +130,44 @@ func run() error {
 		b, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("auth failed: %s: %s", resp.Status, b)
 	}
-	var auth appclient.AuthResponse
-	if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
-		return err
-	}
-	// Attestation is verified at session establishment, before
-	// anything in the response is used. Subsequent traffic is
-	// authenticated by the session password alone.
-	if err := auth.Verify(rootPEM, *collat, expected, *user, policy); err != nil {
-		return fmt.Errorf("auth response verification failed: %w", err)
-	}
-	ct, err := base64.StdEncoding.DecodeString(auth.NegotiationKey)
-	if err != nil {
-		return err
+	var sessionID string
+	var expiresAt int64
+	var ct []byte
+	if releases != nil {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		if err != nil {
+			return err
+		}
+		verifyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		session, err := releases.VerifyAuth(verifyCtx, authBody, raw, *user)
+		if err != nil {
+			return fmt.Errorf("release verification failed: %w", err)
+		}
+		sessionID, expiresAt, ct = session.ID, session.ExpiresAt, session.NegotiationKey
+	} else {
+		var auth appclient.AuthResponse
+		if err := json.NewDecoder(resp.Body).Decode(&auth); err != nil {
+			return err
+		}
+		if err := auth.Verify(rootPEM, *collat, strings.Split(*expect, ","), *user, policy); err != nil {
+			return fmt.Errorf("auth response verification failed: %w", err)
+		}
+		ct, err = base64.StdEncoding.DecodeString(auth.NegotiationKey)
+		if err != nil {
+			return err
+		}
+		sessionID, expiresAt = auth.SessionID, auth.ExpiresAt
 	}
 	shared, err := dk.Decapsulate(ct)
 	if err != nil {
 		return err
 	}
-	key, err := appgw.DeriveSessionKey(shared, auth.SessionID)
+	key, err := appgw.DeriveSessionKey(shared, sessionID)
 	if err != nil {
 		return err
 	}
-	fmt.Println("authenticated, session", auth.SessionID, "expires", auth.ExpiresAt,
+	fmt.Println("authenticated, session", sessionID, "expires", expiresAt,
 		"(host attestation verified)")
 
 	// streamCall is call in the streaming envelope mode: the
@@ -152,7 +184,7 @@ func run() error {
 		if err != nil {
 			return 0, nil, err
 		}
-		req.Header.Set("X-Session-Id", auth.SessionID)
+		req.Header.Set("X-Session-Id", sessionID)
 		req.Header.Set(appgw.StreamHeader, "1")
 		resp, err := client.Do(req)
 		if err != nil {
@@ -201,7 +233,7 @@ func run() error {
 				return 0, nil, err
 			}
 		}
-		req.Header.Set("X-Session-Id", auth.SessionID)
+		req.Header.Set("X-Session-Id", sessionID)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
@@ -229,7 +261,7 @@ func run() error {
 		if err != nil {
 			return 0, err
 		}
-		req.Header.Set("X-Session-Id", auth.SessionID)
+		req.Header.Set("X-Session-Id", sessionID)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
