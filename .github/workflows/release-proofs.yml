@@ -20,10 +20,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
       - name: Check formatting and packages
@@ -41,4 +41,7 @@ jobs:
           go mod tidy
           cat go.mod go.sum
           go vet ./...
-          go test -mod=mod ./...
+          mkdir "$RUNNER_TEMP/release"
+          XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release" go test -v -count=1 ./...
+          cd ../..
+          XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release" go test -v -count=1 ./releaseproof

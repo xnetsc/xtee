@@ -1,0 +1,31 @@
+{
+  "agreement": "Example only. Forward one authenticated request for private processing. Only the public health signal may reach telemetry.",
+  "labels": [
+    "request",
+    "identity",
+    "dispatch",
+    "private operation",
+    "private result",
+    "health",
+    "telemetry",
+    "sealed state",
+    "session",
+    "reply",
+    "database",
+    "replication",
+    "control",
+    "log",
+    "network",
+    "other public output"
+  ],
+  "sources": 3,
+  "forbidden": 57344,
+  "framework": {
+    "allowed": [4, 4, 0, 0, 0, 64, 8192, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "required": [4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  },
+  "business": {
+    "allowed": [0, 0, 8, 16, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "required": [0, 0, 8, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  }
+}
