@@ -27,7 +27,7 @@ RUN set -e; for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/a
                -e 's|http://security.debian.org|http://mirrors.aliyun.com|g' "$f"; \
       fi; \
     done
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 # The host's CA bundle, staged by docker/build.sh next to the
 # patched Gramine tree: a build machine behind a TLS-intercepting
@@ -50,10 +50,25 @@ COPY . .
 # and the plugin resolve the contract to the same source
 # directory and the identity holds, exactly as in every
 # non-image build of this tree.
-# The download goes through a fast module proxy; after it,
+# The download goes through a module proxy; after it,
 # GOPROXY is switched off below and the stage builds offline.
-ENV GOPROXY=https://goproxy.cn,direct
-RUN go mod download
+# Which proxy answers fastest depends on where the build
+# runs, so the download step probes the candidates with a
+# real fetch of one small module file and uses the fastest
+# that answers; when none answers it falls back to the
+# long-standing default, goproxy.cn. The choice is made
+# inside the build and needs no operator setting.
+RUN best=; best_time=; \
+    for proxy in https://goproxy.cn https://proxy.golang.org https://goproxy.io; do \
+      t=$(curl -fs -o /dev/null -w '%{time_total}' --max-time 10 \
+        "$proxy/github.com/pkg/errors/@v/v0.9.1.info" 2>/dev/null) || continue; \
+      if [ -z "$best" ] || awk -v a="$t" -v b="$best_time" 'BEGIN { exit !(a < b) }'; then \
+        best=$proxy; best_time=$t; \
+      fi; \
+    done; \
+    if [ -n "$best" ]; then chosen="$best,direct"; else chosen="https://goproxy.cn,direct"; fi; \
+    echo "go module proxy: $chosen"; \
+    GOPROXY="$chosen" go mod download
 ENV GOPROXY=off GOFLAGS=-mod=mod
 # The business library is produced in the form the one plugin
 # mechanism declaration names (RATLS_HOST_PLUGIN_MECHANISM,

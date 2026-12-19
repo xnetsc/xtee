@@ -70,6 +70,7 @@ docker/dist/
 docker/dist-embed/
 docker/.ca/
 docker/.gramine/
+docker/.gramine-cache/
 contracts/artifacts/
 contracts/cache/
 .e2e.*/

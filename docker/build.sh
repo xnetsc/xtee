@@ -263,21 +263,40 @@ extract_stage() {
 # Gramine and contains no patch handling: if the asset for
 # the current patch state is not published, the build stops
 # here, naming the missing asset.
+# A fetched asset is kept in docker/.gramine-cache under its
+# identity's name, together with its checksum file; a later
+# build whose cache entry verifies against that checksum
+# stages the cached copy and fetches nothing. A changed
+# patch state computes a different asset name and misses
+# the cache on its own.
 # ---------------------------------------------------------------------------
 GRAMINE_IDENTITY=$(sh gramine-patches/asset-identity.sh)
 GRAMINE_TAG=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^tag=//p')
 GRAMINE_ASSET=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^asset=//p')
 GRAMINE_REPO=${GRAMINE_RELEASE_REPO:-xnetsc/xtee}
 GRAMINE_URL="https://github.com/$GRAMINE_REPO/releases/download/$GRAMINE_TAG/$GRAMINE_ASSET"
+GRAMINE_CACHE=docker/.gramine-cache
 GRAMINE_TMP=$(mktemp -d)
-if ! curl -fsSL -o "$GRAMINE_TMP/$GRAMINE_ASSET" "$GRAMINE_URL" \
-   || ! curl -fsSL -o "$GRAMINE_TMP/$GRAMINE_ASSET.sha256" "$GRAMINE_URL.sha256"; then
-  echo "error: the patched Gramine asset $GRAMINE_ASSET (release $GRAMINE_TAG) is not published in the $GRAMINE_REPO releases." >&2
-  echo "This build never compiles Gramine. The gramine-release workflow publishes the asset when gramine-patches/ changes; publish it first, then rerun this build." >&2
-  rm -rf "$GRAMINE_TMP"
-  exit 1
+GRAMINE_FROM_CACHE=0
+if [ -f "$GRAMINE_CACHE/$GRAMINE_ASSET" ] && [ -f "$GRAMINE_CACHE/$GRAMINE_ASSET.sha256" ] \
+   && (cd "$GRAMINE_CACHE" && sha256sum -c "$GRAMINE_ASSET.sha256" >/dev/null 2>&1); then
+  cp "$GRAMINE_CACHE/$GRAMINE_ASSET" "$GRAMINE_CACHE/$GRAMINE_ASSET.sha256" "$GRAMINE_TMP/"
+  GRAMINE_FROM_CACHE=1
+  echo "patched Gramine: $GRAMINE_ASSET served from the local asset cache, checksum verified"
+else
+  if ! curl -fsSL -o "$GRAMINE_TMP/$GRAMINE_ASSET" "$GRAMINE_URL" \
+     || ! curl -fsSL -o "$GRAMINE_TMP/$GRAMINE_ASSET.sha256" "$GRAMINE_URL.sha256"; then
+    echo "error: the patched Gramine asset $GRAMINE_ASSET (release $GRAMINE_TAG) is not published in the $GRAMINE_REPO releases." >&2
+    echo "This build never compiles Gramine. The gramine-release workflow publishes the asset when gramine-patches/ changes; publish it first, then rerun this build." >&2
+    rm -rf "$GRAMINE_TMP"
+    exit 1
+  fi
 fi
 (cd "$GRAMINE_TMP" && sha256sum -c "$GRAMINE_ASSET.sha256")
+if [ "$GRAMINE_FROM_CACHE" = "0" ]; then
+  mkdir -p "$GRAMINE_CACHE"
+  cp "$GRAMINE_TMP/$GRAMINE_ASSET" "$GRAMINE_TMP/$GRAMINE_ASSET.sha256" "$GRAMINE_CACHE/"
+fi
 rm -rf docker/.gramine
 mkdir -p docker/.gramine
 # The staged tree is a build input, consumed by content: its
