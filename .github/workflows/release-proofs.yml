@@ -44,7 +44,14 @@ jobs:
           gofmt -d "${files[@]}"
           test -z "$(gofmt -l "${files[@]}")"
           go vet ./...
-          go test ./releaseproof/... ./releaseclient ./internal/appclient ./internal/appgw ./internal/ratls ./internal/registry ./internal/ratlsboot ./internal/libnode ./tools/e2e-appclient
+          go test ./releaseproof/... ./releaseclient ./internal/appclient ./internal/appgw ./internal/ratls ./internal/registry ./internal/ratlsboot ./tools/e2e-appclient
+      - name: Exercise the embedded host with an isolated /data
+        run: |
+          go test -c -o "$RUNNER_TEMP/libnode.test" ./internal/libnode
+          docker run --rm --network none --cap-drop ALL \
+            -v "$RUNNER_TEMP/libnode.test:/libnode.test:ro" \
+            -v "$PWD/initapi:/src/initapi:ro" -w /src/internal/libnode \
+            ubuntu:24.04 /libnode.test -test.timeout=5m
       - name: Build a certificate with the offline prover
         working-directory: tools/releaseproof
         run: |
