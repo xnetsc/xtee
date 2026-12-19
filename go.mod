@@ -11,6 +11,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2
 	github.com/cloudflare/circl v1.6.1
 	github.com/coder/websocket v1.8.14
+	github.com/consensys/gnark-crypto v0.18.0
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.0.1
 	github.com/ethereum/go-ethereum v1.16.7
 	github.com/hashicorp/go-hclog v1.6.3
@@ -62,7 +63,6 @@ require (
 	github.com/cenkalti/backoff/v7 v7.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
-	github.com/consensys/gnark-crypto v0.18.0 // indirect
 	github.com/coreos/go-semver v0.3.1 // indirect
 	github.com/coreos/go-systemd/v22 v22.8.0 // indirect
 	github.com/crate-crypto/go-eth-kzg v1.4.0 // indirect

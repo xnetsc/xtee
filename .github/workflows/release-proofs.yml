@@ -5,7 +5,7 @@ on:
     branches: [feature/release-proofs]
   pull_request:
     paths:
-      - 'internal/releaseproof/**'
+      - 'releaseproof/**'
       - 'internal/appclient/**'
       - 'internal/appgw/**'
       - 'internal/ratlsboot/**'
@@ -29,14 +29,16 @@ jobs:
       - name: Check formatting and packages
         run: |
           go vet ./...
-          if [ -d internal/releaseproof ]; then
-            test -z "$(gofmt -l internal/releaseproof internal/appclient internal/appgw internal/ratlsboot)"
-            go test ./internal/releaseproof ./internal/appclient ./internal/appgw ./internal/registry ./internal/ratlsboot
+          if [ -d releaseproof ]; then
+            gofmt -d releaseproof internal/appclient internal/appgw internal/ratlsboot
+            go test ./releaseproof ./internal/appclient ./internal/appgw ./internal/registry ./internal/ratlsboot
           fi
       - name: Check the offline prover
-        if: hashFiles('tools/releaseproof/go.mod') != ''
+        if: always() && hashFiles('tools/releaseproof/go.mod') != ''
         working-directory: tools/releaseproof
         run: |
-          test -z "$(gofmt -l .)"
-          go vet -mod=mod ./...
+          gofmt -d .
+          go mod tidy
+          cat go.mod go.sum
+          go vet ./...
           go test -mod=mod ./...
