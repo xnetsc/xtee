@@ -481,11 +481,15 @@ type session struct {
 // source, so the trust-root conclusion is stubbed exactly as
 // the tree's other tests stub it; everything else about the
 // response is verified for real — the authenticated user id,
-// the quote's measurement against the measurement the
-// software source was issued for, and the quote's report
-// data against the SHA-512 hash of the response's negotiation
-// key, which binds the proof to exactly the key material
-// this response carries.
+// the quote's report data against the SHA-512 hash of the
+// response's negotiation key, which binds the proof to
+// exactly the key material this response carries, and, when
+// the answering quote is the deployment's software quote
+// (its signer is the software authority's), its measurement
+// against the measurement that authority issued for. A
+// hardware quote carries the enclave's own measurement,
+// which the scenario cannot know in advance; the binding
+// check is the operative one for it.
 func authenticate(tr *transport, login *appclient.PubkeyLogin) (*session, error) {
 	ctx := context.Background()
 	client := &http.Client{Transport: tr, Timeout: 60 * time.Second}
@@ -510,8 +514,14 @@ func authenticate(tr *transport, login *appclient.PubkeyLogin) (*session, error)
 	if err != nil {
 		return nil, err
 	}
-	if q.MRENCLAVE != softMeasurement {
-		return nil, fmt.Errorf("the attestation measurement is not the one the software source was issued for")
+	if f := os.Getenv("RATLS_SOFT_NODE_FILE"); f != "" {
+		nf, err := ratls.ReadSoftNodeFile(f)
+		if err != nil {
+			return nil, fmt.Errorf("read the deployment's software node file: %w", err)
+		}
+		if q.MRSIGNER == nf.MRSIGNER && q.MRENCLAVE != nf.MRENCLAVE {
+			return nil, fmt.Errorf("the attestation measurement is not the one the software source was issued for")
+		}
 	}
 	negKey, err := base64.StdEncoding.DecodeString(resp.NegotiationKey)
 	if err != nil {
