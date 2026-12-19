@@ -37,7 +37,7 @@ func main() {
 	flag.StringVar(&o.out, "out", "", "new output file")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: releaseproof [flags] setup|prove|review|assemble|verify")
+		fmt.Fprintln(os.Stderr, "usage: releaseproof [flags] setup|prove|review|assemble|verify|record")
 		os.Exit(2)
 	}
 	if err := o.run(flag.Arg(0)); err != nil {
@@ -249,6 +249,19 @@ func (o options) run(mode string) error {
 			o.out = hex.EncodeToString(m[:]) + ".json"
 		}
 		return writeJSON(o.out, e)
+	case "record":
+		if err := v.Verify(m, e); err != nil {
+			return err
+		}
+		key := releaseproof.ConfigKey(m)
+		data, err := json.Marshal(e)
+		if err != nil {
+			return err
+		}
+		return writeJSON(o.out, map[string][]string{
+			"keys":   {"0x" + hex.EncodeToString(key[:])},
+			"values": {"0x" + hex.EncodeToString(data)},
+		})
 	case "verify":
 		return v.Verify(m, e)
 	default:

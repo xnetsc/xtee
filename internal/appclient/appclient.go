@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/cloudflare/circl/sign/ed448"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -36,6 +37,8 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/appgw"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
+	"github.com/rqlite/rqlite/v10/releaseproof"
+	"github.com/rqlite/rqlite/v10/releaseproof/wire"
 )
 
 // KeyBindingNonce computes the nonce that binds a session
@@ -405,6 +408,7 @@ func submitAuth(ctx context.Context, client *http.Client, baseURL string, conten
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, fmt.Errorf("%s response: %w", form, err)
 	}
+	out.BindRequest(body)
 	return &out, nil
 }
 
@@ -565,9 +569,32 @@ type AuthResponse struct {
 	UserID         string `json:"userId"`
 	// Attestation is the bare hardware attestation for the
 	// exchange: a DCAP quote, base64 wrapped, no certificate
-	// carrier. Its report data is the SHA-512 hash of the
-	// NegotiationKey bytes.
+	// carrier. Release mode also covers the request and session.
 	Attestation string `json:"attestation"`
+	requestHash [32]byte
+}
+
+// BindRequest records the exact bytes the client sent. The Authenticate
+// helpers call this automatically. A manually decoded response must use
+// the locally retained body, never a value supplied by the host.
+func (r *AuthResponse) BindRequest(body []byte) {
+	r.requestHash = sha256.Sum256(body)
+}
+
+// VerifyRelease requires hardware attestation and an independently pinned
+// certificate for the attested measurement. Use a fresh negotiation key
+// for each login. A proof failure is terminal for this session.
+func (r *AuthResponse) VerifyRelease(ctx context.Context, gate *releaseproof.Gate, collateralURL string, expected []string, wantUserID string, policy *ratls.TCBPolicy) error {
+	if gate == nil || r.requestHash == [32]byte{} {
+		return fmt.Errorf("release verification requires trust and a local login request")
+	}
+	if wire.Required() && gate.PinHash() != wire.PinHash(wire.Pins()) {
+		return fmt.Errorf("release trust differs from the client build")
+	}
+	if policy != nil && policy.AllowDebug {
+		return fmt.Errorf("release verification requires production enclaves")
+	}
+	return r.verify(ctx, gate, nil, collateralURL, expected, wantUserID, policy)
 }
 
 // Verify checks the response's attestation binding, in full:
@@ -602,6 +629,13 @@ type AuthResponse struct {
 // it is thereby proven to come from the TEE (and the reverse for
 // requests).
 func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, policy *ratls.TCBPolicy) error {
+	if wire.Required() {
+		return fmt.Errorf("release proof required: use VerifyRelease or FingerprintCache.Verify")
+	}
+	return r.verify(context.Background(), nil, extraRootPEM, collateralURL, expected, wantUserID, policy)
+}
+
+func (r *AuthResponse) verify(ctx context.Context, gate *releaseproof.Gate, extraRootPEM []byte, collateralURL string, expected []string, wantUserID string, policy *ratls.TCBPolicy) error {
 	quoteRaw, err := base64.StdEncoding.DecodeString(r.Attestation)
 	if err != nil {
 		return fmt.Errorf("attestation is not base64: %w", err)
@@ -647,11 +681,20 @@ func (r *AuthResponse) Verify(extraRootPEM []byte, collateralURL string, expecte
 		return &fingerprintMismatchError{m: q.MRENCLAVE}
 	}
 	reportData := sha512.Sum512(negotiationKey)
+	if gate != nil {
+		if len(negotiationKey) == 0 || r.SessionID == "" || r.UserID == "" || r.ExpiresAt <= time.Now().Unix() {
+			return fmt.Errorf("incomplete or expired release session")
+		}
+		reportData = wire.ReportData(gate.PinHash(), r.requestHash, negotiationKey, r.SessionID, r.UserID, r.ExpiresAt)
+	}
 	if q.ReportData != reportData {
 		return fmt.Errorf("attestation report data does not bind the response's negotiation key")
 	}
 	if wantUserID != "" && r.UserID != wantUserID {
 		return fmt.Errorf("host authenticated user %q, want %q", r.UserID, wantUserID)
+	}
+	if gate != nil {
+		return gate.Verify(ctx, q.MRENCLAVE)
 	}
 	return nil
 }

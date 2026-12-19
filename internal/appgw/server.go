@@ -2,6 +2,7 @@ package appgw
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/subtle"
@@ -16,17 +17,13 @@ import (
 	"time"
 
 	"github.com/rqlite/rqlite/v10/internal/ratls"
+	"github.com/rqlite/rqlite/v10/releaseproof/wire"
 )
 
-// The /auth response carries a bare hardware attestation, obtained
-// for the exchange itself: a DCAP quote whose report data is the
-// SHA-512 hash of the negotiation key the response carries. The
-// client verifies the quote, compares its measurement against the
-// contract record, and compares its report data against the hash
-// of the negotiation key it received: a negotiation key that was
-// substituted on the way cannot match the report data the
-// hardware signed. No certificate and no response signature are
-// involved: the attestation is the proof, as data.
+// The /auth response carries a DCAP quote. Legacy exchanges bind the
+// negotiation key alone. Release-mode exchanges also bind the exact
+// login request, trust configuration, identity, session and expiry.
+type loginDigestKey struct{}
 
 // Server is the framework host's app-facing HTTP server. It
 // terminates client authentication — OAuth identity tokens, and
@@ -237,8 +234,7 @@ type authResponse struct {
 	UserID         string `json:"userId"`
 	// Attestation is the bare hardware attestation for this
 	// exchange: a DCAP quote, base64 wrapped, with no
-	// certificate carrier. Its report data is the SHA-512 hash
-	// of the NegotiationKey bytes above.
+	// certificate carrier.
 	Attestation string `json:"attestation"`
 }
 
@@ -295,6 +291,9 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 	// compact serialization of a token an external issuer
 	// signed (handleJWTAuth). A body that parses as neither is
 	// a bad request.
+	if wire.Required() {
+		r = r.WithContext(context.WithValue(r.Context(), loginDigestKey{}, sha256.Sum256(raw)))
+	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		s.handleJWTAuth(w, r, trimmed)
@@ -378,12 +377,13 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 // provider, expiry, and the login's verified identity details,
 // which each login method brings here in its own shape), and
 // answers with the negotiation key and a bare hardware
-// attestation obtained for this exchange, its report data the
-// SHA-512 hash of the negotiation key bytes: the proof binds
-// the negotiation key the client is about to complete the
-// negotiation against, so a substituted key fails the client's
-// comparison against the report data.
+// attestation obtained for this exchange.
 func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, provider string, details *SessionDetails, shared, negotiationKey []byte) {
+	digest, bound := r.Context().Value(loginDigestKey{}).([32]byte)
+	if wire.Required() && !bound {
+		http.Error(w, "missing login binding", http.StatusInternalServerError)
+		return
+	}
 	sessionID, err := NewSessionID()
 	if err != nil {
 		http.Error(w, "session create failed", http.StatusInternalServerError)
@@ -399,14 +399,13 @@ func (s *Server) completeAuth(w http.ResponseWriter, r *http.Request, userID, pr
 		http.Error(w, "session create failed", http.StatusInternalServerError)
 		return
 	}
-	// The attestation is obtained now, for this exchange: its
-	// report data is the SHA-512 hash of the negotiation key
-	// bytes, exactly filling the 64-byte report data field, the
-	// same convention the identity quote's key binding uses.
 	// Issuance is serialised on quoteMu: the attestation device
 	// is one shared file, and two exchanges interleaving their
 	// report data writes would bind each other's keys.
 	reportData := sha512.Sum512(negotiationKey)
+	if wire.Required() {
+		reportData = wire.ReportData(wire.PinHash(wire.Pins()), digest, negotiationKey, sess.ID, userID, sess.ExpiresAt)
+	}
 	s.quoteMu.Lock()
 	quote, err := s.QuoteSource.GetQuote(reportData)
 	s.quoteMu.Unlock()

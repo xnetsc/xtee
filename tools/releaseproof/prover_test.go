@@ -122,6 +122,9 @@ func TestRelease(t *testing.T) {
 	run("assemble")
 	o.evidence = o.out
 	run("verify")
+	o.out = file("record.json")
+	run("record")
+	o.out = o.evidence
 	var pins releaseproof.Trust
 	var e releaseproof.Evidence
 	if _, err := readJSON(o.trust, &pins); err != nil {

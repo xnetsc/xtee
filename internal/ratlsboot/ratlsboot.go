@@ -47,6 +47,8 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 	"github.com/rqlite/rqlite/v10/internal/wstransport"
+	"github.com/rqlite/rqlite/v10/releaseproof"
+	"github.com/rqlite/rqlite/v10/releaseproof/wire"
 )
 
 // Params configures Setup. Empty fields fall back to the environment
@@ -130,6 +132,7 @@ type Boot struct {
 	Verifier   *ratls.Verifier
 	Holder     *registry.Holder
 	Classifier *registry.NodeClassifier
+	releases   *releaseproof.Gate
 	Peers      *ratls.PeerTable
 	// Clock is the process's coordinated clock. Every absolute
 	// time in the process (session and token expiry, certificate
@@ -462,6 +465,9 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		return nil, err
 	}
 
+	if wire.Required() && (p.SoftNodeFile != "" || p.RegistryFile != "") {
+		return nil, fmt.Errorf("release proofs require hardware quotes and the contract registry")
+	}
 	var soft ratls.QuoteSource
 	// The software authority's root is read from the software
 	// node configuration, but holding the root is not trusting
@@ -535,6 +541,13 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		reg = b.follower
 	default:
 		return nil, fmt.Errorf("no measurement registry configured: set a registry file or contract RPC and address")
+	}
+	if wire.Required() {
+		gate, err := releaseproof.NewGate(wire.Pins(), b.follower)
+		if err != nil {
+			return nil, err
+		}
+		b.releases = gate
 	}
 	b.Holder = registry.NewHolder(reg)
 	b.upgrade = NewUpgradeDriver(b.Holder, func() [32]byte {
@@ -679,6 +692,18 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generate RA-TLS identity: %w", err)
 	}
+	if b.releases != nil {
+		q, err := ratls.ParseQuote(id.Quote)
+		if err != nil {
+			return nil, err
+		}
+		if err := q.CheckProduction(); err != nil {
+			return nil, err
+		}
+		if err := b.releases.Verify(ctx, id.Measurement); err != nil {
+			return nil, fmt.Errorf("local release: %w", err)
+		}
+	}
 	b.identity.Store(id)
 	b.Software, b.HardwareErr = source.UsedSoftware()
 
@@ -762,6 +787,13 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		return ratls.TCBPolicy{}, false
 	}
 	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
+	if b.releases != nil {
+		b.Verifier.Policy = func() (ratls.TCBPolicy, bool) {
+			pol, ok := policyFn()
+			pol.AllowDebug = false
+			return pol, ok
+		}
+	}
 	b.Classifier = registry.NewNodeClassifier(id.Measurement, b.Holder)
 
 	period := p.RefreshPeriod
@@ -831,6 +863,10 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	id, err := ratls.GenerateIdentityAt(b.source, cfgID, b.now())
 	if err != nil {
 		log.Printf("RA-TLS: identity re-issuance failed: %v; keeping the current identity", err)
+		return
+	}
+	if b.releases != nil && (cur == nil || id.Measurement != cur.Measurement) {
+		log.Printf("RA-TLS: release measurement changed during identity renewal")
 		return
 	}
 	b.identity.Store(id)
@@ -956,17 +992,35 @@ func (b *Boot) reinitClockIfChanged(ctx context.Context) {
 	log.Printf("coordinated clock re-initialised with the accepted configuration's NTP server set (%s)", strings.Join(list, ", "))
 }
 
+// peerPolicy applies the current upgrade pair in both directions. A
+// successful static check never extends the lifetime of that pairing.
+func (b *Boot) peerPolicy() ratls.PeerPolicy {
+	classify := b.Classifier.Policy()
+	if b.releases == nil {
+		return classify
+	}
+	return func(m [32]byte) error {
+		if err := classify(m); err != nil {
+			return err
+		}
+		if err := b.releases.Verify(context.Background(), m); err != nil {
+			return err
+		}
+		return classify(m)
+	}
+}
+
 // NodeServerConfig is the RA-TLS configuration for node-to-node
 // listeners: full peers and the contract's upgrade target may
 // connect.
 func (b *Boot) NodeServerConfig() *tls.Config {
-	return b.Verifier.ServerConfigDynamic(b.Identity, b.Classifier.Policy())
+	return b.Verifier.ServerConfigDynamic(b.Identity, b.peerPolicy())
 }
 
 // NodeClientConfig is the RA-TLS configuration for node-to-node
 // dialing, under the same policy as NodeServerConfig.
 func (b *Boot) NodeClientConfig() *tls.Config {
-	return b.Verifier.ClientConfigDynamic(b.Identity, b.Classifier.Policy())
+	return b.Verifier.ClientConfigDynamic(b.Identity, b.peerPolicy())
 }
 
 // QuoteSource returns the quote source this process generates

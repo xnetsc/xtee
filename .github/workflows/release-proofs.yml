@@ -8,6 +8,9 @@ on:
       - 'releaseproof/**'
       - 'internal/appclient/**'
       - 'internal/appgw/**'
+      - 'internal/registry/**'
+      - 'internal/ratls/**'
+      - 'internal/libnode/**'
       - 'internal/ratlsboot/**'
       - 'tools/releaseproof/**'
       - '.github/workflows/release-proofs.yml'
@@ -30,16 +33,15 @@ jobs:
         run: |
           go vet ./...
           if [ -d releaseproof ]; then
-            gofmt -d releaseproof internal/appclient internal/appgw internal/ratlsboot
-            go test ./releaseproof ./internal/appclient ./internal/appgw ./internal/registry ./internal/ratlsboot
+            gofmt -d releaseproof internal/appclient internal/appgw internal/ratlsboot internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go
+            go test ./releaseproof/... ./internal/appclient ./internal/appgw ./internal/registry ./internal/ratlsboot
           fi
       - name: Check the offline prover
         if: always() && hashFiles('tools/releaseproof/go.mod') != ''
         working-directory: tools/releaseproof
         run: |
           gofmt -d .
-          go mod tidy
-          cat go.mod go.sum
+          go mod tidy -diff
           go vet ./...
           mkdir "$RUNNER_TEMP/release"
           XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release" go test -v -count=1 ./...

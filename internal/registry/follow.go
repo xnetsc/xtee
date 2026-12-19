@@ -2287,6 +2287,15 @@ func (f *FollowingRegistry) LoginKey(ctx context.Context, pubKeyHash [32]byte) (
 	return reg.LoginKey(ctx, pubKeyHash)
 }
 
+// GetConfig reads a record from the same active contract as the measurement list.
+func (f *FollowingRegistry) GetConfig(ctx context.Context, key [32]byte) ([]byte, error) {
+	reg, err := f.ensure(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return reg.GetConfig(ctx, key)
+}
+
 // MarshalResolved serialises a ResolvedConfig for storage.
 func MarshalResolved(c ResolvedConfig) (string, error) {
 	b, err := json.Marshal(c)

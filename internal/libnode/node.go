@@ -104,6 +104,7 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/plugindata"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/proxy"
+	"github.com/rqlite/rqlite/v10/releaseproof/wire"
 	"github.com/rqlite/rqlite/v10/store"
 	"github.com/rqlite/rqlite/v10/tcp"
 
@@ -387,6 +388,9 @@ func (n *node) assemble(d deployment) error {
 	// either.
 	var soft ratls.QuoteSource
 	if f := os.Getenv("RATLS_SOFT_NODE_FILE"); f != "" {
+		if wire.Required() {
+			return fmt.Errorf("release proofs require hardware quotes")
+		}
 		nf, err := ratls.ReadSoftNodeFile(f)
 		if err != nil {
 			return fmt.Errorf("embedded form: read the software node file: %w", err)

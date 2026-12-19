@@ -117,6 +117,11 @@ const (
 	attrXFRMLegacy    = 0x03 // x87 and SSE state
 )
 
+// CheckProduction requires an initialized 64-bit enclave with debug disabled.
+func (q *Quote) CheckProduction() error {
+	return checkEnclaveAttributes(q.Attributes, false)
+}
+
 // checkEnclaveAttributes applies the enclave attribute rules to an
 // ISV report body attributes field: the enclave must be
 // initialized and in 64-bit mode, and its XFRM must include the

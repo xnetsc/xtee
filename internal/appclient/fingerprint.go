@@ -9,6 +9,8 @@ import (
 
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
+	"github.com/rqlite/rqlite/v10/releaseproof"
+	"github.com/rqlite/rqlite/v10/releaseproof/wire"
 )
 
 // DefaultFingerprintCacheTTL is the lifetime of a cached code
@@ -44,6 +46,9 @@ type FingerprintCache struct {
 	// nil, time.Now is used.
 	Now func() time.Time
 
+	gate    *releaseproof.Gate
+	gateErr error
+
 	holder *registry.Holder
 	mu     sync.Mutex
 	loaded bool
@@ -53,7 +58,12 @@ type FingerprintCache struct {
 // NewFingerprintCache creates a cache reading the fingerprint
 // set from reg, the registry channel to the contract.
 func NewFingerprintCache(reg registry.Registry) *FingerprintCache {
-	return &FingerprintCache{holder: registry.NewHolder(reg)}
+	c := &FingerprintCache{holder: registry.NewHolder(reg)}
+	if wire.Required() {
+		src, _ := reg.(releaseproof.Source)
+		c.gate, c.gateErr = releaseproof.NewGate(wire.Pins(), src)
+	}
+	return c
 }
 
 func (c *FingerprintCache) now() time.Time {
@@ -120,6 +130,21 @@ func (c *FingerprintCache) setLocked() []string {
 // verification is the result. Any other verification failure is
 // returned as it stands.
 func (c *FingerprintCache) Verify(ctx context.Context, r *AuthResponse, extraRootPEM []byte, collateralURL, wantUserID string, policy *ratls.TCBPolicy) error {
+	if c.gateErr != nil {
+		return c.gateErr
+	}
+	if wire.Required() {
+		if len(extraRootPEM) != 0 {
+			return fmt.Errorf("release verification does not permit additional quote roots")
+		}
+		// Only the immutable certificate is reusable. Check the live
+		// measurement list on every strict login, including removals.
+		expected, err := c.refresh(ctx)
+		if err != nil {
+			return err
+		}
+		return r.VerifyRelease(ctx, c.gate, collateralURL, expected, wantUserID, policy)
+	}
 	expected, err := c.current(ctx)
 	if err != nil {
 		return err
