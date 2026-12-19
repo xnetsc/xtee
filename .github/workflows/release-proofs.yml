@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - 'releaseproof/**'
+      - 'releaseclient/**'
       - 'internal/appclient/**'
       - 'internal/appgw/**'
       - 'internal/registry/**'
@@ -13,6 +14,8 @@ on:
       - 'internal/libnode/**'
       - 'internal/ratlsboot/**'
       - 'tools/releaseproof/**'
+      - 'docker/*release*.sh'
+      - 'docker/finalize*.sh'
       - '.github/workflows/release-proofs.yml'
 
 permissions:
@@ -29,21 +32,23 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            tools/releaseproof/go.sum
       - name: Check formatting and packages
         run: |
+          gofmt -d releaseproof releaseclient tools/releaseproof internal/appclient internal/appgw internal/ratlsboot internal/registry/release*.go internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go
           go vet ./...
-          if [ -d releaseproof ]; then
-            gofmt -d releaseproof internal/appclient internal/appgw internal/ratlsboot internal/registry/follow.go internal/ratls/quote.go internal/libnode/node.go
-            go test ./releaseproof/... ./internal/appclient ./internal/appgw ./internal/registry ./internal/ratlsboot
-          fi
-      - name: Check the offline prover
-        if: always() && hashFiles('tools/releaseproof/go.mod') != ''
+          go test ./releaseproof/... ./releaseclient ./internal/appclient ./internal/appgw ./internal/ratls ./internal/registry ./internal/ratlsboot
+      - name: Build a certificate with the offline prover
         working-directory: tools/releaseproof
         run: |
-          gofmt -d .
           go mod tidy -diff
           go vet ./...
           mkdir "$RUNNER_TEMP/release"
           XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release" go test -v -count=1 ./...
-          cd ../..
-          XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release" go test -v -count=1 ./releaseproof
+      - name: Verify the pinned login and upgrade paths
+        run: |
+          export XTEE_RELEASE_TEST_DIR="$RUNNER_TEMP/release"
+          cp "$XTEE_RELEASE_TEST_DIR/trust.json" releaseproof/wire/trust.json
+          go test -v -count=1 -run 'Test(ProverCompatibility|ReleaseLogin|ReleasePeerPolicy)$' ./releaseproof ./internal/appclient ./internal/ratlsboot

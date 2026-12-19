@@ -142,6 +142,11 @@ type authChainFixture struct {
 
 func newAuthChainFixture(t *testing.T) *authChainFixture {
 	t.Helper()
+	return newMeasuredFixture(t, [32]byte{7})
+}
+
+func newMeasuredFixture(t *testing.T, measurement [32]byte) *authChainFixture {
+	t.Helper()
 	auth, err := ratls.NewSoftAuthority()
 	if err != nil {
 		t.Fatal(err)
@@ -169,7 +174,6 @@ func newAuthChainFixture(t *testing.T) *authChainFixture {
 	collateral := httptest.NewServer(mux)
 	t.Cleanup(collateral.Close)
 
-	measurement := [32]byte{7}
 	src, err := auth.IssueNodeEx(measurement, [32]byte{9}, spec)
 	if err != nil {
 		t.Fatal(err)

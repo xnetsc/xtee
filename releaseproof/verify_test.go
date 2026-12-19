@@ -1,11 +1,26 @@
 package releaseproof
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+type recordSource struct {
+	key   [32]byte
+	value []byte
+	calls int
+}
+
+func (s *recordSource) GetConfig(_ context.Context, k [32]byte) ([]byte, error) {
+	s.calls++
+	if k != s.key {
+		return nil, nil
+	}
+	return s.value, nil
+}
 
 func TestProverCompatibility(t *testing.T) {
 	dir := os.Getenv("XTEE_RELEASE_TEST_DIR")
@@ -36,6 +51,38 @@ func TestProverCompatibility(t *testing.T) {
 	}
 	if err := v.Verify(m, e); err != nil {
 		t.Fatal(err)
+	}
+	raw, err := json.Marshal(pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &recordSource{key: ConfigKey(m)}
+	gate, err := NewGate(string(raw), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	for _, invalid := range [][]byte{nil, []byte("{}"), make([]byte, 4097)} {
+		s.value = invalid
+		if gate.Verify(ctx, m) == nil {
+			t.Fatal("missing or malformed evidence accepted")
+		}
+	}
+	s.value, err = json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := gate.Verify(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.calls != 4 {
+		t.Fatalf("expected three failures and one successful fetch, got %d", s.calls)
+	}
+	m[0] ^= 1
+	if gate.Verify(ctx, m) == nil {
+		t.Fatal("cached certificate reused across measurements")
 	}
 }
 

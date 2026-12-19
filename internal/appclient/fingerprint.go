@@ -46,8 +46,13 @@ type FingerprintCache struct {
 	// nil, time.Now is used.
 	Now func() time.Time
 
-	gate    *releaseproof.Gate
-	gateErr error
+	// Baseline is the app's independent measurement pin for strict
+	// builds. Only this measurement and its direct target are eligible.
+	Baseline [32]byte
+
+	snapshot func(context.Context) (*registry.Snapshot, error)
+	gate     *releaseproof.Gate
+	gateErr  error
 
 	holder *registry.Holder
 	mu     sync.Mutex
@@ -60,7 +65,15 @@ type FingerprintCache struct {
 func NewFingerprintCache(reg registry.Registry) *FingerprintCache {
 	c := &FingerprintCache{holder: registry.NewHolder(reg)}
 	if wire.Required() {
-		src, _ := reg.(releaseproof.Source)
+		src, ok := reg.(interface {
+			releaseproof.Source
+			ReleaseSnapshot(context.Context) (*registry.Snapshot, error)
+		})
+		if !ok {
+			c.gateErr = fmt.Errorf("release proofs require a live contract registry")
+			return c
+		}
+		c.snapshot = src.ReleaseSnapshot
 		c.gate, c.gateErr = releaseproof.NewGate(wire.Pins(), src)
 	}
 	return c
@@ -139,7 +152,11 @@ func (c *FingerprintCache) Verify(ctx context.Context, r *AuthResponse, extraRoo
 		}
 		// Only the immutable certificate is reusable. Check the live
 		// measurement list on every strict login, including removals.
-		expected, err := c.refresh(ctx)
+		s, err := c.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		expected, err := s.LoginMeasurements(c.Baseline)
 		if err != nil {
 			return err
 		}

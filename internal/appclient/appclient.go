@@ -578,7 +578,10 @@ type AuthResponse struct {
 // helpers call this automatically. A manually decoded response must use
 // the locally retained body, never a value supplied by the host.
 func (r *AuthResponse) BindRequest(body []byte) {
-	r.requestHash = sha256.Sum256(body)
+	r.requestHash = [32]byte{}
+	if len(body) > 0 {
+		r.requestHash = sha256.Sum256(body)
+	}
 }
 
 // VerifyRelease requires hardware attestation and an independently pinned
