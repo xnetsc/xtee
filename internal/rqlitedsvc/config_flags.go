@@ -84,6 +84,8 @@ type Config struct {
 	RATLSNodes string
 	// Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock
 	RATLSDBSocket string
+	// Path of the local configuration cache file: the re-derivable local copy of the adopted contract configuration, in its own area. Empty means the launch runs without a local cache file
+	RATLSConfigCache string
 	// Raft communication bind address
 	RaftAddr string
 	// Advertised Raft communication address. If not set, same as Raft bind address
@@ -230,6 +232,7 @@ func Forge(arguments []string) (*flag.FlagSet, *Config, error) {
 	fs.StringVar(&config.RATLSNTPServers, "ratls-ntp-servers", "", "Bootstrap NTP server list for the coordinated clock (comma-separated host or host:port); the contract value replaces it once read")
 	fs.StringVar(&config.RATLSNodes, "ratls-nodes", "", "Locally configured node list JSON; governs only until a contract node list is adopted and persisted, and is never read again after that")
 	fs.StringVar(&config.RATLSDBSocket, "ratls-db-socket", "", "Unix socket the database HTTP API is served on when RA-TLS is enabled (filesystem path, or abstract with a leading @). The API has no TCP listener in RA-TLS mode: it is reachable only inside the enclave, by the node's own gateway. Empty means <data path>/db.sock")
+	fs.StringVar(&config.RATLSConfigCache, "ratls-config-cache", "", "Path of the local configuration cache file (the re-derivable local copy of the adopted contract configuration, in its own area). Empty means the launch runs without a local cache file")
 	fs.StringVar(&config.RaftAddr, "raft-addr", "localhost:4002", "Raft communication bind address")
 	fs.StringVar(&config.RaftAdv, "raft-adv-addr", "", "Advertised Raft communication address. If not set, same as Raft bind address")
 	fs.IntVar(&config.NodeMaxRequestSize, "node-max-request-size", 1073741824, "Maximum size in bytes of internode request")

@@ -361,6 +361,8 @@ echo "demo-run: starting the SGX node $RAFT_ADV from the package's shell image a
 nohup "$PKG/start-node.sh" \
   --raft-adv "$RAFT_ADV" \
   --data-dir "$WORK/node-data" \
+  --ca-dir "$WORK/node-ca" \
+  --cache-dir "$WORK/node-cache" \
   --port "$GATEWAY_PORT" --name "$NODE_NAME" \
   --payload-dir "$PKG/payload" \
   --key-file "$WORK/enclave-key.pem" \

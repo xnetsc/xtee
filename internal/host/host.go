@@ -41,11 +41,15 @@
 //	                             must be on it. Which libraries may be
 //	                             loaded is decided by these variables,
 //	                             protected by the manifest.
-//	RATLS_HOST_PLUGIN_DEPS       comma-separated file names of the
-//	                             business library's dependency
-//	                             libraries packaged next to it (the
-//	                             ones the enclave does not already
-//	                             provide); the host loads them by
+//	RATLS_HOST_PLUGIN_DEPS       comma-separated dependency
+//	                             libraries of the business library
+//	                             that the enclave does not already
+//	                             provide: a library packaged next
+//	                             to the business library is named
+//	                             by its file name, a library
+//	                             anywhere else by its full path,
+//	                             which is also its path inside the
+//	                             enclave; the host loads them by
 //	                             full path before the library itself,
 //	                             so they take priority, and unlisted
 //	                             dependencies resolve at the
@@ -229,12 +233,12 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, err
 	}
 	if oidcCfg != nil {
-		// The publish directory is fixed inside the node's
-		// data area (user ruling, 2026-12-17), the area the
-		// configuration cache path already names; it is not
-		// separately configured.
+		// The publish directory is fixed beside the
+		// configuration cache, in the cache's own area, the
+		// area the configuration cache path already names;
+		// it is not separately configured.
 		if c.ConfigCachePath == "" {
-			return nil, fmt.Errorf("RATLS_HOST_CONFIG_CACHE is not set: the OIDC issuer's publish directory is fixed inside the node's data area, which that path names; set it, or switch RATLS_OIDC_KMS off to run without the feature")
+			return nil, fmt.Errorf("RATLS_HOST_CONFIG_CACHE is not set: the OIDC issuer's publish directory is fixed beside the configuration cache, in the area that path names; set it, or switch RATLS_OIDC_KMS off to run without the feature")
 		}
 		oidcCfg.PublishDir = filepath.Join(filepath.Dir(c.ConfigCachePath), oidckms.PublishDirName)
 	}

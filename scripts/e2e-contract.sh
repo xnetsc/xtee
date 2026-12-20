@@ -206,6 +206,7 @@ start_db1() {
     -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
     -ratls-registry-rpc "$RPC" -ratls-contract-addr "$C1" -ratls-chain-id "$CHAIN_ID" \
     -ratls-refresh 5s \
+    -ratls-config-cache "$W/dbdata/ratls-config.json" \
     "$W/dbdata" > "$1" 2>&1 &
   DB1_PID=$!
   for i in $(seq 1 75); do
@@ -220,6 +221,7 @@ start_db() {
     -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
     -ratls-registry-rpc "$RPC" -ratls-contract-addr "$C1" -ratls-chain-id "$CHAIN_ID" \
     -ratls-refresh 5s \
+    -ratls-config-cache "$3/ratls-config.json" \
     "$3" > "$4" 2>&1 &
 }
 

@@ -115,6 +115,16 @@ func signalDBServing() {
 	dbServingOnce.Do(func() { close(dbServing) })
 }
 
+// configCachePath is the local configuration cache's path
+// for this launch: the path the launch names with
+// -ratls-config-cache, and nothing else. The cache is its
+// own area, never a path derived from the data directory;
+// a launch that names no cache path runs without a local
+// cache file.
+func configCachePath(cfg *Config) string {
+	return cfg.RATLSConfigCache
+}
+
 func Run(ctx context.Context, argv []string) {
 	mainCtx := ctx
 
@@ -161,9 +171,13 @@ func Run(ctx context.Context, argv []string) {
 			PCCSURL:           cfg.RATLSPCCSURL,
 			NTPServers:        ratlsboot.SplitList(cfg.RATLSNTPServers),
 			NodesJSON:         cfg.RATLSNodes,
-			// The configuration cache is a JSON file in this
-			// node's own encrypted data directory.
-			ConfigCachePath: filepath.Join(cfg.DataPath, "ratls-config.json"),
+			// The configuration cache is the re-derivable
+			// local copy of the adopted contract
+			// configuration: the launch names its path (the
+			// node's manifest places it in its own cache
+			// area, outside the data directory), and a
+			// launch that names none runs without one.
+			ConfigCachePath: configCachePath(cfg),
 		})
 		if err != nil {
 			log.Fatalf("failed to set up RA-TLS: %s", err.Error())

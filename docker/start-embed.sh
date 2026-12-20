@@ -44,7 +44,7 @@
 # opens none at all).
 #
 # Usage:
-#   ./start-embed.sh --data-dir DIR [--name NAME] \
+#   ./start-embed.sh --data-dir DIR --cache-dir DIR [--name NAME] \
 #       [--payload-dir DIR] [--key-file FILE] [--state-dir DIR]
 #
 #   --data-dir    host directory holding the deployment's
@@ -101,7 +101,7 @@ set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-embed.sh --data-dir DIR [--name NAME] [--payload-dir DIR] [--key-file FILE] [--state-dir DIR]" >&2
+  echo "usage: ./start-embed.sh --data-dir DIR --cache-dir DIR [--name NAME] [--payload-dir DIR] [--key-file FILE] [--state-dir DIR]" >&2
 }
 
 # The deployment's designated host program names the image,
@@ -116,6 +116,7 @@ if [ -z "${PROGRAM:-}" ]; then
 fi
 
 DATA_DIR=""
+CACHE_DIR=""
 NAME=""
 PAYLOAD_DIR=""
 KEY_FILE=""
@@ -125,6 +126,9 @@ while [ $# -gt 0 ]; do
     --data-dir)
       [ $# -ge 2 ] || { echo "start-embed: --data-dir needs a value: the host directory holding this node's data" >&2; exit 2; }
       DATA_DIR=$2; shift 2 ;;
+    --cache-dir)
+      [ $# -ge 2 ] || { echo "start-embed: --cache-dir needs a value: the host directory holding this node's configuration cache area" >&2; exit 2; }
+      CACHE_DIR=$2; shift 2 ;;
     --name)
       [ $# -ge 2 ] || { echo "start-embed: --name needs a value: the container name" >&2; exit 2; }
       NAME=$2; shift 2 ;;
@@ -144,6 +148,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$DATA_DIR" ] || { echo "start-embed: missing required parameter --data-dir: the host directory holding this node's data (created when missing)" >&2; usage; exit 2; }
+[ -n "$CACHE_DIR" ] || { echo "start-embed: missing required parameter --cache-dir: the host directory holding this node's configuration cache area (created when missing)" >&2; usage; exit 2; }
 [ -n "$NAME" ] || { echo "start-embed: missing required parameter --name: the container name" >&2; usage; exit 2; }
 [ -n "$PAYLOAD_DIR" ] || { echo "start-embed: missing required parameter --payload-dir: the directory holding the payload set the packaging extracted" >&2; usage; exit 2; }
 [ -n "$KEY_FILE" ] || { echo "start-embed: missing required parameter --key-file: the enclave signing key file" >&2; usage; exit 2; }
@@ -161,6 +166,10 @@ fi
 case "$DATA_DIR" in
   /*) ;;
   *) DATA_DIR="$PWD/$DATA_DIR" ;;
+esac
+case "$CACHE_DIR" in
+  /*) ;;
+  *) CACHE_DIR="$PWD/$CACHE_DIR" ;;
 esac
 case "$PAYLOAD_DIR" in
   /*) ;;
@@ -220,7 +229,7 @@ Requires=docker.service
 
 [Service]
 Type=simple
-ExecStart=$SELF_PATH --data-dir \"$DATA_DIR\" --name \"$NAME\" --payload-dir \"$PAYLOAD_DIR\" --key-file \"$KEY_FILE\" --state-dir \"$STATE_DIR\"
+ExecStart=$SELF_PATH --data-dir \"$DATA_DIR\" --cache-dir \"$CACHE_DIR\" --name \"$NAME\" --payload-dir \"$PAYLOAD_DIR\" --key-file \"$KEY_FILE\" --state-dir \"$STATE_DIR\"
 
 [Install]
 WantedBy=multi-user.target
@@ -282,7 +291,7 @@ EOF
   its own. Reboot the host, then run this script again by
   hand, with the same arguments:
 
-    $SELF_PATH --data-dir "$DATA_DIR" --name "$NAME" --payload-dir "$PAYLOAD_DIR" --key-file "$KEY_FILE" --state-dir "$STATE_DIR"
+    $SELF_PATH --data-dir "$DATA_DIR" --cache-dir "$CACHE_DIR" --name "$NAME" --payload-dir "$PAYLOAD_DIR" --key-file "$KEY_FILE" --state-dir "$STATE_DIR"
 ====================================================================
 
 EOF
@@ -303,7 +312,7 @@ elif ! docker image inspect "$PROGRAM:latest" >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$DATA_DIR" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CACHE_DIR" "$STATE_DIR"
 
 exec docker run --rm --name "$NAME" \
   --device /dev/sgx_enclave --device /dev/sgx_provision \
@@ -313,6 +322,7 @@ exec docker run --rm --name "$NAME" \
   -e REGISTRY_RPC="${REGISTRY_RPC:-}" \
   -e CONTRACT_ADDR="${CONTRACT_ADDR:-}" \
   -v "$DATA_DIR:/data" \
+  -v "$CACHE_DIR:/config" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$KEY_FILE:/run/secrets/enclave-key:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \

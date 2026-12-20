@@ -284,7 +284,7 @@ COPY docker/gen-trusted-files.py /opt/xtee/lib/gen-trusted-files.py
 RUN chmod 0755 /opt/xtee/bin/xtee /opt/xtee/bin/xtee-start /opt/xtee/lib/gen-trusted-files.py \
  && ln -sfn /opt/xtee/bin/xtee /usr/local/bin/xtee \
  && ln -sfn /opt/xtee/bin/xtee-start /usr/local/bin/xtee-start \
- && mkdir -p /app /data /payload /var/lib/xtee /qcnl
+ && mkdir -p /app /data /ca /config /payload /var/lib/xtee /qcnl
 ENV FORM=node \
     XTEE_SERVE=1 \
     CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
@@ -292,6 +292,8 @@ ENV FORM=node \
     STATE_DIR=/var/lib/xtee \
     APP_DIR=/app \
     DATA_DIR=/data \
+    CA_DIR=/ca \
+    CACHE_DIR=/config \
     QCNL_DIR=/qcnl \
     PAYLOAD_DIR=/payload \
     SIGN_KEY=/run/secrets/enclave-key

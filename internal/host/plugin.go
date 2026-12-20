@@ -692,21 +692,30 @@ func (l *LoadedPlugin) start() (*pluginTransport, error) {
 // dlopen and resolves its RatlsPluginStart entry point with
 // dlsym, without calling it.
 //
-// Dependency resolution: the dependency libraries named in deps are
-// packaged next to the business library. They are loaded by full
-// path before the business library itself, so they take priority:
-// when the business library is then loaded, its dependencies that
-// are already loaded are used as-is, and any dependency not in the
-// list resolves through the normal enclave library paths. (Setting
-// LD_LIBRARY_PATH at load time would not do this: the dynamic
-// loader fixes its search path at process start and ignores later
-// changes, which the dependency test in this package demonstrates
-// the need to avoid.) Preloaded dependencies are matched by their
-// SONAME, which dependency libraries carry in practice.
+// Dependency resolution: the dependency libraries named in deps
+// are the ones the enclave's loader cannot reach by its own
+// search. An entry that is a file name names a library packaged
+// next to the business library and is taken from that directory;
+// an entry that is a full path is taken as it stands (placement
+// inside the enclave is identity, so the path is the library's
+// own, in the system location the render resolved it to). They
+// are loaded by full path before the business library itself, so
+// they take priority: when the business library is then loaded,
+// its dependencies that are already loaded are used as-is, and
+// any dependency not in the list resolves through the normal
+// enclave library paths. (Setting LD_LIBRARY_PATH at load time
+// would not do this: the dynamic loader fixes its search path at
+// process start and ignores later changes, which the dependency
+// test in this package demonstrates the need to avoid.) Preloaded
+// dependencies are matched by their SONAME, which dependency
+// libraries carry in practice.
 func loadCAPIPlugin(path string, deps []string) (*LoadedPlugin, error) {
 	dir := filepath.Dir(path)
 	for _, dep := range deps {
-		depPath := filepath.Join(dir, dep)
+		depPath := dep
+		if !filepath.IsAbs(depPath) {
+			depPath = filepath.Join(dir, dep)
+		}
 		cDep := C.CString(depPath)
 		h := C.dlopen(cDep, C.RTLD_NOW|C.RTLD_GLOBAL)
 		err := ""

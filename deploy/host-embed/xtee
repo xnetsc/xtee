@@ -62,8 +62,11 @@
 # preserved under the state directory's backups/, as one
 # complete restore unit: the prepared payload set, the
 # rendered and signed artifacts, the prepared record and the
-# configuration it was rendered with, and the entire data
-# area as stored. Restoring one brings the old enclave back
+# configuration it was rendered with, the entire data
+# area as stored, and the CA area and the config cache area
+# as stored (the node's own areas at the data area's level,
+# preserved alongside it).
+# Restoring one brings the old enclave back
 # under its original measurement, able to decrypt its own
 # data. Backups may coexist, several of the same enclave
 # included: the decision to take a new one is made on the
@@ -148,7 +151,7 @@ CONFIG_FILE=/etc/xtee/config.env
 # set, which in the container form is the image's prepared
 # environment. Nothing is taken from the caller's ad-hoc
 # environment over the file, and no value is defaulted.
-CONFIG_KEYS="FORM REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM PROGRAM PLUGIN_FILE EMBED_LIBRARY STATE_DIR APP_DIR DATA_DIR QCNL_DIR SIGN_KEY CA_BUNDLE ARCH_LIBDIR RATLS_MODE PAYLOAD_DIR XTEE_SERVE"
+CONFIG_KEYS="FORM REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM PROGRAM PLUGIN_FILE EMBED_LIBRARY STATE_DIR APP_DIR DATA_DIR CA_DIR CACHE_DIR QCNL_DIR SIGN_KEY CA_BUNDLE ARCH_LIBDIR RATLS_MODE PAYLOAD_DIR XTEE_SERVE"
 declare -A ENV_ENV=()
 for k in $CONFIG_KEYS; do
   if [ -n "${!k:-}" ]; then ENV_ENV[$k]=${!k}; fi
@@ -180,6 +183,8 @@ FORM=${FORM-}
 APP_DIR=${APP_DIR-}
 STATE_DIR=${STATE_DIR-}
 DATA_DIR=${DATA_DIR-}
+CA_DIR=${CA_DIR-}
+CACHE_DIR=${CACHE_DIR-}
 QCNL_DIR=${QCNL_DIR-}
 SIGN_KEY=${SIGN_KEY-}
 CA_BUNDLE=${CA_BUNDLE-}
@@ -435,28 +440,42 @@ render_node() {
   trusted=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
     --program "$main" --ca-bundle "$APP_DIR/ca-bundle.local.pem") || \
     die "the trusted-file analysis failed for the set at $APP_DIR (the main program is $main)"
+  # The single-file mounts for the same set, derived by the
+  # same generator from the same set: one mount per trusted
+  # file outside the payload directory, naming that exact
+  # file. No directory is mounted whole to cover a file.
+  local file_mounts
+  file_mounts=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
+    --program "$main" --ca-bundle "$APP_DIR/ca-bundle.local.pem" \
+    --file-mounts) || \
+    die "the file-mount derivation failed for the set at $APP_DIR (the main program is $main)"
+  # The resolver file's mount and allowed entry, present
+  # only when the render environment has the file: a file
+  # that does not exist is neither mounted nor listed.
+  local resolv_mount="" resolv_allowed=""
+  if [ -f /etc/resolv.conf ]; then
+    resolv_mount='  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },'
+    resolv_allowed='  "file:/etc/resolv.conf",'
+  fi
   # The plugin dependency set is the plugin's own dependency
-  # closure packaged beside it, computed by the same
-  # generator that computes the trusted files: exactly the
-  # libraries the plugin's DT_NEEDED names resolve to inside
-  # the set, each before the library that needs it, and the
-  # node's loader opens these before the plugin. A library
-  # merely present in the set is not a dependency and is
-  # never loaded: loading one would start whatever runtime
-  # it carries inside the enclave, beside the node, unasked.
-  local deps_names dep_name
-  deps_names=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
+  # closure that the enclave loader cannot reach by its own
+  # search, computed by the same generator that computes the
+  # trusted files: exactly the libraries the plugin's
+  # DT_NEEDED closure resolves to outside the Gramine runtime
+  # directory, each before the library that needs it, and the
+  # node's loader opens these by path before the plugin. The
+  # generator prints the value in its own format: a library
+  # packaged beside the plugin as its name, a library
+  # anywhere else as its full path, which is also its path
+  # inside the enclave; the value passes through as printed.
+  # A library merely present in the set is not a dependency
+  # and is never loaded: loading one would start whatever
+  # runtime it carries inside the enclave, beside the node,
+  # unasked.
+  local deps
+  deps=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
     --plugin-deps "$PLUGIN_FILE") || \
     die "computing the dependency libraries of the plugin $PLUGIN_FILE failed for the set at $APP_DIR"
-  deps=""
-  if [ -n "$deps_names" ]; then
-    local old_ifs=$IFS
-    IFS=','
-    for dep_name in $deps_names; do
-      deps="${deps:+$deps, }\"/app/$dep_name\""
-    done
-    IFS=$old_ifs
-  fi
   mkdir -p "$RUN_DIR"
   local out=$RUN_DIR/$main.manifest
   [ "$RATLS_MODE" = "direct" ] && out=$RUN_DIR/$main.direct.manifest
@@ -479,6 +498,9 @@ render_node() {
       -Dplugin_mechanism="$PLUGIN_MECHANISM" \
       -Dextra_argv="$frag" \
       -Dtrusted_files="$trusted" \
+      -Dfile_mounts="$file_mounts" \
+      -Dresolv_conf_mount="$resolv_mount" \
+      -Dresolv_conf_allowed="$resolv_allowed" \
       -Darch_libdir="$ARCH_LIBDIR" \
       "$NODE_TEMPLATE" "$out" || die "gramine-manifest failed for the node template"
   else
@@ -500,9 +522,20 @@ render_node() {
       -Dplugin_mechanism="$PLUGIN_MECHANISM" \
       -Dextra_argv="$frag" \
       -Dtrusted_files="$trusted" \
+      -Dfile_mounts="$file_mounts" \
+      -Dresolv_conf_mount="$resolv_mount" \
+      -Dresolv_conf_allowed="$resolv_allowed" \
       -Darch_libdir="$ARCH_LIBDIR" \
       "$NODE_TEMPLATE" "$out" || die "gramine-manifest failed for the node template"
   fi
+  # The render invariant, checked over the finished
+  # manifest: every listed file is covered by a mount naming
+  # that exact file or by an excepted directory mount, and
+  # no other directory is mounted whole. A violation stops
+  # the render here, before anything signs or starts.
+  python3 "$GEN_TRUSTED" --check-manifest "$out" --app-dir "$APP_DIR" \
+    --runtime-dir "$rt" || \
+    die "the rendered manifest $out fails the per-file mount check (the violations are named above)"
 }
 
 render_embed() {
@@ -529,6 +562,22 @@ render_embed() {
   trusted=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
     --program "$main" --ca-bundle "$CA_BUNDLE") || \
     die "the trusted-file analysis failed for the set at $APP_DIR (the main program is $main)"
+  # The single-file mounts for the same set, derived by the
+  # same generator from the same set: one mount per trusted
+  # file outside the payload directory, naming that exact
+  # file. No directory is mounted whole to cover a file.
+  local file_mounts
+  file_mounts=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
+    --program "$main" --ca-bundle "$CA_BUNDLE" --file-mounts) || \
+    die "the file-mount derivation failed for the set at $APP_DIR (the main program is $main)"
+  # The resolver file's mount and allowed entry, present
+  # only when the render environment has the file: a file
+  # that does not exist is neither mounted nor listed.
+  local resolv_mount="" resolv_allowed=""
+  if [ -f /etc/resolv.conf ]; then
+    resolv_mount='  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },'
+    resolv_allowed='  "file:/etc/resolv.conf",'
+  fi
   libpath=""
   [ -n "$EMBED_LIBRARY" ] && libpath="/app/$EMBED_LIBRARY"
   frag=$(argv_fragment "$@")
@@ -543,6 +592,9 @@ render_embed() {
       -Dembed_library="$libpath" \
       -Dextra_argv="$frag" \
       -Dtrusted_files="$trusted" \
+      -Dfile_mounts="$file_mounts" \
+      -Dresolv_conf_mount="$resolv_mount" \
+      -Dresolv_conf_allowed="$resolv_allowed" \
       -Darch_libdir="$ARCH_LIBDIR" \
       "$EMBED_TEMPLATE" "$out" || die "gramine-manifest failed for the embed template"
   else
@@ -553,9 +605,20 @@ render_embed() {
       -Dembed_library="$libpath" \
       -Dextra_argv="$frag" \
       -Dtrusted_files="$trusted" \
+      -Dfile_mounts="$file_mounts" \
+      -Dresolv_conf_mount="$resolv_mount" \
+      -Dresolv_conf_allowed="$resolv_allowed" \
       -Darch_libdir="$ARCH_LIBDIR" \
       "$EMBED_TEMPLATE" "$out" || die "gramine-manifest failed for the embed template"
   fi
+  # The render invariant, checked over the finished
+  # manifest: every listed file is covered by a mount naming
+  # that exact file or by an excepted directory mount, and
+  # no other directory is mounted whole. A violation stops
+  # the render here, before anything signs or starts.
+  python3 "$GEN_TRUSTED" --check-manifest "$out" --app-dir "$APP_DIR" \
+    --runtime-dir "$rt" || \
+    die "the rendered manifest $out fails the per-file mount check (the violations are named above)"
 }
 
 render_program() {
@@ -597,6 +660,28 @@ render_program() {
     --program "$main" --ca-bundle "$RUN_DIR/ca-certificates.crt" \
     "${extra_args[@]}") || \
     die "the trusted-file analysis failed for the program set at $PROG_DIR (the main program is $main)"
+  # The single-file mounts for the same set, derived by the
+  # same generator from the same set: one mount per trusted
+  # file outside the staged directory, naming that exact
+  # file; the staged bundle's mount names the standard
+  # bundle path inside, by the alias the generator is given.
+  # No directory is mounted whole to cover a file.
+  local file_mounts
+  file_mounts=$(python3 "$GEN_TRUSTED" --app-dir "$PROG_DIR" --runtime-dir "$rt" \
+    --program "$main" --ca-bundle "$RUN_DIR/ca-certificates.crt" \
+    "${extra_args[@]}" --file-mounts \
+    --file-mount-alias "$RUN_DIR/ca-certificates.crt=/etc/ssl/certs/ca-certificates.crt") || \
+    die "the file-mount derivation failed for the program set at $PROG_DIR (the main program is $main)"
+  # The default allow set's mounts: one single-file mount
+  # per listed file that exists in this environment; a file
+  # that does not exist is neither mounted nor listed (the
+  # allowed entries below are built under the same rule).
+  local etc_mounts=""
+  for a in "${RUN_DEFAULT_ALLOWED[@]}"; do
+    [ -f "$a" ] || continue
+    etc_mounts="${etc_mounts}  { path = \"$a\", uri = \"file:$a\" },
+"
+  done
   argv=$(toml_str "/app/$main")
   local arg
   for arg in "$@"; do
@@ -617,6 +702,8 @@ render_program() {
       -Dbundle_file="$RUN_DIR/ca-certificates.crt" \
       -Dtrusted_files="$trusted" \
       -Dallowed_files="$allowed" \
+      -Dfile_mounts="$file_mounts" \
+      -Detc_mounts="$etc_mounts" \
       -Darch_libdir="$ARCH_LIBDIR" \
       "$PROG_TEMPLATE" "$out" || die "gramine-manifest failed for the program template"
   else
@@ -627,9 +714,19 @@ render_program() {
       -Dbundle_file="$RUN_DIR/ca-certificates.crt" \
       -Dtrusted_files="$trusted" \
       -Dallowed_files="$allowed" \
+      -Dfile_mounts="$file_mounts" \
+      -Detc_mounts="$etc_mounts" \
       -Darch_libdir="$ARCH_LIBDIR" \
       "$PROG_TEMPLATE" "$out" || die "gramine-manifest failed for the program template"
   fi
+  # The render invariant, checked over the finished
+  # manifest: every listed file is covered by a mount naming
+  # that exact file or by an excepted directory mount, and
+  # no other directory is mounted whole. A violation stops
+  # the render here, before anything signs or starts.
+  python3 "$GEN_TRUSTED" --check-manifest "$out" --app-dir "$PROG_DIR" \
+    --runtime-dir "$rt" || \
+    die "the rendered manifest $out fails the per-file mount check (the violations are named above)"
 }
 
 # ---------------------------------------------------------------------------
@@ -716,10 +813,11 @@ enclave_alive() {
 # restore unit under $BACKUPS_DIR/<id>: the payload set as
 # installed, the rendered and signed artifacts, the prepared
 # record and the configuration it was rendered with, and the
-# entire data area as stored, plus the host files the
-# rendered manifest allows. Restoring one brings the old
-# enclave back under its original measurement, able to
-# decrypt its own data.
+# entire data area as stored, plus the CA area and the
+# config cache area as stored and
+# the host files the rendered manifest allows. Restoring one
+# brings the old enclave back under its original measurement,
+# able to decrypt its own data.
 #
 # Coexistence and dedup: backups are never overwritten. The
 # decision to take a new one compares the variable parts:
@@ -739,12 +837,18 @@ allowed_targets() {
 variable_fingerprint() {
   # variable_fingerprint <target> <main>: a hash over the
   # variable parts of the currently prepared enclave: the
-  # data area's file contents (the program target has no
-  # data area) and the allowed files' contents.
+  # data area's file contents and the CA area's (the program
+  # target has neither area) and the allowed files' contents.
   local target=$1 main=$2 manifest=$RUN_DIR/$main.manifest t
   {
     if [ "$target" != "program" ] && [ -d "$DATA_DIR" ]; then
       dir_file_hashes "$DATA_DIR" || true
+    fi
+    if [ "$target" = "node" ] && [ -n "$CA_DIR" ] && [ -d "$CA_DIR" ]; then
+      dir_file_hashes "$CA_DIR" || true
+    fi
+    if [ "$target" = "node" ] && [ -n "$CACHE_DIR" ] && [ -d "$CACHE_DIR" ]; then
+      dir_file_hashes "$CACHE_DIR" || true
     fi
     if [ -f "$manifest" ]; then
       while IFS= read -r t; do
@@ -795,6 +899,14 @@ backup_take() {
   if [ "$target" != "program" ]; then
     mkdir -p "$tmp/data"
     copy_tree "$DATA_DIR" "$tmp/data" || { rm -rf "$tmp"; return 1; }
+  fi
+  if [ "$target" = "node" ] && [ -n "$CA_DIR" ] && [ -d "$CA_DIR" ]; then
+    mkdir -p "$tmp/ca"
+    copy_tree "$CA_DIR" "$tmp/ca" || { rm -rf "$tmp"; return 1; }
+  fi
+  if [ "$target" = "node" ] && [ -n "$CACHE_DIR" ] && [ -d "$CACHE_DIR" ]; then
+    mkdir -p "$tmp/cache"
+    copy_tree "$CACHE_DIR" "$tmp/cache" || { rm -rf "$tmp"; return 1; }
   fi
   mkdir -p "$tmp/allowed"
   : > "$tmp/allowed.list"
@@ -919,7 +1031,8 @@ prepare_set() {
     "$FORM" "$target" "$main" "$set_hash" "$args_hash" "$cfg_hash" "$RATLS_MODE" | \
     sha256sum | cut -d' ' -f1)
   case $target in
-    node|embed) require_params APP_DIR DATA_DIR ;;
+    node) require_params APP_DIR DATA_DIR CA_DIR CACHE_DIR ;;
+    embed) require_params APP_DIR DATA_DIR ;;
   esac
   mkdir -p "$STATE_DIR" "$RUN_DIR" "$BACKUPS_DIR"
   if [ "$(prec_get PREPARE_HASH)" = "$prepare_hash" ] && \

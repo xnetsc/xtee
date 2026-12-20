@@ -38,7 +38,8 @@
 #
 # Usage:
 #   ./start-node.sh --raft-adv HOST:PORT \
-#       --data-dir DIR [--port N] [--name NAME] \
+#       --data-dir DIR --ca-dir DIR --cache-dir DIR \
+#       [--port N] [--name NAME] \
 #       [--payload-dir DIR] [--key-file FILE] [--state-dir DIR]
 #
 #   --raft-adv    this node's advertised node-to-node
@@ -48,6 +49,14 @@
 #                 port
 #   --data-dir    host directory holding this node's data,
 #                 mounted at /data and created when missing
+#                 (required)
+#   --ca-dir      host directory holding this node's CA
+#                 area (the merged CA bundle's own area),
+#                 mounted at /ca and created when missing
+#                 (required)
+#   --cache-dir   host directory holding this node's
+#                 configuration cache area, mounted at
+#                 /config and created when missing
 #                 (required)
 #   --port        host port published to the node's gateway
 #                 port 3000 (default: 3000)
@@ -101,7 +110,7 @@ set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-node.sh --raft-adv HOST:PORT --data-dir DIR --port N --name NAME --payload-dir DIR --key-file FILE --state-dir DIR" >&2
+  echo "usage: ./start-node.sh --raft-adv HOST:PORT --data-dir DIR --ca-dir DIR --cache-dir DIR --port N --name NAME --payload-dir DIR --key-file FILE --state-dir DIR" >&2
 }
 
 # The deployment's designated main program names the image
@@ -118,6 +127,8 @@ fi
 
 RAFT_ADV=""
 DATA_DIR=""
+CA_DIR=""
+CACHE_DIR=""
 PORT=""
 NAME=""
 PAYLOAD_DIR=""
@@ -131,6 +142,12 @@ while [ $# -gt 0 ]; do
     --data-dir)
       [ $# -ge 2 ] || { echo "start-node: --data-dir needs a value: the host directory holding this node's data" >&2; exit 2; }
       DATA_DIR=$2; shift 2 ;;
+    --ca-dir)
+      [ $# -ge 2 ] || { echo "start-node: --ca-dir needs a value: the host directory holding this node's CA area" >&2; exit 2; }
+      CA_DIR=$2; shift 2 ;;
+    --cache-dir)
+      [ $# -ge 2 ] || { echo "start-node: --cache-dir needs a value: the host directory holding this node's configuration cache area" >&2; exit 2; }
+      CACHE_DIR=$2; shift 2 ;;
     --port)
       [ $# -ge 2 ] || { echo "start-node: --port needs a value: the host port for the node's gateway" >&2; exit 2; }
       PORT=$2; shift 2 ;;
@@ -155,6 +172,8 @@ done
 
 [ -n "$RAFT_ADV" ] || { echo "start-node: missing required parameter --raft-adv: this node's advertised node-to-node address, bare host:port, reachable by the other nodes" >&2; usage; exit 2; }
 [ -n "$DATA_DIR" ] || { echo "start-node: missing required parameter --data-dir: the host directory holding this node's data (created when missing)" >&2; usage; exit 2; }
+[ -n "$CA_DIR" ] || { echo "start-node: missing required parameter --ca-dir: the host directory holding this node's CA area (created when missing)" >&2; usage; exit 2; }
+[ -n "$CACHE_DIR" ] || { echo "start-node: missing required parameter --cache-dir: the host directory holding this node's configuration cache area (created when missing)" >&2; usage; exit 2; }
 [ -n "$PORT" ] || { echo "start-node: missing required parameter --port: the host port for the node's gateway" >&2; usage; exit 2; }
 [ -n "$NAME" ] || { echo "start-node: missing required parameter --name: the container name" >&2; usage; exit 2; }
 [ -n "$PAYLOAD_DIR" ] || { echo "start-node: missing required parameter --payload-dir: the directory holding the payload set the packaging extracted" >&2; usage; exit 2; }
@@ -187,6 +206,14 @@ fi
 case "$DATA_DIR" in
   /*) ;;
   *) DATA_DIR="$PWD/$DATA_DIR" ;;
+esac
+case "$CA_DIR" in
+  /*) ;;
+  *) CA_DIR="$PWD/$CA_DIR" ;;
+esac
+case "$CACHE_DIR" in
+  /*) ;;
+  *) CACHE_DIR="$PWD/$CACHE_DIR" ;;
 esac
 case "$PAYLOAD_DIR" in
   /*) ;;
@@ -233,7 +260,7 @@ Requires=docker.service
 
 [Service]
 Type=simple
-ExecStart=$SELF_PATH --raft-adv \"$RAFT_ADV\" --data-dir \"$DATA_DIR\" --port \"$PORT\" --name \"$NAME\" --payload-dir \"$PAYLOAD_DIR\" --key-file \"$KEY_FILE\" --state-dir \"$STATE_DIR\"
+ExecStart=$SELF_PATH --raft-adv \"$RAFT_ADV\" --data-dir \"$DATA_DIR\" --ca-dir \"$CA_DIR\" --cache-dir \"$CACHE_DIR\" --port \"$PORT\" --name \"$NAME\" --payload-dir \"$PAYLOAD_DIR\" --key-file \"$KEY_FILE\" --state-dir \"$STATE_DIR\"
 
 [Install]
 WantedBy=multi-user.target
@@ -290,7 +317,7 @@ EOF
   its own. Reboot the host, then run this script again by
   hand, with the same arguments:
 
-    $SELF_PATH --raft-adv "$RAFT_ADV" --data-dir "$DATA_DIR" --port "$PORT" --name "$NAME" --payload-dir "$PAYLOAD_DIR" --key-file "$KEY_FILE" --state-dir "$STATE_DIR"
+    $SELF_PATH --raft-adv "$RAFT_ADV" --data-dir "$DATA_DIR" --ca-dir "$CA_DIR" --cache-dir "$CACHE_DIR" --port "$PORT" --name "$NAME" --payload-dir "$PAYLOAD_DIR" --key-file "$KEY_FILE" --state-dir "$STATE_DIR"
 ====================================================================
 
 EOF
@@ -313,7 +340,7 @@ fi
 
 docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
 
-mkdir -p "$DATA_DIR" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$STATE_DIR"
 
 # The deployment configuration reaches the instance in its
 # environment: the .env next to this script is the packaging's
@@ -351,6 +378,8 @@ exec docker run --rm --name "$NAME" --network ratls-net \
   -e RATLS_HOST_PLUGIN_MECHANISM="${RATLS_HOST_PLUGIN_MECHANISM:-}" \
   -p "$PORT:3000" -p "$RAFT_PORT:4002" \
   -v "$DATA_DIR:/data" \
+  -v "$CA_DIR:/ca" \
+  -v "$CACHE_DIR:/config" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$KEY_FILE:/run/secrets/enclave-key:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \

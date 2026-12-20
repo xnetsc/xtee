@@ -12,7 +12,7 @@
 # without signing and runs it under gramine-direct.
 #
 # Usage:
-#   ./start-embed-direct.sh --data-dir DIR [--name NAME] \
+#   ./start-embed-direct.sh --data-dir DIR --cache-dir DIR [--name NAME] \
 #       [--payload-dir DIR] [--state-dir DIR]
 #
 #   --data-dir    host directory holding the deployment's
@@ -35,7 +35,7 @@ set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-embed-direct.sh --data-dir DIR [--name NAME] [--payload-dir DIR] [--state-dir DIR]" >&2
+  echo "usage: ./start-embed-direct.sh --data-dir DIR --cache-dir DIR [--name NAME] [--payload-dir DIR] [--state-dir DIR]" >&2
 }
 
 # The deployment's designated host program names the image
@@ -50,6 +50,7 @@ if [ -z "${PROGRAM:-}" ]; then
 fi
 
 DATA_DIR=""
+CACHE_DIR=""
 NAME=""
 PAYLOAD_DIR=""
 STATE_DIR=""
@@ -58,6 +59,9 @@ while [ $# -gt 0 ]; do
     --data-dir)
       [ $# -ge 2 ] || { echo "start-embed-direct: --data-dir needs a value: the host directory holding this node's data" >&2; exit 2; }
       DATA_DIR=$2; shift 2 ;;
+    --cache-dir)
+      [ $# -ge 2 ] || { echo "start-embed-direct: --cache-dir needs a value: the host directory holding this node's configuration cache area" >&2; exit 2; }
+      CACHE_DIR=$2; shift 2 ;;
     --name)
       [ $# -ge 2 ] || { echo "start-embed-direct: --name needs a value: the container name" >&2; exit 2; }
       NAME=$2; shift 2 ;;
@@ -74,6 +78,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$DATA_DIR" ] || { echo "start-embed-direct: missing required parameter --data-dir: the host directory holding this node's data (created when missing)" >&2; usage; exit 2; }
+[ -n "$CACHE_DIR" ] || { echo "start-embed-direct: missing required parameter --cache-dir: the host directory holding this node's configuration cache area (created when missing)" >&2; usage; exit 2; }
 [ -n "$NAME" ] || { echo "start-embed-direct: missing required parameter --name: the container name" >&2; usage; exit 2; }
 [ -n "$PAYLOAD_DIR" ] || { echo "start-embed-direct: missing required parameter --payload-dir: the directory holding the payload set the packaging extracted" >&2; usage; exit 2; }
 [ -n "$STATE_DIR" ] || { echo "start-embed-direct: missing required parameter --state-dir: the host directory holding the framework state" >&2; usage; exit 2; }
@@ -81,6 +86,10 @@ done
 case "$DATA_DIR" in
   /*) ;;
   *) DATA_DIR="$PWD/$DATA_DIR" ;;
+esac
+case "$CACHE_DIR" in
+  /*) ;;
+  *) CACHE_DIR="$PWD/$CACHE_DIR" ;;
 esac
 case "$PAYLOAD_DIR" in
   /*) ;;
@@ -107,7 +116,7 @@ elif ! docker image inspect "$PROGRAM:latest" >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$DATA_DIR" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CACHE_DIR" "$STATE_DIR"
 
 echo "$PROGRAM: DIRECT test mode (no SGX protection)"
 exec docker run --rm --name "$NAME" \
@@ -118,6 +127,7 @@ exec docker run --rm --name "$NAME" \
   -e REGISTRY_RPC="${REGISTRY_RPC:-}" \
   -e CONTRACT_ADDR="${CONTRACT_ADDR:-}" \
   -v "$DATA_DIR:/data" \
+  -v "$CACHE_DIR:/config" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \
   "$PROGRAM:latest"

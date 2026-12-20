@@ -125,15 +125,16 @@ const (
 )
 
 // PublishDirName is the fixed name of the publish directory
-// inside the node's data area: the directory the node writes
-// the two publishable issuer artifacts into — the discovery
-// document and the JWKS, rendered from the cluster's current
-// issuer state. The deployment copies them to the static
-// hosting at the issuer address whenever they change; the
-// node's registration information and runbook say exactly
-// where they go. The location is fixed, not configured
-// (user ruling, 2026-12-17): the host joins this name to its
-// data area and sets the result as Config.PublishDir.
+// inside the node's configuration cache area: the directory
+// the node writes the two publishable issuer artifacts
+// into — the discovery document and the JWKS, rendered from
+// the cluster's current issuer state. The deployment copies
+// them to the static hosting at the issuer address whenever
+// they change; the node's registration information and
+// runbook say exactly where they go. The location is fixed,
+// not configured (user ruling, 2026-12-17): the host joins
+// this name to the configuration cache's directory and sets
+// the result as Config.PublishDir.
 const PublishDirName = "oidc-publish"
 
 // Config is the feature's configuration. The environment
@@ -161,8 +162,8 @@ type Config struct {
 	// under, and the value registered in RAM and IAM.
 	IssuerURL string
 	// PublishDir is the publish directory's full path, set by
-	// the host from its data area and PublishDirName; it is
-	// never read from the environment.
+	// the host from the configuration cache's directory and
+	// PublishDirName; it is never read from the environment.
 	PublishDir string
 }
 

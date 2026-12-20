@@ -113,7 +113,8 @@
 # Location and release knobs (environment, all optional):
 #   INSTALL_DIR (default /opt/xtee), CONFIG_DIR
 #   (/etc/xtee), STATE_DIR (/var/lib/xtee),
-#   APP_DIR (/app), DATA_DIR (/data), QCNL_DIR (/qcnl),
+#   APP_DIR (/app), DATA_DIR (/data), CA_DIR (/ca),
+#   CACHE_DIR (/config), QCNL_DIR (/qcnl),
 #   SIGN_KEY ($CONFIG_DIR/enclave-key.pem)
 #   GRAMINE_TAG (default: the asset pinned below),
 #   GRAMINE_RELEASE_REPO (xnetsc/xtee), GRAMINE_ASSET_BASE
@@ -171,6 +172,13 @@
 #     signature and the enclave anchor on this location.
 #   /data (DATA_DIR): the node's data directory (the
 #     database under db/).
+#   /ca (CA_DIR): the node's CA area (the merged CA bundle
+#     the framework maintains, in its own area at the data
+#     area's level).
+#   /config (CACHE_DIR): the node's configuration cache
+#     area (the local copy of the adopted contract
+#     configuration, in its own area at the data area's
+#     level).
 #   /qcnl (QCNL_DIR): the QCNL configuration for quote
 #     generation, holding the PCCS URL exchange between
 #     the start logic and the quote provider.
@@ -195,6 +203,8 @@ CONFIG_DIR=${CONFIG_DIR:-/etc/xtee}
 STATE_DIR=${STATE_DIR:-/var/lib/xtee}
 APP_DIR=${APP_DIR:-/app}
 DATA_DIR=${DATA_DIR:-/data}
+CA_DIR=${CA_DIR:-/ca}
+CACHE_DIR=${CACHE_DIR:-/config}
 QCNL_DIR=${QCNL_DIR:-/qcnl}
 SIGN_KEY=${SIGN_KEY:-$CONFIG_DIR/enclave-key.pem}
 PATH_LINK=/usr/local/bin/xtee
@@ -555,6 +565,8 @@ seed_prepared RATLS_MODE sgx
 seed_prepared STATE_DIR "$STATE_DIR"
 seed_prepared APP_DIR "$APP_DIR"
 seed_prepared DATA_DIR "$DATA_DIR"
+seed_prepared CA_DIR "$CA_DIR"
+seed_prepared CACHE_DIR "$CACHE_DIR"
 seed_prepared QCNL_DIR "$QCNL_DIR"
 seed_prepared SIGN_KEY "$SIGN_KEY"
 seed_prepared CA_BUNDLE /etc/ssl/certs/ca-certificates.crt
@@ -570,11 +582,11 @@ else
   say "the enclave signing key $SIGN_KEY already exists; leaving it untouched"
 fi
 
-mkdir -p "$STATE_DIR" "$DATA_DIR/db" "$QCNL_DIR"
+mkdir -p "$STATE_DIR" "$DATA_DIR/db" "$CA_DIR" "$CACHE_DIR" "$QCNL_DIR"
 if [ ! -e "$APP_DIR" ]; then
   mkdir -p "$APP_DIR"
 fi
-say "runtime directories ready: $STATE_DIR, $DATA_DIR/db, $QCNL_DIR, run location $APP_DIR"
+say "runtime directories ready: $STATE_DIR, $DATA_DIR/db, $CA_DIR, $CACHE_DIR, $QCNL_DIR, run location $APP_DIR"
 
 # ---------------------------------------------------------------------------
 # Self-check: name anything that is still missing, in the

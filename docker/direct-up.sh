@@ -51,11 +51,12 @@
 # directory): the key, the authority, the setup calls,
 # the node log and the node's data directory. Rerunning the
 # driver deploys a fresh registry contract; when the deployment
-# changes, the node's data directory is reset, because a node
-# that has adopted a configuration keeps following the copy in
-# its own data directory (see the README's configuration
-# lifecycle) and would otherwise keep following the previous
-# deployment. Remove the work directory to start from nothing.
+# changes, the node's data, CA and cache directories are
+# reset, because a node that has adopted a configuration
+# keeps following the copy in its own cache directory (see
+# the README's configuration lifecycle) and would otherwise
+# keep following the previous deployment. Remove the work
+# directory to start from nothing.
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -458,11 +459,11 @@ docker/dist/contract-deploy apply \
 
 # --- the node -------------------------------------------------------
 # A node that has adopted a configuration follows the copy in
-# its own data directory from then on, so a changed deployment
-# starts from a fresh data directory.
+# its own cache directory from then on, so a changed
+# deployment starts from fresh data, CA and cache directories.
 if [ -f "$WORK/deployed-address" ] && [ "$(cat "$WORK/deployed-address")" != "$CONTRACT_ADDR" ]; then
-  rm -rf "$WORK/node-data"
-  echo "direct-up: the deployment changed; reset the node's data directory"
+  rm -rf "$WORK/node-data" "$WORK/node-ca" "$WORK/node-cache"
+  echo "direct-up: the deployment changed; reset the node's data, CA and cache directories"
 fi
 printf '%s\n' "$CONTRACT_ADDR" > "$WORK/deployed-address"
 
@@ -488,6 +489,8 @@ if [ "$DRIVER" = docker ]; then
   nohup ./docker/start-node-direct.sh \
     --raft-adv "$RAFT_ADV" \
     --data-dir "$ROOT/$WORK/node-data" \
+    --ca-dir "$ROOT/$WORK/node-ca" \
+    --cache-dir "$ROOT/$WORK/node-cache" \
     --port 3000 --name "$RAFT_HOST" \
     --payload-dir "$ROOT/docker/dist/payload" \
     --state-dir "$ROOT/$WORK/node-state" \
@@ -497,6 +500,8 @@ else
   setsid nohup ./docker/start-node-direct.sh \
     --raft-adv "$RAFT_ADV" \
     --data-dir "$ROOT/$WORK/node-data" \
+    --ca-dir "$ROOT/$WORK/node-ca" \
+    --cache-dir "$ROOT/$WORK/node-cache" \
     --port 3000 --name "$RAFT_HOST" \
     --payload-dir "$ROOT/docker/dist/payload" \
     --state-dir "$ROOT/$WORK/node-state" \

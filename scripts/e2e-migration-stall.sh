@@ -108,6 +108,7 @@ echo "contract B successor: $C_ADDR"
   -ratls -ratls-soft-node-file "$W/auth/node-node.json" \
   -ratls-registry-rpc "$RPC" -ratls-contract-addr "$A" -ratls-chain-id "$CHAIN_ID" \
   -ratls-refresh 5s \
+  -ratls-config-cache "$W/dbdata/ratls-config.json" \
   "$W/dbdata" > "$W/rqlited.log" 2>&1 &
 for i in $(seq 1 75); do
   grep -q "service listening on" "$W/rqlited.log" && break || sleep 0.4

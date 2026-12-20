@@ -203,6 +203,9 @@ type sessionDetails struct {
 //     mount itself (/data): the first form's data area is
 //     likewise fixed by its manifest, never handed in at
 //     runtime;
+//   - the configuration cache area is a fixed place the
+//     same way (/config): this form's manifest mounts it as
+//     its own area, as the first form's does;
 //   - the registry chain RPC endpoint and the registry
 //     contract address are read from the process environment
 //     under the first form's own names (RATLS_REGISTRY_RPC,
@@ -214,6 +217,7 @@ type sessionDetails struct {
 //     default of 86400 seconds.
 type deployment struct {
 	dataDir      string
+	cacheDir     string
 	registryRPC  string
 	contractAddr string
 	sessionTTL   time.Duration
@@ -226,6 +230,7 @@ type deployment struct {
 func resolveDeployment() (deployment, error) {
 	d := deployment{
 		dataDir:      "/data",
+		cacheDir:     "/config",
 		registryRPC:  os.Getenv("RATLS_REGISTRY_RPC"),
 		contractAddr: os.Getenv("RATLS_CONTRACT_ADDR"),
 		sessionTTL:   24 * time.Hour,
@@ -429,15 +434,17 @@ func (n *node) assemble(d deployment) error {
 	// form's own names, RATLS_OIDC_KMS and
 	// RATLS_OIDC_ISSUER_URL, read by oidckms.ConfigFromEnv
 	// itself. Its publish directory is the fixed place
-	// inside the node's data area, as the first form's is
-	// inside its own data area. Unconfigured, the suite is
-	// simply absent and the JWT entries answer so.
+	// inside the node's configuration cache area, as the
+	// first form's is inside its own cache area (the
+	// publish directory follows the cache configuration in
+	// both forms). Unconfigured, the suite is simply absent
+	// and the JWT entries answer so.
 	oc, err := oidckms.ConfigFromEnv()
 	if err != nil {
 		return err
 	}
 	if oc != nil {
-		oc.PublishDir = filepath.Join(d.dataDir, oidckms.PublishDirName)
+		oc.PublishDir = filepath.Join(d.cacheDir, oidckms.PublishDirName)
 		if err := n.setupOIDC(oc, dbClient); err != nil {
 			return err
 		}

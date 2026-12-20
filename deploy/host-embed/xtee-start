@@ -67,7 +67,7 @@ CONFIG_FILE=/etc/xtee/config.env
 # defaulted anywhere in this logic: a value a step consumes
 # that no channel supplies fails the step, naming the
 # parameter.
-CONFIG_KEYS="RATLS_RAFT_ADV PCCS_URL STATE_DIR APP_DIR DATA_DIR QCNL_DIR"
+CONFIG_KEYS="RATLS_RAFT_ADV PCCS_URL STATE_DIR APP_DIR DATA_DIR CA_DIR CACHE_DIR QCNL_DIR"
 declare -A ENV_ENV=()
 for k in $CONFIG_KEYS; do
   if [ -n "${!k:-}" ]; then ENV_ENV[$k]=${!k}; fi
@@ -89,6 +89,8 @@ fi
 APP_DIR=${APP_DIR-}
 STATE_DIR=${STATE_DIR-}
 DATA_DIR=${DATA_DIR-}
+CA_DIR=${CA_DIR-}
+CACHE_DIR=${CACHE_DIR-}
 QCNL_DIR=${QCNL_DIR-}
 QCNL_CONF=/etc/sgx_default_qcnl.conf
 QPL_CONF=/etc/sgx_default_qpl.conf
@@ -407,7 +409,7 @@ start_enclave_current() {
         [ -n "$(cfg_get "$v")" ] || { log "error: $v is not in the prepared configuration ($F_CONFIG); the node cannot start without the configuration its manifest was rendered with"; return 1; }
       done
       [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_FILE (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
-      mkdir -p "$DATA_DIR/db" "$DATA_DIR/ca" "$QCNL_DIR" "$RUN_DIR"
+      mkdir -p "$DATA_DIR/db" "$CA_DIR" "$CACHE_DIR" "$QCNL_DIR" "$RUN_DIR"
       if [ "$mode" = "direct" ]; then
         launch_and_record node env RATLS_RAFT_ADV="$RATLS_RAFT_ADV" \
           gramine-direct "$RUN_DIR/$main.direct"
@@ -814,7 +816,7 @@ cmd_foreground() {
   fi
   case $target in
     node)
-      mkdir -p "$DATA_DIR/db" "$DATA_DIR/ca" "$QCNL_DIR"
+      mkdir -p "$DATA_DIR/db" "$CA_DIR" "$CACHE_DIR" "$QCNL_DIR"
       fg_start_aesm || die "the AESM service did not come up"
       fg_pccs_watch &
       ;;
@@ -897,6 +899,14 @@ cmd_rollback() {
   done
   if [ -d "$bdir/data" ]; then
     restore_tree "$bdir/data" "$DATA_DIR" || die "cannot restore the backup's data area into $DATA_DIR"
+  fi
+  if [ -d "$bdir/ca" ]; then
+    [ -n "$CA_DIR" ] || die "the backup carries a CA area but CA_DIR is not configured; the CA area cannot be restored"
+    restore_tree "$bdir/ca" "$CA_DIR" || die "cannot restore the backup's CA area into $CA_DIR"
+  fi
+  if [ -d "$bdir/cache" ]; then
+    [ -n "$CACHE_DIR" ] || die "the backup carries a config cache area but CACHE_DIR is not configured; the config cache area cannot be restored"
+    restore_tree "$bdir/cache" "$CACHE_DIR" || die "cannot restore the backup's config cache area into $CACHE_DIR"
   fi
   while IFS="$(printf '\t')" read -r i t; do
     [ -n "${i:-}" ] && [ -n "${t:-}" ] || continue

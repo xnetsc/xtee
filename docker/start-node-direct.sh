@@ -16,7 +16,8 @@
 #
 # Usage:
 #   ./start-node-direct.sh --raft-adv HOST:PORT \
-#       --data-dir DIR [--port N] [--name NAME] \
+#       --data-dir DIR --ca-dir DIR --cache-dir DIR \
+#       [--port N] [--name NAME] \
 #       [--payload-dir DIR] [--state-dir DIR] \
 #       [--soft-node-file PATH]
 #
@@ -38,7 +39,7 @@ set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-node-direct.sh --raft-adv HOST:PORT --data-dir DIR [--port N] [--name NAME] [--payload-dir DIR] [--state-dir DIR] [--soft-node-file PATH]" >&2
+  echo "usage: ./start-node-direct.sh --raft-adv HOST:PORT --data-dir DIR --ca-dir DIR --cache-dir DIR [--port N] [--name NAME] [--payload-dir DIR] [--state-dir DIR] [--soft-node-file PATH]" >&2
 }
 
 # The deployment's designated main program names the image,
@@ -55,6 +56,8 @@ fi
 
 RAFT_ADV=""
 DATA_DIR=""
+CA_DIR=""
+CACHE_DIR=""
 PORT=""
 NAME=""
 PAYLOAD_DIR=""
@@ -68,6 +71,12 @@ while [ $# -gt 0 ]; do
     --data-dir)
       [ $# -ge 2 ] || { echo "start-node-direct: --data-dir needs a value: the host directory holding this node's data" >&2; exit 2; }
       DATA_DIR=$2; shift 2 ;;
+    --ca-dir)
+      [ $# -ge 2 ] || { echo "start-node-direct: --ca-dir needs a value: the host directory holding this node's CA area" >&2; exit 2; }
+      CA_DIR=$2; shift 2 ;;
+    --cache-dir)
+      [ $# -ge 2 ] || { echo "start-node-direct: --cache-dir needs a value: the host directory holding this node's configuration cache area" >&2; exit 2; }
+      CACHE_DIR=$2; shift 2 ;;
     --port)
       [ $# -ge 2 ] || { echo "start-node-direct: --port needs a value: the host port for the node's gateway" >&2; exit 2; }
       PORT=$2; shift 2 ;;
@@ -92,6 +101,8 @@ done
 
 [ -n "$RAFT_ADV" ] || { echo "start-node-direct: missing required parameter --raft-adv: this node's advertised node-to-node address, bare host:port, reachable by the other nodes" >&2; usage; exit 2; }
 [ -n "$DATA_DIR" ] || { echo "start-node-direct: missing required parameter --data-dir: the host directory holding this node's data (created when missing)" >&2; usage; exit 2; }
+[ -n "$CA_DIR" ] || { echo "start-node-direct: missing required parameter --ca-dir: the host directory holding this node's CA area (created when missing)" >&2; usage; exit 2; }
+[ -n "$CACHE_DIR" ] || { echo "start-node-direct: missing required parameter --cache-dir: the host directory holding this node's configuration cache area (created when missing)" >&2; usage; exit 2; }
 [ -n "$PORT" ] || { echo "start-node-direct: missing required parameter --port: the host port for the node's gateway" >&2; usage; exit 2; }
 [ -n "$NAME" ] || { echo "start-node-direct: missing required parameter --name: the container name" >&2; usage; exit 2; }
 [ -n "$PAYLOAD_DIR" ] || { echo "start-node-direct: missing required parameter --payload-dir: the directory holding the payload set the packaging extracted" >&2; usage; exit 2; }
@@ -113,6 +124,14 @@ esac
 case "$DATA_DIR" in
   /*) ;;
   *) DATA_DIR="$PWD/$DATA_DIR" ;;
+esac
+case "$CA_DIR" in
+  /*) ;;
+  *) CA_DIR="$PWD/$CA_DIR" ;;
+esac
+case "$CACHE_DIR" in
+  /*) ;;
+  *) CACHE_DIR="$PWD/$CACHE_DIR" ;;
 esac
 case "$PAYLOAD_DIR" in
   /*) ;;
@@ -179,7 +198,7 @@ if [ "$DRIVER" = docker ]; then
   docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
 fi
 
-mkdir -p "$DATA_DIR" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$STATE_DIR"
 
 if [ -f .env ]; then
   set -a
@@ -215,6 +234,8 @@ if [ "$DRIVER" = buildah ]; then
       -e NTP_SERVERS="${NTP_SERVERS:-}" -e PLUGIN_SHA256="${PLUGIN_SHA256:-}" \
       -e RATLS_HOST_PLUGIN_MECHANISM="${RATLS_HOST_PLUGIN_MECHANISM:-}" \
       -v "$DATA_DIR:/data" \
+    -v "$CA_DIR:/ca" \
+    -v "$CACHE_DIR:/config" \
       -v "$PAYLOAD_DIR:/payload:ro" \
       -v "$STATE_DIR:/var/lib/xtee" \
       -v "$SOFT_NODE_FILE:/node/node.json:ro" \
@@ -234,6 +255,8 @@ if [ "$DRIVER" = buildah ]; then
     -e NTP_SERVERS="${NTP_SERVERS:-}" -e PLUGIN_SHA256="${PLUGIN_SHA256:-}" \
     -e RATLS_HOST_PLUGIN_MECHANISM="${RATLS_HOST_PLUGIN_MECHANISM:-}" \
     -v "$DATA_DIR:/data" \
+    -v "$CA_DIR:/ca" \
+    -v "$CACHE_DIR:/config" \
     -v "$PAYLOAD_DIR:/payload:ro" \
     -v "$STATE_DIR:/var/lib/xtee" \
     -v "$HOSTS_FILE:/etc/hosts" \
@@ -265,6 +288,8 @@ if [ -n "$SOFT_NODE_FILE" ]; then
     -e RATLS_HOST_PLUGIN_MECHANISM="${RATLS_HOST_PLUGIN_MECHANISM:-}" \
     -p "$PORT:3000" -p "$RAFT_PORT:4002" \
     -v "$DATA_DIR:/data" \
+    -v "$CA_DIR:/ca" \
+    -v "$CACHE_DIR:/config" \
     -v "$PAYLOAD_DIR:/payload:ro" \
     -v "$STATE_DIR:/var/lib/xtee" \
     -v "$SOFT_NODE_FILE:/node/node.json:ro" \
@@ -295,6 +320,8 @@ exec docker run --rm --name "$NAME" --network ratls-net \
   -e RATLS_HOST_PLUGIN_MECHANISM="${RATLS_HOST_PLUGIN_MECHANISM:-}" \
   -p "$PORT:3000" -p "$RAFT_PORT:4002" \
   -v "$DATA_DIR:/data" \
+    -v "$CA_DIR:/ca" \
+    -v "$CACHE_DIR:/config" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \
   "$PROGRAM:latest"
