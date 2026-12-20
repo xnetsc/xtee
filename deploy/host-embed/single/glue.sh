@@ -365,11 +365,20 @@ SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
   val=${!key:-}
   if [ -n "$val" ]; then
-    esc=$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/&/\\&/g')
+    # The entry reads this file by sourcing it as shell, so
+    # the value is written single-quoted (an embedded single
+    # quote escaped): the value the entry reads back is then
+    # exactly the value this command's environment carried.
+    # Written bare, a value carrying shell syntax of its own
+    # is reinterpreted on the read and reaches the program
+    # altered.
+    quoted=${val//\'/\'\\\'\'}
+    line="$key='$quoted'"
+    esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/&/\\&/g')
     if grep -q "^$key=" "$CONFIG_FILE"; then
-      sed -i "s|^$key=.*|$key=$esc|" "$CONFIG_FILE"
+      sed -i "s|^$key=.*|$esc|" "$CONFIG_FILE"
     else
-      printf '%s=%s\n' "$key" "$val" >> "$CONFIG_FILE"
+      printf '%s\n' "$line" >> "$CONFIG_FILE"
     fi
     SEEDED=$((SEEDED + 1))
   fi

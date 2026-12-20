@@ -253,8 +253,11 @@ cp docker/dist/e2e-appclient "$PKG/"
 # The run stage's containers (chain, OAuth server, page) run
 # on this runtime image; the package carries it so the run
 # never depends on a registry being reachable from the demo
-# machine.
-docker pull node:24-bookworm-slim >/dev/null
+# machine. The pull refreshes the local copy when a registry
+# answers; when none does, a copy already in the local store
+# serves (the pack machine's registry is not the run's).
+docker pull node:24-bookworm-slim >/dev/null 2>&1 || \
+  docker image inspect node:24-bookworm-slim >/dev/null
 docker save node:24-bookworm-slim -o "$PKG/node-runtime.tar"
 cp examples/demo-client/demo-client.html "$PKG/"
 cp docker/demo-run.sh "$PKG/"

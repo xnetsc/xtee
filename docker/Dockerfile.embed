@@ -163,6 +163,13 @@ ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
 ARG REGISTRY_RPC=http://127.0.0.1:8545
 ARG EMBED_MECHANISM=capi
 ARG DEBUG=
+# FINALIZE is 1 only in the finalize run's build (the build
+# scripts pass it from their own FINALIZE flag). The signing
+# step below keys on it: a mounted secret is not part of any
+# cache key, so without this the finalize build could be
+# served the unsigned build's cached signing layer (a no-op
+# without the key) whenever every other input is unchanged.
+ARG FINALIZE=0
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC \
     EMBED_MECHANISM=$EMBED_MECHANISM DEBUG=$DEBUG
 WORKDIR /app
@@ -191,6 +198,9 @@ RUN EMBED_LIBRARY= \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/embed.manifest.template /app/embed.manifest
 RUN --mount=type=secret,id=enclave_key \
+    if [ "$FINALIZE" = "1" ] && [ ! -f /run/secrets/enclave_key ]; then \
+      echo "finalize build without the enclave key secret" >&2; exit 1; \
+    fi; \
     if [ -f /run/secrets/enclave_key ]; then \
       gramine-sgx-sign --manifest /app/embed.manifest --key /run/secrets/enclave_key \
         --output /app/embed.manifest.sgx; \

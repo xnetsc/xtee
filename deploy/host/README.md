@@ -11,9 +11,11 @@ configuration set.
 The split of responsibilities in this form:
 
 * **The environment layer** (this directory, installed once per
-  host by `prepare-host.sh`): the Intel SGX runtime with the
-  system AESM service, the DCAP quote components and QCNL
-  configuration, the patched Gramine release asset, the entry
+  host by running the generated single file
+  `ratls-node-host.sh` with no arguments): the Intel SGX
+  runtime with the system AESM service, the DCAP quote
+  components and QCNL configuration, the patched Gramine
+  release asset, the entry
   program `ratls-node-host`, and the manifest template it renders.
   These belong to the host, are versioned with the environment,
   and are never pushed by the deployment system.
@@ -84,7 +86,7 @@ starts from Spug's path.
    itself changes: a new patched-Gramine asset, a new entry):
 
    ```
-   bash deploy/host/prepare-host.sh
+   sudo bash deploy/host/ratls-node-host.sh
    ```
 
    It installs the SGX packages and the patched Gramine asset
@@ -133,11 +135,11 @@ starts from Spug's path.
 | `/app` | the payload's run location: a real directory owned by the environment (`APP_DIR` configuration item), into which the entry copies every drop. The manifest template mounts the payload at the host path `/app`, so the run location is `/app` for this template. Spug's own drop point is not in this table: it is Spug-side configuration, anywhere. |
 | `/data/db` | the node's data directory (the encrypted mount's host side): the database, the node ID, the adopted-configuration cache. The node's own affair; never pushed, never in the payload. |
 | `/qcnl` | the PCCS control channel between the node and the supervisor (one public value, the PCCS URL in force). |
-| `/opt/ratls-host` | the installed environment: `bin/ratls-node-host`, `lib/node.manifest.template`, `lib/gen-trusted-files.py`, and the `gramine-release` marker recording the installed asset. |
+| `/opt/ratls-host` | the installed environment: `bin/ratls-node-host`, `lib/node.manifest.template`, `lib/program.manifest.template`, `lib/gen-trusted-files.py`, and the `gramine-release` marker recording the installed asset. |
 | `/usr/local/bin/ratls-node-host` | the PATH link to the entry. |
 | `/etc/ratls-host/config.env` | the operator configuration (above). |
 | `/etc/ratls-host/enclave-key.pem` | the operator signing key (mode 0600). |
-| `/var/lib/ratls-host` | the entry's state: `run/` (the rendered and signed manifests, the `.sig`, and `node.log`), `payload.hash`, `measurement`, `measurement.time`, `source`, the supervisor and enclave process records, `supervisor.log`. |
+| `/var/lib/ratls-host` | the entry's state: `run/` (the rendered and signed manifests, the `.sig`, `node.log`, and `program.log` for a program target), `payload.hash`, `measurement`, `measurement.time`, `source`, the supervisor and enclave process records, `supervisor.log`, and, while a program is the target, `target.mode`, `run.source`, `run.main`, `run.args` and the `program/` run location holding the mirrored closure. |
 
 The node listens on the host's own network: the gateway on port
 3000 and raft on the port in `RATLS_RAFT_ADV`. There is no port
@@ -147,6 +149,7 @@ mapping layer; firewall the host accordingly.
 
 ```
 ratls-node-host start [SOURCE_DIR]   deployment entry point (above)
+ratls-node-host run PROGRAM [ARGS]   run one staged program (below)
 ratls-node-host supervise            the supervisor loop, foreground
 ratls-node-host check [SOURCE_DIR]   one reconciliation pass, then exit
 ratls-node-host stop                 stop supervisor and enclave
@@ -244,6 +247,94 @@ back. The initial value comes from the preparation script's
 `PCCS_URL` (default the Intel PCS endpoint) and from
 `config.env`'s `PCCS_URL` at supervisor start; after that the
 supervisor follows the value the node publishes on the channel.
+
+## Running another program
+
+The entry also runs one arbitrary program in an enclave, not
+only the node:
+
+```
+ratls-node-host run /path/to/program [args...]
+```
+
+The shape is one main program plus its dependency closure,
+and the closure is the directory the program sits in: the
+program and the files staged alongside it, staged together
+in their own directory (a directory that also holds
+unrelated files makes them part of the closure). At launch
+the entry records the target, takes over from whatever
+instance is recorded (the node's supervisor or an earlier
+program's, exactly as a `start` takeover does), and detaches
+a supervisor for the program. On each pass the supervisor
+mirrors the staged directory into the program run location
+(`/var/lib/ratls-host/program`), verifies the mirror against
+the staged directory's content hash, renders the program
+manifest from the installed `program.manifest.template`,
+and signs it with the host's operator key: the same
+`SIGN_KEY` and the same configuration file as the node flow,
+with no new key handling and no new configuration. The
+render enumerates the closure into the manifest's trusted
+files (the closure's dependency closure as
+`gen-trusted-files.py` computes it, with every regular file
+of the closure added, so a library the program opens by path
+is covered), sets the entrypoint to the program and the argv
+to the program plus the arguments the `run` call carried.
+The render also assembles the launch's CA root bundle (the
+closure's own staged `ca-certificates.crt` when it carries
+one, else the host's bundle) into the run directory, mounts
+it at the standard path `/etc/ssl/certs/ca-certificates.crt`,
+and hashes it into the trusted files through the same
+generator flag the node flow uses. A launched program keeps
+exactly this launch-pinned bundle: the node's own
+contract-following CA merge (the contract bundle the node
+adopts at runtime, merged at its own CA location) serves
+the node itself and does not extend to launched programs.
+Changing the staged files or relaunching with different
+arguments re-renders and re-signs, and the measurement
+changes accordingly; `run` prints the same measurement
+block as `start`, and the program's output is
+`/var/lib/ratls-host/run/program.log`.
+
+`stop`, `status` and `check` apply to a program target
+unchanged, and the boot autostart the first supervisor
+registers brings back whichever target was launched last. A
+later `start` makes the node the target again. The launch
+records the program's exit code in `run/program.exit`: a
+program that exits 0 has completed and the supervisor
+leaves it completed, a program that exits nonzero is
+relaunched on the next pass, as a failed node is; an
+explicit `run` call always relaunches. Two node
+mechanisms do not carry over: there is no snapshot and no
+rollback for a program target (`rollback` refuses while a
+program is the target), and the program gets no `/data`
+mount and no PCCS channel: its manifest has no writable or
+encrypted mounts.
+
+**The default allow set.** The program manifest's
+`sgx.allowed_files` carries a fixed default set, the entry's
+`RUN_DEFAULT_ALLOWED` list, rendered verbatim:
+
+* `/etc/resolv.conf`,
+* `/etc/hosts`,
+* `/etc/nsswitch.conf`,
+* `/etc/localtime`.
+
+These are the resolver and clock files, mounted at their
+system paths and readable inside the enclave, so an
+arbitrary program's name resolution works out of the box.
+They are allowed, not trusted: they only steer connections
+and the clock, they never decide whom to trust, and a
+forged resolver answer still has to present a certificate
+chaining to the pinned bundle, so no machine's view of
+them enters the measurement. The set is a default of the
+entry, not a per-launch choice.
+
+The CA certificate bundle is not in the allow set. It is
+the trust root, and a bundle the host could swap would let
+a fake site pass, so the entry renders it into the trusted
+files instead (see the render description above): pinned
+per launch, and a host whose bundle differs yields a
+different measurement.
 
 ## Updating, rolling back, stopping
 

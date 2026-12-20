@@ -7,15 +7,23 @@
 # Filesystem layout, per the deployment rules:
 #   - program files are integrity-protected by the manifest
 #     (sgx.trusted_files below),
-#   - the CA root bundle the node's TLS verification reads is
-#     mounted at its canonical path and is integrity-protected
-#     the same way: it is a trust anchor, so it is measured,
-#     never passed through (contrast the resolver configuration
-#     below, which is deployment property and unmeasured),
-#   - the only writable path is /data, an encrypted mount holding
+#   - the node's TLS root set has two halves with two different
+#     protections (see the CA layout note at the end of this
+#     file): the pristine local bundle ships in trusted_files
+#     under a renamed path no TLS library searches, measured
+#     like the program files; the system CA directory
+#     (/etc/ssl/certs) is a dedicated directory on the
+#     encrypted data volume, mounted over the image's own CA
+#     directory, holding the merged bundle the framework
+#     writes there (the local roots plus the contract's
+#     adopted bundle). What a program reading the standard CA
+#     path sees is that merged bundle, never the image's real
+#     CA directory,
+#   - the writable paths are /data, an encrypted mount holding
 #     the database data (in /data/db, which also holds the node's
 #     one configuration cache file and the database Unix socket),
-#     sealed with the MRENCLAVE key,
+#     sealed with the MRENCLAVE key, and the CA directory above,
+#     a second encrypted mount backed inside the same volume,
 #   - there are no other writable or encrypted paths. The one
 #     plain host mount beyond the program files is /qcnl (SGX
 #     form only): a narrow control channel carrying a single
@@ -51,9 +59,10 @@
 # image, generated at build time by
 # docker/gen-trusted-files.py: the entrypoint and the
 # business library, their full DT_NEEDED closure as the
-# enclave's loader resolves it, and the node's CA root
-# bundle, the one file the runtime opens beyond that
-# closure; nothing else). When
+# enclave's loader resolves it, and the deployment's
+# pristine local CA bundle under its renamed path, the one
+# file the runtime opens beyond that closure; nothing
+# else). When
 # rendered with DIRECT=1 in the environment, the software quote
 # source file is named for both programs (used only when no
 # SGX hardware is present) and, with DATA_KEY_MODE=plain, /data
@@ -136,6 +145,10 @@ loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
 # contract's configuration; from then on the list comes from the
 # contract alone.
 loader.env.RATLS_NODES = '{{ nodes }}'
+# The pristine local CA bundle's renamed path (see the CA
+# layout note at the end of this file): a fixed place, named
+# here once, that no TLS library searches.
+loader.env.RATLS_CA_BUNDLE_LOCAL = "/app/ca-bundle.local.pem"
 loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
 loader.env.RATLS_GOOGLE_JWKS_URL = "{{ google_jwks_url }}"
@@ -153,7 +166,11 @@ fs.mounts = [
   { path = "/lib64", uri = "file:/lib64" },
   { path = "/usr/lib", uri = "file:/usr/lib" },
   { path = "/app", uri = "file:/app" },
-  { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:/etc/ssl/certs/ca-certificates.crt" },
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/etc/ssl/certs", uri = "file:/data/ca" },
+{% else %}
+  { type = "encrypted", path = "/etc/ssl/certs", uri = "file:/data/ca", key_name = "_sgx_mrenclave" },
+{% endif %}
   { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
 {% if env.get('DIRECT') != '1' %}
   { path = "/qcnl", uri = "file:/qcnl" },
@@ -198,14 +215,38 @@ sgx.allowed_files = [
 {% endif %}
 ]
 
-# The CA root bundle mounted above is deliberately not in
-# allowed_files: it is in the generated trusted_files, with
-# its hash, because it decides which certificate authorities
-# the node's TLS verification of the collateral and JWKS
-# endpoints trusts. A bundle the host could replace without
-# changing the measurement would let the host substitute the
-# node's verification results, so the bundle is part of the
-# measured set and any change to it changes the measurement.
+# The CA layout, in full. The node's root set is the merge of
+# two bundles, and the two halves are protected differently
+# because they change differently:
+#
+#   - The local bundle is the deployment's floor: it ships in
+#     the generated trusted_files, with its hash, under the
+#     renamed path /app/ca-bundle.local.pem (named by
+#     RATLS_CA_BUNDLE_LOCAL above). It is measured, and it is
+#     not reachable at any standard CA path: no TLS library
+#     searches that name, so nothing reads it as a root store.
+#     It is a merge source, nothing more.
+#   - The contract bundle is published by the registry
+#     contract (ratls.config.caBundleUrl and
+#     ratls.config.caBundleHash) and adopted at runtime
+#     through the contract-following machinery, its bytes
+#     verified against the contract's SHA-256 before use. It
+#     never enters this manifest or the trusted files: changing
+#     it changes no measurement.
+#   - The merged bundle lives in the encrypted directory
+#     mounted at /etc/ssl/certs above. At startup the
+#     framework merges the two pristine sources (the local
+#     bundle alone until a contract bundle is adopted),
+#     deduplicated by certificate, writes the result as
+#     /etc/ssl/certs/ca-certificates.crt inside that
+#     directory, and records the adopted contract bundle's
+#     hash beside it; when a newly adopted contract bundle's
+#     hash differs from the record, it re-merges and rewrites
+#     both. Programs reading the standard CA path — the
+#     framework's own TLS clients included — therefore verify
+#     against the merged set, and the host can neither read
+#     nor rewrite that directory's content: it is encrypted
+#     and authenticated under the node's own measurement key.
 
 sgx.enclave_size = "1024G"
 sgx.max_threads = 32

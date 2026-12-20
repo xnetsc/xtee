@@ -70,6 +70,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -307,10 +308,11 @@ func parseNodeList(s string) ([]byte, error) {
 // setupEntries assembles the configuration entries of the setup
 // setConfig call from the finalize inputs, in the order
 // contracts/scripts/admin.js writes them: rpc, chainId, nodes,
-// tcbPolicy, then ntpServers, collateralUrl, pccsUrl and
-// oidcSigningAlg when supplied. An entry whose input is empty
-// or unset is skipped, never written empty.
-func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL, oidcSigningAlg string) ([]configEntry, error) {
+// tcbPolicy, then ntpServers, collateralUrl, pccsUrl,
+// oidcSigningAlg and the CA bundle pair when supplied. An entry
+// whose input is empty or unset is skipped, never written
+// empty.
+func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL, oidcSigningAlg, caBundleURL, caBundleHash string) ([]configEntry, error) {
 	var entries []configEntry
 	if rpc != "" {
 		entries = append(entries, configEntry{"ratls.config.rpc", []byte(rpc)})
@@ -366,6 +368,29 @@ func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers
 			return nil, err
 		}
 		entries = append(entries, configEntry{"ratls.config.oidcSigningAlg", []byte(alg)})
+	}
+	// The CA bundle entries are a pair: the URL the contract
+	// bundle's standalone bytes are fetched from, and the
+	// SHA-256 of those bytes. Both or neither: a URL with no
+	// hash would make its server a trust root, and the node
+	// refuses a state carrying only one of them, so this tool
+	// refuses it first, and validates both values against the
+	// same parsers the node validates with.
+	if (caBundleURL == "") != (caBundleHash == "") {
+		return nil, fmt.Errorf("the CA bundle entries are a pair: --ca-bundle-url and --ca-bundle-hash are supplied together or not at all")
+	}
+	if caBundleURL != "" {
+		u, err := registry.ParseCABundleURL([]byte(caBundleURL))
+		if err != nil {
+			return nil, err
+		}
+		h, err := registry.ParseCABundleHash([]byte(caBundleHash))
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries,
+			configEntry{"ratls.config.caBundleUrl", []byte(u)},
+			configEntry{"ratls.config.caBundleHash", []byte(hex.EncodeToString(h[:]))})
 	}
 	return entries, nil
 }
@@ -531,6 +556,8 @@ func runCalls(args []string) error {
 	collateralURL := fs.String("collateral-url", "", "PCS base URL (ratls.config.collateralUrl); skipped when empty")
 	pccsURL := fs.String("pccs-url", "", "PCCS URL for quote generation (ratls.config.pccsUrl); skipped when empty")
 	oidcSigningAlg := fs.String("oidc-signing-alg", "", "OIDC issuer signing algorithm, a TLS-standard name (ratls.config.oidcSigningAlg); skipped when empty, and the issuer then creates its key under the default ecdsa_secp256r1_sha256")
+	caBundleURL := fs.String("ca-bundle-url", "", "URL the contract CA bundle's standalone bytes are fetched from (ratls.config.caBundleUrl); a pair with --ca-bundle-hash, both or neither")
+	caBundleHash := fs.String("ca-bundle-hash", "", "SHA-256 of the contract CA bundle's bytes, in hex (ratls.config.caBundleHash); a pair with --ca-bundle-url, both or neither")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -545,7 +572,7 @@ func runCalls(args []string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg)
+	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg, *caBundleURL, *caBundleHash)
 	if err != nil {
 		return err
 	}

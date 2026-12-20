@@ -16,6 +16,12 @@ cd /app
 # an input: the node resolves it from its own data directory.
 RATLS_RAFT_ADV="${RATLS_RAFT_ADV:-${RAFT_ADV:-}}"
 export RATLS_RAFT_ADV
+# The manifest mounts a dedicated directory of the data
+# volume at the system CA location (the node's merged CA
+# bundle lives there; see the manifest's CA layout note). The
+# backing directory must exist before the loader starts, in
+# both modes.
+mkdir -p /data/ca
 if [ "${RATLS_MODE:-sgx}" = "direct" ]; then
   echo "ratls-node: DIRECT test mode (no SGX protection)"
   PLUGIN_FILE="${PLUGIN:-/app/business.so}"

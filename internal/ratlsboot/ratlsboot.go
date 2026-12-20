@@ -43,6 +43,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/rqlite/rqlite/v10/internal/cabundle"
 	"github.com/rqlite/rqlite/v10/internal/clock"
 	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
@@ -111,6 +112,23 @@ type Params struct {
 	// before the first resolution. Empty leaves the follower
 	// sink-less (non-enclave development runs).
 	ConfigCachePath string
+	// CABundleLocalPath is the path of the deployment's pristine
+	// local CA bundle in its renamed, measured form (see
+	// internal/cabundle): the local half of the node's root set.
+	// When set, Setup builds the CA bundle manager over
+	// CABundleDir: the merged bundle (local roots plus the
+	// contract's adopted bundle, deduplicated) is written at
+	// the system CA location and the framework's own outbound
+	// TLS verifies against the merged set. Empty disables the
+	// manager (deployments whose manifests do not carry the
+	// layout: the embedded form and non-enclave runs), and the
+	// framework's clients keep their platform defaults.
+	CABundleLocalPath string
+	// CABundleDir is the CA directory the merged bundle is
+	// written into: in the delivered node manifests the
+	// encrypted directory mounted at the system CA location.
+	// Empty uses cabundle.DefaultDir.
+	CABundleDir string
 }
 
 // Startup gate cadences. The contract gate retries the first
@@ -153,6 +171,12 @@ type Boot struct {
 	// alone afterwards.
 	pccs        *pccsPublisher
 	pccsInForce string
+
+	// ca is the CA bundle manager (see internal/cabundle),
+	// built by Setup when the deployment carries the CA
+	// layout; nil otherwise. The background refresher
+	// reconciles it against the adopted contract bundle.
+	ca *cabundle.Manager
 
 	// Software reports whether quotes come from the software source.
 	// HardwareErr is the error the hardware attempt produced.
@@ -388,6 +412,42 @@ func (b *Boot) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyType strin
 // adopted configuration carries no such entry; the caller
 // then applies its default. A standing issuer key is not
 // governed by this value (see registry.KeyOIDCSigningAlg).
+// CABundle returns the process's CA bundle manager, or nil
+// when the deployment does not carry the CA layout (see
+// Params.CABundleLocalPath). Consumers that make outbound TLS
+// connections take their clients from the manager so they
+// verify against the merged root set in force.
+func (b *Boot) CABundle() *cabundle.Manager { return b.ca }
+
+// reconcileCA brings the CA bundle manager to the state the
+// adopted contract configuration names: it reads the adopted
+// CA bundle pair from the follower and syncs the manager to
+// it. A follower error or a failed adoption (fetch failure,
+// hash mismatch) is logged and changes nothing: the
+// previously adopted set stays in force, exactly as a failed
+// candidate adoption keeps the previous configuration.
+func (b *Boot) reconcileCA(ctx context.Context) {
+	if b.ca == nil {
+		return
+	}
+	var url string
+	var hash [32]byte
+	var present bool
+	if b.follower != nil {
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		u, h, ok, err := b.follower.CABundle(rctx)
+		cancel()
+		if err != nil {
+			b.logSourceError("CA bundle", err)
+			return
+		}
+		url, hash, present = u, h, ok
+	}
+	if _, err := b.ca.Sync(ctx, url, hash, present); err != nil {
+		log.Printf("RA-TLS: CA bundle adoption failed: %v; keeping the previously adopted set", err)
+	}
+}
+
 func (b *Boot) OIDCSigningAlg(ctx context.Context) (string, bool, error) {
 	if b.follower == nil {
 		return "", false, nil
@@ -427,6 +487,12 @@ func envFallback(p *Params) error {
 	}
 	if p.NodesJSON == "" {
 		p.NodesJSON = os.Getenv("RATLS_NODES")
+	}
+	if p.CABundleLocalPath == "" {
+		p.CABundleLocalPath = os.Getenv("RATLS_CA_BUNDLE_LOCAL")
+	}
+	if p.CABundleDir == "" {
+		p.CABundleDir = os.Getenv("RATLS_CA_DIR")
 	}
 	return nil
 }
@@ -682,6 +748,27 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	b.identity.Store(id)
 	b.Software, b.HardwareErr = source.UsedSoftware()
 
+	// The CA bundle manager: built when the deployment carries
+	// the CA layout, after the contract gate, so the first
+	// merge already sees the adopted configuration. A local
+	// bundle that cannot be read or parsed is a startup
+	// defect, named and fatal like every other bootstrap
+	// defect; a failed first adoption of the contract bundle
+	// is not — reconcileCA logs it and the local set stays in
+	// force until a refresh adopts it.
+	if p.CABundleLocalPath != "" {
+		dir := p.CABundleDir
+		if dir == "" {
+			dir = cabundle.DefaultDir
+		}
+		mgr, err := cabundle.New(dir, p.CABundleLocalPath)
+		if err != nil {
+			return nil, err
+		}
+		b.ca = mgr
+		b.reconcileCA(ctx)
+	}
+
 	// DCAP collateral: the provider is created unconditionally.
 	// Collateral is fetched from the configured PCS endpoint and
 	// evaluated on every verification; there is no configuration
@@ -707,6 +794,11 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 	b.lastCollateralURL.Store(&collateralURL)
 	collateral := ratls.NewHTTPCollateralProvider(collateralURL)
 	collateral.Now = clk.Now
+	if b.ca != nil {
+		// Collateral fetches verify against the merged root
+		// set in force, like every framework outbound call.
+		collateral.Client = b.ca.HTTPClient(30 * time.Second)
+	}
 	// The provider consults the follower for the endpoint in force
 	// on every verification, so a contract change to the collateral
 	// URL re-points it (and drops its cached documents) as soon as
@@ -782,6 +874,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 					b.publishPCCS(ctx)
 					b.maybeRotate(ctx)
 					b.reinitClockIfChanged(ctx)
+					b.reconcileCA(ctx)
 				} else {
 					b.RegistryErr = err
 					log.Printf("RA-TLS: registry refresh failed: %v; keeping the adopted configuration", err)

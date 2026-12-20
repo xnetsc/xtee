@@ -30,6 +30,8 @@ type fakeContract struct {
 	collat    string
 	pccs      string
 	oidcAlg   string
+	caURL     string
+	caHash    string
 	version   uint64
 	db        [][32]byte
 	pairs     map[[32]byte][32]byte
@@ -204,6 +206,14 @@ func (fc *fakeChain) call(to common.Address, data []byte) ([]byte, error) {
 			case KeyOIDCSigningAlg:
 				if c.oidcAlg != "" {
 					val = []byte(c.oidcAlg)
+				}
+			case KeyCABundleURL:
+				if c.caURL != "" {
+					val = []byte(c.caURL)
+				}
+			case KeyCABundleHash:
+				if c.caHash != "" {
+					val = []byte(c.caHash)
 				}
 			}
 			return m.Outputs.Pack(val)
@@ -384,6 +394,69 @@ func TestFollowOIDCSigningAlg(t *testing.T) {
 	}
 }
 
+// The CA bundle pair is one configuration item in two
+// entries: the getter returns the URL and the hash together
+// when the adopted contract carries both, reports absence
+// when it carries neither, and names a half-written pair as
+// an error rather than adopting either half.
+func TestFollowCABundle(t *testing.T) {
+	ctx := context.Background()
+	const hashHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	wantHash, err := ParseCABundleHash([]byte(hashHex))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chain := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1,
+			caURL: "https://ca.example.test/bundle.pem", caHash: hashHex,
+			db: [][32]byte{meas(0xa1)}},
+	})
+	srv := httptest.NewServer(chain)
+	defer srv.Close()
+	f := NewFollowingRegistry(srv.URL, 31337, addrA)
+	u, h, ok, err := f.CABundle(ctx)
+	if err != nil {
+		t.Fatalf("CABundle: %v", err)
+	}
+	if !ok || u != "https://ca.example.test/bundle.pem" || h != wantHash {
+		t.Fatalf("CABundle = %q, %x, %v; want the contract pair, true", u, h, ok)
+	}
+
+	chain2 := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1,
+			db: [][32]byte{meas(0xa1)}},
+	})
+	srv2 := httptest.NewServer(chain2)
+	defer srv2.Close()
+	f2 := NewFollowingRegistry(srv2.URL, 31337, addrA)
+	if _, _, ok, err := f2.CABundle(ctx); err != nil || ok {
+		t.Fatalf("CABundle without entries = %v, %v; want false, nil", ok, err)
+	}
+
+	// A URL with no hash is malformed configuration: the
+	// getter must name it, not adopt the URL alone.
+	chain3 := newFakeChain(31337, map[common.Address]*fakeContract{
+		addrA: {chainID: 31337, hasChain: true, version: 1,
+			caURL: "https://ca.example.test/bundle.pem",
+			db:    [][32]byte{meas(0xa1)}},
+	})
+	srv3 := httptest.NewServer(chain3)
+	defer srv3.Close()
+	f3 := NewFollowingRegistry(srv3.URL, 31337, addrA)
+	if _, _, ok, err := f3.CABundle(ctx); err == nil || ok {
+		t.Fatalf("CABundle with a URL only = %v, %v; want false and an error", ok, err)
+	}
+
+	// A malformed hash is named by the parser.
+	if _, err := ParseCABundleHash([]byte("abcd")); err == nil {
+		t.Fatal("ParseCABundleHash accepted a short hash")
+	}
+	if _, err := ParseCABundleHash([]byte("zz3456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")); err == nil {
+		t.Fatal("ParseCABundleHash accepted a non-hex hash")
+	}
+}
+
 // A re-walk over an unchanged contract state re-adopts the
 // level without re-reading its configuration entries, so the
 // re-adopted record takes its entries from the record already
@@ -405,6 +478,8 @@ func TestFollowSameStateRewalkKeepsAllItems(t *testing.T) {
 			collat:   "http://127.0.0.1:19001",
 			pccs:     "http://127.0.0.1:19002/sgx/certification/v4/",
 			oidcAlg:  "mldsa65",
+			caURL:    "https://ca.example.test/bundle.pem",
+			caHash:   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 			db:       [][32]byte{meas(0xa1)}},
 	})
 	srv := httptest.NewServer(chain)
@@ -438,6 +513,7 @@ func TestFollowSameStateRewalkKeepsAllItems(t *testing.T) {
 		{"collateral URL", before.HasCollateralURL && before.CollateralURL == "http://127.0.0.1:19001"},
 		{"PCCS URL", before.HasPCCSURL && before.PCCSURL == "http://127.0.0.1:19002/sgx/certification/v4/"},
 		{"OIDC signing algorithm", before.HasOIDCSigningAlg && before.OIDCSigningAlg == "mldsa65"},
+		{"CA bundle pair", before.HasCABundle && before.CABundleURL == "https://ca.example.test/bundle.pem" && before.CABundleHash == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
 	} {
 		if !chk.ok {
 			t.Fatalf("adopted record is missing its %s entry: %+v", chk.name, before)

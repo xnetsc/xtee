@@ -143,7 +143,8 @@
 # directory is the default of the location knob of the
 # same name in the list above):
 #   /opt/ratls-host (INSTALL_DIR): bin/ratls-node-host,
-#     the entry program; lib/node.manifest.template and
+#     the entry program; lib/node.manifest.template,
+#     lib/program.manifest.template and
 #     lib/gen-trusted-files.py, the assets it runs with;
 #     and the Gramine release marker.
 #   /usr/local/bin/ratls-node-host: a symlink to the
@@ -265,9 +266,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # Embedded files. Each write_* function materializes one
-# file embedded in this script (the entry program, the
-# manifest template, the trusted-file generator, the kernel
-# step) at the path given as its argument.
+# file embedded in this script (the entry program, the two
+# manifest templates, the trusted-file generator, the
+# kernel step) at the path given as its argument.
 # ---------------------------------------------------------------------------
 write_update_kernel() {
   cat > "$1" <<'RATLS_EOF_UPDATE_KERNEL'
@@ -582,6 +583,36 @@ write_entry() {
 #              point; without it the entry uses SPUG_DST_DIR,
 #              then the recorded source, then the run location
 #              itself.
+#   run        run one arbitrary program in an enclave under
+#              the same supervisor: run /path/to/program
+#              [args...]. The program's dependency closure is
+#              the directory it sits in (the program and the
+#              files staged alongside it); the entry mirrors
+#              that directory into its program run location,
+#              enumerates it into the rendered program
+#              manifest's trusted files, sets the manifest's
+#              entrypoint to the program and its argv to the
+#              program plus the given arguments, signs with
+#              the same operator key the node flow signs with,
+#              and supervises the enclave exactly as it
+#              supervises the node's (stop, status and the
+#              boot autostart apply unchanged; rollback does
+#              not apply to a program target). The launch
+#              records the program's exit code: a program
+#              that exits 0 has completed and is left
+#              completed, a program that exits nonzero is
+#              relaunched, as a failed node is. The program
+#              manifest also carries the default allow set
+#              (RUN_DEFAULT_ALLOWED below): the resolver and
+#              clock files, readable but not measured, so the
+#              program's name resolution works out of the
+#              box. The CA root bundle is not in that set: it
+#              is the trust root, so it is rendered into the
+#              trusted files instead (see
+#              render_and_sign_run).
+#              A run makes the program the entry's target,
+#              taking over from whatever ran before; a later
+#              start makes the node the target again.
 #   supervise  the supervisor loop in the foreground (this is
 #              what start detaches; run it directly only for
 #              debugging).
@@ -645,6 +676,7 @@ else
   LIB_DIR=$SELF_DIR
 fi
 TEMPLATE=${RATLS_HOST_TEMPLATE:-$LIB_DIR/node.manifest.template}
+PROG_TEMPLATE=${RATLS_HOST_PROG_TEMPLATE:-$LIB_DIR/program.manifest.template}
 if [ -f "$LIB_DIR/gen-trusted-files.py" ]; then
   GEN_TRUSTED=$LIB_DIR/gen-trusted-files.py
 elif [ -f "$SELF_DIR/../../docker/gen-trusted-files.py" ]; then
@@ -693,6 +725,8 @@ PLUGIN_MECHANISM=${RATLS_HOST_PLUGIN_MECHANISM:-capi}
 RUN_DIR=$STATE_DIR/run
 SUP_LOG=$STATE_DIR/supervisor.log
 NODE_LOG=$RUN_DIR/node.log
+PROG_LOG=$RUN_DIR/program.log
+F_PROG_EXIT=$RUN_DIR/program.exit
 F_SUP_PID=$STATE_DIR/supervisor.pid
 F_SUP_ID=$STATE_DIR/supervisor.id
 F_SUP_START=$STATE_DIR/supervisor.start
@@ -706,6 +740,38 @@ F_SOURCE=$STATE_DIR/source
 F_STARTED=$STATE_DIR/enclave.started
 F_CONFIG=$STATE_DIR/config.inforce
 SNAP_DIR=$STATE_DIR/snapshot
+
+# The run target's records: which kind of target the
+# supervisor serves (absent: the node; "run": a program named
+# by the run records), the staged closure's directory, the
+# main program's name inside it, and its arguments, one per
+# line (the arguments file is written and read verbatim,
+# never through read_rec: arguments may contain spaces).
+F_MODE=$STATE_DIR/target.mode
+F_RUN_SRC=$STATE_DIR/run.source
+F_RUN_MAIN=$STATE_DIR/run.main
+F_RUN_ARGS=$STATE_DIR/run.args
+PROG_DIR=$STATE_DIR/program
+
+# The run verb's default allow set: the resolver and clock
+# files an arbitrary program needs for working DNS, rendered
+# into the program manifest's sgx.allowed_files verbatim
+# (see render_and_sign_run). These files only steer
+# connections and the clock; they never decide whom to
+# trust, and a forged answer they produce still has to
+# present a certificate chaining to the pinned CA bundle, so
+# they are readable inside the enclave but never measured.
+# The CA root bundle is deliberately absent: it is the trust
+# root, and a bundle the host could swap would let a fake
+# site pass, so it goes into the trusted files instead (see
+# render_and_sign_run). A directory entry ends in a slash
+# and covers the whole directory.
+RUN_DEFAULT_ALLOWED=(
+  /etc/resolv.conf
+  /etc/hosts
+  /etc/nsswitch.conf
+  /etc/localtime
+)
 
 # The product's own defaults for the four bootstrap values a
 # call may omit (the repository .env's NTP list, the node's
@@ -1138,7 +1204,19 @@ render_and_sign() {
     fi
   fi
   rt=$(runtime_dir) || { log "error: no Gramine runtime directory found under /usr; run deploy/host/ratls-node-host.sh to install the patched Gramine"; return 1; }
-  trusted=$(python3 "$GEN_TRUSTED" --runtime-dir "$rt" --app-dir "$APP_DIR" --ca-bundle "$CA_BUNDLE") || {
+  # The node's pristine local CA bundle is staged into the
+  # payload under its renamed name: the manifest carries it in
+  # trusted files at /app/ca-bundle.local.pem, a path no TLS
+  # library searches (the system CA location inside the
+  # enclave serves the merged bundle from the encrypted CA
+  # directory instead; see the manifest template's CA layout
+  # note). The host's bundle file itself never enters the
+  # enclave under its own path.
+  cp -f "$CA_BUNDLE" "$APP_DIR/ca-bundle.local.pem" || {
+    log "error: staging the local CA bundle into the payload as ca-bundle.local.pem failed"
+    return 1
+  }
+  trusted=$(python3 "$GEN_TRUSTED" --runtime-dir "$rt" --app-dir "$APP_DIR" --ca-bundle "$APP_DIR/ca-bundle.local.pem") || {
     log "error: computing the trusted files for the payload in $APP_DIR failed (see above)"
     return 1
   }
@@ -1198,6 +1276,110 @@ render_and_sign() {
   log "rendered and signed the manifest for the payload in $APP_DIR (measurement $(measurement_of "$RUN_DIR/node.sig"))"
 }
 
+toml_str() {
+  # toml_str <string>: print the string as a TOML basic
+  # string (quoted and escaped), for the rendered argv
+  # array. JSON string escaping is a subset of TOML's.
+  python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Render and sign for the run verb's program target. The
+# manifest is rendered from the installed program template
+# against the closure as mirrored in the program run
+# location: the entrypoint is the main program, the argv is
+# the program plus the recorded arguments, and the trusted
+# files are the closure's full dependency closure as the
+# trusted-file generator computes it, with every regular
+# file of the closure added (a library the program opens by
+# path is covered even when nothing links it). The launch's
+# CA root bundle joins the trusted files through the same
+# generator flag the node flow uses: the closure's own
+# bundle when it stages one (a ca-certificates.crt at its
+# root), else the host's ($CA_BUNDLE); the entry copies the
+# chosen bundle to the run directory's bundle file, the
+# template mounts that file at the standard path
+# /etc/ssl/certs/ca-certificates.crt, and the generator
+# hashes it into the trusted set, so the trust root is
+# pinned per launch and a bundle swapped after signing
+# fails the enclave's hash check. Signing is the
+# deployment's existing channel: the same operator key
+# ($SIGN_KEY, from the same configuration) the node flow
+# signs with. The rendered and signed files live beside the
+# node's in the state run directory, under the program name.
+# ---------------------------------------------------------------------------
+render_and_sign_run() {
+  local rt trusted extra argv allowed entrypoint f rel rp a args_line bundle
+  [ -e /dev/sgx_enclave ] || { log "error: /dev/sgx_enclave is not present; this entry runs programs on SGX hardware only"; return 1; }
+  [ -f "$PROG_DIR/$RUN_MAIN" ] || { log "error: $PROG_DIR/$RUN_MAIN is missing; the staged closure must hold the main program $RUN_MAIN"; return 1; }
+  [ -r "$SIGN_KEY" ] || { log "error: the signing key $SIGN_KEY is not readable; ratls-node-host.sh installs one, or point SIGN_KEY at the operator key"; return 1; }
+  [ -f "$PROG_TEMPLATE" ] || { log "error: the program manifest template $PROG_TEMPLATE is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
+  [ -f "$GEN_TRUSTED" ] || { log "error: the trusted-file generator $GEN_TRUSTED is missing; run deploy/host/ratls-node-host.sh to install the environment"; return 1; }
+  if [ -f "$PROG_DIR/ca-certificates.crt" ]; then
+    bundle=$PROG_DIR/ca-certificates.crt
+  elif [ -f "$CA_BUNDLE" ]; then
+    bundle=$CA_BUNDLE
+  else
+    log "error: no CA root bundle for the launch: the closure stages none ($PROG_DIR/ca-certificates.crt) and the host bundle $CA_BUNDLE is missing; install the ca-certificates package or stage a bundle at the closure's root"
+    return 1
+  fi
+  mkdir -p "$RUN_DIR"
+  cp -f "$bundle" "$RUN_DIR/ca-certificates.crt" || {
+    log "error: copying the CA root bundle $bundle into the run directory failed"
+    return 1
+  }
+  rt=$(runtime_dir) || { log "error: no Gramine runtime directory found under /usr; run deploy/host/ratls-node-host.sh to install the patched Gramine"; return 1; }
+  trusted=$(python3 "$GEN_TRUSTED" --runtime-dir "$rt" --app-dir "$PROG_DIR" --program "$RUN_MAIN" --ca-bundle "$RUN_DIR/ca-certificates.crt") || {
+    log "error: computing the trusted files for the closure in $PROG_DIR failed (see above)"
+    return 1
+  }
+  extra=$( ( cd "$PROG_DIR" && find . \( -type f -o -type l \) -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' f; do
+      rel=${f#./}
+      printf '"file:%s",\n' "$PROG_DIR/$rel"
+      rp=$(readlink -f "$PROG_DIR/$rel" 2>/dev/null || true)
+      case "$rp" in
+        "$PROG_DIR"/*) [ "$rp" != "$PROG_DIR/$rel" ] && printf '"file:%s",\n' "$rp" ;;
+      esac
+    done ) )
+  trusted=$(printf '%s\n%s\n' "$trusted" "$extra" | sed '/^$/d' | LC_ALL=C sort -u)
+  entrypoint="/app/$RUN_MAIN"
+  argv=$(toml_str "$entrypoint")
+  args_line=""
+  if [ -f "$F_RUN_ARGS" ]; then
+    while IFS= read -r a; do
+      argv="$argv, $(toml_str "$a")"
+      args_line="${args_line:+$args_line }$a"
+    done < "$F_RUN_ARGS"
+  fi
+  allowed=$(for f in "${RUN_DEFAULT_ALLOWED[@]}"; do printf '"file:%s",\n' "$f"; done)
+  mkdir -p "$RUN_DIR"
+  gramine-manifest \
+    -Dentrypoint="$entrypoint" \
+    -Dargv="$argv" \
+    -Dapp_dir="$PROG_DIR" \
+    -Dbundle_file="$RUN_DIR/ca-certificates.crt" \
+    -Darch_libdir="$ARCH_LIBDIR" \
+    -Dtrusted_files="$trusted" \
+    -Dallowed_files="$allowed" \
+    "$PROG_TEMPLATE" "$RUN_DIR/program.manifest" || {
+    log "error: rendering the program manifest from $PROG_TEMPLATE failed (see above)"
+    return 1
+  }
+  {
+    printf 'TARGET=run\n'
+    printf 'PROGRAM=%s\n' "$entrypoint"
+    printf 'SOURCE=%s\n' "$RUN_SRC"
+    printf 'ARGUMENTS=%s\n' "$args_line"
+  } > "$F_CONFIG.tmp.$$" && mv -f "$F_CONFIG.tmp.$$" "$F_CONFIG"
+  gramine-sgx-sign --manifest "$RUN_DIR/program.manifest" --key "$SIGN_KEY" \
+    --output "$RUN_DIR/program.manifest.sgx" || {
+    log "error: signing the rendered program manifest failed (see above)"
+    return 1
+  }
+  log "rendered and signed the program manifest for $entrypoint (measurement $(measurement_of "$RUN_DIR/program.sig"))"
+}
+
 # ---------------------------------------------------------------------------
 # Enclave start and stop. The enclave is the gramine-sgx
 # loader process for the signed manifest in the run directory;
@@ -1216,7 +1398,7 @@ start_enclave() {
     log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (ratls-node-host.sh enables it)"
     return 1
   fi
-  mkdir -p "$DATA_DIR/db" "$QCNL_DIR" "$RUN_DIR"
+  mkdir -p "$DATA_DIR/db" "$DATA_DIR/ca" "$QCNL_DIR" "$RUN_DIR"
   # The enclave gets its own session (setsid, reached by exec
   # so one pid names the whole chain: this subshell, the
   # gramine-sgx launcher and the loader it execs), which makes
@@ -1240,6 +1422,53 @@ start_enclave() {
     waited=$((waited + 1))
   done
   log "the enclave is up (loader pid $pid)"
+  return 0
+}
+
+# start_enclave_run: the run target's enclave start, the
+# same detached-session shape as the node's, for the signed
+# program manifest. The node's configuration gates do not
+# apply: the program carries its whole configuration in its
+# rendered argv.
+start_enclave_run() {
+  local pid waited
+  if [ ! -S /var/run/aesmd/aesm.socket ]; then
+    log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (ratls-node-host.sh enables it)"
+    return 1
+  fi
+  mkdir -p "$RUN_DIR"
+  rm -f "$F_PROG_EXIT"
+  # The enclave gets its own session, like the node's, so
+  # the recorded pid (the session's shell) names the whole
+  # process group the stop path signals as a unit; the shell
+  # stays alive exactly as long as gramine-sgx does and then
+  # records the program's exit code in $F_PROG_EXIT, which is
+  # how the supervisor tells a program that ran to completion
+  # (exit 0, left completed) from one that failed (restarted,
+  # as the node is).
+  ( cd "$RUN_DIR" || exit 1
+    exec setsid env PROG_LOG="$PROG_LOG" PROG_EXIT="$F_PROG_EXIT" \
+      bash -c 'gramine-sgx program >>"$PROG_LOG" 2>&1; echo $? >"$PROG_EXIT"' ) &
+  pid=$!
+  write_rec "$F_ENC_PID" "$pid"
+  write_rec "$F_ENC_START" "$(proc_start "$pid")"
+  waited=0
+  while [ "$waited" -lt "$START_SETTLE_SECONDS" ]; do
+    if ! enclave_alive; then
+      if [ "$(read_rec "$F_PROG_EXIT")" = "0" ]; then
+        log "the program ran to completion during its first $START_SETTLE_SECONDS seconds (exit 0)"
+        rm -f "$F_ENC_PID" "$F_ENC_START"
+        return 0
+      fi
+      log "error: the program enclave exited during its first $START_SETTLE_SECONDS seconds; the last program log lines:"
+      tail -n 20 "$PROG_LOG" >&2 2>/dev/null || true
+      rm -f "$F_ENC_PID" "$F_ENC_START"
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  log "the program enclave is up (loader pid $pid)"
   return 0
 }
 
@@ -1395,6 +1624,87 @@ ensure_cycle() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# One reconciliation pass for the run target: make the
+# enclave match the staged closure the run records name.
+# The hash decides, as for the node: the staged directory's
+# content hash against the recorded one. A changed set is
+# mirrored into the program run location and hash-verified
+# before anything is touched; only then is the old enclave
+# stopped and the new set rendered, signed and started.
+# There is no snapshot and no rollback for a program target.
+# ---------------------------------------------------------------------------
+RUN_SRC=""
+RUN_MAIN=""
+
+ensure_cycle_run() {
+  RUN_SRC=$(read_rec "$F_RUN_SRC")
+  RUN_MAIN=$(read_rec "$F_RUN_MAIN")
+  [ -n "$RUN_SRC" ] && [ -n "$RUN_MAIN" ] || {
+    log "error: the run target records are incomplete (source '${RUN_SRC:-}', main '${RUN_MAIN:-}'); a run call writes them"
+    return 1
+  }
+  local recorded current src_hash
+  recorded=$(read_rec "$F_HASH")
+  src_hash=$(drop_state "$RUN_SRC") || {
+    log "error: the staged program set at $RUN_SRC is not usable (see above)"
+    return 1
+  }
+  current=""
+  if [ -d "$PROG_DIR" ]; then
+    current=$(payload_hash "$PROG_DIR" 2>/dev/null || true)
+  fi
+  if enclave_alive; then
+    if [ "$src_hash" = "$recorded" ] && [ "$current" = "$recorded" ]; then
+      OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+      OWN_ENC_START=$(read_rec "$F_ENC_START")
+      write_rec "$F_STARTED" "${SUP_TOKEN:-$(read_rec "$F_SUP_ID")}"
+      return 0
+    fi
+    log "the staged program set changed (recorded ${recorded:-none}, staged $src_hash); replacing it"
+    stop_enclave || return 1
+  fi
+  if [ "$(read_rec "$F_PROG_EXIT")" = "0" ] && [ "$src_hash" = "$recorded" ] \
+     && [ -f "$RUN_DIR/program.manifest.sgx" ]; then
+    # The recorded launch of this exact program set already
+    # ran to completion (exit 0): a finished program is left
+    # completed, not restarted. A nonzero exit falls through
+    # and is relaunched, as a failed node is.
+    write_rec "$F_STARTED" "${SUP_TOKEN:-$(read_rec "$F_SUP_ID")}"
+    log "the program $RUN_MAIN already ran to completion (exit 0) from $RUN_SRC; leaving it completed"
+    return 0
+  fi
+  if [ "$current" != "$src_hash" ]; then
+    local tmp=$STATE_DIR/program.tmp.$$
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    copy_tree "$RUN_SRC" "$tmp" || {
+      rm -rf "$tmp"
+      log "error: mirroring the staged program set from $RUN_SRC failed; nothing was changed"
+      return 1
+    }
+    if [ "$(payload_hash "$tmp")" != "$src_hash" ]; then
+      rm -rf "$tmp"
+      log "error: the mirrored program set does not hash to $src_hash; nothing was changed"
+      return 1
+    fi
+    rm -rf "$PROG_DIR"
+    mv "$tmp" "$PROG_DIR"
+    render_and_sign_run || return 1
+  elif [ ! -f "$RUN_DIR/program.manifest.sgx" ]; then
+    render_and_sign_run || return 1
+  fi
+  start_enclave_run || return 1
+  OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+  OWN_ENC_START=$(read_rec "$F_ENC_START")
+  write_rec "$F_HASH" "$src_hash"
+  write_rec "$F_MEAS" "$(measurement_of "$RUN_DIR/program.sig")"
+  write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_rec "$F_STARTED" "${SUP_TOKEN:-$(read_rec "$F_SUP_ID")}"
+  log "the program $RUN_MAIN is running from $RUN_SRC with hash $src_hash, measurement $(read_rec "$F_MEAS")"
+  return 0
+}
+
 # Stop the enclave only if the records still name the process
 # captured earlier: after a takeover the records may already
 # belong to the new owner, whose enclave is not ours to stop.
@@ -1416,6 +1726,7 @@ stop_enclave_rec() {
 # stops its enclave and leaves, it never fights the takeover.
 # ---------------------------------------------------------------------------
 SUP_TOKEN=""
+TARGET_MODE=""
 STOP=0
 OWN_ENC_PID=""
 OWN_ENC_START=""
@@ -1493,13 +1804,23 @@ cmd_supervise() {
     [ -n "$claim" ] || write_rec "$F_CLAIM" "$token"
   fi
   SUP_TOKEN=$token
-  SOURCE_DIR=$(resolve_source "$source")
+  TARGET_MODE=$(read_rec "$F_MODE")
+  if [ "$TARGET_MODE" = "run" ]; then
+    SOURCE_DIR=$(read_rec "$F_RUN_SRC")
+  else
+    TARGET_MODE=""
+    SOURCE_DIR=$(resolve_source "$source")
+  fi
   write_rec "$F_SOURCE" "$SOURCE_DIR"
   write_rec "$F_SUP_PID" "$$"
   write_rec "$F_SUP_ID" "$token"
   write_rec "$F_SUP_START" "$(proc_start "$$")"
   rm -f "$F_STARTED"
-  log "supervisor $token running (pid $$), source $SOURCE_DIR, run location $APP_DIR, state $STATE_DIR"
+  if [ "$TARGET_MODE" = "run" ]; then
+    log "supervisor $token running (pid $$), target run, source $SOURCE_DIR, program location $PROG_DIR, state $STATE_DIR"
+  else
+    log "supervisor $token running (pid $$), source $SOURCE_DIR, run location $APP_DIR, state $STATE_DIR"
+  fi
   register_boot_autostart
   pccs_seed
   trap 'STOP=1' TERM INT
@@ -1508,7 +1829,11 @@ cmd_supervise() {
       log "the claim record names a newer instance; this supervisor exits"
       break
     fi
-    ensure_cycle || log "the reconciliation pass failed; retrying next cycle"
+    if [ "$TARGET_MODE" = "run" ]; then
+      ensure_cycle_run || log "the reconciliation pass failed; retrying next cycle"
+    else
+      ensure_cycle || log "the reconciliation pass failed; retrying next cycle"
+    fi
     # interruptible sleep, one second at a time
     local slept=0
     while [ "$STOP" = "0" ] && [ "$slept" -lt "$CHECK_INTERVAL" ]; do
@@ -1571,6 +1896,16 @@ wait_for_started() {
       log "the node is up; measurement $(read_rec "$F_MEAS") (also recorded in $F_MEAS)"
       return 0
     fi
+    if [ "$(read_rec "$F_MODE")" = "run" ] \
+       && [ "$(read_rec "$F_STARTED")" = "$token" ] \
+       && [ "$(read_rec "$F_PROG_EXIT")" = "0" ]; then
+      # A program target that already ran to completion
+      # (exit 0) is up in the only sense it will ever be:
+      # the enclave is gone precisely because it finished.
+      print_measurement_block
+      log "the program ran to completion; measurement $(read_rec "$F_MEAS") (also recorded in $F_MEAS)"
+      return 0
+    fi
     # The supervisor is only declared exited once the process
     # record names THIS instance (the supervisor id record
     # carries the token) and the process is gone: before that
@@ -1629,6 +1964,11 @@ cmd_start() {
   # start [SOURCE_DIR]: the payload's drop point (see
   # resolve_source for the fallbacks when it is omitted).
   mkdir -p "$STATE_DIR" "$RUN_DIR"
+  # A start makes the node the entry's target again: any
+  # program target a run recorded is cleared here, before
+  # anything launches (the takeover below stops the recorded
+  # instance, of either kind, exactly as it does a node's).
+  rm -f "$F_MODE" "$F_RUN_SRC" "$F_RUN_MAIN" "$F_RUN_ARGS" "$F_PROG_EXIT"
   local token old_sup old_sup_start old_enc old_enc_start source
   source=$(resolve_source "${1:-}")
   token=$(new_token)
@@ -1680,6 +2020,72 @@ cmd_start() {
 }
 
 # ---------------------------------------------------------------------------
+# run: make one arbitrary staged program the entry's target
+# and start it under a supervisor, the node's takeover shape
+# exactly: claim the state, stop the recorded instance (of
+# either kind), launch the new supervisor, and return once
+# the program is up, printing the measurement block. The
+# identical target already running under a live supervisor
+# is verified and left alone.
+# ---------------------------------------------------------------------------
+cmd_run() {
+  # run <program> [args...]
+  if [ $# -lt 1 ]; then
+    log "error: run needs the main program's path: ratls-node-host run /path/to/program [args...]"
+    exit 2
+  fi
+  local prog=$1
+  shift
+  [ -f "$prog" ] || die "run: $prog is not a file; stage the program and its dependency closure in one directory and name the program"
+  [ -x "$prog" ] || die "run: $prog is not executable"
+  local abs src main
+  abs=$(readlink -f "$prog" 2>/dev/null) || die "run: cannot resolve $prog"
+  src=$(dirname "$abs")
+  main=$(basename "$abs")
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  local args_tmp=$STATE_DIR/run.args.new.$$
+  if [ $# -gt 0 ]; then
+    printf '%s\n' "$@" > "$args_tmp"
+  else
+    : > "$args_tmp"
+  fi
+  if [ "$(read_rec "$F_MODE")" = "run" ] && supervisor_alive && enclave_alive \
+     && [ "$(read_rec "$F_RUN_SRC")" = "$src" ] && [ "$(read_rec "$F_RUN_MAIN")" = "$main" ] \
+     && cmp -s "$args_tmp" "$F_RUN_ARGS" 2>/dev/null; then
+    rm -f "$args_tmp"
+    print_measurement_block
+    log "the program $main from $src is already running under supervisor $(read_rec "$F_SUP_PID"); verified, nothing to do"
+    return 0
+  fi
+  mv -f "$args_tmp" "$F_RUN_ARGS"
+  write_rec "$F_MODE" "run"
+  write_rec "$F_RUN_SRC" "$src"
+  write_rec "$F_RUN_MAIN" "$main"
+  # An explicit run call always relaunches: drop the
+  # previous launch's exit record and rendered program
+  # manifest, so the supervisor re-renders and re-signs with
+  # this call's arguments even when the closure is unchanged.
+  rm -f "$F_PROG_EXIT" "$RUN_DIR/program.manifest" \
+    "$RUN_DIR/program.manifest.sgx" "$RUN_DIR/program.sig" \
+    "$RUN_DIR/program.pagelist"
+  local token old_sup old_enc
+  token=$(new_token)
+  old_sup=$(read_rec "$F_SUP_PID")
+  old_enc=$(read_rec "$F_ENC_PID")
+  if supervisor_alive || enclave_alive; then
+    log "a recorded instance is alive (supervisor ${old_sup:-none}, enclave ${old_enc:-none}); this launch takes over"
+  fi
+  write_rec "$F_CLAIM" "$token"
+  stop_recorded_instance || \
+    die "the previous instance (supervisor ${old_sup:-none}, enclave ${old_enc:-none}) did not exit; refusing to start a second instance"
+  setsid nohup "$SELF_PATH" supervise --token "$token" >> "$SUP_LOG" 2>&1 < /dev/null &
+  local sup_launcher=$!
+  log "supervisor $token launched (launcher pid $sup_launcher) for the program $main from $src; waiting for it to come up"
+  wait_for_started "$token"
+  return $?
+}
+
+# ---------------------------------------------------------------------------
 # check: one synchronous pass. A live supervisor owns the
 # node, so check only reports then; without one, check runs a
 # single reconciliation pass in the foreground.
@@ -1690,6 +2096,17 @@ cmd_check() {
     log "a supervisor (pid $(read_rec "$F_SUP_PID")) owns the node; nothing for check to do"
     cmd_status
     return 0
+  fi
+  if [ "$(read_rec "$F_MODE")" = "run" ]; then
+    local before_run
+    before_run=$(read_rec "$F_ENC_PID")
+    if ensure_cycle_run; then
+      if [ "$(read_rec "$F_ENC_PID")" != "$before_run" ] || [ -n "$before_run" ]; then
+        print_measurement_block
+      fi
+      return 0
+    fi
+    return 1
   fi
   SOURCE_DIR=$(resolve_source "${1:-}")
   write_rec "$F_SOURCE" "$SOURCE_DIR"
@@ -1716,6 +2133,9 @@ cmd_check() {
 # ---------------------------------------------------------------------------
 cmd_rollback() {
   mkdir -p "$STATE_DIR" "$RUN_DIR"
+  if [ "$(read_rec "$F_MODE")" = "run" ]; then
+    die "the current target is a program run; rollback restores node payload snapshots and does not apply to it (stop, then start the node payload)"
+  fi
   local snap=$SNAP_DIR
   [ -d "$snap" ] || die "there is no snapshot to roll back to (a snapshot is taken before a payload replacement)"
   [ -f "$snap/artifacts/node.manifest.sgx" ] && [ -f "$snap/meta" ] || \
@@ -1791,13 +2211,20 @@ cmd_stop() {
 }
 
 cmd_status() {
-  local sup enc h recorded
+  local sup enc h recorded mode
   sup=$(read_rec "$F_SUP_PID")
   enc=$(read_rec "$F_ENC_PID")
   recorded=$(read_rec "$F_HASH")
-  h=$(payload_hash 2>/dev/null || echo unavailable)
+  mode=$(read_rec "$F_MODE")
+  if [ "$mode" = "run" ]; then
+    h=$(payload_hash "$PROG_DIR" 2>/dev/null || echo unavailable)
+    printf 'target:        run (program %s, staged at %s)\n' "$(read_rec "$F_RUN_MAIN")" "$(read_rec "$F_RUN_SRC")"
+    printf 'run location:  %s (resolved: %s)\n' "$PROG_DIR" "$(readlink -f "$PROG_DIR" 2>/dev/null || echo missing)"
+  else
+    h=$(payload_hash 2>/dev/null || echo unavailable)
+    printf 'run location:  %s (resolved: %s)\n' "$APP_DIR" "$(readlink -f "$APP_DIR" 2>/dev/null || echo missing)"
+  fi
   printf 'source dir:    %s\n' "$(read_rec "$F_SOURCE")"
-  printf 'run location:  %s (resolved: %s)\n' "$APP_DIR" "$(readlink -f "$APP_DIR" 2>/dev/null || echo missing)"
   printf 'state dir:     %s\n' "$STATE_DIR"
   if supervisor_alive; then
     printf 'supervisor:    running (pid %s, instance %s)\n' "$sup" "$(read_rec "$F_SUP_ID")"
@@ -1808,6 +2235,9 @@ cmd_status() {
     printf 'enclave:       running (loader pid %s)\n' "$enc"
   else
     printf 'enclave:       not running\n'
+  fi
+  if [ "$mode" = "run" ] && [ -f "$F_PROG_EXIT" ]; then
+    printf 'program exit:  code %s (recorded in %s)\n' "$(read_rec "$F_PROG_EXIT")" "$F_PROG_EXIT"
   fi
   printf 'payload hash:  recorded %s\n               current  %s\n' "${recorded:-none}" "$h"
   printf 'measurement:   %s (recorded %s)\n' "$(read_rec "$F_MEAS")" "$(read_rec "$F_MEAS_TIME")"
@@ -1834,6 +2264,24 @@ usage: ratls-node-host <command>
              start [SOURCE_DIR] names the payload's drop
              point; without it, SPUG_DST_DIR, then the
              recorded source, then the run location itself
+  run        run one staged program in an enclave under the
+             supervisor: run /path/to/program [args...].
+             The program's directory is its dependency
+             closure (the program and the files staged
+             alongside it); the entry renders a program
+             manifest with that directory's files as the
+             trusted set, the program as the entrypoint and
+             the given arguments as its argv, signs it with
+             the host's operator key, and prints the
+             measurement block like start. The manifest
+             carries a default allow set of resolver and
+             clock files (/etc/resolv.conf, /etc/hosts,
+             /etc/nsswitch.conf, /etc/localtime), readable
+             and not measured, so name resolution works out
+             of the box; the launch's CA root bundle is
+             rendered into the trusted files instead, pinned
+             per launch, so TLS verification inside the
+             enclave chains to a measured trust root
   supervise  run the supervisor loop in the foreground
              [--token T] [--source DIR] (what start detaches)
   check      one synchronous reconciliation pass and exit
@@ -1858,6 +2306,7 @@ main() {
   local cmd=${1:-}
   case "$cmd" in
     start) shift; cmd_start "$@" ;;
+    run) shift; cmd_run "$@" ;;
     supervise) shift; cmd_supervise "$@" ;;
     check) shift; cmd_check "$@" ;;
     rollback) shift; cmd_rollback "$@" ;;
@@ -1883,15 +2332,23 @@ write_template() {
 # Filesystem layout, per the deployment rules:
 #   - program files are integrity-protected by the manifest
 #     (sgx.trusted_files below),
-#   - the CA root bundle the node's TLS verification reads is
-#     mounted at its canonical path and is integrity-protected
-#     the same way: it is a trust anchor, so it is measured,
-#     never passed through (contrast the resolver configuration
-#     below, which is deployment property and unmeasured),
-#   - the only writable path is /data, an encrypted mount holding
+#   - the node's TLS root set has two halves with two different
+#     protections (see the CA layout note at the end of this
+#     file): the pristine local bundle ships in trusted_files
+#     under a renamed path no TLS library searches, measured
+#     like the program files; the system CA directory
+#     (/etc/ssl/certs) is a dedicated directory on the
+#     encrypted data volume, mounted over the image's own CA
+#     directory, holding the merged bundle the framework
+#     writes there (the local roots plus the contract's
+#     adopted bundle). What a program reading the standard CA
+#     path sees is that merged bundle, never the image's real
+#     CA directory,
+#   - the writable paths are /data, an encrypted mount holding
 #     the database data (in /data/db, which also holds the node's
 #     one configuration cache file and the database Unix socket),
-#     sealed with the MRENCLAVE key,
+#     sealed with the MRENCLAVE key, and the CA directory above,
+#     a second encrypted mount backed inside the same volume,
 #   - there are no other writable or encrypted paths. The one
 #     plain host mount beyond the program files is /qcnl (SGX
 #     form only): a narrow control channel carrying a single
@@ -1927,9 +2384,10 @@ write_template() {
 # image, generated at build time by
 # docker/gen-trusted-files.py: the entrypoint and the
 # business library, their full DT_NEEDED closure as the
-# enclave's loader resolves it, and the node's CA root
-# bundle, the one file the runtime opens beyond that
-# closure; nothing else). When
+# enclave's loader resolves it, and the deployment's
+# pristine local CA bundle under its renamed path, the one
+# file the runtime opens beyond that closure; nothing
+# else). When
 # rendered with DIRECT=1 in the environment, the software quote
 # source file is named for both programs (used only when no
 # SGX hardware is present) and, with DATA_KEY_MODE=plain, /data
@@ -2012,6 +2470,10 @@ loader.env.RATLS_NTP_SERVERS = "{{ ntp_servers }}"
 # contract's configuration; from then on the list comes from the
 # contract alone.
 loader.env.RATLS_NODES = '{{ nodes }}'
+# The pristine local CA bundle's renamed path (see the CA
+# layout note at the end of this file): a fixed place, named
+# here once, that no TLS library searches.
+loader.env.RATLS_CA_BUNDLE_LOCAL = "/app/ca-bundle.local.pem"
 loader.env.RATLS_GOOGLE_CLIENT_IDS = "{{ google_ids }}"
 loader.env.RATLS_APPLE_CLIENT_IDS = "{{ apple_ids }}"
 loader.env.RATLS_GOOGLE_JWKS_URL = "{{ google_jwks_url }}"
@@ -2029,7 +2491,11 @@ fs.mounts = [
   { path = "/lib64", uri = "file:/lib64" },
   { path = "/usr/lib", uri = "file:/usr/lib" },
   { path = "/app", uri = "file:/app" },
-  { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:/etc/ssl/certs/ca-certificates.crt" },
+{% if env.get('DATA_KEY_MODE') == 'plain' %}
+  { path = "/etc/ssl/certs", uri = "file:/data/ca" },
+{% else %}
+  { type = "encrypted", path = "/etc/ssl/certs", uri = "file:/data/ca", key_name = "_sgx_mrenclave" },
+{% endif %}
   { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
 {% if env.get('DIRECT') != '1' %}
   { path = "/qcnl", uri = "file:/qcnl" },
@@ -2074,14 +2540,38 @@ sgx.allowed_files = [
 {% endif %}
 ]
 
-# The CA root bundle mounted above is deliberately not in
-# allowed_files: it is in the generated trusted_files, with
-# its hash, because it decides which certificate authorities
-# the node's TLS verification of the collateral and JWKS
-# endpoints trusts. A bundle the host could replace without
-# changing the measurement would let the host substitute the
-# node's verification results, so the bundle is part of the
-# measured set and any change to it changes the measurement.
+# The CA layout, in full. The node's root set is the merge of
+# two bundles, and the two halves are protected differently
+# because they change differently:
+#
+#   - The local bundle is the deployment's floor: it ships in
+#     the generated trusted_files, with its hash, under the
+#     renamed path /app/ca-bundle.local.pem (named by
+#     RATLS_CA_BUNDLE_LOCAL above). It is measured, and it is
+#     not reachable at any standard CA path: no TLS library
+#     searches that name, so nothing reads it as a root store.
+#     It is a merge source, nothing more.
+#   - The contract bundle is published by the registry
+#     contract (ratls.config.caBundleUrl and
+#     ratls.config.caBundleHash) and adopted at runtime
+#     through the contract-following machinery, its bytes
+#     verified against the contract's SHA-256 before use. It
+#     never enters this manifest or the trusted files: changing
+#     it changes no measurement.
+#   - The merged bundle lives in the encrypted directory
+#     mounted at /etc/ssl/certs above. At startup the
+#     framework merges the two pristine sources (the local
+#     bundle alone until a contract bundle is adopted),
+#     deduplicated by certificate, writes the result as
+#     /etc/ssl/certs/ca-certificates.crt inside that
+#     directory, and records the adopted contract bundle's
+#     hash beside it; when a newly adopted contract bundle's
+#     hash differs from the record, it re-merges and rewrites
+#     both. Programs reading the standard CA path — the
+#     framework's own TLS clients included — therefore verify
+#     against the merged set, and the host can neither read
+#     nor rewrite that directory's content: it is encrypted
+#     and authenticated under the node's own measurement key.
 
 sgx.enclave_size = "1024G"
 sgx.max_threads = 32
@@ -2092,6 +2582,103 @@ sgx.use_exinfo = true
 sgx.debug = true
 {% endif %}
 RATLS_EOF_TEMPLATE
+}
+
+write_program_template() {
+  cat > "$1" <<'RATLS_EOF_PROGRAM_TEMPLATE'
+# Gramine manifest template for one arbitrary program run
+# through the host entry's run verb: one enclave running
+# exactly one process, the staged main program, with its
+# dependency closure (the files the operator staged alongside
+# it, in the same directory) mounted at /app and
+# integrity-protected by sgx.trusted_files below.
+#
+# Filesystem layout:
+#   - the closure is measured: the main program, the files
+#     staged with it, and their full DT_NEEDED closure as the
+#     enclave's loader resolves it (generated at launch by
+#     docker/gen-trusted-files.py, with every regular file of
+#     the closure added, so a library the program opens by
+#     path is covered as well),
+#   - the CA root bundle is measured with them: the entry
+#     assembles the launch's bundle file (the closure's own
+#     staged bundle when it carries one, else the host's),
+#     mounts it as a single file at the standard path
+#     /etc/ssl/certs/ca-certificates.crt below, and the
+#     trusted-file generator hashes it into
+#     sgx.trusted_files, so the trust root is pinned per
+#     launch and a host whose bundle differs renders a
+#     different measurement,
+#   - the resolver and clock files are readable but NOT
+#     measured (sgx.allowed_files below): they only steer
+#     connections and the clock, they never decide whom to
+#     trust, and a forged resolver answer still has to
+#     present a certificate chaining to the pinned bundle.
+#     The set is the entry's RUN_DEFAULT_ALLOWED list,
+#     rendered verbatim; it is a fixed default, not a
+#     per-launch choice.
+#   - there are no writable or encrypted mounts: a program
+#     that needs persistent state of its own does not get it
+#     from this template.
+#
+# Rendered with gramine-manifest by the entry at launch;
+# defines: entrypoint (the main program's path inside the
+# enclave), argv (the loader argument array's interior: the
+# entrypoint, then the arguments the run call carried),
+# app_dir (the host directory holding the staged closure,
+# mounted at /app), bundle_file (the host path of the
+# entry's assembled CA bundle file, mounted at the standard
+# bundle path and hashed into the trusted files),
+# arch_libdir, trusted_files and allowed_files (the exact
+# entries for this launch, generated by the entry).
+
+libos.entrypoint = "{{ entrypoint }}"
+loader.log_level = "error"
+
+# The enclave's dynamic linker finds the runtime's own
+# libraries (its libc above all) in the runtime directory,
+# mounted at /lib; the directory must be named here, or a
+# conventionally linked program starts with no libc. (The
+# combined node's entrypoint is a Go binary and never needs
+# this; a plain C program does, as the Gramine patch tests'
+# manifests show.)
+loader.env.LD_LIBRARY_PATH = "/lib"
+
+loader.argv = [ {{ argv }} ]
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir() }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/lib64", uri = "file:/lib64" },
+  { path = "/usr/lib", uri = "file:/usr/lib" },
+  { path = "/app", uri = "file:{{ app_dir }}" },
+  { path = "/etc/ssl/certs/ca-certificates.crt", uri = "file:{{ bundle_file }}" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" },
+  { path = "/etc/hosts", uri = "file:/etc/hosts" },
+  { path = "/etc/nsswitch.conf", uri = "file:/etc/nsswitch.conf" },
+  { path = "/etc/localtime", uri = "file:/etc/localtime" },
+]
+
+sgx.trusted_files = [
+{{ trusted_files }}
+]
+
+# The default allow set (the entry's RUN_DEFAULT_ALLOWED,
+# rendered verbatim): the resolver and clock files, readable
+# inside the enclave and deliberately unmeasured: they carry
+# no trust, so no machine's view of them enters the
+# measurement. The CA bundle is not here; it is in the
+# trusted files above.
+sgx.allowed_files = [
+{{ allowed_files }}
+]
+
+sgx.enclave_size = "1024G"
+sgx.max_threads = 32
+sgx.edmm_enable = true
+sgx.remote_attestation = "dcap"
+sgx.use_exinfo = true
+RATLS_EOF_PROGRAM_TEMPLATE
 }
 
 write_gen_trusted() {
@@ -2129,17 +2716,22 @@ write_gen_trusted() {
 #     files the runtime is measured to open beyond the dependency
 #     closure (each such addition is justified by a diagnostic
 #     run, never by guesswork).
-#   * the node's CA root bundle, named with --ca-bundle: the one
-#     further file the runtime opens beyond the closure, read by
-#     the node's TLS verification (the collateral fetch and the
-#     JWKS fetch) through the Go system root pool. It is a trust
+#   * a CA root bundle, named with --ca-bundle: the one further
+#     file the runtime opens beyond the closure. It is a trust
 #     anchor, so it is measured like the programs themselves: a
 #     bundle the host could swap would let the host substitute
-#     the node's verification results. That the runtime opens it
-#     was proven by a diagnostic run (inside the enclave the
-#     root pool was empty and every certificate failed as an
-#     unknown authority); a missing bundle fails the build,
-#     naming the file.
+#     verification results. The node's callers name the
+#     deployment's pristine local bundle at its renamed path
+#     (/app/ca-bundle.local.pem): the local half of the node's
+#     root set, which the framework merges with the contract's
+#     adopted bundle into the bundle served at the system CA
+#     location (see the node manifest's CA layout note). The
+#     host entry's run verb names the bundle file it assembled
+#     for the launch the same way: a launched program's TLS
+#     verification has the same trust anchor to protect, so its
+#     bundle is pinned per launch rather than read from the
+#     host unmeasured. A missing bundle fails the build, naming
+#     the file.
 #
 # Paths are printed as image host paths, because the trusted-file
 # check matches a file's host URI after mount translation; for
@@ -2148,7 +2740,11 @@ write_gen_trusted() {
 #
 # Usage:
 #   gen-trusted-files.py --runtime-dir DIR --app-dir DIR \
-#       --ca-bundle PATH [--extra PATH ...]
+#       [--ca-bundle PATH] [--extra PATH ...]
+#
+# --ca-bundle is required by the node's callers and by the
+# host entry's run verb alike; it is optional only in form,
+# for a caller with no bundle to pin.
 #
 # Only the Python standard library is used, so the script runs in
 # the packaging image, which carries python3 for Gramine's own
@@ -2234,12 +2830,16 @@ def main():
                     help="extra file to trust (repeatable); only for "
                          "files a diagnostic run measured the "
                          "runtime opening beyond the closure")
-    ap.add_argument("--ca-bundle", required=True,
-                    help="the node's CA root bundle in the image "
-                         "(the file the node's TLS verification "
-                         "reads through the Go system root pool); "
-                         "always part of the trusted set, and the "
-                         "build fails when it is absent")
+    ap.add_argument("--ca-bundle", default=None,
+                    help="a CA root bundle to pin in the trusted "
+                         "set (the file the program's TLS "
+                         "verification reads as its roots); when "
+                         "given, always part of the trusted set, "
+                         "and the build fails when it is absent; "
+                         "the node's callers name the deployment "
+                         "bundle, the host entry's run verb names "
+                         "the bundle file it assembled for the "
+                         "launch")
     args = ap.parse_args()
 
     app_dir = args.app_dir
@@ -2312,14 +2912,16 @@ def main():
     queue = list(roots)
     for path in roots:
         add(path)
-    # The CA root bundle: trusted, but not an ELF root, so it
-    # is added to the set without entering the closure walk.
-    if not os.path.isfile(args.ca_bundle):
-        print("gen-trusted-files: CA bundle %s does not exist; "
-              "without it the node's TLS verification has no "
-              "roots" % args.ca_bundle, file=sys.stderr)
-        return 1
-    add(args.ca_bundle)
+    # The CA root bundle, when one is named: trusted, but not
+    # an ELF root, so it is added to the set without entering
+    # the closure walk.
+    if args.ca_bundle is not None:
+        if not os.path.isfile(args.ca_bundle):
+            print("gen-trusted-files: CA bundle %s does not exist; "
+                  "without it the node's TLS verification has no "
+                  "roots" % args.ca_bundle, file=sys.stderr)
+            return 1
+        add(args.ca_bundle)
     for extra in args.extra:
         if not os.path.isfile(extra):
             print("gen-trusted-files: --extra %s does not exist" % extra,
@@ -2517,7 +3119,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # Step 2, the environment layer: the entry program, the
-# manifest template and the trusted-file generator are
+# manifest templates and the trusted-file generator are
 # embedded in this file and written out at the fixed
 # location, the entry linked into PATH so the deployment
 # system can call it by its bare name.
@@ -2526,6 +3128,7 @@ mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib"
 write_entry "$INSTALL_DIR/bin/ratls-node-host"
 chmod 0755 "$INSTALL_DIR/bin/ratls-node-host"
 write_template "$INSTALL_DIR/lib/node.manifest.template"
+write_program_template "$INSTALL_DIR/lib/program.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
 ln -sfn "$INSTALL_DIR/bin/ratls-node-host" "$PATH_LINK"
@@ -2555,11 +3158,21 @@ SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
   val=${!key:-}
   if [ -n "$val" ]; then
-    esc=$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/&/\\&/g')
+    # The entry reads this file by sourcing it as shell, so
+    # the value is written single-quoted (an embedded single
+    # quote escaped): the value the entry reads back is then
+    # exactly the value this command's environment carried.
+    # Written bare, a value carrying shell syntax of its own
+    # is reinterpreted on the read and reaches the program
+    # altered: the node list's JSON double quotes were lost
+    # that way, and the node refused the mangled list.
+    quoted=${val//\'/\'\\\'\'}
+    line="$key='$quoted'"
+    esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/&/\\&/g')
     if grep -q "^$key=" "$CONFIG_FILE"; then
-      sed -i "s|^$key=.*|$key=$esc|" "$CONFIG_FILE"
+      sed -i "s|^$key=.*|$esc|" "$CONFIG_FILE"
     else
-      printf '%s=%s\n' "$key" "$val" >> "$CONFIG_FILE"
+      printf '%s\n' "$line" >> "$CONFIG_FILE"
     fi
     SEEDED=$((SEEDED + 1))
   fi

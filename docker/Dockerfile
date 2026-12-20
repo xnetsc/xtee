@@ -271,6 +271,13 @@ ARG PLUGIN_SHA256=
 ARG PLUGIN_DEPS=
 ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 ARG DEBUG=
+# FINALIZE is 1 only in the finalize run's build (the build
+# scripts pass it from their own FINALIZE flag). The signing
+# step below keys on it: a mounted secret is not part of any
+# cache key, so without this the finalize build could be
+# served the unsigned build's cached signing layer (a no-op
+# without the key) whenever every other input is unchanged.
+ARG FINALIZE=0
 ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
     GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
     TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL PCCS_URL=$PCCS_URL NTP_SERVERS=$NTP_SERVERS \
@@ -292,11 +299,17 @@ COPY docker/run-node.sh /app/run.sh
 # enclave does not already provide) are copied next to the
 # business library and added to the manifest's trusted files;
 # dependencies not listed resolve at the enclave's own paths.
-# The CA root bundle at /etc/ssl/certs/ca-certificates.crt comes
-# from the base image's ca-certificates package; the trusted-file
-# generator takes it as a named required input, so a build
-# without it fails there, naming the file.
+# The deployment's pristine local CA bundle comes from the base
+# image's ca-certificates package. It is staged at the renamed
+# path /app/ca-bundle.local.pem, the name the manifest's
+# trusted files carry and no TLS library searches (the system
+# CA location inside the enclave serves the merged bundle from
+# the encrypted CA directory instead; see the manifest's CA
+# layout note). The trusted-file generator takes it as a named
+# required input, so a build without it fails there, naming
+# the file.
 RUN chmod +x /app/run.sh && mkdir -p /data \
+ && cp /etc/ssl/certs/ca-certificates.crt /app/ca-bundle.local.pem \
  && if [ -n "$PLUGIN_SHA256" ]; then \
       actual=$(sha256sum $PLUGIN | awk '{print $1}'); \
       if [ "$actual" != "$PLUGIN_SHA256" ]; then \
@@ -316,7 +329,7 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
  && python3 /tmp/gen-trusted-files.py \
       --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
       --app-dir /app \
-      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
+      --ca-bundle /app/ca-bundle.local.pem \
       > /tmp/trusted_files.txt \
  && cp /tmp/trusted_files.txt /app/trusted-files.txt \
  && gramine-manifest \
@@ -331,6 +344,9 @@ RUN chmod +x /app/run.sh && mkdir -p /data \
       -Darch_libdir=/lib/x86_64-linux-gnu \
       /app/node.manifest.template /app/node.manifest
 RUN --mount=type=secret,id=enclave_key \
+    if [ "$FINALIZE" = "1" ] && [ ! -f /run/secrets/enclave_key ]; then \
+      echo "finalize build without the enclave key secret" >&2; exit 1; \
+    fi; \
     if [ -f /run/secrets/enclave_key ]; then \
       gramine-sgx-sign --manifest /app/node.manifest --key /run/secrets/enclave_key \
         --output /app/node.manifest.sgx; \
@@ -354,8 +370,8 @@ ENTRYPOINT ["/app/run.sh"]
 # gets the trusted closure audit alone (--audit-only), the same
 # audit the entrypoint binary below gets. The same stage also
 # audits the node entrypoint binary: the DT_NEEDED closure of
-# ratls-node against the one manifest's trusted files. Both invocations also require the node's CA
-# root bundle to be present in the image and in the manifest's
+# ratls-node against the one manifest's trusted files. Both invocations also require the node's pristine
+# local CA bundle to be present in the image and in the manifest's
 # trusted files (--require-trusted): the bundle is the one
 # trusted file outside every ELF closure, and this is the gate
 # that fails, naming it, when it is missing from either place.
@@ -380,14 +396,14 @@ ARG RATLS_HOST_PLUGIN_MECHANISM=capi
 COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadcheck
 RUN if [ "$RATLS_HOST_PLUGIN_MECHANISM" = "goplugin" ]; then \
       /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
-        --require-trusted /etc/ssl/certs/ca-certificates.crt "$PLUGIN"; \
+        --require-trusted /app/ca-bundle.local.pem "$PLUGIN"; \
     else \
       set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
       /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest \
-        --require-trusted /etc/ssl/certs/ca-certificates.crt "$PLUGIN" "$@"; \
+        --require-trusted /app/ca-bundle.local.pem "$PLUGIN" "$@"; \
     fi
 RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
-      --require-trusted /etc/ssl/certs/ca-certificates.crt /app/ratls-node
+      --require-trusted /app/ca-bundle.local.pem /app/ratls-node
 
 # ---------------------------------------------------------------------------
 # Artifacts: the signed SGX manifest and the node's one
@@ -410,6 +426,8 @@ ARG TCB_POLICY=
 ARG COLLATERAL_URL=
 ARG PCCS_URL=
 ARG OIDC_SIGNING_ALG=
+ARG CA_BUNDLE_URL=
+ARG CA_BUNDLE_HASH=
 ARG GOOGLE_JWKS_URL=
 ARG APPLE_JWKS_URL=
 ARG DEMO_IDS=
@@ -457,10 +475,11 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
         cp "/work/node-deps/$b" "/app/$b"; \
       done; \
     fi \
+ && cp /etc/ssl/certs/ca-certificates.crt /app/ca-bundle.local.pem \
  && python3 /tmp/gen-trusted-files.py \
       --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
       --app-dir /app \
-      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
+      --ca-bundle /app/ca-bundle.local.pem \
       > /tmp/trusted_files.txt \
  && gramine-manifest \
       -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
@@ -490,6 +509,7 @@ RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
         --tcb-policy "$TCB_POLICY" --ntp-servers "$NTP_SERVERS" \
         --collateral-url "$COLLATERAL_URL" --pccs-url "$PCCS_URL" \
         --oidc-signing-alg "$OIDC_SIGNING_ALG" \
+        --ca-bundle-url "$CA_BUNDLE_URL" --ca-bundle-hash "$CA_BUNDLE_HASH" \
         > /work/out/contract-calls.json; \
     fi
 

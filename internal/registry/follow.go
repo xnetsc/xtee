@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -128,6 +129,25 @@ var (
 	// from then on; a later change to this entry does not move
 	// a standing key.
 	KeyOIDCSigningAlg = crypto.Keccak256Hash([]byte("ratls.config.oidcSigningAlg"))
+	// KeyCABundleURL and KeyCABundleHash together publish the
+	// contract's own CA root bundle: the URL the bundle's
+	// standalone bytes are fetched from, and the SHA-256 of
+	// those bytes. They are one item in two entries, because a
+	// URL alone would make whoever serves it a trust root: the
+	// hash is what the fetched bytes are verified against
+	// before they are adopted, so the pair names a pinned
+	// bundle at a movable location. The consumer (the node's
+	// CA bundle manager, internal/cabundle) merges the adopted
+	// bundle with the deployment's pristine local bundle and
+	// serves the union at the system CA location; the contract
+	// bundle is a runtime-adopted value and never enters any
+	// manifest or trusted file, so changing it changes no
+	// measurement. The pair is an ordinary configuration item:
+	// both entries are written with setConfig like every other
+	// entry, and a state carrying only one of them is malformed
+	// configuration, rejected by name.
+	KeyCABundleURL  = crypto.Keccak256Hash([]byte("ratls.config.caBundleUrl"))
+	KeyCABundleHash = crypto.Keccak256Hash([]byte("ratls.config.caBundleHash"))
 )
 
 // OIDCSigningAlgorithms is the value set of the
@@ -385,6 +405,70 @@ func (f *FollowingRegistry) OIDCSigningAlg(ctx context.Context) (string, bool, e
 	return it.oidcAlg, true, nil
 }
 
+// ParseCABundleURL parses a contract CA bundle URL value: a
+// single URL string, under the same rule as the collateral
+// URL. A malformed entry must fail loudly rather than send
+// the bundle fetch to the wrong endpoint.
+func ParseCABundleURL(b []byte) (string, error) {
+	s := string(b)
+	if s == "" || strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("parse contract CA bundle URL: invalid value %q", s)
+	}
+	return s, nil
+}
+
+// ParseCABundleHash parses a contract CA bundle hash value:
+// the SHA-256 of the bundle's standalone bytes, as hex (an
+// 0x prefix is accepted; the stored form is bare lower-case
+// hex). Anything that is not exactly 32 bytes of hex is
+// malformed configuration and is rejected by name.
+func ParseCABundleHash(b []byte) ([32]byte, error) {
+	var out [32]byte
+	s := strings.TrimPrefix(string(b), "0x")
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) != 32 {
+		return out, fmt.Errorf("parse contract CA bundle hash: %q is not a 32-byte SHA-256 in hex", string(b))
+	}
+	copy(out[:], raw)
+	return out, nil
+}
+
+// CABundle returns the contract CA bundle pair of the adopted
+// configuration: the URL the bundle's standalone bytes are
+// fetched from and the SHA-256 those bytes must hash to. The
+// second result is false when the adopted contract state
+// carries neither entry, in which case no contract bundle is
+// in force and the consumer keeps the local bundle alone. A
+// state carrying exactly one of the pair is malformed — a URL
+// with no hash would make its server a trust root, and a hash
+// with no URL names bytes nobody can fetch — and is reported
+// as an error, never as a partial adoption.
+func (f *FollowingRegistry) CABundle(ctx context.Context) (string, [32]byte, bool, error) {
+	var zero [32]byte
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return "", zero, false, err
+		}
+	}
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
+		return "", zero, false, nil
+	}
+	if it.caURLErr != nil {
+		return "", zero, false, it.caURLErr
+	}
+	if it.caHashErr != nil {
+		return "", zero, false, it.caHashErr
+	}
+	if it.caURLSet != it.caHashSet {
+		return "", zero, false, fmt.Errorf("the contract carries only one of the CA bundle entries (URL present: %v, hash present: %v); the pair is adopted whole or not at all", it.caURLSet, it.caHashSet)
+	}
+	if !it.caURLSet {
+		return "", zero, false, nil
+	}
+	return it.caURL, it.caHash, true, nil
+}
+
 // PCCSURL returns the PCCS URL of the adopted configuration:
 // the endpoint quote generation fetches the PCK certificate
 // chain from. The second result is false when the adopted
@@ -432,9 +516,10 @@ func (f *FollowingRegistry) CollateralURL(ctx context.Context) (string, bool, er
 	return it.coll, true, nil
 }
 
-// configItems is the outcome of reading the six configuration
+// configItems is the outcome of reading the eight configuration
 // entries (node list, NTP server list, TCB policy, collateral
-// URL, PCCS URL, OIDC signing algorithm) from one contract state. Each entry's outcome is
+// URL, PCCS URL, OIDC signing algorithm, CA bundle URL and CA
+// bundle hash) from one contract state. Each entry's outcome is
 // independent: the parsed value and its presence, or the error
 // its read or parse produced. An entry read that failed (the
 // per-entry Read flag) is a transient outcome — the next read
@@ -471,11 +556,21 @@ type configItems struct {
 	oidcAlgSet  bool
 	oidcAlgErr  error
 	oidcAlgRead bool
+
+	caURL     string
+	caURLSet  bool
+	caURLErr  error
+	caURLRead bool
+
+	caHash     [32]byte
+	caHashSet  bool
+	caHashErr  error
+	caHashRead bool
 }
 
 // readFailed reports whether any entry's read failed.
 func (it *configItems) readFailed() bool {
-	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead
+	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead || it.caURLRead || it.caHashRead
 }
 
 // firstReadFailure returns the entry name and error of the
@@ -492,8 +587,12 @@ func (it *configItems) firstReadFailure() (string, error) {
 		return "collateral URL", it.collErr
 	case it.pccsRead:
 		return "PCCS URL", it.pccsErr
-	default:
+	case it.oidcAlgRead:
 		return "OIDC signing algorithm", it.oidcAlgErr
+	case it.caURLRead:
+		return "CA bundle URL", it.caURLErr
+	default:
+		return "CA bundle hash", it.caHashErr
 	}
 }
 
@@ -502,10 +601,10 @@ func (it *configItems) firstReadFailure() (string, error) {
 // adopted record's own (see adoptedItems).
 func (it *configItems) clean() bool {
 	return !it.readFailed() &&
-		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil
+		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil && it.caURLErr == nil && it.caHashErr == nil
 }
 
-// readItems reads the six configuration entries from one
+// readItems reads the eight configuration entries from one
 // contract binding and parses each. Every entry is attempted
 // independently: one entry's failure never masks another's
 // outcome.
@@ -571,6 +670,26 @@ func readItems(ctx context.Context, reg *EthRegistry) *configItems {
 			it.oidcAlg, it.oidcAlgSet = a, true
 		}
 	}
+	if b, err := reg.GetConfig(ctx, KeyCABundleURL); err != nil {
+		it.caURLErr, it.caURLRead = err, true
+	} else if len(b) > 0 {
+		u, err := ParseCABundleURL(b)
+		if err != nil {
+			it.caURLErr = err
+		} else {
+			it.caURL, it.caURLSet = u, true
+		}
+	}
+	if b, err := reg.GetConfig(ctx, KeyCABundleHash); err != nil {
+		it.caHashErr, it.caHashRead = err, true
+	} else if len(b) > 0 {
+		h, err := ParseCABundleHash(b)
+		if err != nil {
+			it.caHashErr = err
+		} else {
+			it.caHash, it.caHashSet = h, true
+		}
+	}
 	return it
 }
 
@@ -604,6 +723,11 @@ func (it *configItems) applyTo(cfg *ResolvedConfig) {
 		cfg.OIDCSigningAlg = it.oidcAlg
 		cfg.HasOIDCSigningAlg = true
 	}
+	if it.caURLSet && it.caHashSet {
+		cfg.CABundleURL = it.caURL
+		cfg.CABundleHash = hex.EncodeToString(it.caHash[:])
+		cfg.HasCABundle = true
+	}
 }
 
 // itemsFromRecord reconstructs the entry outcomes of a record
@@ -630,6 +754,12 @@ func itemsFromRecord(cfg *ResolvedConfig) *configItems {
 	}
 	if cfg.HasOIDCSigningAlg {
 		it.oidcAlg, it.oidcAlgSet = cfg.OIDCSigningAlg, true
+	}
+	if cfg.HasCABundle {
+		if h, err := ParseCABundleHash([]byte(cfg.CABundleHash)); err == nil {
+			it.caURL, it.caURLSet = cfg.CABundleURL, true
+			it.caHash, it.caHashSet = h, true
+		}
 	}
 	return it
 }
@@ -666,8 +796,8 @@ type ResolvedConfig struct {
 	Nodes []string `json:"nodes,omitempty"`
 	// The remaining configuration entries adopted with this
 	// configuration: the NTP server list, the TCB policy, the
-	// collateral URL, the PCCS URL and the OIDC signing
-	// algorithm, each with its presence flag (an entry
+	// collateral URL, the PCCS URL, the OIDC signing
+	// algorithm and the CA bundle pair, each with its presence flag (an entry
 	// the contract does not carry is absent, and the consumer
 	// keeps its bootstrap or last resolved value, exactly as a
 	// live read reporting absence would leave it). The entries
@@ -686,6 +816,16 @@ type ResolvedConfig struct {
 	HasPCCSURL        bool     `json:"hasPccsUrl,omitempty"`
 	OIDCSigningAlg    string   `json:"oidcSigningAlg,omitempty"`
 	HasOIDCSigningAlg bool     `json:"hasOidcSigningAlg,omitempty"`
+	// CABundleURL and CABundleHash are the contract CA bundle
+	// pair (see KeyCABundleURL): the URL the bundle's bytes are
+	// fetched from and the SHA-256 of those bytes, the hash
+	// rendered as lower-case hex. HasCABundle records that the
+	// adopted state carried both entries; a state carrying
+	// only one is malformed and never lands here (see
+	// CABundle).
+	CABundleURL  string `json:"caBundleUrl,omitempty"`
+	CABundleHash string `json:"caBundleHash,omitempty"`
+	HasCABundle  bool   `json:"hasCaBundle,omitempty"`
 	// ItemsRead records that the configuration entries above
 	// were read from the contract state this record names (its
 	// contract at its version) and are complete as read: every
@@ -721,6 +861,9 @@ func (c ResolvedConfig) sameRecordAs(o ResolvedConfig) bool {
 		c.HasPCCSURL == o.HasPCCSURL &&
 		c.OIDCSigningAlg == o.OIDCSigningAlg &&
 		c.HasOIDCSigningAlg == o.HasOIDCSigningAlg &&
+		c.CABundleURL == o.CABundleURL &&
+		c.CABundleHash == o.CABundleHash &&
+		c.HasCABundle == o.HasCABundle &&
 		c.ItemsRead == o.ItemsRead
 }
 
@@ -834,7 +977,19 @@ func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string
 		item("collateral URL", optStringText(prev.HasCollateralURL, endpointText(prev.CollateralURL)), optStringText(next.HasCollateralURL, endpointText(next.CollateralURL)))
 		item("PCCS URL", optStringText(prev.HasPCCSURL, endpointText(prev.PCCSURL)), optStringText(next.HasPCCSURL, endpointText(next.PCCSURL)))
 		item("OIDC signing algorithm", optStringText(prev.HasOIDCSigningAlg, prev.OIDCSigningAlg), optStringText(next.HasOIDCSigningAlg, next.OIDCSigningAlg))
+		item("CA bundle", caBundleText(prev), caBundleText(next))
 	}
+}
+
+// caBundleText renders a record's CA bundle pair for the
+// adoption log: the URL reduced to scheme and host like every
+// endpoint, and the hash in full (it is a public pin, not a
+// secret).
+func caBundleText(c *ResolvedConfig) string {
+	if !c.HasCABundle {
+		return "(absent)"
+	}
+	return endpointText(c.CABundleURL) + " sha256 " + c.CABundleHash
 }
 
 func hexMeasurements(ms [][32]byte) []string {
@@ -1574,6 +1729,7 @@ func (f *FollowingRegistry) adoptLevel(ctx context.Context, lvl *levelState, sav
 			resolved.CollateralURL, resolved.HasCollateralURL = src.CollateralURL, src.HasCollateralURL
 			resolved.PCCSURL, resolved.HasPCCSURL = src.PCCSURL, src.HasPCCSURL
 			resolved.OIDCSigningAlg, resolved.HasOIDCSigningAlg = src.OIDCSigningAlg, src.HasOIDCSigningAlg
+			resolved.CABundleURL, resolved.CABundleHash, resolved.HasCABundle = src.CABundleURL, src.CABundleHash, src.HasCABundle
 			resolved.ItemsRead = true
 			break
 		}
@@ -2164,6 +2320,15 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethc
 	}
 	if items.oidcAlgErr != nil {
 		return nil, &candidateRejection{"OIDC signing algorithm", "shape", items.oidcAlgErr}
+	}
+	if items.caURLErr != nil {
+		return nil, &candidateRejection{"CA bundle URL", "shape", items.caURLErr}
+	}
+	if items.caHashErr != nil {
+		return nil, &candidateRejection{"CA bundle hash", "shape", items.caHashErr}
+	}
+	if items.caURLSet != items.caHashSet {
+		return nil, &candidateRejection{"CA bundle", "the pair adopted whole", fmt.Errorf("the candidate carries only one of the CA bundle entries (URL present: %v, hash present: %v)", items.caURLSet, items.caHashSet)}
 	}
 	if items.ntpSet && len(items.ntp) > 0 {
 		if err := f.probeNTP(items.ntp); err != nil {

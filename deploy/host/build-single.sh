@@ -15,6 +15,8 @@
 #   deploy/kernel/update-kernel.sh    embedded as: update-kernel
 #   deploy/host/ratls-node-host       embedded as: entry
 #   deploy/host/node.manifest.template  embedded as: template
+#   deploy/host/program.manifest.template  embedded as:
+#                                     program-template
 #   docker/gen-trusted-files.py       embedded as: gen-trusted
 #
 # The generated file is what operations receives, and the
@@ -37,6 +39,7 @@ parts = {
     "update-kernel": ("deploy/kernel/update-kernel.sh", "RATLS_EOF_UPDATE_KERNEL"),
     "entry": ("deploy/host/ratls-node-host", "RATLS_EOF_ENTRY"),
     "template": ("deploy/host/node.manifest.template", "RATLS_EOF_TEMPLATE"),
+    "program-template": ("deploy/host/program.manifest.template", "RATLS_EOF_PROGRAM_TEMPLATE"),
     "gen-trusted": ("docker/gen-trusted-files.py", "RATLS_EOF_GEN_TRUSTED"),
 }
 

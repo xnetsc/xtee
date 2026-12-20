@@ -237,7 +237,8 @@ if [ "${FINALIZE:-0}" = "1" ]; then
   cp "$DIST/enclave-key.pem" "$DIST/secrets/enclave_key"
   SECRET_FLAGS=(--secret id=enclave_key,src="$DIST/secrets/enclave_key")
 fi
-ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
+ARGS=(--build-arg FINALIZE="${FINALIZE:-0}"
+      --build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg REGISTRY_RPC="$REGISTRY_RPC"
       --build-arg EMBED_MECHANISM="$EMBED_MECHANISM")
 

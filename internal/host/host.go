@@ -425,6 +425,13 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 
 	frameworkServices.db = dbClient
 	frameworkServices.net = &http.Client{Timeout: 30 * time.Second}
+	if mgr := boot.CABundle(); mgr != nil {
+		// The framework's outbound TLS (the business library's
+		// generic HTTP requests among it) verifies against the
+		// merged root set in force: the local bundle plus the
+		// contract's adopted bundle.
+		frameworkServices.net = mgr.HTTPClient(30 * time.Second)
+	}
 	frameworkServices.now = boot.Clock.Now
 	// The client information query reads through the same
 	// session repository the gateway serves from: a client id
@@ -459,6 +466,12 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 
 	verifier := appgw.NewOAuthVerifier(cfg.GoogleClientIDs, cfg.AppleClientIDs)
 	verifier.Now = boot.Clock.Now
+	if mgr := boot.CABundle(); mgr != nil {
+		// The login credential's JWKS fetches verify against
+		// the merged root set in force, like every framework
+		// outbound call.
+		verifier.HTTP = mgr.HTTPClient(10 * time.Second)
+	}
 	if cfg.GoogleJWKSURL != "" {
 		verifier.GoogleJWKSURL = cfg.GoogleJWKSURL
 	}

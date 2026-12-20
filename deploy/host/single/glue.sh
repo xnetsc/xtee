@@ -143,7 +143,8 @@
 # directory is the default of the location knob of the
 # same name in the list above):
 #   /opt/ratls-host (INSTALL_DIR): bin/ratls-node-host,
-#     the entry program; lib/node.manifest.template and
+#     the entry program; lib/node.manifest.template,
+#     lib/program.manifest.template and
 #     lib/gen-trusted-files.py, the assets it runs with;
 #     and the Gramine release marker.
 #   /usr/local/bin/ratls-node-host: a symlink to the
@@ -265,9 +266,9 @@ fi
 
 # ---------------------------------------------------------------------------
 # Embedded files. Each write_* function materializes one
-# file embedded in this script (the entry program, the
-# manifest template, the trusted-file generator, the kernel
-# step) at the path given as its argument.
+# file embedded in this script (the entry program, the two
+# manifest templates, the trusted-file generator, the
+# kernel step) at the path given as its argument.
 # ---------------------------------------------------------------------------
 write_update_kernel() {
   cat > "$1" <<'RATLS_EOF_UPDATE_KERNEL'
@@ -285,6 +286,12 @@ write_template() {
   cat > "$1" <<'RATLS_EOF_TEMPLATE'
 @@CONTENT:template@@
 RATLS_EOF_TEMPLATE
+}
+
+write_program_template() {
+  cat > "$1" <<'RATLS_EOF_PROGRAM_TEMPLATE'
+@@CONTENT:program-template@@
+RATLS_EOF_PROGRAM_TEMPLATE
 }
 
 write_gen_trusted() {
@@ -434,7 +441,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # Step 2, the environment layer: the entry program, the
-# manifest template and the trusted-file generator are
+# manifest templates and the trusted-file generator are
 # embedded in this file and written out at the fixed
 # location, the entry linked into PATH so the deployment
 # system can call it by its bare name.
@@ -443,6 +450,7 @@ mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib"
 write_entry "$INSTALL_DIR/bin/ratls-node-host"
 chmod 0755 "$INSTALL_DIR/bin/ratls-node-host"
 write_template "$INSTALL_DIR/lib/node.manifest.template"
+write_program_template "$INSTALL_DIR/lib/program.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
 ln -sfn "$INSTALL_DIR/bin/ratls-node-host" "$PATH_LINK"
@@ -472,11 +480,21 @@ SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
   val=${!key:-}
   if [ -n "$val" ]; then
-    esc=$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/&/\\&/g')
+    # The entry reads this file by sourcing it as shell, so
+    # the value is written single-quoted (an embedded single
+    # quote escaped): the value the entry reads back is then
+    # exactly the value this command's environment carried.
+    # Written bare, a value carrying shell syntax of its own
+    # is reinterpreted on the read and reaches the program
+    # altered: the node list's JSON double quotes were lost
+    # that way, and the node refused the mangled list.
+    quoted=${val//\'/\'\\\'\'}
+    line="$key='$quoted'"
+    esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/&/\\&/g')
     if grep -q "^$key=" "$CONFIG_FILE"; then
-      sed -i "s|^$key=.*|$key=$esc|" "$CONFIG_FILE"
+      sed -i "s|^$key=.*|$esc|" "$CONFIG_FILE"
     else
-      printf '%s=%s\n' "$key" "$val" >> "$CONFIG_FILE"
+      printf '%s\n' "$line" >> "$CONFIG_FILE"
     fi
     SEEDED=$((SEEDED + 1))
   fi

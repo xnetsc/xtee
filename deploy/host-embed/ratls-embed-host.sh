@@ -1872,17 +1872,22 @@ write_gen_trusted() {
 #     files the runtime is measured to open beyond the dependency
 #     closure (each such addition is justified by a diagnostic
 #     run, never by guesswork).
-#   * the node's CA root bundle, named with --ca-bundle: the one
-#     further file the runtime opens beyond the closure, read by
-#     the node's TLS verification (the collateral fetch and the
-#     JWKS fetch) through the Go system root pool. It is a trust
+#   * a CA root bundle, named with --ca-bundle: the one further
+#     file the runtime opens beyond the closure. It is a trust
 #     anchor, so it is measured like the programs themselves: a
 #     bundle the host could swap would let the host substitute
-#     the node's verification results. That the runtime opens it
-#     was proven by a diagnostic run (inside the enclave the
-#     root pool was empty and every certificate failed as an
-#     unknown authority); a missing bundle fails the build,
-#     naming the file.
+#     verification results. The node's callers name the
+#     deployment's pristine local bundle at its renamed path
+#     (/app/ca-bundle.local.pem): the local half of the node's
+#     root set, which the framework merges with the contract's
+#     adopted bundle into the bundle served at the system CA
+#     location (see the node manifest's CA layout note). The
+#     host entry's run verb names the bundle file it assembled
+#     for the launch the same way: a launched program's TLS
+#     verification has the same trust anchor to protect, so its
+#     bundle is pinned per launch rather than read from the
+#     host unmeasured. A missing bundle fails the build, naming
+#     the file.
 #
 # Paths are printed as image host paths, because the trusted-file
 # check matches a file's host URI after mount translation; for
@@ -1891,7 +1896,11 @@ write_gen_trusted() {
 #
 # Usage:
 #   gen-trusted-files.py --runtime-dir DIR --app-dir DIR \
-#       --ca-bundle PATH [--extra PATH ...]
+#       [--ca-bundle PATH] [--extra PATH ...]
+#
+# --ca-bundle is required by the node's callers and by the
+# host entry's run verb alike; it is optional only in form,
+# for a caller with no bundle to pin.
 #
 # Only the Python standard library is used, so the script runs in
 # the packaging image, which carries python3 for Gramine's own
@@ -1977,12 +1986,16 @@ def main():
                     help="extra file to trust (repeatable); only for "
                          "files a diagnostic run measured the "
                          "runtime opening beyond the closure")
-    ap.add_argument("--ca-bundle", required=True,
-                    help="the node's CA root bundle in the image "
-                         "(the file the node's TLS verification "
-                         "reads through the Go system root pool); "
-                         "always part of the trusted set, and the "
-                         "build fails when it is absent")
+    ap.add_argument("--ca-bundle", default=None,
+                    help="a CA root bundle to pin in the trusted "
+                         "set (the file the program's TLS "
+                         "verification reads as its roots); when "
+                         "given, always part of the trusted set, "
+                         "and the build fails when it is absent; "
+                         "the node's callers name the deployment "
+                         "bundle, the host entry's run verb names "
+                         "the bundle file it assembled for the "
+                         "launch")
     args = ap.parse_args()
 
     app_dir = args.app_dir
@@ -2055,14 +2068,16 @@ def main():
     queue = list(roots)
     for path in roots:
         add(path)
-    # The CA root bundle: trusted, but not an ELF root, so it
-    # is added to the set without entering the closure walk.
-    if not os.path.isfile(args.ca_bundle):
-        print("gen-trusted-files: CA bundle %s does not exist; "
-              "without it the node's TLS verification has no "
-              "roots" % args.ca_bundle, file=sys.stderr)
-        return 1
-    add(args.ca_bundle)
+    # The CA root bundle, when one is named: trusted, but not
+    # an ELF root, so it is added to the set without entering
+    # the closure walk.
+    if args.ca_bundle is not None:
+        if not os.path.isfile(args.ca_bundle):
+            print("gen-trusted-files: CA bundle %s does not exist; "
+                  "without it the node's TLS verification has no "
+                  "roots" % args.ca_bundle, file=sys.stderr)
+            return 1
+        add(args.ca_bundle)
     for extra in args.extra:
         if not os.path.isfile(extra):
             print("gen-trusted-files: --extra %s does not exist" % extra,
@@ -2294,11 +2309,20 @@ SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
   val=${!key:-}
   if [ -n "$val" ]; then
-    esc=$(printf '%s' "$val" | sed 's/\\/\\\\/g; s/&/\\&/g')
+    # The entry reads this file by sourcing it as shell, so
+    # the value is written single-quoted (an embedded single
+    # quote escaped): the value the entry reads back is then
+    # exactly the value this command's environment carried.
+    # Written bare, a value carrying shell syntax of its own
+    # is reinterpreted on the read and reaches the program
+    # altered.
+    quoted=${val//\'/\'\\\'\'}
+    line="$key='$quoted'"
+    esc=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/&/\\&/g')
     if grep -q "^$key=" "$CONFIG_FILE"; then
-      sed -i "s|^$key=.*|$key=$esc|" "$CONFIG_FILE"
+      sed -i "s|^$key=.*|$esc|" "$CONFIG_FILE"
     else
-      printf '%s=%s\n' "$key" "$val" >> "$CONFIG_FILE"
+      printf '%s\n' "$line" >> "$CONFIG_FILE"
     fi
     SEEDED=$((SEEDED + 1))
   fi

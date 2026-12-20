@@ -318,7 +318,8 @@ if [ "${FINALIZE:-0}" = "1" ]; then
   cp "$DIST/enclave-key.pem" "$DIST/secrets/enclave_key"
   SECRET_FLAGS=(--secret id=enclave_key,src="$DIST/secrets/enclave_key")
 fi
-ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
+ARGS=(--build-arg FINALIZE="${FINALIZE:-0}"
+      --build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg REGISTRY_RPC="$REGISTRY_RPC"
       --build-arg CHAIN_ID="$CHAIN_ID"
       --build-arg GOOGLE_IDS="${GOOGLE_IDS:-}"
@@ -327,6 +328,8 @@ ARGS=(--build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
       --build-arg COLLATERAL_URL="${COLLATERAL_URL:-}"
       --build-arg PCCS_URL="${PCCS_URL:-}"
       --build-arg OIDC_SIGNING_ALG="${OIDC_SIGNING_ALG:-}"
+      --build-arg CA_BUNDLE_URL="${CA_BUNDLE_URL:-}"
+      --build-arg CA_BUNDLE_HASH="${CA_BUNDLE_HASH:-}"
       --build-arg GOOGLE_JWKS_URL="${GOOGLE_JWKS_URL:-}"
       --build-arg APPLE_JWKS_URL="${APPLE_JWKS_URL:-}"
       --build-arg DEMO_IDS="${DEMO_IDS:-}"

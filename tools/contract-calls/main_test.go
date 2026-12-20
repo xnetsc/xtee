@@ -128,12 +128,14 @@ func TestSetupCalls(t *testing.T) {
 		"https://api.trustedservices.intel.com",
 		"https://api.trustedservices.intel.com/sgx/certification/v4/",
 		"ecdsa_secp384r1_sha384",
+		"https://ca.example.test/bundle.pem",
+		"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 	)
 	if err != nil {
 		t.Fatalf("setupEntries: %v", err)
 	}
-	if len(entries) != 8 {
-		t.Fatalf("entries = %d, want 8", len(entries))
+	if len(entries) != 10 {
+		t.Fatalf("entries = %d, want 10", len(entries))
 	}
 	addr := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	doc, err := setupCalls(addr, chainID, measurements, entries)
@@ -253,7 +255,7 @@ func TestSetupCalls(t *testing.T) {
 
 func TestSetupEntriesSkipEmpty(t *testing.T) {
 	chainID := big.NewInt(1)
-	entries, err := setupEntries("https://rpc.example", chainID, `["node:4002"]`, "", "", "", "", "")
+	entries, err := setupEntries("https://rpc.example", chainID, `["node:4002"]`, "", "", "", "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +270,7 @@ func TestSetupEntriesSkipEmpty(t *testing.T) {
 			t.Errorf("an empty signing algorithm input wrote the entry")
 		}
 	}
-	entries, err = setupEntries("", chainID, "", "", "", "", "", "")
+	entries, err = setupEntries("", chainID, "", "", "", "", "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +284,7 @@ func TestSetupEntriesSkipEmpty(t *testing.T) {
 // is refused here, by the tool, with the expected set named.
 func TestSetupEntriesOIDCSigningAlg(t *testing.T) {
 	chainID := big.NewInt(1)
-	entries, err := setupEntries("", chainID, "", "", "", "", "", "mldsa65")
+	entries, err := setupEntries("", chainID, "", "", "", "", "", "mldsa65", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,11 +301,42 @@ func TestSetupEntriesOIDCSigningAlg(t *testing.T) {
 		t.Fatalf("entries = %+v, want the signing algorithm entry", entries)
 	}
 	for _, bad := range []string{"ES256", "RS256", "ML-DSA-65", "ed25519"} {
-		if _, err := setupEntries("", chainID, "", "", "", "", "", bad); err == nil {
+		if _, err := setupEntries("", chainID, "", "", "", "", "", bad, "", ""); err == nil {
 			t.Errorf("setupEntries with %q: no error, want a refusal", bad)
 		} else if !strings.Contains(err.Error(), "ecdsa_secp256r1_sha256") {
 			t.Errorf("setupEntries with %q: error %q does not name the expected set", bad, err)
 		}
+	}
+}
+
+// The CA bundle entries are written as a pair, the hash in
+// canonical bare hex; half a pair and a malformed hash are
+// refused by the tool.
+func TestSetupEntriesCABundlePair(t *testing.T) {
+	chainID := big.NewInt(1)
+	const hashHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	entries, err := setupEntries("", chainID, "", "", "", "", "", "", "https://ca.example.test/bundle.pem", "0x"+hashHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, e := range entries {
+		got[e.name] = string(e.value)
+	}
+	if got["ratls.config.caBundleUrl"] != "https://ca.example.test/bundle.pem" {
+		t.Fatalf("entries = %+v, want the CA bundle URL entry", entries)
+	}
+	if got["ratls.config.caBundleHash"] != hashHex {
+		t.Fatalf("hash entry = %q, want the canonical bare hex %q", got["ratls.config.caBundleHash"], hashHex)
+	}
+	if _, err := setupEntries("", chainID, "", "", "", "", "", "", "https://ca.example.test/bundle.pem", ""); err == nil {
+		t.Error("a URL without its hash: no error, want a refusal")
+	}
+	if _, err := setupEntries("", chainID, "", "", "", "", "", "", "", hashHex); err == nil {
+		t.Error("a hash without its URL: no error, want a refusal")
+	}
+	if _, err := setupEntries("", chainID, "", "", "", "", "", "", "https://ca.example.test/bundle.pem", "abcd"); err == nil {
+		t.Error("a malformed hash: no error, want a refusal")
 	}
 }
 

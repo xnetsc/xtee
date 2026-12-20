@@ -70,6 +70,21 @@ function configEntries() {
     keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.oidcSigningAlg")));
     values.push(ethers.toUtf8Bytes(process.env.OIDC_SIGNING_ALG));
   }
+  // The contract CA bundle is a pair of entries under the same
+  // rules: the URL the bundle's standalone bytes are fetched
+  // from and the SHA-256 of those bytes. They are written
+  // together or not at all: a URL with no hash would make its
+  // server a trust root, and the node refuses a state carrying
+  // only one of them, so this script refuses it first.
+  if (process.env.CA_BUNDLE_URL || process.env.CA_BUNDLE_HASH) {
+    if (!process.env.CA_BUNDLE_URL || !process.env.CA_BUNDLE_HASH) {
+      throw new Error("CA_BUNDLE_URL and CA_BUNDLE_HASH are a pair: supply both or neither");
+    }
+    keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.caBundleUrl")));
+    values.push(ethers.toUtf8Bytes(process.env.CA_BUNDLE_URL));
+    keys.push(ethers.keccak256(ethers.toUtf8Bytes("ratls.config.caBundleHash")));
+    values.push(ethers.toUtf8Bytes(process.env.CA_BUNDLE_HASH));
+  }
   return { keys, values };
 }
 
@@ -92,6 +107,8 @@ const CONFIG_ENTRY_NAMES = [
   "ratls.config.collateralUrl",
   "ratls.config.pccsUrl",
   "ratls.config.oidcSigningAlg",
+  "ratls.config.caBundleUrl",
+  "ratls.config.caBundleHash",
 ];
 
 // envEntries is configEntries without the requirement that the
@@ -109,6 +126,13 @@ function envEntries() {
   if (process.env.COLLATERAL_URL) put("ratls.config.collateralUrl", ethers.toUtf8Bytes(process.env.COLLATERAL_URL));
   if (process.env.PCCS_URL) put("ratls.config.pccsUrl", ethers.toUtf8Bytes(process.env.PCCS_URL));
   if (process.env.OIDC_SIGNING_ALG) put("ratls.config.oidcSigningAlg", ethers.toUtf8Bytes(process.env.OIDC_SIGNING_ALG));
+  if (process.env.CA_BUNDLE_URL || process.env.CA_BUNDLE_HASH) {
+    if (!process.env.CA_BUNDLE_URL || !process.env.CA_BUNDLE_HASH) {
+      throw new Error("CA_BUNDLE_URL and CA_BUNDLE_HASH are a pair: supply both or neither");
+    }
+    put("ratls.config.caBundleUrl", ethers.toUtf8Bytes(process.env.CA_BUNDLE_URL));
+    put("ratls.config.caBundleHash", ethers.toUtf8Bytes(process.env.CA_BUNDLE_HASH));
+  }
   return out;
 }
 
