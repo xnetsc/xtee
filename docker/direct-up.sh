@@ -36,7 +36,10 @@
 #     entry of the .env node list.
 #
 # Everything else follows the same rules as the production flow:
-# the build is the one-command build, the contract is deployed
+# the build is the one-command build (the shell image, the
+# payload set and the tools; nothing is rendered at build time,
+# the instance renders the deployed values in at its start),
+# the contract is deployed
 # and set up with the contract-deploy tool (which writes the
 # chain configuration start back into .env), the setup calls are
 # rendered with the contract-calls tool, and the node is started
@@ -45,7 +48,7 @@
 # image the build produces is run where it was built.
 #
 # The driver's state lives in docker/dist/direct (the work
-# directory): the key, the authority, the rendered setup calls,
+# directory): the key, the authority, the setup calls,
 # the node log and the node's data directory. Rerunning the
 # driver deploys a fresh registry contract; when the deployment
 # changes, the node's data directory is reset, because a node
@@ -133,14 +136,24 @@ env_value() {
   sed -n "s|^$1=||p" .env | head -n 1
 }
 
+# The measurement this driver issues and registers is
+# recorded under the deployment's designated main program
+# (the PROGRAM key of .env), the same name the packaging
+# records it under.
+PROGRAM=$(env_value PROGRAM)
+if [ -z "$PROGRAM" ]; then
+  echo "direct-up: PROGRAM is not set in .env: it names the payload set's designated main program, under which the measurement is recorded" >&2
+  exit 1
+fi
+
 chain_id_now() {
   curl -s -m 3 -X POST -H 'content-type: application/json' \
     --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' \
     "$RPC_HOST/" 2>/dev/null || true
 }
 
-# --- build (first pass: the deployment payload and the tools) --
-echo "direct-up: building (first pass)"
+# --- build (the shell image, the payload set and the tools) --
+echo "direct-up: building"
 bash docker/build.sh
 
 # --- the local chain --------------------------------------------
@@ -252,6 +265,7 @@ CONTRACT_ADDR=$(env_value CONTRACT_ADDR)
 # addresses instead (see the runner selection above).
 set_env REGISTRY_RPC "$RPC_NODE"
 set_env COLLATERAL_URL "$COLLATERAL_NODE"
+cp .env docker/dist/.env
 
 # --- the software quote authority (generated once) ----------------
 AUTHORITY_FRESH=0
@@ -260,7 +274,7 @@ if [ ! -f "$WORK/authority/node-node.json" ]; then
   MEASUREMENT="0x$(openssl rand -hex 32)"
   printf '%s\n' "$MEASUREMENT" > "$WORK/measurement"
   docker/dist/ratls-softauth -out "$WORK/authority" \
-    -measurements "$MEASUREMENT" -names node
+    -measurements "$MEASUREMENT" -names "$PROGRAM"
   AUTHORITY_FRESH=1
   echo "direct-up: generated the software quote authority (measurement $MEASUREMENT)"
 fi
@@ -419,10 +433,6 @@ EOF
   fi
 fi
 
-# --- build (second pass: the deployed values are rendered in) ---
-echo "direct-up: building (second pass, with the deployed contract rendered in)"
-bash docker/build.sh
-
 # --- the setup calls ----------------------------------------------
 . ./.env
 # In the buildah form the node's only NTP server is the
@@ -430,7 +440,7 @@ bash docker/build.sh
 if [ "$DRIVER" = buildah ]; then
   NTP_SERVERS=127.0.0.1
 fi
-printf '{"node": "%s"}\n' "$MEASUREMENT" > "$WORK/measurements.json"
+printf '{"%s": "%s"}\n' "$PROGRAM" "$MEASUREMENT" > "$WORK/measurements.json"
 docker/dist/contract-calls calls \
   --contract-addr "$CONTRACT_ADDR" --chain-id "$CHAIN_ID" \
   --measurements "$WORK/measurements.json" \
@@ -479,6 +489,8 @@ if [ "$DRIVER" = docker ]; then
     --raft-adv "$RAFT_ADV" \
     --data-dir "$ROOT/$WORK/node-data" \
     --port 3000 --name "$RAFT_HOST" \
+    --payload-dir "$ROOT/docker/dist/payload" \
+    --state-dir "$ROOT/$WORK/node-state" \
     --soft-node-file "$ROOT/$WORK/authority/node-node.json" \
     > "$WORK/node.log" 2>&1 &
 else
@@ -486,6 +498,8 @@ else
     --raft-adv "$RAFT_ADV" \
     --data-dir "$ROOT/$WORK/node-data" \
     --port 3000 --name "$RAFT_HOST" \
+    --payload-dir "$ROOT/docker/dist/payload" \
+    --state-dir "$ROOT/$WORK/node-state" \
     --soft-node-file "$ROOT/$WORK/authority/node-node.json" \
     > "$WORK/node.log" 2>&1 &
   echo $! > "$WORK/node.pid"

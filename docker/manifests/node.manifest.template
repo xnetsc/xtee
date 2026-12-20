@@ -52,9 +52,12 @@
 # (RATLS_HOST_PLUGIN_MECHANISM, rendered from the same
 # declaration the deployment build used to produce the
 # library), protected by this manifest.
-# Rendered with gramine-manifest; defines: registry_rpc,
+# Rendered with gramine-manifest; defines: program (the
+# payload set's designated main program, the PROGRAM
+# parameter of the deployment), registry_rpc,
 # contract_addr, chain_id, google_ids, apple_ids, plugin,
-# plugin_deps, plugin_mechanism, tcb_policy, collateral_url, pccs_url, ntp_servers, nodes,
+# plugin_deps, plugin_mechanism, extra_argv (the call's own
+# arguments, appended verbatim to loader.argv), tcb_policy, collateral_url, pccs_url, ntp_servers, nodes,
 # trusted_files (the exact trusted-file entries for this
 # image, generated at build time by
 # docker/gen-trusted-files.py: the entrypoint and the
@@ -72,7 +75,7 @@
 # it, and the node's own quote verification rejects debug
 # enclaves unless the deployment's TCB policy opts in).
 
-libos.entrypoint = "/app/ratls-node"
+libos.entrypoint = "/app/{{ program }}"
 loader.log_level = "error"
 
 # Gramine's flock returns ENOSYS unless this is set, and bbolt
@@ -81,7 +84,7 @@ loader.log_level = "error"
 sys.experimental__enable_flock = true
 
 loader.argv = [
-  "ratls-node",
+  "{{ program }}",
   "-raft-addr", "0.0.0.0:4002",
   "-ratls",
   "-ratls-registry-rpc", "{{ registry_rpc }}",
@@ -95,7 +98,7 @@ loader.argv = [
   "-ratls-soft-node-file", "/app/node.json",
 {% endif %}
   "/data/db",
-]
+{{ extra_argv }}]
 
 loader.env.HOME = "/data"
 # The one per-node value, taken from the host (container)

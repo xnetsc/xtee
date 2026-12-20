@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the host form's single-file deliverable,
-# deploy/host/ratls-node-host.sh, from its parts:
+# deploy/host/xtee.sh, from its parts:
 #
 #   deploy/host/single/glue.sh        the orchestration (the
 #                                     header, the kernel
@@ -13,7 +13,8 @@
 #                                     @@CONTENT:<id>@@ line
 #                                     per embedded file
 #   deploy/kernel/update-kernel.sh    embedded as: update-kernel
-#   deploy/host/ratls-node-host       embedded as: entry
+#   deploy/host/xtee                  embedded as: entry
+#   deploy/host/xtee-start            embedded as: entry-start
 #   deploy/host/node.manifest.template  embedded as: template
 #   deploy/host/program.manifest.template  embedded as:
 #                                     program-template
@@ -29,7 +30,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 REPO=$PWD
 GLUE=deploy/host/single/glue.sh
-OUT=deploy/host/ratls-node-host.sh
+OUT=deploy/host/xtee.sh
 
 python3 - "$REPO" "$GLUE" "$OUT" <<'PYEOF'
 import sys
@@ -37,7 +38,8 @@ import sys
 repo, glue_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
 parts = {
     "update-kernel": ("deploy/kernel/update-kernel.sh", "RATLS_EOF_UPDATE_KERNEL"),
-    "entry": ("deploy/host/ratls-node-host", "RATLS_EOF_ENTRY"),
+    "entry": ("deploy/host/xtee", "RATLS_EOF_ENTRY"),
+    "entry-start": ("deploy/host/xtee-start", "RATLS_EOF_ENTRY_START"),
     "template": ("deploy/host/node.manifest.template", "RATLS_EOF_TEMPLATE"),
     "program-template": ("deploy/host/program.manifest.template", "RATLS_EOF_PROGRAM_TEMPLATE"),
     "gen-trusted": ("docker/gen-trusted-files.py", "RATLS_EOF_GEN_TRUSTED"),

@@ -1,30 +1,71 @@
 #!/bin/sh
-# Start one embedded-form deployment from the finalized image
-# in this directory, on SGX hardware. The image runs only
-# under gramine-sgx; without SGX devices this script refuses
-# to start it.
+# Start one embedded-form deployment from the framework
+# shell image in this directory, on SGX hardware. The image
+# runs only under gramine-sgx; without SGX devices this
+# script refuses to start it.
 #
-# The enclave's entrypoint is the embedding host program; the
-# framework library it loads is beside it in the image. What
-# the host program does with the network is the host
+# The image is a shell: it carries the framework's entry and
+# start logic and no payload, no rendered manifest and no
+# key. Everything the instance runs with is supplied here:
+#
+#   the payload set     the directory --payload-dir names
+#                       (default: ./payload, the set the
+#                       packaging extracted), mounted at
+#                       /payload; the entrypoint prepares
+#                       the set inside the instance and the
+#                       measurement follows the prepared
+#                       product
+#   the signing key     the file --key-file names (default:
+#                       ./enclave-key.pem; generated once
+#                       when absent, and then kept), mounted
+#                       at the entrypoint's key path
+#   the configuration   PROGRAM, EMBED_LIBRARY, REGISTRY_RPC
+#                       and CONTRACT_ADDR from this command's
+#                       environment (the same channel the
+#                       build took them from), passed into
+#                       the container's environment; the
+#                       entry renders with it inside the
+#                       instance
+#   the framework state a host directory (--state-dir,
+#                       default: ./state), mounted at
+#                       /var/lib/xtee: the prepared record
+#                       and the backups live there, so a
+#                       restarted container with an
+#                       unchanged payload set renders
+#                       nothing and just starts, and the
+#                       measurement is read back from
+#                       state/measurement after the start
+#
+# The enclave's entrypoint is the embedding host program.
+# What the host program does with the network is the host
 # program's own business: this script publishes no ports and
 # joins no container network, because the form carries no
 # listener of its own to publish (the example host program
 # opens none at all).
 #
-# Every value that differs per deployment is a command line
-# parameter of this script. The deployment configuration is
-# baked into the signed manifest at finalize time and covered
-# by the measurement. There is no env file to edit.
-#
 # Usage:
-#   ./start-embed.sh --data-dir DIR [--name NAME]
+#   ./start-embed.sh --data-dir DIR [--name NAME] \
+#       [--payload-dir DIR] [--key-file FILE] [--state-dir DIR]
 #
-#   --data-dir  host directory holding the node's data,
-#               mounted at /data and created when missing; a
-#               relative path is taken relative to this
-#               script's directory (required)
-#   --name      container name (default: ratls-embed)
+#   --data-dir    host directory holding the deployment's
+#                 data, mounted at /data and created when
+#                 missing (required)
+#   --name        container name (default: the deployment's
+#                 PROGRAM value from this command's
+#                 environment)
+#   --payload-dir the payload set's directory (default:
+#                 ./payload next to this script)
+#   --key-file    the enclave signing key file (default:
+#                 ./enclave-key.pem next to this script)
+#   --state-dir   the framework state directory (default:
+#                 ./state next to this script)
+#
+# Swapping the executable needs no image rebuild: replace
+# the payload set's files and run this script again; the
+# entrypoint sees the changed set, backs the old enclave up
+# (on the state volume), renders and signs the new set and
+# runs it, and state/measurement then carries the new
+# measurement.
 #
 # Before the deployment starts, this script runs the bundle's
 # update-kernel.sh on this host: the kernel step. The enclave
@@ -33,7 +74,7 @@
 # replaces it only when the fix is absent. When it has just
 # installed the fixed kernel, the fix is not in effect until
 # the host reboots, so before it stops, this script
-# registers a systemd unit, ratls-embed-autostart.service,
+# registers a systemd unit, $PROGRAM-autostart.service,
 # whose start command is this script with the same
 # arguments this run was given, and enables it; the script
 # then stops there, with the step's reboot demand as its
@@ -51,21 +92,34 @@
 # itself through sudo when needed); the registration runs
 # as root the same way.
 #
-# The image comes from ratls-embed.tar next to this script
+# The image comes from $PROGRAM.tar next to this script
 # when that file is present: its .sha256 is verified first
-# when present too, and the tar is loaded with docker load,
-# so the deployment that starts is exactly the finalized
-# image the tar carries. Nothing is built or derived at start
-# time.
+# when present too, and the tar is loaded with docker load.
+# Nothing is built at start time; the render happens inside
+# the instance, by design.
 set -e
 cd "$(dirname "$0")"
 
 usage() {
-  echo "usage: ./start-embed.sh --data-dir DIR [--name NAME]" >&2
+  echo "usage: ./start-embed.sh --data-dir DIR [--name NAME] [--payload-dir DIR] [--key-file FILE] [--state-dir DIR]" >&2
 }
 
+# The deployment's designated host program names the image,
+# its tar file and the default container name: the value is
+# the PROGRAM parameter of this command's environment, the
+# same channel the build took it from; the fallback is the
+# example host program's name, the value this form's builds
+# use until a deployment names its host program otherwise.
+if [ -z "${PROGRAM:-}" ]; then
+  echo "start-embed: PROGRAM is not set in this command's environment: it names the deployment's designated host program, after which the image and the default container name are named" >&2
+  exit 2
+fi
+
 DATA_DIR=""
-NAME=ratls-embed
+NAME=""
+PAYLOAD_DIR=""
+KEY_FILE=""
+STATE_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --data-dir)
@@ -74,6 +128,15 @@ while [ $# -gt 0 ]; do
     --name)
       [ $# -ge 2 ] || { echo "start-embed: --name needs a value: the container name" >&2; exit 2; }
       NAME=$2; shift 2 ;;
+    --payload-dir)
+      [ $# -ge 2 ] || { echo "start-embed: --payload-dir needs a value: the directory holding the payload set" >&2; exit 2; }
+      PAYLOAD_DIR=$2; shift 2 ;;
+    --key-file)
+      [ $# -ge 2 ] || { echo "start-embed: --key-file needs a value: the enclave signing key file" >&2; exit 2; }
+      KEY_FILE=$2; shift 2 ;;
+    --state-dir)
+      [ $# -ge 2 ] || { echo "start-embed: --state-dir needs a value: the host directory holding the framework state" >&2; exit 2; }
+      STATE_DIR=$2; shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     *) echo "start-embed: unknown argument $1" >&2; usage; exit 2 ;;
@@ -81,6 +144,10 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$DATA_DIR" ] || { echo "start-embed: missing required parameter --data-dir: the host directory holding this node's data (created when missing)" >&2; usage; exit 2; }
+[ -n "$NAME" ] || { echo "start-embed: missing required parameter --name: the container name" >&2; usage; exit 2; }
+[ -n "$PAYLOAD_DIR" ] || { echo "start-embed: missing required parameter --payload-dir: the directory holding the payload set the packaging extracted" >&2; usage; exit 2; }
+[ -n "$KEY_FILE" ] || { echo "start-embed: missing required parameter --key-file: the enclave signing key file" >&2; usage; exit 2; }
+[ -n "$STATE_DIR" ] || { echo "start-embed: missing required parameter --state-dir: the host directory holding the framework state" >&2; usage; exit 2; }
 
 if [ ! -e /dev/sgx_enclave ]; then
   echo "start-embed: /dev/sgx_enclave is not present; the deployment runs only on SGX hardware" >&2
@@ -95,6 +162,28 @@ case "$DATA_DIR" in
   /*) ;;
   *) DATA_DIR="$PWD/$DATA_DIR" ;;
 esac
+case "$PAYLOAD_DIR" in
+  /*) ;;
+  *) PAYLOAD_DIR="$PWD/$PAYLOAD_DIR" ;;
+esac
+case "$KEY_FILE" in
+  /*) ;;
+  *) KEY_FILE="$PWD/$KEY_FILE" ;;
+esac
+case "$STATE_DIR" in
+  /*) ;;
+  *) STATE_DIR="$PWD/$STATE_DIR" ;;
+esac
+
+[ -d "$PAYLOAD_DIR" ] || { echo "start-embed: the payload directory $PAYLOAD_DIR does not exist; the packaging extracts the set into ./payload (or name it with --payload-dir)" >&2; exit 1; }
+[ -f "$PAYLOAD_DIR/$PROGRAM" ] || { echo "start-embed: the payload directory $PAYLOAD_DIR does not carry the host program $PROGRAM the configuration names" >&2; exit 1; }
+
+if [ ! -f "$KEY_FILE" ]; then
+  openssl genrsa -3 -out "$KEY_FILE" 3072 2>/dev/null
+  chmod 600 "$KEY_FILE"
+  echo "start-embed: generated the enclave signing key at $KEY_FILE"
+  echo "start-embed: NOTE: this key defines the signer fingerprint (MRSIGNER) of every manifest signed for this instance. Keep it, back it up, and do not replace it: a different key is a different signer."
+fi
 
 # The boot autostart (see the header): a systemd unit that
 # invokes this script with this run's arguments, registered
@@ -102,7 +191,7 @@ esac
 # this run stops at the step's reboot demand, so the start
 # flow returns on its own after the reboot and after every
 # later one.
-AUTOSTART_UNIT=/etc/systemd/system/ratls-embed-autostart.service
+AUTOSTART_UNIT=/etc/systemd/system/$PROGRAM-autostart.service
 SELF_PATH=$PWD/${0##*/}
 
 # Run a command as root: directly when already root, and
@@ -131,14 +220,14 @@ Requires=docker.service
 
 [Service]
 Type=simple
-ExecStart=$SELF_PATH --data-dir \"$DATA_DIR\" --name \"$NAME\"
+ExecStart=$SELF_PATH --data-dir \"$DATA_DIR\" --name \"$NAME\" --payload-dir \"$PAYLOAD_DIR\" --key-file \"$KEY_FILE\" --state-dir \"$STATE_DIR\"
 
 [Install]
 WantedBy=multi-user.target
 "
   printf '%s' "$unit_text" | run_root tee "$AUTOSTART_UNIT" >/dev/null || return 1
   run_root systemctl daemon-reload || return 1
-  run_root systemctl enable ratls-embed-autostart.service >/dev/null || return 1
+  run_root systemctl enable "$PROGRAM-autostart.service" >/dev/null || return 1
   return 0
 }
 
@@ -148,7 +237,7 @@ WantedBy=multi-user.target
 # stops the start, because the enclave must not run on a
 # kernel the step could not check.
 if [ ! -f update-kernel.sh ]; then
-  echo "start-embed: update-kernel.sh is missing next to this script; the bundle is incomplete (rebuild it with docker/finalize-embed.sh)" >&2
+  echo "start-embed: update-kernel.sh is missing next to this script; the bundle is incomplete (rebuild it with docker/build-embed.sh)" >&2
   exit 1
 fi
 KOUT=$(bash update-kernel.sh 2>&1) && KRC=0 || KRC=$?
@@ -169,7 +258,7 @@ case "$KOUT" in
   boot target, but this host is still RUNNING the unfixed
   kernel, so the deployment is not started in this run.
   Reboot the host. This run has registered the systemd unit
-  ratls-embed-autostart.service, enabled, whose start
+  $PROGRAM-autostart.service, enabled, whose start
   command is this script with the same arguments; after
   the reboot the unit runs it, the kernel step then finds
   the running kernel fixed, and the deployment starts. The
@@ -188,12 +277,12 @@ EOF
   boot target, but this host is still RUNNING the unfixed
   kernel, so the deployment is not started in this run.
   Registering the boot autostart unit
-  ratls-embed-autostart.service FAILED (see the output
+  $PROGRAM-autostart.service FAILED (see the output
   above), so nothing will bring this start flow back on
   its own. Reboot the host, then run this script again by
   hand, with the same arguments:
 
-    $SELF_PATH --data-dir "$DATA_DIR" --name "$NAME"
+    $SELF_PATH --data-dir "$DATA_DIR" --name "$NAME" --payload-dir "$PAYLOAD_DIR" --key-file "$KEY_FILE" --state-dir "$STATE_DIR"
 ====================================================================
 
 EOF
@@ -201,22 +290,30 @@ EOF
     exit 1 ;;
 esac
 
-if [ -f ratls-embed.tar ]; then
-  if [ -f ratls-embed.tar.sha256 ]; then
-    sha256sum -c ratls-embed.tar.sha256 >/dev/null 2>&1 || {
-      echo "start-embed: ratls-embed.tar does not match ratls-embed.tar.sha256; the image file is damaged or was replaced" >&2
+if [ -f "$PROGRAM.tar" ]; then
+  if [ -f "$PROGRAM.tar.sha256" ]; then
+    sha256sum -c "$PROGRAM.tar.sha256" >/dev/null 2>&1 || {
+      echo "start-embed: $PROGRAM.tar does not match $PROGRAM.tar.sha256; the image file is damaged or was replaced" >&2
       exit 1
     }
   fi
-  docker load -i ratls-embed.tar >/dev/null
-elif ! docker image inspect ratls-embed:latest >/dev/null 2>&1; then
-  echo "start-embed: no ratls-embed.tar in this directory and no ratls-embed:latest image is loaded; bring the finalized image file here first" >&2
+  docker load -i "$PROGRAM.tar" >/dev/null
+elif ! docker image inspect "$PROGRAM:latest" >/dev/null 2>&1; then
+  echo "start-embed: no $PROGRAM.tar in this directory and no $PROGRAM:latest image is loaded; bring the shell image file here first" >&2
   exit 1
 fi
 
-mkdir -p "$DATA_DIR"
+mkdir -p "$DATA_DIR" "$STATE_DIR"
 
 exec docker run --rm --name "$NAME" \
   --device /dev/sgx_enclave --device /dev/sgx_provision \
+  -e RATLS_MODE=sgx \
+  -e PROGRAM="${PROGRAM:-}" \
+  -e EMBED_LIBRARY="${EMBED_LIBRARY:-}" \
+  -e REGISTRY_RPC="${REGISTRY_RPC:-}" \
+  -e CONTRACT_ADDR="${CONTRACT_ADDR:-}" \
   -v "$DATA_DIR:/data" \
-  ratls-embed:latest
+  -v "$PAYLOAD_DIR:/payload:ro" \
+  -v "$KEY_FILE:/run/secrets/enclave-key:ro" \
+  -v "$STATE_DIR:/var/lib/xtee" \
+  "$PROGRAM:latest"

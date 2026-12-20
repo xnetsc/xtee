@@ -12,27 +12,28 @@
 #                  be opened from elsewhere.
 #
 # This machine builds nothing. The package carries the
-# finalized node bundle, the deployment tools and payload,
-# the test issuer and app client binaries, the demo page and
-# the Hardhat project files; this script runs them:
+# framework shell image, the payload set, the deployment
+# tools, the test issuer and app client binaries, the demo
+# page and the Hardhat project files; this script runs them:
 #
 #   1. the chain: a Hardhat node (the repository's contracts
 #      project, in a container named ratls-demo-chain,
 #      restarted unless stopped) resident on this machine as
 #      the deployment's contract RPC endpoint. The node's
-#      manifest points at it by its container name, and this
-#      script verifies that address answers from inside the
-#      node network before the node starts.
+#      configuration points at it by its container name, and
+#      this script verifies that address answers from inside
+#      the node network before the node starts.
 #   2. the registry: deployed to that chain with the same
 #      test key the pack stage used, as the account's first
 #      transaction, so it lands at the address recorded in
 #      the package (contract-address.txt); a mismatch stops
-#      the run. The pack stage's setup calls are then
-#      broadcast, registering the production measurement and
-#      the deployment configuration. On a rerun against a
-#      chain that already holds the registry at that address,
-#      both steps are already in the chain's history and are
-#      skipped.
+#      the run. The setup calls are NOT part of this step:
+#      they carry the measurement, which exists only once
+#      the node instance has prepared its payload (step 4),
+#      so they are rendered and broadcast there. On a rerun
+#      against a chain that already holds the registry at
+#      that address, the deployment is already in the
+#      chain's history and is skipped.
 #   3. the demo's own OAuth server: the build's demo-oauth
 #      server in a container named ratls-demo-oauth, on this
 #      machine. Its /authorize is a real authorization page
@@ -45,17 +46,22 @@
 #      configuration. The page is configured with this server
 #      as its OAuth provider; no external provider takes
 #      part anywhere in the flow.
-#   4. the node: started from the delivery bundle's
-#      start-node.sh, a real SGX node in the finalized image
-#      (in-container AESM, baked-in Intel PCS quote endpoint).
-#      start-node.sh first runs the bundle's kernel step on
+#   4. the node: started from the package's start-node.sh,
+#      a real SGX node in the framework shell image (the
+#      payload prepared and signed inside the instance,
+#      in-container AESM, the Intel PCS quote endpoint).
+#      start-node.sh first runs the package's kernel step on
 #      this host; on a machine whose kernel does not yet
 #      carry the SGX race fix, that step installs the fixed
 #      kernel and stops for a reboot, and this script stops
 #      with it, printing the step's reboot demand at once:
 #      reboot the machine and run this same command again,
 #      and the run then proceeds with no further manual
-#      step.
+#      step. Once the node is up, this script reads the
+#      measurement back from the node's framework state,
+#      renders the setup calls with the package's
+#      contract-calls tool and broadcasts them, registering
+#      the measurement and the deployment configuration.
 #   5. the demo page: rendered with this deployment's values
 #      and served by a container named ratls-demo-page.
 #
@@ -68,7 +74,8 @@
 # taken).
 #
 # State lives in run/ inside the package directory: the key,
-# the extracted bundle, the rendered page, the node log and
+# the signing key, the framework state (with the read-back
+# measurement), the rendered page, the node log and
 # the node's data directory. Container logs are read with
 # docker logs under the container names above. Stop the
 # pieces with:
@@ -134,11 +141,11 @@ fi
   echo "demo-run: /dev/sgx_enclave is not present; the demo node runs only on SGX hardware" >&2
   exit 1
 }
-for f in ratls-node-bundle.tar.gz ratls-node-bundle.tar.gz.sha256 \
-         measurements.json contract-calls.json contract-deploy.json \
-         contract-deploy demo-oauth demo-collateral e2e-appclient demo-client.html node-runtime.tar \
+for f in contract-deploy.json \
+         contract-deploy contract-calls demo-oauth demo-collateral e2e-appclient demo-client.html node-runtime.tar \
          contract-address.txt contracts/package.json \
-         contracts/package-lock.json contracts/hardhat.config.js; do
+         contracts/package-lock.json contracts/hardhat.config.js \
+         start-node.sh update-kernel.sh .env; do
   [ -f "$PKG/$f" ] || { echo "demo-run: the package is missing $f; unpack a complete demo package (see docker/demo-pack.sh)" >&2; exit 1; }
 done
 mkdir -p "$WORK"
@@ -153,8 +160,13 @@ printf '%s' "$EXPECTED_ADDR" | grep -Eq '^0x[0-9a-fA-F]{40}$' || {
   echo "demo-run: contract-address.txt does not carry a contract address (read \"$EXPECTED_ADDR\"); the pack stage records the registry address there" >&2
   exit 1
 }
-MEASUREMENT=$(sed -n 's/.*"node": *"\(0x[0-9a-fA-F]*\)".*/\1/p' "$PKG/measurements.json" | head -n 1)
-[ -n "$MEASUREMENT" ] || { echo "demo-run: measurements.json in the package carries no node measurement" >&2; exit 1; }
+# The image and payload files are named after the package's
+# designated main program, read from the packed .env.
+PROGRAM=$(grep '^PROGRAM=' "$PKG/.env" 2>/dev/null | tail -1 | cut -d= -f2-)
+[ -n "$PROGRAM" ] || { echo "demo-run: the package's .env carries no PROGRAM; the pack stage writes the deployment's designated main program there" >&2; exit 1; }
+for f in "$PROGRAM.tar" "$PROGRAM.tar.sha256" "payload/$PROGRAM"; do
+  [ -f "$PKG/$f" ] || { echo "demo-run: the package is missing $f; unpack a complete demo package (see docker/demo-pack.sh)" >&2; exit 1; }
+done
 
 chain_id_now() {
   curl -s -m 3 -X POST -H 'content-type: application/json' \
@@ -242,7 +254,7 @@ CODE=$(curl -s -m 5 -X POST -H 'content-type: application/json' \
   --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getCode\",\"params\":[\"$EXPECTED_ADDR\",\"latest\"]}" \
   "$RPC_HOST/" | sed -n 's/.*"result":"\(0x[0-9a-fA-F]*\)".*/\1/p')
 if [ -n "$CODE" ] && [ "$CODE" != "0x" ]; then
-  echo "demo-run: the registry is already deployed at $EXPECTED_ADDR on this chain; deployment and setup calls are in its history, skipping both"
+  echo "demo-run: the registry is already deployed at $EXPECTED_ADDR on this chain; the deployment is in its history, skipping it"
 else
   printf 'REGISTRY_RPC=%s\nCHAIN_ID=%s\nCONTRACT_ADDR=\n' "$RPC_HOST" "$CHAIN_ID" > "$WORK/deploy.env"
   echo "demo-run: deploying the registry contract to the local chain"
@@ -252,15 +264,10 @@ else
     --key-file "$WORK/key" --env-file "$WORK/deploy.env"
   DEPLOYED_ADDR=$(sed -n 's|^CONTRACT_ADDR=||p' "$WORK/deploy.env" | head -n 1)
   [ "$DEPLOYED_ADDR" = "$EXPECTED_ADDR" ] || {
-    echo "demo-run: the registry deployed at $DEPLOYED_ADDR, not at the $EXPECTED_ADDR the finalized image was built against; the pack stage and this chain disagree (the deployment must be the key's first transaction on a fresh chain)" >&2
+    echo "demo-run: the registry deployed at $DEPLOYED_ADDR, not at the $EXPECTED_ADDR the pack stage recorded; the pack stage and this chain disagree (the deployment must be the key's first transaction on a fresh chain)" >&2
     exit 1
   }
   echo "demo-run: registry deployed at $DEPLOYED_ADDR"
-  echo "demo-run: applying the setup calls (measurement and configuration)"
-  "$PKG/contract-deploy" apply \
-    --rpc "$RPC_HOST" --chain-id "$CHAIN_ID" \
-    --calls "$PKG/contract-calls.json" \
-    --key-file "$WORK/key"
 fi
 
 # --- the demo's OAuth server ---------------------------------------
@@ -289,11 +296,12 @@ while :; do
   sleep 2; waited=$((waited + 2))
 done
 echo "demo-run: OAuth server is up at http://127.0.0.1:$ISSUER_PORT"
-# The issuer baked into the node's manifest at pack time and
-# the issuer this server stamps into its tokens are one
-# value: the public address. Prove they agree before going
-# on: a token whose iss is anything else means the pack was
-# made for a different --public-host than this run. The
+# The issuer the packed configuration renders into the
+# node's manifest and the issuer this server stamps into
+# its tokens are one value: the public address. Prove they
+# agree before going on: a token whose iss is anything else
+# means the pack was made for a different --public-host than
+# this run. The
 # /token endpoint answers the bare JWT as text/plain, the
 # shape its app clients consume (the reference app client
 # takes the response body itself as the token), so the iss
@@ -309,7 +317,7 @@ TOKEN_ISS=$(printf '%s' "$TOKEN_JWT" | docker run --rm -i "$NODE_IMAGE" node -e 
     } catch (e) { console.log(""); }
   });')
 if [ "$TOKEN_ISS" != "http://$PUBLIC_HOST:$ISSUER_PORT" ]; then
-  echo "demo-run: the OAuth server issues tokens with iss \"$TOKEN_ISS\", not the \"http://$PUBLIC_HOST:$ISSUER_PORT\" this run deploys; the pack stage must be run with the same --public-host as this run (the issuer is baked into the signed manifest at pack time)" >&2
+  echo "demo-run: the OAuth server issues tokens with iss \"$TOKEN_ISS\", not the \"http://$PUBLIC_HOST:$ISSUER_PORT\" this run deploys; the pack stage must be run with the same --public-host as this run (the issuer is rendered into the signed manifest from the packed configuration)" >&2
   exit 1
 fi
 echo "demo-run: OAuth tokens carry iss $TOKEN_ISS"
@@ -348,15 +356,15 @@ done
 echo "demo-run: collateral service is up at http://127.0.0.1:$COLLATERAL_PORT (proxying $PCS_URL with browser CORS headers)"
 
 # --- the node -------------------------------------------------------
-rm -rf "$WORK/bundle"
-mkdir -p "$WORK/bundle"
-tar -xzf "$PKG/ratls-node-bundle.tar.gz" -C "$WORK/bundle"
 docker rm -f "$NODE_NAME" >/dev/null 2>&1 || true
-echo "demo-run: starting the SGX node $RAFT_ADV from the delivery bundle"
-nohup "$WORK/bundle/ratls-node-bundle/start-node.sh" \
+echo "demo-run: starting the SGX node $RAFT_ADV from the package's shell image and payload"
+nohup "$PKG/start-node.sh" \
   --raft-adv "$RAFT_ADV" \
   --data-dir "$WORK/node-data" \
   --port "$GATEWAY_PORT" --name "$NODE_NAME" \
+  --payload-dir "$PKG/payload" \
+  --key-file "$WORK/enclave-key.pem" \
+  --state-dir "$WORK/state" \
   > "$WORK/node.log" 2>&1 &
 
 waited=0
@@ -397,6 +405,35 @@ while :; do
   sleep 5; waited=$((waited + 5))
 done
 echo "demo-run: node is serving app clients on port $GATEWAY_PORT"
+
+# --- the setup calls (the measurement exists only now) --------------
+MEASUREMENT=$(cat "$WORK/state/measurement" 2>/dev/null | tr -d ' \t\r\n')
+[ -n "$MEASUREMENT" ] || { echo "demo-run: the node's framework state carries no measurement at $WORK/state/measurement; the instance did not prepare (see $WORK/node.log)" >&2; exit 1; }
+echo "demo-run: the instance prepared measurement $MEASUREMENT"
+if [ -f "$WORK/calls-applied" ] && [ "$(cat "$WORK/calls-applied")" = "$MEASUREMENT" ]; then
+  echo "demo-run: the setup calls for this measurement are already applied on this chain; skipping them"
+else
+  printf '{"%s": "%s"}\n' "$PROGRAM" "$MEASUREMENT" > "$WORK/measurements.json"
+  set -a
+  # shellcheck disable=SC1091
+  . "$PKG/.env"
+  set +a
+  "$PKG/contract-calls" calls \
+    --contract-addr "$EXPECTED_ADDR" --chain-id "$CHAIN_ID" \
+    --measurements "$WORK/measurements.json" \
+    --rpc "$RPC_NODE" --nodes "$NODES" \
+    --tcb-policy "${TCB_POLICY:-}" --ntp-servers "${NTP_SERVERS:-}" \
+    --collateral-url "${COLLATERAL_URL:-}" \
+    --oidc-signing-alg "${OIDC_SIGNING_ALG:-}" \
+    --ca-bundle-url "${CA_BUNDLE_URL:-}" --ca-bundle-hash "${CA_BUNDLE_HASH:-}" \
+    > "$WORK/contract-calls.json"
+  echo "demo-run: applying the setup calls (measurement and configuration)"
+  "$PKG/contract-deploy" apply \
+    --rpc "$RPC_HOST" --chain-id "$CHAIN_ID" \
+    --calls "$WORK/contract-calls.json" \
+    --key-file "$WORK/key"
+  printf '%s\n' "$MEASUREMENT" > "$WORK/calls-applied"
+fi
 
 COLLATERAL_URL="http://$PUBLIC_HOST:$COLLATERAL_PORT/sgx/certification/v4/"
 
@@ -502,7 +539,7 @@ done
 cat <<EOF
 demo-run: the SGX hardware demo is serving.
 
-  node        $RAFT_ADV, container $NODE_NAME (real SGX, finalized image)
+  node        $RAFT_ADV, container $NODE_NAME (real SGX, shell image with the payload prepared in the instance)
   measurement $MEASUREMENT
   gateway     http://$PUBLIC_HOST:$GATEWAY_PORT
   page        http://$PUBLIC_HOST:$PAGE_PORT/demo-client.html

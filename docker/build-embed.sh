@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the embedded form's deployment artifacts into
 # docker/dist-embed/ (EMBED_DIST overrides the directory):
-#   ratls-embed.tar           embedded-form image (docker save format)
-#   ratls-embed.tar.sha256    checksum of the image file
+#   $PROGRAM.tar              embedded-form image (docker save format)
+#   $PROGRAM.tar.sha256       checksum of the image file
 #   start-*.sh                paired start scripts, copied in
 #   update-kernel.sh          the host kernel step, copied from
 #                             deploy/kernel/; start-embed.sh runs it
@@ -16,28 +16,29 @@
 # The build route is declared once, by EMBED_MECHANISM
 # (default capi), and the one declaration drives both sides:
 # this build produces the payload in the named form, staged
-# in the image under the uniform names the manifest template
-# names. On the dynamic routes (capi, goplugin) the payload
-# is the pair: /app/embed-host and /app/ratls-embed.so beside
-# it. On the import route the payload is the one host binary
-# /app/embed-host alone: that host imports the framework
+# in the image under the names the deployment's parameters
+# give it. The host program is named by PROGRAM (below); on
+# the dynamic routes (capi, goplugin) the payload is the
+# pair: that program and the framework library EMBED_LIBRARY
+# names beside it. On the import route the payload is the
+# one host binary alone: that host imports the framework
 # package in its own source (examples/embed-host/importgo),
-# so there is no library file, and the manifest renders
-# with no library named.
+# so there is no library file, EMBED_LIBRARY is empty, and
+# the manifest renders with no library named.
 #
-# This build does not sign the manifest and produces no
-# measurement: the contract parameters in .env are
-# placeholders until the deployment's values are known.
-# Signing, the measurement and the final image are produced
-# by docker/finalize-embed.sh, which reruns this script with
-# FINALIZE=1 once the real contract address and RPC endpoint
-# are written into .env. Only a FINALIZE=1 run additionally
-# produces:
-#   measurements.json         this form's one MRENCLAVE
-#   *.manifest.sgx, *.sig     signed SGX manifest used for the measurement
-#   enclave-key.pem           enclave signing key generated on first
-#                             finalize (production: replace with your
-#                             own key and finalize again)
+# This build signs nothing and produces no measurement. The
+# embed image is the framework shell alone (the preparation
+# entry, the start logic, the template, the generator): the
+# program set is supplied inside the container instance and
+# rendered and signed there, so the measurement follows the
+# prepared product of the instance and is read back from its
+# state volume once it runs (see docker/start-embed.sh and
+# the README). What this build produces besides the image is
+# the payload set the build compiled (dist-embed/payload/:
+# the host program and, on the dynamic routes, the framework
+# library). The enclave signing key is the operator's: it is
+# mounted into the instance at start time and never enters
+# this build.
 #
 # The build is driven through Docker (docker buildx over the
 # Dockerfile) when a Docker daemon answers; where none does
@@ -50,17 +51,34 @@
 # the build machine needs no Go toolchain and no pre-fetched
 # artifacts.
 #
-# Deployment configuration is baked into the manifest at
-# build time. Values come from .env in the repository root
-# when it exists, or from the environment:
+# Deployment configuration is not baked into anything at
+# build time: it reaches the instance in its environment at
+# start time and the entry renders with it there. Values come
+# from .env in the repository root when it exists, or from
+# the environment:
 #   CONTRACT_ADDR   registry contract address
 #   REGISTRY_RPC    chain RPC endpoint written into the manifest
 #
 # One command from a fresh clone:  bash docker/build-embed.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-DIST=${EMBED_DIST:-docker/dist-embed}
+if [ -z "${EMBED_DIST:-}" ]; then
+  echo "build-embed.sh: EMBED_DIST is not set in the caller's environment; it names the output directory and has no default" >&2
+  exit 1
+fi
+DIST=$EMBED_DIST
 mkdir -p "$DIST"
+
+# PROGRAM and EMBED_LIBRARY are this form's own parameters
+# and are taken from the build command's environment, never
+# from .env: the .env in the repository root is shared with
+# the combined node's packaging, whose PROGRAM key names
+# that form's program. The caller's values are captured
+# before .env is sourced so the file cannot override them.
+_CALLER_PROGRAM=${PROGRAM:-}
+_CALLER_EMBED_LIBRARY=${EMBED_LIBRARY:-}
+_CALLER_EMBED_LIBRARY_DECLARED=0
+[ -n "${EMBED_LIBRARY+x}" ] && _CALLER_EMBED_LIBRARY_DECLARED=1
 
 if [ -f .env ]; then
   set -a
@@ -69,15 +87,36 @@ if [ -f .env ]; then
   set +a
 fi
 
-CONTRACT_ADDR=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
-REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
+for _req in CONTRACT_ADDR REGISTRY_RPC GRAMINE_RELEASE_REPO; do
+  if [ -z "${!_req:-}" ]; then
+    echo "build-embed.sh: $_req is not set (in .env or the caller's environment); it is a parameter of the build and has no default" >&2
+    exit 1
+  fi
+done
+CONTRACT_ADDR=$CONTRACT_ADDR
+REGISTRY_RPC=$REGISTRY_RPC
+
+# The payload set's designated main program for this form is
+# the embedding host program. Its name is the PROGRAM
+# parameter of this build (the build command's environment);
+# there is no default: an unset PROGRAM fails below, by
+# name.
+if [ -z "$_CALLER_PROGRAM" ]; then
+  echo "error: PROGRAM is not set in the build command's environment: it names this form's payload set's designated main program (the embedding host program's file name)" >&2
+  exit 1
+fi
+PROGRAM=$_CALLER_PROGRAM
 
 # The build route is declared once, by EMBED_MECHANISM
 # (default capi), and the one declaration drives both sides:
 # this build produces the packaged payload in the named
 # form, and the image's entrypoint and manifest are built
 # around that same payload.
-EMBED_MECHANISM=${EMBED_MECHANISM:-capi}
+if [ -z "${EMBED_MECHANISM:-}" ]; then
+  echo "build-embed.sh: EMBED_MECHANISM is not set in the caller's environment; it names the embedded route (capi, goplugin or import) and has no default" >&2
+  exit 1
+fi
+EMBED_MECHANISM=$EMBED_MECHANISM
 case "$EMBED_MECHANISM" in
   capi|goplugin|import) ;;
   *)
@@ -86,6 +125,19 @@ case "$EMBED_MECHANISM" in
     ;;
 esac
 echo "embedded form build route: $EMBED_MECHANISM"
+
+# The framework library's file name is the EMBED_LIBRARY
+# parameter of this build, and it must be declared: the
+# library's file name on the dynamic routes, empty on the
+# import route, where no library exists. There is no
+# default: an undeclared EMBED_LIBRARY fails here, by name.
+# The Dockerfile checks the declaration against the route
+# and fails by name on a mismatch.
+if [ "$_CALLER_EMBED_LIBRARY_DECLARED" != "1" ]; then
+  echo "error: EMBED_LIBRARY is not declared in the build command's environment: declare it as the framework library's file name (dynamic routes) or as empty (the import route, which produces no library)" >&2
+  exit 1
+fi
+EMBED_LIBRARY=$_CALLER_EMBED_LIBRARY
 
 # The image builder: Docker when a daemon answers (Docker is
 # the one machine-level prerequisite of the build), buildah
@@ -110,11 +162,9 @@ build_target() {
   local target=$1 tag=$2
   if [ "$DRIVER" = docker ]; then
     docker buildx build --network host -f docker/Dockerfile.embed \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" -t "$tag" --load .
   else
     $B bud --isolation chroot --network host -f docker/Dockerfile.embed \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" -t "$tag" . >&2
   fi
 }
@@ -159,12 +209,10 @@ extract_stage() {
   tmp=$(mktemp -d)
   if [ "$DRIVER" = docker ]; then
     docker buildx build --network host -f docker/Dockerfile.embed \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" \
       --output "type=local,dest=$tmp" .
   else
     $B bud --isolation chroot --network host -f docker/Dockerfile.embed \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" -t "$tag" . >&2 || return 1
     cid=$($B from "$tag") || return 1
     mnt=$($B mount "$cid") || { $B rm "$cid" >/dev/null 2>&1 || true; return 1; }
@@ -197,7 +245,7 @@ extract_stage() {
 GRAMINE_IDENTITY=$(sh gramine-patches/asset-identity.sh)
 GRAMINE_TAG=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^tag=//p')
 GRAMINE_ASSET=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^asset=//p')
-GRAMINE_REPO=${GRAMINE_RELEASE_REPO:-xnetsc/xtee}
+GRAMINE_REPO=$GRAMINE_RELEASE_REPO
 GRAMINE_URL="https://github.com/$GRAMINE_REPO/releases/download/$GRAMINE_TAG/$GRAMINE_ASSET"
 GRAMINE_CACHE=docker/.gramine-cache
 GRAMINE_TMP=$(mktemp -d)
@@ -227,20 +275,9 @@ tar --no-same-owner -xzf "$GRAMINE_TMP/$GRAMINE_ASSET" -C docker/.gramine
 rm -rf "$GRAMINE_TMP"
 echo "patched Gramine: staged release $GRAMINE_TAG ($GRAMINE_ASSET, checksum verified)"
 
-SECRET_FLAGS=()
-if [ "${FINALIZE:-0}" = "1" ]; then
-  if [ ! -f "$DIST/enclave-key.pem" ]; then
-    openssl genrsa -3 -out "$DIST/enclave-key.pem" 3072 2>/dev/null
-    echo "generated $DIST/enclave-key.pem"
-  fi
-  mkdir -p "$DIST/secrets"
-  cp "$DIST/enclave-key.pem" "$DIST/secrets/enclave_key"
-  SECRET_FLAGS=(--secret id=enclave_key,src="$DIST/secrets/enclave_key")
-fi
-ARGS=(--build-arg FINALIZE="${FINALIZE:-0}"
-      --build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
-      --build-arg REGISTRY_RPC="$REGISTRY_RPC"
-      --build-arg EMBED_MECHANISM="$EMBED_MECHANISM")
+ARGS=(--build-arg EMBED_MECHANISM="$EMBED_MECHANISM"
+      --build-arg PROGRAM="$PROGRAM"
+      --build-arg EMBED_LIBRARY="$EMBED_LIBRARY")
 
 # Stage the host CA bundle so the image build can verify TLS
 # through the host's egress proxy. The staged inputs (the CA
@@ -250,66 +287,29 @@ mkdir -p docker/.ca
 cp /etc/ssl/certs/ca-certificates.crt docker/.ca/ca-certificates.crt
 trap 'rm -rf docker/.ca docker/.gramine' EXIT
 
-build_target embed ratls-embed:latest
-if [ "${FINALIZE:-0}" = "1" ]; then
-  # A finalize promises a signed image, and the promise is
-  # verified against the built image itself, never assumed
-  # from the build having run: the embed stage's signing step
-  # is a no-op layer in an unsigned build (no key is mounted),
-  # and a later finalize whose other inputs are unchanged can
-  # be served that unsigned layer from the builder cache,
-  # because the mounted key is not part of any cache key.
-  # Extract the signed manifest back out of the image; its
-  # absence fails the build here, before any artifact is
-  # taken from the image. The artifacts block below
-  # additionally compares the extracted manifest byte for byte
-  # with the one this run's artifacts stage signed, so a
-  # stale signing fails too.
-  SIGCHECK_TMP=$(mktemp -d)
-  if ! image_file ratls-embed:latest /app/embed.manifest.sgx "$SIGCHECK_TMP/embed.manifest.sgx"; then
-    echo "error: the finalized embed image does not contain /app/embed.manifest.sgx: the manifest signing step did not run for this image (an unsigned build's cached layer was likely reused; the mounted signing key is not a cache input)." >&2
-    echo "Clear the builder cache (docker buildx prune, or the buildah equivalent) and rerun the finalize; this check fails the build rather than let an unsigned image through." >&2
-    rm -rf "$SIGCHECK_TMP"
-    exit 1
-  fi
-  echo "finalized embed image verified: /app/embed.manifest.sgx is present in the image"
-fi
+build_target embed "$PROGRAM:latest"
 if [ "$DRIVER" = docker ]; then
-  docker save -o "$DIST/ratls-embed.tar" ratls-embed:latest
+  docker save -o "$DIST/$PROGRAM.tar" "$PROGRAM:latest"
 else
-  rm -f "$DIST/ratls-embed.tar"
-  $B push ratls-embed:latest "docker-archive:$DIST/ratls-embed.tar:ratls-embed:latest"
+  rm -f "$DIST/$PROGRAM.tar"
+  $B push "$PROGRAM:latest" "docker-archive:$DIST/$PROGRAM.tar:$PROGRAM:latest"
 fi
-(cd "$DIST" && sha256sum ratls-embed.tar > ratls-embed.tar.sha256)
+(cd "$DIST" && sha256sum "$PROGRAM.tar" > "$PROGRAM.tar.sha256")
 
-if [ "${FINALIZE:-0}" = "1" ]; then
-  stage=$(extract_stage artifacts ratls-embed-artifacts:tmp)
-  cp "$stage/measurements.json" "$DIST/measurements.json"
-  cp "$stage/"*.manifest.sgx "$stage/"*.sig "$DIST/"
-  # The signed manifest inside the image must be the one this
-  # run's artifacts stage signed: the two are produced from
-  # the same rendered manifest and the same key, so any
-  # difference means the image carries a signing from another
-  # state (see the cache hazard at the image check above).
-  if ! cmp -s "$SIGCHECK_TMP/embed.manifest.sgx" "$stage/"*.manifest.sgx; then
-    echo "error: the signed manifest inside the image differs from the one this finalize signed in its artifacts stage: the image carries a stale signing." >&2
-    echo "Clear the builder cache (docker buildx prune, or the buildah equivalent) and rerun the finalize." >&2
-    rm -rf "$SIGCHECK_TMP" "$stage"
-    exit 1
-  fi
-  rm -rf "$SIGCHECK_TMP"
-  echo "finalized embed image verified: its signed manifest matches this run's artifacts"
-  rm -rf "$stage"
-fi
+# The payload set this build produced, extracted for the
+# flows that supply a set to an instance or a host.
+stage=$(extract_stage payload-out "$PROGRAM-payload:tmp")
+rm -rf "$DIST/payload"
+mkdir -p "$DIST/payload"
+cp -a "$stage/." "$DIST/payload/"
+chmod +x "$DIST/payload/$PROGRAM"
+rm -rf "$stage"
+echo "payload set extracted to $DIST/payload ($PROGRAM${EMBED_LIBRARY:+, $EMBED_LIBRARY})"
 
 cp docker/start-embed.sh docker/start-embed-direct.sh "$DIST/"
 cp deploy/kernel/update-kernel.sh "$DIST/"
 chmod +x "$DIST/"start-*.sh "$DIST/update-kernel.sh"
 [ -f .env ] && cp .env "$DIST/.env"
 
-if [ "${FINALIZE:-0}" = "1" ]; then
-  echo "=== measurement ==="
-  cat "$DIST/measurements.json"
-fi
 echo "=== dist ==="
 ls -la "$DIST"

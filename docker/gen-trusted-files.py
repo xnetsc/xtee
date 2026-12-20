@@ -55,11 +55,37 @@
 #
 # Usage:
 #   gen-trusted-files.py --runtime-dir DIR --app-dir DIR \
-#       [--ca-bundle PATH] [--extra PATH ...]
+#       --program NAME [--ca-bundle PATH] [--extra PATH ...]
+#   gen-trusted-files.py --runtime-dir DIR --app-dir DIR \
+#       --plugin-deps NAME
+#
+# --program is required and names the payload set's one
+# designated main program (its basename inside --app-dir):
+# the designation comes from the caller's parameter channel
+# (the PROGRAM key of the deployment configuration), never
+# from a default here, and a set whose designated main is
+# absent fails the build, naming the file.
 #
 # --ca-bundle is required by the node's callers and by the
 # host entry's run verb alike; it is optional only in form,
 # for a caller with no bundle to pin.
+#
+# The --plugin-deps mode prints, for the one packaged library
+# it names, the dependency libraries the host must load before
+# that library itself: the library's transitive DT_NEEDED
+# closure, restricted to the copies packaged in the app
+# directory. Those are the libraries the enclave's loader
+# cannot find on its own (it does not search the app directory
+# for a DT_NEEDED name), so the host loads them by path first
+# and the library's needs resolve against them. A name that
+# resolves only in the runtime directory is found by the
+# loader itself and is not printed; a name that resolves
+# nowhere fails, as in the trusted-set walk. The output is one
+# comma-separated line of basenames, each dependency before
+# the library that needs it. A library merely present in the
+# app directory is not a dependency and is never printed:
+# presence is not dependence, and loading such a library
+# would start whatever it carries inside the enclave.
 #
 # Only the Python standard library is used, so the script runs in
 # the packaging image, which carries python3 for Gramine's own
@@ -134,14 +160,20 @@ def main():
     ap.add_argument("--runtime-dir", required=True,
                     help="image path of Gramine's runtime directory "
                          "(mounted at /lib in the enclave)")
-    ap.add_argument("--app-dir", default="/app",
-                    help="directory holding the shipped programs")
-    ap.add_argument("--program", default="ratls-node",
-                    help="the entrypoint program the manifest runs "
-                         "(default: ratls-node); the only executable "
-                         "root, alongside the shared libraries "
-                         "packaged in the app directory")
-    ap.add_argument("--extra", action="append", default=[],
+    ap.add_argument("--app-dir", required=True,
+                    help="directory holding the shipped programs; "
+                         "a parameter of the render, with no "
+                         "default")
+    ap.add_argument("--program", default=None,
+                    help="the payload set's designated main program "
+                         "(its basename inside --app-dir): the only "
+                         "executable root, alongside the shared "
+                         "libraries packaged in the app directory. "
+                         "Required by the trusted-set mode: the "
+                         "designation is a parameter of the "
+                         "deployment, and a set without its "
+                         "designated main fails the build")
+    ap.add_argument("--extra", action="append", default=None,
                     help="extra file to trust (repeatable); only for "
                          "files a diagnostic run measured the "
                          "runtime opening beyond the closure")
@@ -155,7 +187,28 @@ def main():
                          "bundle, the host entry's run verb names "
                          "the bundle file it assembled for the "
                          "launch")
+    ap.add_argument("--plugin-deps", default=None,
+                    help="print the named packaged library's own "
+                         "dependency closure inside the app "
+                         "directory (one comma-separated line of "
+                         "basenames, dependencies first) instead "
+                         "of the trusted set; see the header")
     args = ap.parse_args()
+
+    if args.plugin_deps is None:
+        # The trusted-set mode's parameters, required by name:
+        # they are parameters of the deployment, and a call
+        # without them has no set to compute.
+        if args.program is None:
+            print("gen-trusted-files: --program is required for "
+                  "the trusted set; it names the payload set's "
+                  "designated main program", file=sys.stderr)
+            return 1
+        if args.ca_bundle is None:
+            print("gen-trusted-files: --ca-bundle is required for "
+                  "the trusted set; it names the CA root bundle "
+                  "the set pins", file=sys.stderr)
+            return 1
 
     app_dir = args.app_dir
     # The roots: the one entrypoint program the manifest runs,
@@ -166,19 +219,26 @@ def main():
     # a program nothing executes or loads is not a runtime
     # dependency.
     roots = []
-    program = os.path.join(app_dir, args.program)
-    if os.path.isfile(program):
+    if args.plugin_deps is None:
+        program = os.path.join(app_dir, args.program)
+        if not os.path.isfile(program):
+            print("gen-trusted-files: the designated main program %s "
+                  "does not exist in %s; the payload set must carry the "
+                  "main program its parameter channel designates "
+                  "(PROGRAM=%s)" % (program, app_dir, args.program),
+                  file=sys.stderr)
+            return 1
         roots.append(program)
-    for name in sorted(os.listdir(app_dir)):
-        path = os.path.join(app_dir, name)
-        if not os.path.isfile(path):
-            continue
-        if name.endswith(".so") or ".so." in name:
-            roots.append(path)
-    if not roots:
-        print("gen-trusted-files: no shipped programs found in %s" % app_dir,
-              file=sys.stderr)
-        return 1
+        for name in sorted(os.listdir(app_dir)):
+            path = os.path.join(app_dir, name)
+            if not os.path.isfile(path):
+                continue
+            if name.endswith(".so") or ".so." in name:
+                roots.append(path)
+        if not roots:
+            print("gen-trusted-files: no shipped programs found in %s" % app_dir,
+                  file=sys.stderr)
+            return 1
 
     # Resolution follows the enclave's own loader, and only the
     # resolved copy is included. For a DT_NEEDED name, the
@@ -224,6 +284,47 @@ def main():
                 return cand
         return None
 
+    if args.plugin_deps is not None:
+        plugin_path = os.path.join(app_dir, args.plugin_deps)
+        if not os.path.isfile(plugin_path):
+            print("gen-trusted-files: plugin %s does not exist"
+                  % plugin_path, file=sys.stderr)
+            return 1
+        app_real = os.path.realpath(app_dir)
+        deps = []
+        seen = set()
+
+        def visit(path):
+            needed, _interp = parse_elf(os.path.realpath(path))
+            if needed is None:
+                return
+            for name in needed:
+                hit = resolve_needed(name)
+                if hit is None:
+                    unresolved.append((name, path))
+                    continue
+                if os.path.dirname(os.path.realpath(hit)) != app_real:
+                    # Resolved outside the app directory: the
+                    # enclave's loader finds it on its own paths,
+                    # so the host does not load it as a dependency.
+                    continue
+                base = os.path.basename(hit)
+                if base == args.plugin_deps or base in seen:
+                    continue
+                seen.add(base)
+                visit(hit)
+                deps.append(base)
+
+        visit(plugin_path)
+        if unresolved:
+            for name, requirer in unresolved:
+                print("gen-trusted-files: %s required by %s cannot be "
+                      "resolved to any file in this image" % (name, requirer),
+                      file=sys.stderr)
+            return 1
+        print(",".join(deps))
+        return 0
+
     queue = list(roots)
     for path in roots:
         add(path)
@@ -237,7 +338,7 @@ def main():
                   "roots" % args.ca_bundle, file=sys.stderr)
             return 1
         add(args.ca_bundle)
-    for extra in args.extra:
+    for extra in args.extra or []:
         if not os.path.isfile(extra):
             print("gen-trusted-files: --extra %s does not exist" % extra,
                   file=sys.stderr)

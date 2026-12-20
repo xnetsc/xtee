@@ -2,7 +2,7 @@
 # the framework host gateway in one process, in one enclave).
 # Build from the repository root:
 #
-#   docker build -f docker/Dockerfile --target node -t ratls-node:latest .
+#   docker build -f docker/Dockerfile --target node --build-arg PROGRAM=ratls-node -t ratls-node:latest .
 #
 # docker/build.sh builds everything, including the measurement
 # artifacts and the deployable contract.
@@ -83,9 +83,15 @@ ENV GOPROXY=off GOFLAGS=-mod=mod
 # project is its own module, so its build resolves its own
 # module graph (-mod=mod) against this stage's module cache,
 # the same module mode the host above builds in.
-ARG RATLS_HOST_PLUGIN_MECHANISM=capi
+ARG RATLS_HOST_PLUGIN_MECHANISM
 ARG RATLS_HOST_PLUGIN_SOURCE=
-RUN go build -o /out/ratls-node ./cmd/ratls \
+# The node program's packaged name is the deployment's PROGRAM
+# parameter (the payload set's designated main program); this
+# stage mints it under that name and every later stage takes
+# the name from the same parameter.
+ARG PROGRAM
+ARG PLUGIN_FILE
+RUN go build -o /out/$PROGRAM ./cmd/ratls \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
  && go build -o /out/contract-calls ./tools/contract-calls \
  && go build -o /out/contract-deploy ./tools/contract-deploy \
@@ -100,9 +106,9 @@ RUN go build -o /out/ratls-node ./cmd/ratls \
       if [ ! -d "/src/$RATLS_HOST_PLUGIN_SOURCE" ]; then \
         echo "plugin source directory $RATLS_HOST_PLUGIN_SOURCE (named by RATLS_HOST_PLUGIN_SOURCE) does not exist in the build context" >&2; exit 1; \
       fi; \
-      (cd "/src/$RATLS_HOST_PLUGIN_SOURCE" && GOFLAGS=-mod=mod go build -buildmode=plugin -o /out/business.so .); \
+      (cd "/src/$RATLS_HOST_PLUGIN_SOURCE" && GOFLAGS=-mod=mod go build -buildmode=plugin -o /out/$PLUGIN_FILE .); \
     elif [ "$RATLS_HOST_PLUGIN_MECHANISM" = "capi" ]; then \
-      (cd /src/examples/business-plugin-go && GOFLAGS=-mod=mod go build -buildmode=c-shared -o /out/business.so ./cmd/capi); \
+      (cd /src/examples/business-plugin-go && GOFLAGS=-mod=mod go build -buildmode=c-shared -o /out/$PLUGIN_FILE ./cmd/capi); \
     else \
       echo "unknown RATLS_HOST_PLUGIN_MECHANISM \"$RATLS_HOST_PLUGIN_MECHANISM\" (accepted values: capi, goplugin)" >&2; exit 1; \
     fi
@@ -110,7 +116,7 @@ RUN go build -o /out/ratls-node ./cmd/ratls \
 # The image stage copies the ones named by PLUGIN_DEPS next to the
 # business library, where the loader finds them first.
 RUN mkdir -p /out/deps \
- && (ldd /out/business.so | grep -o '/[^ ]*' | sort -u | while read -r lib; do cp "$lib" /out/deps/ || true; done || true)
+ && (ldd /out/$PLUGIN_FILE | grep -o '/[^ ]*' | sort -u | while read -r lib; do cp "$lib" /out/deps/ || true; done || true)
 
 # ---------------------------------------------------------------------------
 # Contract build: the deployable MeasurementRegistry artifact (ABI + bytecode)
@@ -146,7 +152,7 @@ COPY --from=contracts-build /out/ /
 # docker/build.sh on every build.
 # ---------------------------------------------------------------------------
 FROM go-build AS deploy-gen
-ARG INITIAL_CONFIG_VERSION=0
+ARG INITIAL_CONFIG_VERSION
 COPY --from=contracts-build /out/MeasurementRegistry.json /work/MeasurementRegistry.json
 RUN mkdir -p /out-deploy \
  && /out/contract-calls deploy --artifact /work/MeasurementRegistry.json \
@@ -246,272 +252,63 @@ RUN mkdir -p /etc/apt/keyrings \
 RUN sed -i -E 's|"pccs_url": "[^"]*"|"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"|' /etc/sgx_default_qcnl.conf \
  && grep -q '"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"' /etc/sgx_default_qcnl.conf \
  && cp /etc/sgx_default_qcnl.conf /etc/sgx_default_qpl.conf
-ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
-ARG REGISTRY_RPC=http://127.0.0.1:8545
-ARG CHAIN_ID=31337
-ARG GOOGLE_IDS=
-ARG APPLE_IDS=
-ARG TCB_POLICY=
-ARG COLLATERAL_URL=
-ARG PCCS_URL=
-ARG GOOGLE_JWKS_URL=
-ARG APPLE_JWKS_URL=
-ARG DEMO_IDS=
-ARG DEMO_JWKS_URL=
-ARG DEMO_ISSUER=
-ARG NTP_SERVERS=
-# The deployment's node list, rendered into the manifest as the
-# node's initial local list: the same NODES value the finalize
-# run's setup calls write into the contract. A node uses the
-# local list until the contract's list is adopted; from then on
-# the contract is the list's only source.
-ARG NODES=
-ARG PLUGIN=/app/business.so
-ARG PLUGIN_SHA256=
-ARG PLUGIN_DEPS=
-ARG RATLS_HOST_PLUGIN_MECHANISM=capi
-ARG DEBUG=
-# FINALIZE is 1 only in the finalize run's build (the build
-# scripts pass it from their own FINALIZE flag). The signing
-# step below keys on it: a mounted secret is not part of any
-# cache key, so without this the finalize build could be
-# served the unsigned build's cached signing layer (a no-op
-# without the key) whenever every other input is unchanged.
-ARG FINALIZE=0
-ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC CHAIN_ID=$CHAIN_ID \
-    GOOGLE_IDS=$GOOGLE_IDS APPLE_IDS=$APPLE_IDS PLUGIN=$PLUGIN \
-    TCB_POLICY=$TCB_POLICY COLLATERAL_URL=$COLLATERAL_URL PCCS_URL=$PCCS_URL NTP_SERVERS=$NTP_SERVERS \
-    NODES=$NODES \
-    GOOGLE_JWKS_URL=$GOOGLE_JWKS_URL APPLE_JWKS_URL=$APPLE_JWKS_URL \
-    DEBUG=$DEBUG
-WORKDIR /app
-COPY --from=go-build /out/ratls-node /app/ratls-node
-COPY --from=go-build /out/business.so /app/business.so
-COPY --from=go-build /out/deps /tmp/plugin-deps
-COPY docker/manifests/node.manifest.template /app/node.manifest.template
-COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
-COPY docker/run-node.sh /app/run.sh
-# When PLUGIN_SHA256 is configured, the library packaged here must
-# hash to it; this pins the library between the writing of the
-# configuration and this build. After packaging, the library is
-# protected by the enclave measurement.
-# The dependency libraries named by PLUGIN_DEPS (the ones the
-# enclave does not already provide) are copied next to the
-# business library and added to the manifest's trusted files;
-# dependencies not listed resolve at the enclave's own paths.
-# The deployment's pristine local CA bundle comes from the base
-# image's ca-certificates package. It is staged at the renamed
-# path /app/ca-bundle.local.pem, the name the manifest's
-# trusted files carry and no TLS library searches (the system
-# CA location inside the enclave serves the merged bundle from
-# the encrypted CA directory instead; see the manifest's CA
-# layout note). The trusted-file generator takes it as a named
-# required input, so a build without it fails there, naming
-# the file.
-RUN chmod +x /app/run.sh && mkdir -p /data \
- && cp /etc/ssl/certs/ca-certificates.crt /app/ca-bundle.local.pem \
- && if [ -n "$PLUGIN_SHA256" ]; then \
-      actual=$(sha256sum $PLUGIN | awk '{print $1}'); \
-      if [ "$actual" != "$PLUGIN_SHA256" ]; then \
-        echo "business library hash mismatch: configured PLUGIN_SHA256=$PLUGIN_SHA256, packaged file has $actual" >&2; \
-        exit 1; \
-      fi; \
-    fi \
- && if [ -n "$PLUGIN_DEPS" ]; then \
-      for b in $(echo "$PLUGIN_DEPS" | tr ',' ' '); do \
-        if [ ! -e "/tmp/plugin-deps/$b" ]; then \
-          echo "configured plugin dependency $b was not found among the business library's resolved dependencies; PLUGIN_DEPS may only name libraries the business library actually depends on" >&2; \
-          exit 1; \
-        fi; \
-        cp "/tmp/plugin-deps/$b" "/app/$b"; \
-      done; \
-    fi \
- && python3 /tmp/gen-trusted-files.py \
-      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
-      --app-dir /app \
-      --ca-bundle /app/ca-bundle.local.pem \
-      > /tmp/trusted_files.txt \
- && cp /tmp/trusted_files.txt /app/trusted-files.txt \
- && gramine-manifest \
-      -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
-      -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
-      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dpccs_url=$PCCS_URL -Dntp_servers=$NTP_SERVERS \
-      -Dnodes="$NODES" \
-      -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
-      -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
-      -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
-      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
-      -Darch_libdir=/lib/x86_64-linux-gnu \
-      /app/node.manifest.template /app/node.manifest
-RUN --mount=type=secret,id=enclave_key \
-    if [ "$FINALIZE" = "1" ] && [ ! -f /run/secrets/enclave_key ]; then \
-      echo "finalize build without the enclave key secret" >&2; exit 1; \
-    fi; \
-    if [ -f /run/secrets/enclave_key ]; then \
-      gramine-sgx-sign --manifest /app/node.manifest --key /run/secrets/enclave_key \
-        --output /app/node.manifest.sgx; \
-    fi
+# ---------------------------------------------------------------------------
+# The framework shell. The image carries no payload and no
+# rendered manifest: it carries the framework's two programs
+# (the preparation entry xtee and the start logic
+# xtee-start), the manifest templates and the trusted-file
+# generator, installed at the same layout the host form's
+# preparation installs (/opt/xtee, the two programs linked
+# into PATH). The program set is supplied inside the
+# container instance at /payload (a volume), the signing key
+# at the path SIGN_KEY names (a mounted secret), and the
+# framework state lives on the /var/lib/xtee volume, so the
+# prepared record survives the container's restarts.
+#
+# The entrypoint is the entry's serve verb: it takes its
+# parameters from the container environment (PROGRAM, the
+# bootstrap configuration set, RATLS_RAFT_ADV), prepares the
+# supplied set (or skips: the state volume's prepared record
+# decides), and execs into the start logic's foreground
+# mode. Swapping the executable inside the instance needs
+# no image rebuild: replace the /payload set, restart the
+# container, and the entrypoint renders and signs the new
+# set and runs it; the measurement follows the prepared
+# product and is read back from the state volume.
+# ---------------------------------------------------------------------------
+COPY deploy/host/xtee /opt/xtee/bin/xtee
+COPY deploy/host/xtee-start /opt/xtee/bin/xtee-start
+COPY docker/manifests/node.manifest.template /opt/xtee/lib/node.manifest.template
+COPY deploy/host/program.manifest.template /opt/xtee/lib/program.manifest.template
+COPY docker/gen-trusted-files.py /opt/xtee/lib/gen-trusted-files.py
+RUN chmod 0755 /opt/xtee/bin/xtee /opt/xtee/bin/xtee-start /opt/xtee/lib/gen-trusted-files.py \
+ && ln -sfn /opt/xtee/bin/xtee /usr/local/bin/xtee \
+ && ln -sfn /opt/xtee/bin/xtee-start /usr/local/bin/xtee-start \
+ && mkdir -p /app /data /payload /var/lib/xtee /qcnl
+ENV FORM=node \
+    XTEE_SERVE=1 \
+    CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    ARCH_LIBDIR=/lib/x86_64-linux-gnu \
+    STATE_DIR=/var/lib/xtee \
+    APP_DIR=/app \
+    DATA_DIR=/data \
+    QCNL_DIR=/qcnl \
+    PAYLOAD_DIR=/payload \
+    SIGN_KEY=/run/secrets/enclave-key
 EXPOSE 3000 4002
-ENTRYPOINT ["/app/run.sh"]
+ENTRYPOINT ["/opt/xtee/bin/xtee"]
 
 # ---------------------------------------------------------------------------
-# Plugin load check. The checker is compiled against this image's
-# own libraries, then run in a stage derived from the finished node
-# image, so the check executes with the target image's dynamic
-# loader and system libraries, never with the build host's. The
-# checker repeats the framework host's load sequence for the
-# packaged business library set and audits the set's full
-# dependency closure against the rendered manifest's trusted
-# files. For the goplugin mechanism the load simulation does not
-# apply: a Go plugin can only be loaded by a Go host built with
-# the same toolchain against the same contract source, which no
-# C checker can stand in for (its load is exercised by the host
-# binary itself, and by the test suites), so the packaged plugin
-# gets the trusted closure audit alone (--audit-only), the same
-# audit the entrypoint binary below gets. The same stage also
-# audits the node entrypoint binary: the DT_NEEDED closure of
-# ratls-node against the one manifest's trusted files. Both invocations also require the node's pristine
-# local CA bundle to be present in the image and in the manifest's
-# trusted files (--require-trusted): the bundle is the one
-# trusted file outside every ELF closure, and this is the gate
-# that fails, naming it, when it is missing from either place.
-# docker/build.sh builds this
-# target on every run (plain and finalize alike) and the build
-# fails here, with the loader's or the audit's specific reason,
-# when the packaged set cannot be loaded or any of the programs
-# pulls in a library the manifest does not trust. The checker
-# exists only in this stage; the shipped image (the node target
-# above) never contains it.
+# Payload: the program set this build produced (the main
+# program, the business plugin and the plugin's resolved
+# dependency libraries), exported for the flows that supply
+# a set to an instance or a host (docker/build.sh extracts
+# it into dist/payload/). The set is a build product, not
+# part of the shell image.
 # ---------------------------------------------------------------------------
-FROM gramine-base AS loadcheck-build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
- && rm -rf /var/lib/apt/lists/*
-COPY tools/plugin-loadcheck/main.c /src/main.c
-RUN mkdir -p /out && gcc -O2 -Wall -Wextra -o /out/plugin-loadcheck /src/main.c -ldl
-
-FROM node AS node-loadcheck
-ARG PLUGIN=/app/business.so
-ARG PLUGIN_DEPS=
-ARG RATLS_HOST_PLUGIN_MECHANISM=capi
-COPY --from=loadcheck-build /out/plugin-loadcheck /usr/local/bin/plugin-loadcheck
-RUN if [ "$RATLS_HOST_PLUGIN_MECHANISM" = "goplugin" ]; then \
-      /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
-        --require-trusted /app/ca-bundle.local.pem "$PLUGIN"; \
-    else \
-      set -- $(printf '%s' "$PLUGIN_DEPS" | tr ',' ' '); \
-      /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest \
-        --require-trusted /app/ca-bundle.local.pem "$PLUGIN" "$@"; \
-    fi
-RUN /usr/local/bin/plugin-loadcheck --manifest /app/node.manifest --audit-only \
-      --require-trusted /app/ca-bundle.local.pem /app/ratls-node
-
-# ---------------------------------------------------------------------------
-# Artifacts: the signed SGX manifest and the node's one
-# measurement, plus the deployable contract. Extracted by
-# docker/build.sh.
-# ---------------------------------------------------------------------------
-FROM gramine-base AS artifacts-build
-ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
-ARG REGISTRY_RPC=http://127.0.0.1:8545
-ARG CHAIN_ID=31337
-# NODES is not a manifest input either; the artifacts stage
-# takes it only as the input to the setup-calls rendering
-# below, where it becomes the ratls.config.nodes list the calls
-# write into the contract. It is the one source of the node
-# list for a deployment.
-ARG NODES=
-ARG GOOGLE_IDS=
-ARG APPLE_IDS=
-ARG TCB_POLICY=
-ARG COLLATERAL_URL=
-ARG PCCS_URL=
-ARG OIDC_SIGNING_ALG=
-ARG CA_BUNDLE_URL=
-ARG CA_BUNDLE_HASH=
-ARG GOOGLE_JWKS_URL=
-ARG APPLE_JWKS_URL=
-ARG DEMO_IDS=
-ARG DEMO_JWKS_URL=
-ARG DEMO_ISSUER=
-ARG NTP_SERVERS=
-ARG PLUGIN=/app/business.so
-ARG PLUGIN_SHA256=
-ARG PLUGIN_DEPS=
-ARG RATLS_HOST_PLUGIN_MECHANISM=capi
-ARG DEBUG=
-ENV DEBUG=$DEBUG
-WORKDIR /work
-COPY --from=go-build /out/ratls-node /work/node/ratls-node
-COPY --from=go-build /out/business.so /work/node/business.so
-COPY --from=go-build /out/contract-calls /work/contract-calls
-# The manifest template names the binaries by their runtime paths
-# under /app (see sgx.trusted_files in the template), so the same
-# files must also exist at those paths in this stage, or
-# gramine-manifest cannot hash them when expanding trusted files.
-COPY --from=go-build /out/ratls-node /app/ratls-node
-COPY --from=go-build /out/business.so /app/business.so
-COPY --from=go-build /out/deps /work/node-deps
-COPY docker/manifests/ /work/manifests/
-COPY docker/measure.py /work/measure.py
-COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
-COPY --from=contracts-build /out/MeasurementRegistry.json /work/out/MeasurementRegistry.json
-RUN --mount=type=secret,id=enclave_key mkdir -p /work/out \
- && cp /run/secrets/enclave_key /work/enclave-key.pem \
- && cd /work/node \
- && if [ -n "$PLUGIN_SHA256" ]; then \
-      actual=$(sha256sum /work/node/business.so | awk '{print $1}'); \
-      if [ "$actual" != "$PLUGIN_SHA256" ]; then \
-        echo "business library hash mismatch: configured PLUGIN_SHA256=$PLUGIN_SHA256, packaged file has $actual" >&2; \
-        exit 1; \
-      fi; \
-    fi \
- && if [ -n "$PLUGIN_DEPS" ]; then \
-      for b in $(echo "$PLUGIN_DEPS" | tr ',' ' '); do \
-        if [ ! -e "/work/node-deps/$b" ]; then \
-          echo "configured plugin dependency $b was not found among the business library's resolved dependencies; PLUGIN_DEPS may only name libraries the business library actually depends on" >&2; \
-          exit 1; \
-        fi; \
-        cp "/work/node-deps/$b" "/work/node/$b"; \
-        cp "/work/node-deps/$b" "/app/$b"; \
-      done; \
-    fi \
- && cp /etc/ssl/certs/ca-certificates.crt /app/ca-bundle.local.pem \
- && python3 /tmp/gen-trusted-files.py \
-      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
-      --app-dir /app \
-      --ca-bundle /app/ca-bundle.local.pem \
-      > /tmp/trusted_files.txt \
- && gramine-manifest \
-      -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR -Dchain_id=$CHAIN_ID \
-      -Dgoogle_ids=$GOOGLE_IDS -Dapple_ids=$APPLE_IDS -Dplugin=$PLUGIN \
-      -Dtcb_policy=$TCB_POLICY -Dcollateral_url=$COLLATERAL_URL -Dpccs_url=$PCCS_URL -Dntp_servers=$NTP_SERVERS \
-      -Dnodes="$NODES" \
-      -Dgoogle_jwks_url=$GOOGLE_JWKS_URL -Dapple_jwks_url=$APPLE_JWKS_URL \
-      -Ddemo_ids=$DEMO_IDS -Ddemo_jwks_url=$DEMO_JWKS_URL -Ddemo_issuer=$DEMO_ISSUER \
-      -Dplugin_deps=$PLUGIN_DEPS -Dplugin_mechanism=$RATLS_HOST_PLUGIN_MECHANISM \
-      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
-      -Darch_libdir=/lib/x86_64-linux-gnu \
-      /work/manifests/node.manifest.template node.manifest \
- && gramine-sgx-sign --manifest node.manifest --key /work/enclave-key.pem --output node.manifest.sgx \
- && cp /work/node/node.manifest.sgx /work/node/node.sig /work/out/ \
- && python3 /work/measure.py /work/node/node.sig > /work/out/measurements.json \
- && cat /work/out/measurements.json \
- # The setup calls the operator broadcasts after this finalize
- # (through the contract-deploy tool) are rendered only when the
- # run was given a real contract address; with the placeholder
- # address there is no contract to set up yet, so no calls file
- # is produced at all.
- && if [ "$CONTRACT_ADDR" != "0x0000000000000000000000000000000000000001" ]; then \
-      /work/contract-calls calls \
-        --contract-addr "$CONTRACT_ADDR" --chain-id "$CHAIN_ID" \
-        --measurements /work/out/measurements.json \
-        --rpc "$REGISTRY_RPC" --nodes "$NODES" \
-        --tcb-policy "$TCB_POLICY" --ntp-servers "$NTP_SERVERS" \
-        --collateral-url "$COLLATERAL_URL" --pccs-url "$PCCS_URL" \
-        --oidc-signing-alg "$OIDC_SIGNING_ALG" \
-        --ca-bundle-url "$CA_BUNDLE_URL" --ca-bundle-hash "$CA_BUNDLE_HASH" \
-        > /work/out/contract-calls.json; \
-    fi
-
-FROM scratch AS artifacts
-COPY --from=artifacts-build /work/out/ /
+FROM scratch AS payload-out
+ARG PROGRAM
+ARG PLUGIN_FILE
+COPY --from=go-build /out/$PROGRAM /$PROGRAM
+COPY --from=go-build /out/$PLUGIN_FILE /$PLUGIN_FILE
+COPY --from=go-build /out/deps /deps

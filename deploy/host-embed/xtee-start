@@ -1,0 +1,956 @@
+#!/bin/bash
+# xtee-start -- the framework's start logic, a separate
+# program from the preparation entry (xtee). It reads ONLY
+# the prepared record the entry wrote into the framework
+# state: which form, which target, which main program, which
+# generation. It never renders, never signs, and knows no
+# preparation parameters. Its whole contract:
+#
+#   supervise   own the prepared enclave: start it if it is
+#               not running, follow the prepared record's
+#               generation (a fresh preparation with the old
+#               instance running stops the old before the
+#               new starts; never two at once), apply the
+#               node's PCCS channel, and register the host's
+#               boot autostart (the xtee.service unit runs
+#               this command). Exits on SIGTERM/SIGINT by
+#               stopping its own enclave.
+#   ensure      make sure a supervisor serves the current
+#               prepared generation with its enclave up (or,
+#               for a program target, run to its recorded
+#               completion); spawn the supervisor detached
+#               when none serves, and wait for the start.
+#   stop        stop the supervisor and its enclave.
+#   status      report the prepared set and its processes.
+#   foreground  the container form: run the prepared enclave
+#               in the foreground as this process's child,
+#               output on this process's stdout, exit with
+#               the enclave's exit code. The container's
+#               life is the enclave's life; there is no
+#               supervisor, no claim and no autostart here,
+#               the container runtime owns restarts.
+#   follow      relay the running enclave's log to this
+#               process's stdout, forever; the preparation
+#               entry execs into this mode as its last step,
+#               so a caller (a deployment system's window)
+#               sees one continuous process and the enclave's
+#               output while the enclave's life belongs to
+#               the supervisor alone.
+#   backups     list the backups the preparation preserved.
+#   rollback    restore one backup (the newest when no ID is
+#               given): stop the running instance, put the
+#               backup's payload, artifacts, data area and
+#               records back, and hand it to ensure.
+#
+# Start-time values (the node's advertised raft address, the
+# initial PCCS URL) are read here, from the prepared
+# environment: the configuration file the preparation wrote
+# or the image's environment. They never enter a manifest
+# and are no preparation parameter. No value is defaulted
+# anywhere in this logic.
+set -u
+
+# ---------------------------------------------------------------------------
+# Locations and configuration
+# ---------------------------------------------------------------------------
+case $0 in
+  */*) SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0") ;;
+  *)   SELF_PATH=$(readlink -f "$(command -v "$0" 2>/dev/null)" 2>/dev/null || printf '%s' "$0") ;;
+esac
+
+CONFIG_FILE=/etc/xtee/config.env
+# The prepared environment is the only parameter channel:
+# the configuration file the preparation wrote (read when
+# it exists; its values win), and the process environment
+# for what the file does not set, which in the container
+# form is the image's prepared environment. No value is
+# defaulted anywhere in this logic: a value a step consumes
+# that no channel supplies fails the step, naming the
+# parameter.
+CONFIG_KEYS="RATLS_RAFT_ADV PCCS_URL STATE_DIR APP_DIR DATA_DIR QCNL_DIR"
+declare -A ENV_ENV=()
+for k in $CONFIG_KEYS; do
+  if [ -n "${!k:-}" ]; then ENV_ENV[$k]=${!k}; fi
+done
+if [ -f "$CONFIG_FILE" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+  set +a
+  FILE_KEYS=$(grep -o '^[A-Za-z_][A-Za-z0-9_]*=' "$CONFIG_FILE" | tr -d '=' || true)
+  for k in "${!ENV_ENV[@]}"; do
+    case " $FILE_KEYS " in
+      *" $k "*) ;;
+      *) export "$k=${ENV_ENV[$k]}" ;;
+    esac
+  done
+fi
+
+APP_DIR=${APP_DIR-}
+STATE_DIR=${STATE_DIR-}
+DATA_DIR=${DATA_DIR-}
+QCNL_DIR=${QCNL_DIR-}
+QCNL_CONF=/etc/sgx_default_qcnl.conf
+QPL_CONF=/etc/sgx_default_qpl.conf
+
+RUN_DIR=$STATE_DIR/run
+F_PREPARED=$STATE_DIR/prepared
+F_CONFIG=$STATE_DIR/config.inforce
+F_ENC_PID=$RUN_DIR/enclave.pid
+F_ENC_START=$RUN_DIR/enclave.start
+F_PROG_EXIT=$RUN_DIR/enclave.exit
+F_SERVED=$RUN_DIR/served.generation
+F_SUP_PID=$STATE_DIR/supervisor.pid
+F_SUP_ID=$STATE_DIR/supervisor.id
+F_SUP_START=$STATE_DIR/supervisor.start
+F_CLAIM=$STATE_DIR/claim
+ENC_LOG=$RUN_DIR/enclave.log
+SUP_LOG=$RUN_DIR/supervisor.log
+BACKUPS_DIR=$STATE_DIR/backups
+PROG_DIR=$STATE_DIR/program
+F_ARGS=$STATE_DIR/prepared.args
+F_HASH=$STATE_DIR/payload.hash
+F_MEAS=$STATE_DIR/measurement
+
+START_SETTLE_SECONDS=5
+CHECK_INTERVAL=5
+START_TIMEOUT=180
+BOOT_UNIT=/etc/systemd/system/xtee.service
+
+log() {
+  printf '%s xtee-start: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" >&2
+}
+
+die() {
+  log "error: $*"
+  exit 1
+}
+
+require_params() {
+  local k
+  for k in "$@"; do
+    [ -n "${!k:-}" ] || die "$k is not set: it is a parameter of the prepared environment (the configuration file or the image's environment) and has no default"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Records and process liveness
+# ---------------------------------------------------------------------------
+read_rec() {
+  [ -f "$1" ] && tr -d ' \t\r\n' < "$1" || true
+}
+
+write_rec() {
+  local tmp="$1.tmp.$$"
+  printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
+}
+
+prec_get() {
+  # prec_get <key>: one value from the prepared record.
+  [ -f "$F_PREPARED" ] || return 0
+  sed -n "s/^$1=//p" "$F_PREPARED" | head -n 1
+}
+
+cfg_get() {
+  # cfg_get <key>: one value from the in-force configuration
+  # record (what the prepared render consumed).
+  [ -f "$F_CONFIG" ] || return 0
+  sed -n "s/^$1=//p" "$F_CONFIG" | head -n 1
+}
+
+proc_start() {
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  stat=${stat##*) }
+  set -- $stat
+  printf '%s' "${20:-}"
+}
+
+pid_alive() {
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -n "${2:-}" ]; then
+    [ "$(proc_start "$1")" = "$2" ] || return 1
+  fi
+  return 0
+}
+
+supervisor_alive() {
+  pid_alive "$(read_rec "$F_SUP_PID")" "$(read_rec "$F_SUP_START")"
+}
+
+enclave_alive() {
+  pid_alive "$(read_rec "$F_ENC_PID")" "$(read_rec "$F_ENC_START")"
+}
+
+new_token() {
+  printf '%s.%s.%s' "$(date +%s)" "$$" "${RANDOM:-0}"
+}
+
+copy_tree() {
+  # copy_tree <from> <onto>: copy the source tree's content
+  # over the target (creating it), preserving modes, times
+  # and links.
+  local from=$1 onto=$2
+  [ -d "$from" ] || return 1
+  mkdir -p "$onto"
+  cp -a "$from/." "$onto/" || return 1
+  return 0
+}
+
+restore_tree() {
+  # restore_tree <from> <target>: make the target tree's
+  # regular files exactly the source's (copy over, remove
+  # what the source does not carry).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$onto" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    [ -f "$from/$f" ] || rm -f "$onto/$f"
+  done
+  copy_tree "$from" "$onto"
+}
+
+prepared_or_die() {
+  [ -n "$(prec_get GENERATION)" ] || \
+    die "nothing is prepared in $STATE_DIR; run xtee <program> first (the start logic serves only what a preparation recorded)"
+}
+
+# ---------------------------------------------------------------------------
+# The PCCS control channel and the host AESM service (node
+# target, SGX mode): the node publishes the PCCS URL in force
+# on /qcnl, and the supervisor applies it by rewriting the
+# QCNL configuration and restarting the AESM service; the
+# applied marker is written only once the service is back,
+# and the node waits on the marker. On the host the AESM
+# service is the system's own aesmd service, prepared by the
+# installation; the supervisor restarts it, it does not run a
+# private copy.
+# ---------------------------------------------------------------------------
+QCNL_REQUEST=$QCNL_DIR/pccs_url
+QCNL_APPLIED=$QCNL_DIR/pccs_url.applied
+PCCS_APPLIED=""
+
+qcnl_conf_value() {
+  [ -f "$QCNL_CONF" ] || return 1
+  sed -n 's/.*"pccs_url": "\([^"]*\)".*/\1/p' "$QCNL_CONF" | head -n 1
+}
+
+render_qcnl() {
+  local esc
+  esc=$(printf '%s' "$1" | sed 's/[&|\\]/\\&/g')
+  sed -i -E "s|\"pccs_url\": \"[^\"]*\"|\"pccs_url\": \"$esc\"|" "$QCNL_CONF" "$QPL_CONF"
+}
+
+aesm_socket_wait() {
+  local waited=0
+  while [ ! -S /var/run/aesmd/aesm.socket ]; do
+    waited=$((waited + 1))
+    if [ "$waited" -gt 30 ]; then
+      log "error: the AESM service did not create /var/run/aesmd/aesm.socket within 30 seconds"
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+restart_aesm() {
+  if [ -d /run/systemd/system ]; then
+    systemctl restart aesmd 2>/dev/null || service aesmd restart
+  else
+    service aesmd restart
+  fi
+  aesm_socket_wait
+}
+
+pccs_seed() {
+  mkdir -p "$QCNL_DIR"
+  PCCS_APPLIED=$(qcnl_conf_value || true)
+  if [ -z "$PCCS_APPLIED" ]; then
+    [ -n "${PCCS_URL:-}" ] || die "PCCS_URL is not set and $QCNL_CONF carries no pccs_url: the initial PCCS URL is a parameter of the prepared environment and has no default"
+    PCCS_APPLIED=$PCCS_URL
+  fi
+  if [ -n "${PCCS_URL:-}" ] && [ "$PCCS_URL" != "$PCCS_APPLIED" ]; then
+    if [ -f "$QCNL_CONF" ] && [ -f "$QPL_CONF" ]; then
+      log "applying the configured initial PCCS URL ($PCCS_URL): rewriting the QCNL configuration and restarting the AESM service"
+      render_qcnl "$PCCS_URL"
+      if restart_aesm; then
+        PCCS_APPLIED=$PCCS_URL
+      else
+        log "error: the AESM service did not come back after the initial PCCS URL change; the published channel keeps governing from here"
+      fi
+    else
+      log "error: $QCNL_CONF or $QPL_CONF is missing; run the preparation (xtee.sh) to prepare the QCNL configuration"
+    fi
+  fi
+  printf '%s\n' "$PCCS_APPLIED" > "$QCNL_APPLIED"
+}
+
+pccs_watch_step() {
+  [ -f "$QCNL_REQUEST" ] || return 0
+  local want
+  want=$(head -n 1 "$QCNL_REQUEST" | tr -d ' \t\r\n')
+  [ -n "$want" ] || return 0
+  [ "$want" != "$PCCS_APPLIED" ] || return 0
+  log "applying the PCCS URL the node published ($want): rewriting the QCNL configuration and restarting the AESM service"
+  render_qcnl "$want"
+  if restart_aesm; then
+    PCCS_APPLIED=$want
+    printf '%s\n' "$PCCS_APPLIED" > "$QCNL_APPLIED"
+    log "the AESM service is back on the published PCCS URL ($want)"
+  else
+    log "error: the AESM service did not come back after the PCCS URL change; the published value stays unapplied and the watcher retries"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Enclave start and stop. The enclave is the Gramine loader
+# process for the prepared record's manifest in the run
+# directory; it is started detached in its own session so its
+# process group can be signalled as a unit, and its output
+# goes to the run directory's enclave log, the file the
+# entry's follower relays.
+# ---------------------------------------------------------------------------
+stop_pid_group() {
+  # stop_pid_group <pid> <start>: TERM the process group,
+  # wait, escalate to KILL; succeeds only when gone.
+  local pid=$1 start=${2:-} waited
+  pid_alive "$pid" "$start" || return 0
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  waited=0
+  while [ "$waited" -lt 50 ]; do
+    pid_alive "$pid" "$start" || return 0
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  waited=0
+  while [ "$waited" -lt 25 ]; do
+    pid_alive "$pid" "$start" || return 0
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  pid_alive "$pid" "$start" && return 1
+  return 0
+}
+
+stop_enclave() {
+  local pid start
+  pid=$(read_rec "$F_ENC_PID")
+  start=$(read_rec "$F_ENC_START")
+  [ -n "$pid" ] || return 0
+  if stop_pid_group "$pid" "$start"; then
+    rm -f "$F_ENC_PID" "$F_ENC_START"
+    return 0
+  fi
+  log "error: the recorded enclave process $pid did not exit"
+  return 1
+}
+
+stop_enclave_rec() {
+  # stop_enclave_rec <pid> <start>: stop only if the records
+  # still name this exact process.
+  local pid=$1 start=$2
+  [ "$(read_rec "$F_ENC_PID")" = "$pid" ] || return 0
+  [ "$(read_rec "$F_ENC_START")" = "$start" ] || return 0
+  stop_pid_group "$pid" "$start" || return 1
+  if [ "$(read_rec "$F_ENC_PID")" = "$pid" ]; then
+    rm -f "$F_ENC_PID" "$F_ENC_START"
+  fi
+  return 0
+}
+
+launch_and_record() {
+  # launch_and_record <command...>: run the command detached
+  # in its own session from the run directory, output to the
+  # enclave log, record the process, and settle-check it.
+  # For a program target the command is the exit-recording
+  # wrapper, and an exit 0 inside the settle window is a
+  # completion, not a failure.
+  local target=$1; shift
+  mkdir -p "$RUN_DIR"
+  ( cd "$RUN_DIR" || exit 1
+    exec setsid "$@" >> "$ENC_LOG" 2>&1 ) &
+  local pid=$!
+  write_rec "$F_ENC_PID" "$pid"
+  write_rec "$F_ENC_START" "$(proc_start "$pid")"
+  local waited=0
+  while [ "$waited" -lt "$START_SETTLE_SECONDS" ]; do
+    if ! enclave_alive; then
+      if [ "$target" = "program" ] && [ "$(read_rec "$F_PROG_EXIT")" = "0" ]; then
+        log "the program ran to completion during its first $START_SETTLE_SECONDS seconds (exit 0)"
+        rm -f "$F_ENC_PID" "$F_ENC_START"
+        return 0
+      fi
+      log "error: the enclave exited during its first $START_SETTLE_SECONDS seconds; the last enclave log lines:"
+      tail -n 20 "$ENC_LOG" >&2 2>/dev/null || true
+      rm -f "$F_ENC_PID" "$F_ENC_START"
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  log "the enclave is up (loader pid $pid)"
+  return 0
+}
+
+start_enclave_current() {
+  # start_enclave_current: start the enclave the prepared
+  # record names, in the mode the record carries.
+  local target main mode
+  target=$(prec_get TARGET); main=$(prec_get PROGRAM); mode=$(prec_get MODE)
+  [ -n "$target" ] && [ -n "$main" ] || { log "error: the prepared record is incomplete (target or program missing)"; return 1; }
+  case $target in
+    node)
+      local v
+      for v in REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES; do
+        [ -n "$(cfg_get "$v")" ] || { log "error: $v is not in the prepared configuration ($F_CONFIG); the node cannot start without the configuration its manifest was rendered with"; return 1; }
+      done
+      [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_FILE (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
+      mkdir -p "$DATA_DIR/db" "$DATA_DIR/ca" "$QCNL_DIR" "$RUN_DIR"
+      if [ "$mode" = "direct" ]; then
+        launch_and_record node env RATLS_RAFT_ADV="$RATLS_RAFT_ADV" \
+          gramine-direct "$RUN_DIR/$main.direct"
+      else
+        [ -S /var/run/aesmd/aesm.socket ] || { log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (the preparation enables it)"; return 1; }
+        launch_and_record node env RATLS_RAFT_ADV="$RATLS_RAFT_ADV" \
+          gramine-sgx "$main"
+      fi
+      ;;
+    embed)
+      mkdir -p "$RUN_DIR"
+      if [ "$mode" = "direct" ]; then
+        launch_and_record embed gramine-direct "$RUN_DIR/$main.direct"
+      else
+        [ -S /var/run/aesmd/aesm.socket ] || { log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (the preparation enables it)"; return 1; }
+        launch_and_record embed gramine-sgx "$main"
+      fi
+      ;;
+    program)
+      mkdir -p "$RUN_DIR"
+      rm -f "$F_PROG_EXIT"
+      if [ "$mode" = "direct" ]; then
+        launch_and_record program env ENC_LOG="$ENC_LOG" PROG_EXIT="$F_PROG_EXIT" \
+          bash -c 'gramine-direct "$1" >>"$ENC_LOG" 2>&1; echo $? >"$PROG_EXIT"' _ "$RUN_DIR/$main.direct"
+      else
+        [ -S /var/run/aesmd/aesm.socket ] || { log "error: /var/run/aesmd/aesm.socket is missing; the host AESM service is not running (the preparation enables it)"; return 1; }
+        launch_and_record program env ENC_LOG="$ENC_LOG" PROG_EXIT="$F_PROG_EXIT" \
+          bash -c 'gramine-sgx "$1" >>"$ENC_LOG" 2>&1; echo $? >"$PROG_EXIT"' _ "$main"
+      fi
+      ;;
+    *)
+      log "error: the prepared record names an unknown target $target"
+      return 1
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Boot autostart: the first supervisor to run registers a
+# systemd unit that runs this program's supervise command,
+# so a host reboot brings the start logic (and with it the
+# prepared enclave) back on its own. Registration is the
+# supervisor's own act, at its first launch: the preparation
+# installs no unit and starts no process, and a host that has
+# never served an enclave has nothing to bring back.
+# Idempotent, and best effort by design: a registration
+# failure is logged and the supervisor runs on.
+# ---------------------------------------------------------------------------
+register_boot_autostart() {
+  local unit_content
+  unit_content="[Unit]
+Description=xtee enclave (host form, start logic)
+After=network.target aesmd.service
+Wants=aesmd.service
+
+[Service]
+Type=simple
+ExecStart=$SELF_PATH supervise
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"
+  if [ -f "$BOOT_UNIT" ] && [ "$(cat "$BOOT_UNIT" 2>/dev/null)" = "$unit_content" ] && \
+     [ -L "/etc/systemd/system/multi-user.target.wants/xtee.service" ]; then
+    return 0
+  fi
+  mkdir -p "$(dirname "$BOOT_UNIT")" || { log "boot autostart: cannot create $(dirname "$BOOT_UNIT"); the supervisor runs without a boot registration"; return 0; }
+  printf '%s' "$unit_content" > "$BOOT_UNIT" || { log "boot autostart: cannot write $BOOT_UNIT; the supervisor runs without a boot registration"; return 0; }
+  if command -v systemctl >/dev/null 2>&1 && systemctl enable xtee.service >/dev/null 2>&1; then
+    log "boot autostart registered: $BOOT_UNIT (enabled with systemctl)"
+  else
+    mkdir -p /etc/systemd/system/multi-user.target.wants 2>/dev/null
+    ln -sfn "$BOOT_UNIT" /etc/systemd/system/multi-user.target.wants/xtee.service 2>/dev/null || true
+    log "boot autostart registered: $BOOT_UNIT (enablement laid down as the multi-user.target.wants symlink; systemctl was not usable here)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# The supervisor. It owns the enclave of the prepared record:
+# it follows the record's generation, stops the old before
+# starting the new, relaunches a node or embed enclave that
+# died, and leaves a program target's recorded completion
+# alone. It exits when stopped (SIGTERM/SIGINT) or when the
+# claim record names a newer instance: a superseded
+# supervisor stops its enclave and leaves, it never fights
+# the takeover.
+# ---------------------------------------------------------------------------
+SUP_TOKEN=""
+STOP=0
+OWN_ENC_PID=""
+OWN_ENC_START=""
+
+supervise_pass() {
+  # One reconciliation pass against the prepared record.
+  local gen target served
+  gen=$(prec_get GENERATION)
+  target=$(prec_get TARGET)
+  [ -n "$gen" ] || return 0
+  served=$(read_rec "$F_SERVED")
+  if [ "$gen" != "$served" ]; then
+    if enclave_alive; then
+      log "the prepared record moved to generation $gen; stopping the generation $served enclave before starting the new one"
+      stop_enclave || { log "error: the old enclave did not stop; not starting a second one"; return 1; }
+    fi
+    rm -f "$F_PROG_EXIT"
+    if start_enclave_current; then
+      write_rec "$F_SERVED" "$gen"
+      OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+      OWN_ENC_START=$(read_rec "$F_ENC_START")
+    fi
+    return 0
+  fi
+  if enclave_alive; then
+    OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+    OWN_ENC_START=$(read_rec "$F_ENC_START")
+    return 0
+  fi
+  # The served generation's enclave is not running.
+  case $target in
+    program)
+      if [ -f "$F_PROG_EXIT" ]; then
+        # It ran and its exit is recorded: a completion (0)
+        # stays completed, a failure stays reported; the
+        # supervisor does not relaunch a finished program.
+        return 0
+      fi
+      log "the program enclave of generation $gen is not running and has no exit record; starting it"
+      start_enclave_current || true
+      ;;
+    *)
+      log "the enclave of generation $gen is not running; starting it"
+      start_enclave_current || true
+      ;;
+  esac
+  OWN_ENC_PID=$(read_rec "$F_ENC_PID")
+  OWN_ENC_START=$(read_rec "$F_ENC_START")
+  return 0
+}
+
+cmd_supervise() {
+  local token=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --token) token=$2; shift 2 ;;
+      *) log "error: supervise: unknown argument $1"; exit 2 ;;
+    esac
+  done
+  prepared_or_die
+  mkdir -p "$STATE_DIR" "$RUN_DIR"
+  if [ -z "$token" ]; then
+    token=$(new_token)
+    write_rec "$F_CLAIM" "$token"
+  else
+    local claim
+    claim=$(read_rec "$F_CLAIM")
+    if [ -n "$claim" ] && [ "$claim" != "$token" ]; then
+      log "instance $token was superseded by $claim before it started; exiting"
+      exit 0
+    fi
+    [ -n "$claim" ] || write_rec "$F_CLAIM" "$token"
+  fi
+  SUP_TOKEN=$token
+  write_rec "$F_SUP_PID" "$$"
+  write_rec "$F_SUP_ID" "$token"
+  write_rec "$F_SUP_START" "$(proc_start "$$")"
+  log "supervisor $token running (pid $$), serving prepared generation $(prec_get GENERATION) (target $(prec_get TARGET), main $(prec_get PROGRAM)), state $STATE_DIR"
+  register_boot_autostart
+  if [ "$(prec_get TARGET)" = "node" ] && [ "$(prec_get MODE)" != "direct" ]; then
+    pccs_seed
+  fi
+  trap 'STOP=1' TERM INT
+  while [ "$STOP" = "0" ]; do
+    if [ "$(read_rec "$F_CLAIM")" != "$token" ]; then
+      log "the claim record names a newer instance; this supervisor exits"
+      break
+    fi
+    supervise_pass || log "the reconciliation pass failed; retrying next cycle"
+    if [ "$(prec_get TARGET)" = "node" ] && [ "$(prec_get MODE)" != "direct" ]; then
+      pccs_watch_step || true
+    fi
+    local slept=0
+    while [ "$STOP" = "0" ] && [ "$slept" -lt "$CHECK_INTERVAL" ]; do
+      [ "$(read_rec "$F_CLAIM")" != "$token" ] && break
+      sleep 1
+      slept=$((slept + 1))
+    done
+  done
+  trap - TERM INT
+  # Exit path: stop the enclave this supervisor itself owns
+  # (the one it started or confirmed; a successor may already
+  # have relaunched one of its own, which is not ours to
+  # stop), and clear only our own records.
+  local enc_pid enc_start
+  enc_pid=${OWN_ENC_PID:-}
+  enc_start=${OWN_ENC_START:-}
+  if [ -z "$enc_pid" ]; then
+    enc_pid=$(read_rec "$F_ENC_PID")
+    enc_start=$(read_rec "$F_ENC_START")
+  fi
+  if [ -n "$enc_pid" ]; then
+    stop_enclave_rec "$enc_pid" "$enc_start" || \
+      log "error: the enclave process $enc_pid did not exit during supervisor shutdown"
+  fi
+  if [ "$(read_rec "$F_SUP_ID")" = "$token" ]; then
+    rm -f "$F_SUP_PID" "$F_SUP_ID" "$F_SUP_START"
+  fi
+  if [ "$(read_rec "$F_CLAIM")" = "$token" ]; then
+    rm -f "$F_CLAIM"
+  fi
+  log "supervisor $token exited"
+}
+
+# ---------------------------------------------------------------------------
+# ensure, stop, status
+# ---------------------------------------------------------------------------
+serving_current() {
+  # serving_current: the supervisor is alive, serves the
+  # prepared generation, and its enclave is up (or, for a
+  # program target, has run to a recorded exit 0).
+  supervisor_alive || return 1
+  [ "$(read_rec "$F_SERVED")" = "$(prec_get GENERATION)" ] || return 1
+  if enclave_alive; then return 0; fi
+  [ "$(prec_get TARGET)" = "program" ] && [ "$(read_rec "$F_PROG_EXIT")" = "0" ]
+}
+
+cmd_ensure() {
+  prepared_or_die
+  if serving_current; then
+    log "the prepared generation $(prec_get GENERATION) is already served and its enclave is up; nothing to start"
+    return 0
+  fi
+  if [ "$(prec_get TARGET)" = "program" ] && [ "$(read_rec "$F_PROG_EXIT")" = "0" ] && \
+     [ "$(read_rec "$F_SERVED")" = "$(prec_get GENERATION)" ]; then
+    log "the program of generation $(prec_get GENERATION) already ran to completion (exit 0)"
+    return 0
+  fi
+  local token waited=0
+  if ! supervisor_alive; then
+    token=$(new_token)
+    write_rec "$F_CLAIM" "$token"
+    mkdir -p "$RUN_DIR"
+    setsid nohup "$SELF_PATH" supervise --token "$token" >> "$SUP_LOG" 2>&1 &
+    log "spawned the supervisor ($token); waiting for generation $(prec_get GENERATION) to serve"
+  else
+    token=$(read_rec "$F_SUP_ID")
+    log "a supervisor is alive but not yet serving generation $(prec_get GENERATION); waiting for it to cycle"
+  fi
+  while [ "$waited" -lt "$START_TIMEOUT" ]; do
+    if serving_current; then
+      if [ "$(prec_get TARGET)" = "program" ] && ! enclave_alive; then
+        log "the program ran to completion; measurement $(prec_get MEASUREMENT)"
+      else
+        log "the enclave is up; measurement $(prec_get MEASUREMENT) (generation $(prec_get GENERATION))"
+      fi
+      return 0
+    fi
+    if [ "$(read_rec "$F_SUP_ID")" = "$token" ] && ! supervisor_alive; then
+      log "error: the supervisor exited before the enclave came up; the supervisor log tail:"
+      tail -n 20 "$SUP_LOG" >&2 2>/dev/null || true
+      return 1
+    fi
+    if [ "$(prec_get TARGET)" = "program" ] && [ -n "$(read_rec "$F_PROG_EXIT")" ] && \
+       [ "$(read_rec "$F_PROG_EXIT")" != "0" ] && [ "$(read_rec "$F_SERVED")" = "$(prec_get GENERATION)" ]; then
+      log "error: the program exited with code $(read_rec "$F_PROG_EXIT"); the enclave log tail:"
+      tail -n 20 "$ENC_LOG" >&2 2>/dev/null || true
+      return 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  log "error: the enclave did not come up within $START_TIMEOUT seconds; the supervisor keeps reconciling in the background (see $SUP_LOG and $ENC_LOG)"
+  return 1
+}
+
+cmd_stop() {
+  local sup sup_start waited=0
+  sup=$(read_rec "$F_SUP_PID"); sup_start=$(read_rec "$F_SUP_START")
+  if pid_alive "$sup" "$sup_start"; then
+    kill -TERM "$sup" 2>/dev/null || true
+    while [ "$waited" -lt 100 ]; do
+      pid_alive "$sup" "$sup_start" || break
+      sleep 0.2
+      waited=$((waited + 1))
+    done
+    if pid_alive "$sup" "$sup_start"; then
+      log "error: the supervisor $sup did not exit; stopping the enclave directly"
+    else
+      log "the supervisor stopped"
+    fi
+  fi
+  if enclave_alive; then
+    stop_enclave || { log "error: the enclave did not stop"; return 1; }
+    log "the enclave stopped"
+  fi
+  if [ "$(read_rec "$F_SUP_PID")" = "$sup" ] && ! pid_alive "$sup" "$sup_start"; then
+    rm -f "$F_SUP_PID" "$F_SUP_ID" "$F_SUP_START" "$F_CLAIM"
+  fi
+  return 0
+}
+
+cmd_status() {
+  printf 'form:        %s\n' "$(prec_get FORM)"
+  printf 'target:      %s\n' "$(prec_get TARGET)"
+  printf 'program:     %s\n' "$(prec_get PROGRAM)"
+  printf 'generation:  %s (served: %s)\n' "$(prec_get GENERATION)" "$(read_rec "$F_SERVED")"
+  printf 'measurement: %s\n' "$(prec_get MEASUREMENT)"
+  if supervisor_alive; then
+    printf 'supervisor:  running (pid %s)\n' "$(read_rec "$F_SUP_PID")"
+  else
+    printf 'supervisor:  not running\n'
+  fi
+  if enclave_alive; then
+    printf 'enclave:     running (pid %s)\n' "$(read_rec "$F_ENC_PID")"
+    return 0
+  fi
+  if [ "$(prec_get TARGET)" = "program" ] && [ "$(read_rec "$F_PROG_EXIT")" = "0" ]; then
+    printf 'enclave:     completed (exit 0)\n'
+    return 0
+  fi
+  printf 'enclave:     not running\n'
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# foreground: the container form. The prepared enclave runs
+# as this process's child, its output on this process's
+# stdout; signals are forwarded, and this process exits with
+# the enclave's exit code. For the node target the in-container
+# AESM service and the PCCS watcher run alongside, as the
+# container entrypoint has always run them: the node
+# publishes the PCCS URL in force on /qcnl, the watcher
+# applies it by rewriting the QCNL configuration and
+# restarting the AESM service, and the applied marker is
+# written only once the service is back.
+# ---------------------------------------------------------------------------
+AESM_PID=""
+FG_CHILD=""
+
+fg_start_aesm() {
+  if [ -S /var/run/aesmd/aesm.socket ]; then return 0; fi
+  mkdir -p /var/run/aesmd /var/opt/aesmd
+  if [ -x /opt/intel/sgx-aesm-service/aesm/aesm_service ]; then
+    ( cd /opt/intel/sgx-aesm-service/aesm && NAME=aesm_service AESM_PATH=/opt/intel/sgx-aesm-service/aesm LD_LIBRARY_PATH=/opt/intel/sgx-aesm-service/aesm exec ./aesm_service --no-daemon ) >/dev/null 2>&1 &
+    AESM_PID=$!
+  elif command -v aesm_service >/dev/null 2>&1; then
+    aesm_service --no-daemon >/dev/null 2>&1 &
+    AESM_PID=$!
+  else
+    log "error: no AESM service found in this container (looked for /opt/intel/sgx-aesm-service/aesm/aesm_service); the enclave cannot attest"
+    return 1
+  fi
+  aesm_socket_wait
+}
+
+fg_restart_aesm() {
+  if [ -n "$AESM_PID" ]; then
+    kill "$AESM_PID" 2>/dev/null || true
+    wait "$AESM_PID" 2>/dev/null || true
+    AESM_PID=""
+  fi
+  rm -f /var/run/aesmd/aesm.socket
+  fg_start_aesm
+}
+
+fg_pccs_watch() {
+  # The watcher loop, backgrounded beside the enclave for
+  # the foreground run's whole life.
+  pccs_seed
+  while :; do
+    sleep 5
+    if [ -f "$QCNL_REQUEST" ]; then
+      local want
+      want=$(head -n 1 "$QCNL_REQUEST" | tr -d ' \t\r\n')
+      if [ -n "$want" ] && [ "$want" != "$PCCS_APPLIED" ]; then
+        log "applying the PCCS URL the node published ($want): rewriting the QCNL configuration and restarting the AESM service"
+        render_qcnl "$want"
+        if fg_restart_aesm; then
+          PCCS_APPLIED=$want
+          printf '%s\n' "$PCCS_APPLIED" > "$QCNL_APPLIED"
+          log "the AESM service is back on the published PCCS URL ($want)"
+        else
+          log "error: the AESM service did not come back after the PCCS URL change; the published value stays unapplied and the watcher retries"
+        fi
+      fi
+    fi
+  done
+}
+
+cmd_foreground() {
+  prepared_or_die
+  local target main mode
+  target=$(prec_get TARGET); main=$(prec_get PROGRAM); mode=$(prec_get MODE)
+  mkdir -p "$RUN_DIR"
+  if [ "$mode" = "direct" ]; then
+    log "foreground: running the prepared $target enclave under gramine-direct (main $main)"
+    cd "$RUN_DIR" || die "cannot enter $RUN_DIR"
+    exec gramine-direct "$RUN_DIR/$main.direct"
+  fi
+  case $target in
+    node)
+      mkdir -p "$DATA_DIR/db" "$DATA_DIR/ca" "$QCNL_DIR"
+      fg_start_aesm || die "the AESM service did not come up"
+      fg_pccs_watch &
+      ;;
+    embed)
+      fg_start_aesm || die "the AESM service did not come up"
+      ;;
+    program)
+      ;;
+    *)
+      die "the prepared record names an unknown target $target"
+      ;;
+  esac
+  log "foreground: running the prepared $target enclave (main $main, generation $(prec_get GENERATION))"
+  cd "$RUN_DIR" || die "cannot enter $RUN_DIR"
+  if [ "$target" = "node" ]; then
+    env RATLS_RAFT_ADV="${RATLS_RAFT_ADV:-}" gramine-sgx "$main" &
+  else
+    gramine-sgx "$main" &
+  fi
+  FG_CHILD=$!
+  trap 'kill -TERM "$FG_CHILD" 2>/dev/null || true' TERM
+  trap 'kill -INT "$FG_CHILD" 2>/dev/null || true' INT
+  local rc=0
+  wait "$FG_CHILD" || rc=$?
+  if [ -n "$AESM_PID" ]; then kill "$AESM_PID" 2>/dev/null || true; fi
+  log "foreground: the enclave exited with code $rc"
+  exit "$rc"
+}
+
+cmd_follow() {
+  local waited=0
+  [ -n "$(prec_get PROGRAM)" ] || die "nothing is prepared; there is no enclave log to follow"
+  while [ ! -f "$ENC_LOG" ]; do
+    waited=$((waited + 1))
+    [ "$waited" -le 60 ] || die "the enclave log $ENC_LOG did not appear within 60 seconds; the start logic has not launched an enclave"
+    sleep 1
+  done
+  log "following the enclave log ($ENC_LOG); the enclave itself is supervised by the start logic and keeps running if this window closes"
+  exec tail -n 100 -F "$ENC_LOG"
+}
+
+cmd_backups() {
+  local bdir id
+  for bdir in "$BACKUPS_DIR"/*/; do
+    [ -f "$bdir/meta" ] || continue
+    id=$(basename "$bdir")
+    printf '%s  measurement %s  taken %s  (generation %s)\n' \
+      "$id" \
+      "$(sed -n 's/^MEASUREMENT=//p' "$bdir/meta" | head -n 1)" \
+      "$(sed -n 's/^TIME=//p' "$bdir/meta" | head -n 1)" \
+      "$(sed -n 's/^GENERATION=//p' "$bdir/meta" | head -n 1)"
+  done
+}
+
+cmd_rollback() {
+  local id=${1:-} bdir target main i t
+  require_params STATE_DIR APP_DIR DATA_DIR
+  if [ -z "$id" ]; then
+    id=$(ls "$BACKUPS_DIR" 2>/dev/null | LC_ALL=C sort | tail -n 1)
+    [ -n "$id" ] || die "there are no backups under $BACKUPS_DIR to roll back to"
+  fi
+  bdir=$BACKUPS_DIR/$id
+  [ -d "$bdir" ] || die "there is no backup $id under $BACKUPS_DIR"
+  ( cd "$bdir" && sha256sum -c --quiet checklist.sha256 ) || \
+    die "the backup $id failed its checklist verification; it is not restored"
+  target=$(sed -n 's/^TARGET=//p' "$bdir/meta" | head -n 1)
+  main=$(sed -n 's/^PROGRAM=//p' "$bdir/meta" | head -n 1)
+  [ -n "$target" ] && [ -n "$main" ] || die "the backup $id carries no target or program in its meta; it is not restored"
+  if enclave_alive || supervisor_alive; then
+    cmd_stop || die "the running instance could not be stopped; nothing was restored"
+  fi
+  case $target in
+    program) restore_tree "$bdir/payload" "$PROG_DIR" || die "cannot restore the backup's payload into $PROG_DIR" ;;
+    *)       restore_tree "$bdir/payload" "$APP_DIR" || die "cannot restore the backup's payload into $APP_DIR" ;;
+  esac
+  mkdir -p "$RUN_DIR"
+  local a
+  for a in "$bdir/artifacts"/*; do
+    [ -f "$a" ] && cp -a "$a" "$RUN_DIR/" || true
+  done
+  if [ -d "$bdir/data" ]; then
+    restore_tree "$bdir/data" "$DATA_DIR" || die "cannot restore the backup's data area into $DATA_DIR"
+  fi
+  while IFS="$(printf '\t')" read -r i t; do
+    [ -n "${i:-}" ] && [ -n "${t:-}" ] || continue
+    if [ -d "$bdir/allowed/$i" ]; then
+      restore_tree "$bdir/allowed/$i" "$t" || die "cannot restore the allowed target $t"
+    elif [ -f "$bdir/allowed/$i" ]; then
+      mkdir -p "$(dirname "$t")"
+      cp -a "$bdir/allowed/$i" "$t" || die "cannot restore the allowed target $t"
+    fi
+  done < "$bdir/allowed.list"
+  [ -f "$bdir/config" ] && cp -a "$bdir/config" "$F_CONFIG"
+  [ -f "$bdir/prepared" ] && cp -a "$bdir/prepared" "$F_PREPARED"
+  [ -f "$bdir/prepared.args" ] && cp -a "$bdir/prepared.args" "$F_ARGS"
+  write_rec "$F_HASH" "$(sed -n 's/^PAYLOAD_HASH=//p' "$bdir/meta" | head -n 1)"
+  write_rec "$F_MEAS" "$(sed -n 's/^MEASUREMENT=//p' "$bdir/meta" | head -n 1)"
+  log "rollback: restored backup $id (target $target, main $main, measurement $(read_rec "$F_MEAS")); handing it to the start logic"
+  cmd_ensure
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  xtee-start supervise    own the prepared enclave (generation
+                          following, PCCS channel, boot autostart)
+  xtee-start ensure       make sure the prepared generation is
+                          served and wait for its enclave
+  xtee-start stop         stop the supervisor and its enclave
+  xtee-start status       report the prepared set and its processes
+  xtee-start foreground   container form: run the prepared enclave
+                          in the foreground, exit with its code
+  xtee-start follow       relay the prepared enclave's log
+  xtee-start backups      list the backups
+  xtee-start rollback [BACKUP_ID]
+                          restore a backup (the newest by
+                          default) and serve it again
+EOF
+}
+
+main() {
+  case ${1:-} in
+    supervise|ensure|stop|status|foreground|follow|backups|rollback)
+      require_params STATE_DIR ;;
+  esac
+  case ${1:-} in
+    supervise) shift; cmd_supervise "$@" ;;
+    ensure)    shift; cmd_ensure "$@" ;;
+    stop)      shift; cmd_stop "$@" ;;
+    status)    shift; cmd_status "$@" ;;
+    foreground) shift; cmd_foreground "$@" ;;
+    follow)    shift; cmd_follow "$@" ;;
+    backups)   shift; cmd_backups "$@" ;;
+    rollback)  shift; cmd_rollback "$@" ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

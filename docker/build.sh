@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build all deployment artifacts into docker/dist/:
-#   ratls-node.tar            combined node image (docker save format)
-#   ratls-node.tar.sha256     checksum of the image file
+#   $PROGRAM.tar              combined node image (docker save format)
+#   $PROGRAM.tar.sha256       checksum of the image file
 #   MeasurementRegistry.json  deployable contract artifact (ABI + bytecode)
 #   contract-deploy.json      the contract deployment payload (bytecode
 #                             with the ABI-encoded constructor argument
@@ -21,27 +21,20 @@
 # operator's own key, through the contract-deploy tool in this
 # same directory.
 #
-# This build does not sign the manifest and produces no
-# measurement: the contract parameters in .env are placeholders
-# until the contract is deployed. Signing, the measurement and
-# the final image are produced by docker/finalize.sh, which reruns
-# this script with FINALIZE=1 once the real contract address, RPC
-# endpoint and chain id are written into .env (the contract-deploy
-# tool writes them there after a deployment). Only a FINALIZE=1
-# run additionally produces:
-#   measurements.json         the node's one MRENCLAVE
-#   *.manifest.sgx, *.sig     signed SGX manifest used for the measurement
-#   contract-calls.json       the ordered contract setup calls
-#                             (register the measurement, then write
-#                             the deployment configuration),
-#                             annotated for review, for the operator
-#                             to broadcast in order through
-#                             contract-deploy; produced only when
-#                             the finalize was given a real contract
-#                             address, never for the placeholder
-#   enclave-key.pem           enclave signing key generated on first
-#                             finalize (production: replace with your
-#                             own key and finalize again)
+# This build signs nothing and produces no measurement. The
+# node image is the framework shell alone (the preparation
+# entry, the start logic, the templates, the generator): the
+# program set is supplied inside the container instance and
+# rendered and signed there, so the measurement follows the
+# prepared product of the instance and is read back from its
+# state volume once it runs (see docker/start-node.sh and the
+# README). What this build produces besides the image is the
+# payload set the build compiled (dist/payload/: the main
+# program, the business library and the dependency libraries
+# PLUGIN_DEPS names), the operator tools, and the contract
+# artifacts. The enclave signing key is the operator's: it is
+# mounted into the instance at start time and never enters
+# this build.
 #
 # The build is driven through Docker (docker buildx over the
 # Dockerfile) when a Docker daemon answers; where none does but
@@ -54,16 +47,19 @@
 # below, so the build machine needs no Go or Node.js toolchain
 # and no pre-fetched artifacts.
 #
-# Deployment configuration is baked into the manifest at build
-# time. Values come from .env in the repository root when it
-# exists (an example with unsafe local values is committed), or
-# from the environment:
+# Deployment configuration is not baked into anything at
+# build time: it reaches the instance in its environment at
+# start time and the entry renders with it there. Values come
+# from .env in the repository root when it exists (an example
+# with unsafe local values is committed), or from the
+# environment; build.sh copies .env into dist, and
+# start-node.sh passes the values on to the container:
 #   CONTRACT_ADDR   registry contract address (deploy the contract first)
 #   REGISTRY_RPC    chain RPC endpoint written into the manifest
 #   CHAIN_ID        chain id
 #   GOOGLE_IDS/APPLE_IDS  accepted OAuth audiences (comma-separated)
 #   NODES           the deployment's node list, a JSON array of
-#                   raft address strings; the finalize run's setup
+#                   raft address strings; the operator's setup
 #                   calls write it into the contract as
 #                   ratls.config.nodes, the one list every node
 #                   reads and follows from the contract
@@ -78,9 +74,10 @@
 #
 # One command from a fresh clone:  bash docker/build.sh
 # The output directory docker/dist is self-contained: the image
-# tar and its checksum, the start-node.sh script that runs it,
-# the deployable contract artifact and deployment payload, the
-# deployment tool, measurements.json, and a copy of .env.
+# tar and its checksum, the payload set under payload/, the
+# start-node.sh script that runs it, the deployable contract
+# artifact and deployment payload, the deployment tools, and a
+# copy of .env.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DIST=docker/dist
@@ -110,9 +107,35 @@ if [ -n "${NODES:-}" ]; then
   esac
 fi
 
-CONTRACT_ADDR=${CONTRACT_ADDR:-0x0000000000000000000000000000000000000001}
-REGISTRY_RPC=${REGISTRY_RPC:-http://127.0.0.1:8545}
-CHAIN_ID=${CHAIN_ID:-31337}
+# No default values: the deployment parameters come from
+# .env or the caller's environment, and a missing one fails
+# the build, naming the parameter.
+for _req in CONTRACT_ADDR REGISTRY_RPC CHAIN_ID INITIAL_CONFIG_VERSION \
+    RATLS_HOST_PLUGIN_MECHANISM GRAMINE_RELEASE_REPO; do
+  if [ -z "${!_req:-}" ]; then
+    echo "build.sh: $_req is not set (in .env or the caller's environment); it is a parameter of the build and has no default" >&2
+    exit 1
+  fi
+done
+CONTRACT_ADDR=$CONTRACT_ADDR
+REGISTRY_RPC=$REGISTRY_RPC
+CHAIN_ID=$CHAIN_ID
+
+# The payload set's designated main program and its business
+# library are parameters of the deployment (PROGRAM and
+# PLUGIN_FILE in .env): the packaging builds and stages the
+# payload under those names, renders the manifest for that
+# program, and names the artifacts after it. Neither has a
+# default here: a build that does not name its main program
+# has no designated main to render for, and fails by name.
+if [ -z "${PROGRAM:-}" ]; then
+  echo "error: PROGRAM is not set (in .env or the environment): it names the payload set's designated main program (the node program's file name inside the set)" >&2
+  exit 1
+fi
+if [ -z "${PLUGIN_FILE:-}" ]; then
+  echo "error: PLUGIN_FILE is not set (in .env or the environment): it names the business library's file name inside the payload set" >&2
+  exit 1
+fi
 
 # The plugin loading mechanism is declared once, by
 # RATLS_HOST_PLUGIN_MECHANISM (default capi), and the one
@@ -128,7 +151,7 @@ CHAIN_ID=${CHAIN_ID:-31337}
 # requires. A directory's contents never select the
 # mechanism: the source directory is consulted only after
 # the declaration has named the goplugin mechanism.
-RATLS_HOST_PLUGIN_MECHANISM=${RATLS_HOST_PLUGIN_MECHANISM:-capi}
+RATLS_HOST_PLUGIN_MECHANISM=$RATLS_HOST_PLUGIN_MECHANISM
 case "$RATLS_HOST_PLUGIN_MECHANISM" in
   capi) ;;
   goplugin)
@@ -187,11 +210,9 @@ build_target() {
   local target=$1 tag=$2
   if [ "$DRIVER" = docker ]; then
     docker buildx build --network host -f docker/Dockerfile \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" -t "$tag" --load .
   else
     $B bud --isolation chroot --network host -f docker/Dockerfile \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" -t "$tag" . >&2
   fi
 }
@@ -235,12 +256,10 @@ extract_stage() {
   tmp=$(mktemp -d)
   if [ "$DRIVER" = docker ]; then
     docker buildx build --network host -f docker/Dockerfile \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" \
       --output "type=local,dest=$tmp" .
   else
     $B bud --isolation chroot --network host -f docker/Dockerfile \
-      "${SECRET_FLAGS[@]}" \
       --target "$target" "${ARGS[@]}" -t "$tag" . >&2 || return 1
     cid=$($B from "$tag") || return 1
     mnt=$($B mount "$cid") || { $B rm "$cid" >/dev/null 2>&1 || true; return 1; }
@@ -273,7 +292,7 @@ extract_stage() {
 GRAMINE_IDENTITY=$(sh gramine-patches/asset-identity.sh)
 GRAMINE_TAG=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^tag=//p')
 GRAMINE_ASSET=$(printf '%s\n' "$GRAMINE_IDENTITY" | sed -n 's/^asset=//p')
-GRAMINE_REPO=${GRAMINE_RELEASE_REPO:-xnetsc/xtee}
+GRAMINE_REPO=$GRAMINE_RELEASE_REPO
 GRAMINE_URL="https://github.com/$GRAMINE_REPO/releases/download/$GRAMINE_TAG/$GRAMINE_ASSET"
 GRAMINE_CACHE=docker/.gramine-cache
 GRAMINE_TMP=$(mktemp -d)
@@ -308,38 +327,9 @@ tar --no-same-owner -xzf "$GRAMINE_TMP/$GRAMINE_ASSET" -C docker/.gramine
 rm -rf "$GRAMINE_TMP"
 echo "patched Gramine: staged release $GRAMINE_TAG ($GRAMINE_ASSET, checksum verified)"
 
-SECRET_FLAGS=()
-if [ "${FINALIZE:-0}" = "1" ]; then
-  if [ ! -f "$DIST/enclave-key.pem" ]; then
-    openssl genrsa -3 -out "$DIST/enclave-key.pem" 3072 2>/dev/null
-    echo "generated $DIST/enclave-key.pem"
-  fi
-  mkdir -p "$DIST/secrets"
-  cp "$DIST/enclave-key.pem" "$DIST/secrets/enclave_key"
-  SECRET_FLAGS=(--secret id=enclave_key,src="$DIST/secrets/enclave_key")
-fi
-ARGS=(--build-arg FINALIZE="${FINALIZE:-0}"
-      --build-arg CONTRACT_ADDR="$CONTRACT_ADDR"
-      --build-arg REGISTRY_RPC="$REGISTRY_RPC"
-      --build-arg CHAIN_ID="$CHAIN_ID"
-      --build-arg GOOGLE_IDS="${GOOGLE_IDS:-}"
-      --build-arg APPLE_IDS="${APPLE_IDS:-}"
-      --build-arg TCB_POLICY="${TCB_POLICY:-}"
-      --build-arg COLLATERAL_URL="${COLLATERAL_URL:-}"
-      --build-arg PCCS_URL="${PCCS_URL:-}"
-      --build-arg OIDC_SIGNING_ALG="${OIDC_SIGNING_ALG:-}"
-      --build-arg CA_BUNDLE_URL="${CA_BUNDLE_URL:-}"
-      --build-arg CA_BUNDLE_HASH="${CA_BUNDLE_HASH:-}"
-      --build-arg GOOGLE_JWKS_URL="${GOOGLE_JWKS_URL:-}"
-      --build-arg APPLE_JWKS_URL="${APPLE_JWKS_URL:-}"
-      --build-arg DEMO_IDS="${DEMO_IDS:-}"
-      --build-arg DEMO_JWKS_URL="${DEMO_JWKS_URL:-}"
-      --build-arg DEMO_ISSUER="${DEMO_ISSUER:-}"
-      --build-arg NTP_SERVERS="${NTP_SERVERS:-}"
-      --build-arg PLUGIN_SHA256="${PLUGIN_SHA256:-}"
-      --build-arg PLUGIN_DEPS="${PLUGIN_DEPS:-}"
-      --build-arg NODES="${NODES:-}"
-      --build-arg INITIAL_CONFIG_VERSION="${INITIAL_CONFIG_VERSION:-0}"
+ARGS=(--build-arg PROGRAM="$PROGRAM"
+      --build-arg PLUGIN_FILE="$PLUGIN_FILE"
+      --build-arg INITIAL_CONFIG_VERSION="$INITIAL_CONFIG_VERSION"
       --build-arg RATLS_HOST_PLUGIN_MECHANISM="$RATLS_HOST_PLUGIN_MECHANISM"
       --build-arg RATLS_HOST_PLUGIN_SOURCE="${RATLS_HOST_PLUGIN_SOURCE:-}")
 
@@ -371,85 +361,43 @@ cp "$stage/demo-collateral" "$DIST/demo-collateral"
 chmod +x "$DIST/contract-deploy" "$DIST/contract-calls" "$DIST/ratls-softauth" "$DIST/e2e-jwks" "$DIST/e2e-appclient" "$DIST/demo-oauth" "$DIST/demo-collateral"
 rm -rf "$stage"
 
-build_target node ratls-node:latest
-if [ "${FINALIZE:-0}" = "1" ]; then
-  # A finalize promises a signed node image, and the promise is
-  # verified against the built image itself, never assumed from
-  # the build having run: the node stage's signing step is a
-  # no-op layer in an unsigned build (no key is mounted), and a
-  # later finalize whose other inputs are unchanged can be
-  # served that unsigned layer from the builder cache, because
-  # the mounted key is not part of any cache key. Extract the
-  # signed manifest back out of the image; its absence fails
-  # the build here, before any artifact is taken from the
-  # image. The artifacts block below additionally compares the
-  # extracted manifest byte for byte with the one this run's
-  # artifacts stage signed, so a stale signing fails too.
-  SIGCHECK_TMP=$(mktemp -d)
-  if ! image_file ratls-node:latest /app/node.manifest.sgx "$SIGCHECK_TMP/node.manifest.sgx"; then
-    echo "error: the finalized node image does not contain /app/node.manifest.sgx: the manifest signing step did not run for this image (an unsigned build's cached layer was likely reused; the mounted signing key is not a cache input)." >&2
-    echo "Clear the builder cache (docker buildx prune, or the buildah equivalent) and rerun the finalize; this check fails the build rather than let an unsigned image through." >&2
-    rm -rf "$SIGCHECK_TMP"
-    exit 1
-  fi
-  echo "finalized node image verified: /app/node.manifest.sgx is present in the image"
-fi
-# Gate the node image on its packaged business library set and
-# its entrypoint binary: in a stage derived from the node image
-# itself (its own loader and system libraries), simulate the
-# gateway's load of the library, audit the library's dependency
-# closure against the rendered manifest's trusted files, and
-# audit the dependency closure of ratls-node the same way. If
-# the packaged set cannot be loaded, or a dependency resolves
-# outside the trusted files, this step fails and aborts the
-# build with the specific reason.
-build_target node-loadcheck ratls-node-loadcheck:tmp
-echo "plugin load check passed: the packaged business library set loads and its dependency closure is in the manifest trusted files"
-echo "binary checks passed: the dependency closure of ratls-node is in the manifest trusted files"
+build_target node "$PROGRAM:latest"
 if [ "$DRIVER" = docker ]; then
-  docker save -o "$DIST/ratls-node.tar" ratls-node:latest
+  docker save -o "$DIST/$PROGRAM.tar" "$PROGRAM:latest"
 else
-  rm -f "$DIST/ratls-node.tar"
-  $B push ratls-node:latest "docker-archive:$DIST/ratls-node.tar:ratls-node:latest"
+  rm -f "$DIST/$PROGRAM.tar"
+  $B push "$PROGRAM:latest" "docker-archive:$DIST/$PROGRAM.tar:$PROGRAM:latest"
 fi
-(cd "$DIST" && sha256sum ratls-node.tar > ratls-node.tar.sha256)
+(cd "$DIST" && sha256sum "$PROGRAM.tar" > "$PROGRAM.tar.sha256")
 
-if [ "${FINALIZE:-0}" = "1" ]; then
-  stage=$(extract_stage artifacts ratls-artifacts:tmp)
-  cp "$stage/measurements.json" "$DIST/measurements.json"
-  cp "$stage/"*.manifest.sgx "$stage/"*.sig "$DIST/"
-  # The signed manifest inside the node image must be the one
-  # this run's artifacts stage signed: the two are produced
-  # from the same rendered manifest and the same key, so any
-  # difference means the image carries a signing from another
-  # state (see the cache hazard at the image check above).
-  if ! cmp -s "$SIGCHECK_TMP/node.manifest.sgx" "$stage/"*.manifest.sgx; then
-    echo "error: the signed manifest inside the node image differs from the one this finalize signed in its artifacts stage: the image carries a stale signing." >&2
-    echo "Clear the builder cache (docker buildx prune, or the buildah equivalent) and rerun the finalize." >&2
-    rm -rf "$SIGCHECK_TMP" "$stage"
-    exit 1
-  fi
-  rm -rf "$SIGCHECK_TMP"
-  echo "finalized node image verified: its signed manifest matches this run's artifacts"
-  cp "$stage/MeasurementRegistry.json" "$DIST/MeasurementRegistry.json"
-  # The setup calls exist only when this finalize was given a
-  # real contract address; remove any stale file so the dist
-  # never carries calls for a contract this run did not finalize.
-  rm -f "$DIST/contract-calls.json"
-  if [ -f "$stage/contract-calls.json" ]; then
-    cp "$stage/contract-calls.json" "$DIST/contract-calls.json"
-  fi
-  rm -rf "$stage"
+# The payload set this build produced, extracted for the flows
+# that supply a set to an instance or a host: the main program,
+# the business library, and the dependency libraries the
+# configuration's PLUGIN_DEPS names (each must be one of the
+# libraries the build resolved for the plugin, exactly as the
+# packaged set was gated before).
+stage=$(extract_stage payload-out ratls-payload:tmp)
+rm -rf "$DIST/payload"
+mkdir -p "$DIST/payload"
+cp "$stage/$PROGRAM" "$stage/$PLUGIN_FILE" "$DIST/payload/"
+if [ -n "${PLUGIN_DEPS:-}" ]; then
+  for b in $(echo "$PLUGIN_DEPS" | tr ',' ' '); do
+    if [ ! -e "$stage/deps/$b" ]; then
+      echo "error: configured plugin dependency $b was not found among the business library's resolved dependencies; PLUGIN_DEPS may only name libraries the business library actually depends on" >&2
+      rm -rf "$stage"
+      exit 1
+    fi
+    cp "$stage/deps/$b" "$DIST/payload/$b"
+  done
 fi
+chmod +x "$DIST/payload/$PROGRAM"
+rm -rf "$stage"
+echo "payload set extracted to $DIST/payload ($PROGRAM, $PLUGIN_FILE${PLUGIN_DEPS:+ , }$PLUGIN_DEPS)"
 
 cp docker/start-node.sh docker/start-node-direct.sh "$DIST/"
 cp deploy/kernel/update-kernel.sh "$DIST/"
 chmod +x "$DIST/"start-*.sh "$DIST/update-kernel.sh"
 [ -f .env ] && cp .env "$DIST/.env"
 
-if [ "${FINALIZE:-0}" = "1" ]; then
-  echo "=== measurement ==="
-  cat "$DIST/measurements.json"
-fi
 echo "=== dist ==="
 ls -la "$DIST"

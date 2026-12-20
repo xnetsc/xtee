@@ -1,27 +1,27 @@
 # Embedded form, host mode (no container)
 
 The embedded (library) form run directly on an SGX host, with
-no container. In this form the framework is a library,
-`ratls-embed.so`, loaded by an embedding host program; the
-host program is the enclave's entrypoint, and the measurement
-covers the host program, the library and their dependency
-closure. The example host program in `examples/embed-host` is
-the reference instance of a host program; a deployment's own
+no container. In this form the framework is a library loaded
+by an embedding host program; the host program is the
+enclave's entrypoint, and the measurement covers the host
+program, the library and their dependency closure. The
+example host program in `examples/embed-host` is the
+reference instance of a host program; a deployment's own
 host program takes its place without any change to this
 machinery.
 
 Operations receives exactly one file:
 
-    deploy/host-embed/ratls-embed-host.sh
+    deploy/host-embed/xtee.sh
 
-It is self-contained: the entry program, the manifest
-template and the trusted-file generator are embedded in it,
-and everything else it needs it downloads from the project's
-releases with SHA-256 verification. Hand operations that one
-file; nothing else from this repository is needed, and no
-document in this repository needs to be read to run it (the
-file's own header states the full configuration set and the
-installed layout).
+It is self-contained: the entry program, the start logic,
+the manifest template and the trusted-file generator are
+embedded in it, and everything else it needs it downloads
+from the project's releases with SHA-256 verification. Hand
+operations that one file; nothing else from this repository
+is needed, and no document in this repository needs to be
+read to run it (the file's own header states the full
+configuration set and the installed layout).
 
 Running it once on a fresh host prepares the environment:
 the kernel step (the running kernel is checked for the SGX
@@ -29,86 +29,146 @@ EAUG/EREMOVE race fix and replaced only when the fix is
 absent; a host that just received the fixed kernel ends the
 run with a reboot demand and needs nothing run again after
 the reboot), the Intel SGX runtime and the AESM service, the
-QCNL configuration with the initial PCCS URL (host
-preparation for quote generation; this form publishes no
-control channel of its own), the patched Gramine, the entry
-program, the signing key and the seeded configuration. The
-preparation installs no process of this deployment,
-registers no autostart and starts nothing; a second run
-changes nothing (idempotent).
+QCNL configuration with the initial PCCS URL, the patched
+Gramine, the entry program and the start logic, the signing
+key and the seeded configuration. The preparation installs
+no process of this deployment and starts nothing; a second
+run changes nothing (idempotent). The first supervisor run
+registers the boot autostart for the start logic, so a host
+reboot brings the deployment back with no further command.
 
 ## The configuration set
 
-Two keys, both per-deployment facts with no defaults:
+Every value the machinery consumes was established when the
+environment was prepared, in `/etc/xtee/config.env`:
+the preparation seeds it from its own command's environment
+and seeds this deployment's standing values as values in the
+file. There are no default values anywhere in the logic: a
+value no channel supplies fails the step that consumes it,
+naming the parameter.
 
     REGISTRY_RPC    the registry chain RPC endpoint
     CONTRACT_ADDR   the registry contract address
+    PROGRAM         the payload set's designated main
+                    program, the embedding host program;
+                    the shipped configuration carries
+                    `embed-host`, the example host program
+    EMBED_LIBRARY   the framework library's file name inside
+                    the set, on the routes that load it
+                    dynamically; the shipped configuration
+                    carries `ratls-embed.so`. The import
+                    route declares it empty (the key present
+                    with an empty value); an undeclared key,
+                    or a declared library the set does not
+                    carry, fails the render by name
 
-They are seeded into `/etc/ratls-embed-host/config.env` from
-the preparation command's environment when it carries them,
-and a value passed with one of the deployment system's calls
-(the start command's environment) wins over the file for that
-call. A start that lacks either value is refused, naming what
-is missing. The two values reach the framework library
-through the rendered manifest's environment, the same
-channel the first form's manifest uses; the library reads
-them there itself, under the first form's own names — the
-bootstrap takes no parameters, and the host program hands
-it nothing. No other configuration exists in this form:
-the data directory is `/data`, the run location is `/app`,
-and the library's remaining values come from its own
-channels, the first form's own (the session lifetime from
-the process environment under the first form's name, with
-the first form's default).
+The two chain values reach the framework library through
+the rendered manifest's environment; the library reads them
+there itself, under the first form's own names, and the
+bootstrap takes no parameters: the host program hands it
+nothing. The data directory is `/data`, the run location is
+`/app`, and the library's remaining values come from its own
+channels, the first form's own.
 
 ## Layout
 
-    /opt/ratls-embed-host/bin/ratls-embed-host   the entry program
-    /opt/ratls-embed-host/lib/                   the manifest template
+    /opt/xtee/bin/xtee         the preparation entry
+    /opt/xtee/bin/xtee-start   the start logic
+    /opt/xtee/lib/                   the manifest template
                                                  and the trusted-file
                                                  generator
-    /usr/local/bin/ratls-embed-host              PATH link to the entry
-    /etc/ratls-embed-host/config.env             the operator configuration
-    /etc/ratls-embed-host/enclave-key.pem        the host's signing key
-    /var/lib/ratls-embed-host/                   state, records, renders,
-                                                 snapshots
+    /usr/local/bin/xtee              PATH link to the entry
+    /usr/local/bin/xtee-start        PATH link to the start logic
+    /etc/xtee/config.env             the prepared environment
+    /etc/xtee/enclave-key.pem        the host's signing key
+    /var/lib/xtee/                   framework state: the prepared
+                                                 record, renders,
+                                                 backups
     /app                                         the payload run location
     /data                                        the deployment's data
 
 ## Running
 
 The deployment system pushes the payload to its drop point
-and calls the entry by its bare name. The payload takes one
-of two shapes: the dynamic routes' pair (the host program
-under the name `embed-host`, the library under the name
-`ratls-embed.so`, plus any dependency libraries), or the
-import route's single binary (the host program under the
-name `embed-host`, the framework compiled into it from
-source, no library file). The entry follows the shape it
-finds; the measurement block it prints names the shape it
+and calls the entry with the payload's own operands:
+
+    xtee /path/to/embed-host /path/to/ratls-embed.so
+
+The command line is the whole surface: the first operand is
+the set's main program (here the host program), the operands
+after it are payload files or whole directories added to the
+set, and everything after an explicit `--` is the main
+program's own arguments. The command takes no other
+parameters: no flags, no verbs. The prepared set is the main
+file, the listed files and directories, and the dependency
+closure the trusted-file analysis computes over them.
+
+The entry folds the set into the run location, renders and
+signs the manifest, and writes the prepared record in the
+framework state. Preparation is decided by content: when the
+set, the arguments and the render-relevant configuration
+hash to what the prepared record already carries, nothing is
+rendered again. Before a re-render replaces a prepared set,
+the whole outgoing enclave is preserved as a backup (see
+below). The entry then hands the prepared record to the
+start logic, which makes sure that generation is the one
+served (stopping a running older generation first; never two
+at once), and the entry execs itself into the start logic's
+log follower: the caller sees one continuous process and the
+enclave's output, while the enclave's life belongs to the
+start logic alone and does not end when the caller closes.
+
+The payload takes one of two shapes, and the configuration
+declares which: the dynamic routes' pair (the host program
+under the name the `PROGRAM` key gives it and the library
+under the name the `EMBED_LIBRARY` key gives it, plus any
+dependency libraries), or the import route's single binary
+(the host program under its `PROGRAM` name, the framework
+compiled into it from source, no library file; the route
+declares `EMBED_LIBRARY` empty in the configuration). The
+measurement block the entry prints names the shape it
 rendered.
 
-    ratls-embed-host start /path/to/the/pushed/payload
+The start logic is a separate program with its own verbs:
 
-The entry copies the payload into the run location, renders
-and signs the manifest there, starts a detached supervisor,
-prints the resulting measurement as a delimited block once
-the deployment is up, and returns. A later push followed by
-the same call is a takeover: the entry replaces the old
-instance, and the outgoing set is preserved as a snapshot
-that `ratls-embed-host rollback` restores as a whole. The
-first supervisor run registers a boot autostart unit for
-itself, so a host reboot brings the deployment back with no
-further command. `status`, `stop` and `check` forward to the
-same entry (also through `ratls-embed-host.sh <command>`).
+    xtee-start status            report the prepared set and
+                                 its processes
+    xtee-start stop              stop the supervisor and its
+                                 enclave
+    xtee-start backups           list the backups
+    xtee-start rollback [ID]     restore a backup (the newest
+                                 by default) and serve it again
+
+This file forwards `status`, `stop`, `supervise`, `ensure`,
+`follow`, `backups` and `rollback` to the start logic, and
+every other invocation to the entry.
+
+## Backups
+
+Before any re-render, the whole old enclave is preserved
+under the state directory's `backups/`, as one complete
+restore unit: the prepared payload set, the rendered and
+signed artifacts, the prepared record and the configuration
+it was rendered with, and the entire data area as stored.
+Restoring one brings the old enclave back under its original
+measurement, able to decrypt its own data; the new enclave
+cannot decrypt the old one's data, so a backup serves
+rollback to the old instance, never migration into the new
+one. Backups may coexist, several of the same enclave
+included: the decision to take a new one is made on the
+variable parts (the data area's contents and the allowed
+files' contents); a prospective backup whose measurement and
+variable parts are identical to an existing backup is not
+taken again.
 
 ## Sources
 
-`ratls-embed-host.sh` is generated by
-`deploy/host-embed/build-single.sh` from the parts in this
-directory (the glue in `single/`, the entry program
-`ratls-embed-host`), the form's manifest template in
-`docker/manifests/`, and the product's shared parts (the
-kernel step in `deploy/kernel/`, the trusted-file generator
-in `docker/`). Regenerate it after changing any part, and
-commit the regenerated file with the part's change.
+`xtee.sh` is generated by
+`deploy/host-embed/single/build-single.sh` from the parts in
+this directory (the glue in `single/`, the entry program
+`xtee`, the start logic `xtee-start`), the form's
+manifest template in `docker/manifests/`, and the product's
+shared parts (the kernel step in `deploy/kernel/`, the
+trusted-file generator in `docker/`). Regenerate it after
+changing any part, and commit the regenerated file with the
+part's change.

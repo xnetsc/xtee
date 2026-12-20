@@ -69,7 +69,10 @@
 # Which host program
 # and which library may be run is decided by what the
 # deployment stages into /app, protected by this manifest.
-# Rendered with gramine-manifest; defines: registry_rpc,
+# Rendered with gramine-manifest; defines: program (the
+# payload set's designated main program, the embedding host
+# program, named by the PROGRAM parameter of the deployment),
+# registry_rpc,
 # contract_addr, embed_library, trusted_files (the exact
 # trusted-file entries for this image, generated at build
 # time by docker/gen-trusted-files.py: the host program and,
@@ -84,7 +87,7 @@
 # environment, the enclave is signed in debug mode (a
 # test-build option; the delivered build never sets it).
 
-libos.entrypoint = "/app/embed-host"
+libos.entrypoint = "/app/{{ program }}"
 loader.log_level = "error"
 
 # Gramine's flock returns ENOSYS unless this is set, and bbolt
@@ -95,11 +98,11 @@ loader.log_level = "error"
 sys.experimental__enable_flock = true
 
 loader.argv = [
-  "embed-host",
+  "{{ program }}",
 {% if embed_library %}
   "{{ embed_library }}",
 {% endif %}
-]
+{{ extra_argv }}]
 
 loader.env.HOME = "/data"
 # The enclave's only writable mount is /data, so the host

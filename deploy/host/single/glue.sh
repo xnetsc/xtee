@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ratls-node-host.sh -- the host-native environment
+# xtee.sh -- the host-native environment
 # preparation for the combined ratls node, as ONE
 # self-contained file.
 #
@@ -8,7 +8,7 @@
 # repository checkout, no configuration file, no companion
 # scripts. Run it once on an Ubuntu SGX host:
 #
-#   sudo bash ratls-node-host.sh
+#   sudo bash xtee.sh
 #
 # and it prepares the host completely, in this order:
 #
@@ -19,11 +19,11 @@
 #      (downloaded from this project's GitHub releases,
 #      SHA-256 verified, installed over /).
 #   2. The environment layer: the entry program
-#      ratls-node-host, the manifest template and the
+#      xtee, the manifest template and the
 #      trusted-file generator, all embedded in this file and
-#      written out under /opt/ratls-host, the entry linked
+#      written out under /opt/xtee, the entry linked
 #      into PATH; the operator configuration file
-#      /etc/ratls-host/config.env, seeded from this command's
+#      /etc/xtee/config.env, seeded from this command's
 #      own environment (below); the enclave signing key,
 #      generated once when absent (it defines this host's
 #      signer fingerprint; keep it and back it up); and the
@@ -52,25 +52,30 @@
 # only: it neither carries nor starts the node, it leaves
 # no process of this deployment running, and it registers
 # no autostart. The deployment system (Spug) later pushes
-# the payload (the node binary ratls-node and the business
-# library business.so, plus any dependency libraries
-# packaged with it) to its drop point and calls the entry
-# by name with the drop point as its argument, once per
-# push:
+# the payload set (the node binary and the business
+# library, plus any dependency libraries packaged with
+# them) to its drop point and calls the entry by name with
+# the set's main program as its argument, once per push:
 #
-#   ratls-node-host start /path/to/the/pushed/payload
+#   xtee /path/to/the/pushed/payload/<main program> [more files or directories] [-- program arguments]
 #
-# The entry does that call's work (mirror the payload into
-# the run location, render and sign the manifest, start or
-# take over the node under its content-hash semantics,
-# print the measurement block) and the call returns; the
-# supervisor the first start launches stays with the node
-# it started, supervising it from then on, and at that
-# first launch, not before, the entry registers its own
-# boot autostart (a systemd unit for its supervise
-# command), so a later host reboot, including the one the
-# kernel step demanded, brings the node back with no
-# command from anyone. No flow in this deployment asks for
+# The entry prepares the set (fold it into the run
+# location, render and sign the manifest, write the
+# prepared record; a push whose content matches the record
+# renders nothing, and before a re-render the whole
+# outgoing enclave is preserved as a backup under the
+# state directory), hands the prepared record to the start
+# logic (xtee-start, installed beside the entry: it owns
+# the enclave's life, follows the prepared generations,
+# and at its first launch, not before, registers the boot
+# autostart, a systemd unit for its supervise command, so
+# a later host reboot, including the one the kernel step
+# demanded, brings the node back with no command from
+# anyone), and then execs itself into a follower relaying
+# the enclave's log, so the deployment system's session
+# sees the node's output in one continuous process while
+# the node itself is the start logic's and does not die
+# with the session. No flow in this deployment asks for
 # this script, or any script, to be run again after a
 # reboot or at any other time.
 #
@@ -91,22 +96,23 @@
 # DEMO_JWKS_URL, DEMO_ISSUER), TCB_POLICY, COLLATERAL_URL,
 # PCCS_URL, NTP_SERVERS, PLUGIN_SHA256 and
 # RATLS_HOST_PLUGIN_MECHANISM. Values given here are written
-# into /etc/ratls-host/config.env, which the entry reads as
-# its standing defaults; the deployment system passes the
-# same set with each of its calls, and a value passed with a
-# call wins over the file for that call. Seeding is optional:
-# nothing in this run requires any of these values, because
-# starting the node is not this run's business. Four values
-# have built-in defaults when nothing sets them: NTP_SERVERS,
-# TCB_POLICY, COLLATERAL_URL and PCCS_URL (see the entry).
+# into /etc/xtee/config.env, the prepared environment the
+# entry and the start logic consume; there are no default
+# values anywhere in the logic, so a value no channel
+# supplies fails the step that consumes it, naming the
+# parameter. This run also seeds the deployment's standing
+# values into the file when absent: the form, the run mode,
+# the node program's and the plugin's names, and the
+# locations (state, payload, data, QCNL, signing key, CA
+# bundle, architecture library directory).
 #
 # Other commands, once the preparation above has installed
 # the entry (they forward to it and need nothing else here):
-#   ratls-node-host.sh status | stop | rollback | check
+#   xtee.sh status | stop | rollback | backups
 #
 # Location and release knobs (environment, all optional):
-#   INSTALL_DIR (default /opt/ratls-host), CONFIG_DIR
-#   (/etc/ratls-host), STATE_DIR (/var/lib/ratls-host),
+#   INSTALL_DIR (default /opt/xtee), CONFIG_DIR
+#   (/etc/xtee), STATE_DIR (/var/lib/xtee),
 #   APP_DIR (/app), DATA_DIR (/data), QCNL_DIR (/qcnl),
 #   SIGN_KEY ($CONFIG_DIR/enclave-key.pem)
 #   GRAMINE_TAG (default: the asset pinned below),
@@ -121,11 +127,12 @@
 # header is the only documentation the operator receives.
 #
 # The deployment configuration set is the keys the
-# preparation seeds into /etc/ratls-host/config.env from
-# this command's environment, and the same set the
-# deployment system may pass with each of its calls (a
-# value passed with a call wins over the file for that
-# call): REGISTRY_RPC, CONTRACT_ADDR, CHAIN_ID, NODES (a
+# preparation seeds into /etc/xtee/config.env from
+# this command's environment: FORM (this install's form,
+# node; seeded by the preparation), PROGRAM (the payload
+# set's designated main program, the node program's name
+# in this form), PLUGIN_FILE (the business plugin's file
+# name), REGISTRY_RPC, CONTRACT_ADDR, CHAIN_ID, NODES (a
 # JSON array of raft addresses), RATLS_RAFT_ADV (this
 # node's advertised raft address), GOOGLE_IDS, APPLE_IDS,
 # GOOGLE_JWKS_URL, APPLE_JWKS_URL, DEMO_IDS, DEMO_JWKS_URL,
@@ -133,43 +140,44 @@
 # NTP_SERVERS, PLUGIN_SHA256 and
 # RATLS_HOST_PLUGIN_MECHANISM (the business library's
 # form, capi or goplugin; capi is seeded when nothing sets
-# it). Four of the set have built-in defaults when nothing
-# sets them: NTP_SERVERS, TCB_POLICY, COLLATERAL_URL and
-# PCCS_URL (the product's own values, listed in the
-# entry). What each key controls is the top-level README's
+# it). No value in the set has a default anywhere in the
+# logic: a value the prepared environment does not supply
+# fails the step that consumes it, naming the parameter.
+# What each key controls is the top-level README's
 # configuration table; the set itself is this list.
 #
 # The layout the preparation leaves on the host (each
 # directory is the default of the location knob of the
 # same name in the list above):
-#   /opt/ratls-host (INSTALL_DIR): bin/ratls-node-host,
-#     the entry program; lib/node.manifest.template,
+#   /opt/xtee (INSTALL_DIR): bin/xtee,
+#     the preparation entry, and bin/xtee-start, the start
+#     logic; lib/node.manifest.template,
 #     lib/program.manifest.template and
-#     lib/gen-trusted-files.py, the assets it runs with;
+#     lib/gen-trusted-files.py, the assets they run with;
 #     and the Gramine release marker.
-#   /usr/local/bin/ratls-node-host: a symlink to the
-#     entry, so the deployment system calls it by bare
-#     name.
-#   /etc/ratls-host (CONFIG_DIR): config.env, the
+#   /usr/local/bin/xtee and /usr/local/bin/xtee-start:
+#     symlinks to the two programs, so the deployment
+#     system calls them by bare name.
+#   /etc/xtee (CONFIG_DIR): config.env, the
 #     standing configuration file the entry reads, and
 #     enclave-key.pem, the signing key generated once.
-#   /var/lib/ratls-host (STATE_DIR): the entry's records:
-#     the run directory with the node log, the supervisor
-#     log and the process records, the payload hash and
-#     measurement records, and the snapshot a rollback
-#     restores.
-#   /app (APP_DIR): the run location: the entry mirrors
-#     the pushed payload here, and the render, the
+#   /var/lib/xtee (STATE_DIR): the framework state:
+#     the prepared record and the records around it, the
+#     run directory with the enclave log, the supervisor
+#     log and the process records, and the backups a
+#     rollback restores.
+#   /app (APP_DIR): the run location: the entry installs
+#     the pushed payload set here, and the render, the
 #     signature and the enclave anchor on this location.
 #   /data (DATA_DIR): the node's data directory (the
 #     database under db/).
 #   /qcnl (QCNL_DIR): the QCNL configuration for quote
 #     generation, holding the PCCS URL exchange between
-#     the entry and the quote provider.
+#     the start logic and the quote provider.
 #
 # This file is generated by deploy/host/build-single.sh from
 # the parts in the repository (the glue in deploy/host/
-# single/, the entry in deploy/host/ratls-node-host, the
+# single/, the entry in deploy/host/xtee, the
 # manifest template, docker/gen-trusted-files.py and
 # deploy/kernel/update-kernel.sh); the generated file is the
 # deliverable, and the parts are its sources.
@@ -182,15 +190,17 @@ PCCS_URL=${PCCS_URL:-}
 GRAMINE_TAG=${GRAMINE_TAG:-$GRAMINE_TAG_PIN}
 GRAMINE_RELEASE_REPO=${GRAMINE_RELEASE_REPO:-xnetsc/xtee}
 GRAMINE_INSTALL_ROOT=${GRAMINE_INSTALL_ROOT:-/}
-INSTALL_DIR=${INSTALL_DIR:-/opt/ratls-host}
-CONFIG_DIR=${CONFIG_DIR:-/etc/ratls-host}
-STATE_DIR=${STATE_DIR:-/var/lib/ratls-host}
+INSTALL_DIR=${INSTALL_DIR:-/opt/xtee}
+CONFIG_DIR=${CONFIG_DIR:-/etc/xtee}
+STATE_DIR=${STATE_DIR:-/var/lib/xtee}
 APP_DIR=${APP_DIR:-/app}
 DATA_DIR=${DATA_DIR:-/data}
 QCNL_DIR=${QCNL_DIR:-/qcnl}
 SIGN_KEY=${SIGN_KEY:-$CONFIG_DIR/enclave-key.pem}
-PATH_LINK=/usr/local/bin/ratls-node-host
-ENTRY_BIN=$INSTALL_DIR/bin/ratls-node-host
+PATH_LINK=/usr/local/bin/xtee
+START_LINK=/usr/local/bin/xtee-start
+ENTRY_BIN=$INSTALL_DIR/bin/xtee
+START_BIN=$INSTALL_DIR/bin/xtee-start
 
 say() { printf '%s: %s\n' "$PROG" "$*"; }
 
@@ -223,12 +233,19 @@ fi
 # never this script's.
 # ---------------------------------------------------------------------------
 case "${1:-}" in
-  status|stop|rollback|check|supervise)
-    if [ ! -x "$ENTRY_BIN" ]; then
-      echo "$PROG: $ENTRY_BIN is not installed; run the preparation first (this same file with no arguments)" >&2
+  status|stop|supervise|ensure)
+    if [ ! -x "$START_BIN" ]; then
+      echo "$PROG: $START_BIN is not installed; run the preparation first (this same file with no arguments)" >&2
       exit 1
     fi
-    exec "$ENTRY_BIN" "$@"
+    exec "$START_BIN" "$@"
+    ;;
+  rollback|backups|follow)
+    if [ ! -x "$START_BIN" ]; then
+      echo "$PROG: $START_BIN is not installed; run the preparation first (this same file with no arguments)" >&2
+      exit 1
+    fi
+    exec "$START_BIN" "$@"
     ;;
   "")
     ;;
@@ -280,6 +297,12 @@ write_entry() {
   cat > "$1" <<'RATLS_EOF_ENTRY'
 @@CONTENT:entry@@
 RATLS_EOF_ENTRY
+}
+
+write_entry_start() {
+  cat > "$1" <<'RATLS_EOF_ENTRY_START'
+@@CONTENT:entry-start@@
+RATLS_EOF_ENTRY_START
 }
 
 write_template() {
@@ -358,7 +381,11 @@ if [ ! -f "$QCNL_CONF" ]; then
   echo "$PROG: $QCNL_CONF is missing after installing libsgx-dcap-default-qpl; the DCAP quote provider has no configuration to read" >&2
   exit 1
 fi
-INITIAL_PCCS=${PCCS_URL:-https://api.trustedservices.intel.com/sgx/certification/v4/}
+if [ -z "${PCCS_URL:-}" ]; then
+  say "PCCS_URL is not set in this command's environment; the initial PCCS URL is a parameter of the prepared environment and has no default"
+  exit 1
+fi
+INITIAL_PCCS=$PCCS_URL
 CURRENT_PCCS=$(sed -n 's/.*"pccs_url": "\([^"]*\)".*/\1/p' "$QCNL_CONF" | head -n 1)
 if [ "$CURRENT_PCCS" != "$INITIAL_PCCS" ]; then
   say "writing the initial PCCS URL into the QCNL configuration ($INITIAL_PCCS)"
@@ -447,34 +474,39 @@ fi
 # system can call it by its bare name.
 # ---------------------------------------------------------------------------
 mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib"
-write_entry "$INSTALL_DIR/bin/ratls-node-host"
-chmod 0755 "$INSTALL_DIR/bin/ratls-node-host"
+write_entry "$INSTALL_DIR/bin/xtee"
+chmod 0755 "$INSTALL_DIR/bin/xtee"
+write_entry_start "$INSTALL_DIR/bin/xtee-start"
+chmod 0755 "$INSTALL_DIR/bin/xtee-start"
 write_template "$INSTALL_DIR/lib/node.manifest.template"
 write_program_template "$INSTALL_DIR/lib/program.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
-ln -sfn "$INSTALL_DIR/bin/ratls-node-host" "$PATH_LINK"
-say "installed the entry program at $INSTALL_DIR/bin/ratls-node-host (PATH link $PATH_LINK)"
+ln -sfn "$INSTALL_DIR/bin/xtee" "$PATH_LINK"
+ln -sfn "$INSTALL_DIR/bin/xtee-start" "$START_LINK"
+say "installed the entry program at $INSTALL_DIR/bin/xtee and the start logic at $INSTALL_DIR/bin/xtee-start (PATH links $PATH_LINK, $START_LINK)"
 
 # ---------------------------------------------------------------------------
 # The operator configuration: seeded from this command's
 # environment. Every known key that this command's
 # environment carries (non-empty) is written into
 # $CONFIG_DIR/config.env; keys it does not carry keep the
-# value the file already holds. The entry reads the file as
-# its standing defaults, and a value passed with one of the
-# deployment system's calls wins over the file for that
-# call. Seeding is optional: no value is required here.
+# value the file already holds. The file is the prepared
+# environment the entry and the start logic consume. The
+# deployment values come from this command's
+# environment; the standing values below are seeded as
+# values in the file itself.
 # ---------------------------------------------------------------------------
 mkdir -p "$CONFIG_DIR"
 CONFIG_FILE=$CONFIG_DIR/config.env
 touch "$CONFIG_FILE"
 CONFIG_KEYS=(
-  REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV
+  FORM REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV
   GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL
   DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER
   TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS
   PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM
+  PROGRAM PLUGIN_FILE
 )
 SEEDED=0
 for key in "${CONFIG_KEYS[@]}"; do
@@ -502,6 +534,31 @@ done
 if ! grep -q "^RATLS_HOST_PLUGIN_MECHANISM=" "$CONFIG_FILE"; then
   printf 'RATLS_HOST_PLUGIN_MECHANISM=capi\n' >> "$CONFIG_FILE"
 fi
+if ! grep -q "^FORM=" "$CONFIG_FILE"; then
+  printf 'FORM=node\n' >> "$CONFIG_FILE"
+fi
+# seed_prepared KEY VALUE: write a value into the
+# configuration file when the file does not carry the key
+# yet. The configuration file is the prepared environment
+# the entry and the start logic consume; the values seeded
+# here are this deployment's parameter values, written as
+# values in the parameter file, never as fallbacks inside
+# the logic.
+seed_prepared() {
+  if ! grep -q "^$1=" "$CONFIG_FILE"; then
+    printf "%s='%s'\n" "$1" "$2" >> "$CONFIG_FILE"
+  fi
+}
+seed_prepared PROGRAM ratls-node
+seed_prepared PLUGIN_FILE business.so
+seed_prepared RATLS_MODE sgx
+seed_prepared STATE_DIR "$STATE_DIR"
+seed_prepared APP_DIR "$APP_DIR"
+seed_prepared DATA_DIR "$DATA_DIR"
+seed_prepared QCNL_DIR "$QCNL_DIR"
+seed_prepared SIGN_KEY "$SIGN_KEY"
+seed_prepared CA_BUNDLE /etc/ssl/certs/ca-certificates.crt
+seed_prepared ARCH_LIBDIR /lib/x86_64-linux-gnu
 say "operator configuration at $CONFIG_FILE ($SEEDED value(s) seeded from this command's environment)"
 
 if [ ! -f "$SIGN_KEY" ]; then
@@ -541,6 +598,7 @@ gramine-sgx --version >/dev/null 2>&1; check $? "gramine-sgx runs" "the installe
 command -v gramine-manifest >/dev/null 2>&1 && command -v gramine-sgx-sign >/dev/null 2>&1; check $? "gramine-manifest and gramine-sgx-sign on PATH" "the patched Gramine asset is not installed; rerun this script"
 [ -f "$QCNL_CONF" ] && grep -q '"pccs_url"' "$QCNL_CONF"; check $? "QCNL configuration $QCNL_CONF" "install libsgx-dcap-default-qpl"
 [ -x "$PATH_LINK" ]; check $? "entry program callable by bare name ($PATH_LINK)" "rerun this script"
+[ -x "$START_LINK" ]; check $? "start logic callable by bare name ($START_LINK)" "rerun this script"
 [ -r "$SIGN_KEY" ]; check $? "signing key $SIGN_KEY readable" "point SIGN_KEY at the operator key"
 [ -f "$INSTALL_DIR/lib/node.manifest.template" ]; check $? "manifest template installed at $INSTALL_DIR/lib/" "rerun this script"
 [ -d "$APP_DIR" ] && [ ! -L "$APP_DIR" ]; check $? "payload run location $APP_DIR is a real directory" "the run location is the environment's own directory, not a symlink: remove the symlink and rerun"
@@ -595,11 +653,12 @@ cat <<EOF
   The environment for the host form is prepared: the SGX
   runtime and the AESM service, the QCNL configuration, the
   patched Gramine ($TAG), the entry program
-  ($PATH_LINK), the manifest template, the signing key and
+  ($PATH_LINK) and the start logic ($START_LINK), the
+  manifest templates, the signing key and
   the configuration at $CONFIG_FILE. No process of this
   deployment is running and no autostart is registered:
-  the deployment system pushes the payload and calls
-  ratls-node-host with the payload's path, and the node is
+  the deployment system pushes the payload set and calls
+  xtee with the set's main program path, and the node is
   brought up by that call.
 ====================================================================
 

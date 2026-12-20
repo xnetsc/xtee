@@ -1,0 +1,1069 @@
+#!/bin/bash
+# xtee -- the framework's one-shot preparation entry, in one
+# source for both forms (the combined node's form and the
+# embedded form; the form is a value of the configuration
+# the preparation seeded, FORM=node or FORM=embed).
+#
+# The command line is the whole operator surface:
+#
+#   xtee <main program> [files-or-directories...] [-- args...]
+#
+# The first operand designates the payload set's main
+# program by its path. The operands after it are payload
+# files or whole directories added to the set. Everything
+# after the explicit -- is the main program's own arguments,
+# recorded with the preparation and rendered verbatim into
+# the manifest's loader.argv; the boundary is the -- alone,
+# never a filesystem test. The prepared set is the main
+# file, the listed files and directories, and the dependency
+# closure the trusted-file analysis computes over them. The
+# command:
+#
+#   1. prepares: it folds the set into the run location,
+#      renders the form's manifest template against it and
+#      signs with the host's operator key, and writes the
+#      prepared record in the framework state. Preparation
+#      is decided by content: when the set, the arguments and
+#      the render-relevant configuration hash to what the
+#      prepared record already carries, nothing is rendered
+#      again. Before a re-render replaces a prepared set, the
+#      whole outgoing enclave is preserved as a backup (see
+#      below), because the new enclave cannot decrypt the old
+#      one's data.
+#   2. hands over to the start logic (xtee-start, a separate
+#      program): it makes sure the start side serves the
+#      prepared record, waiting until the enclave it names
+#      is up. The start side owns the enclave's life from
+#      here: this command does not supervise, and the
+#      enclave does not die with this command's caller.
+#   3. execs itself into the log follower: the caller (a
+#      deployment system's session, Spug's window) is
+#      replaced by a follower relaying the enclave's log, so
+#      the caller sees one continuous process and the
+#      enclave's output, while the enclave's life belongs to
+#      the start side alone. Closing the caller kills only
+#      the follower.
+#
+# The grammar is closed: the command takes no parameters
+# beyond the operands above, no flags and no verbs. The
+# follower of step 3 is the start logic's follow mode (this
+# command execs into it); listing the backups and restoring
+# one are the start logic's verbs (xtee-start backups,
+# xtee-start rollback [ID]). In the container form the image
+# marks this entry as its entrypoint through the prepared
+# environment (XTEE_SERVE in the image's environment):
+# the supplied set then comes from the environment
+# (PAYLOAD_DIR and PROGRAM), preparation is the same, and
+# the handover execs into the start logic's foreground mode
+# (the container's life is the enclave's life; there is no
+# follower and no autostart).
+#
+# Backups: before any re-render, the whole old enclave is
+# preserved under the state directory's backups/, as one
+# complete restore unit: the prepared payload set, the
+# rendered and signed artifacts, the prepared record and the
+# configuration it was rendered with, and the entire data
+# area as stored. Restoring one brings the old enclave back
+# under its original measurement, able to decrypt its own
+# data. Backups may coexist, several of the same enclave
+# included: the decision to take a new one is made on the
+# variable parts (the data area's contents and the allowed
+# files' contents); a prospective backup whose measurement
+# and variable parts are identical to an existing backup is
+# not taken again.
+#
+# Configuration: every value this command consumes beyond
+# its operands was established when the environment was
+# prepared: /etc/xtee/config.env (written by the
+# preparation, then operator-owned) is read when it exists
+# and its values win; the process environment, which in the
+# container form is the image's prepared environment,
+# supplies what the file does not set. There are no default
+# values anywhere in this logic: a value a step consumes
+# that no channel supplies fails the step, naming the
+# parameter. The configuration keys are the deployment set
+# listed in the header of xtee.sh, the single file that
+# installed this entry, which also documents the layout.
+set -u
+
+# ---------------------------------------------------------------------------
+# Locations and configuration
+# ---------------------------------------------------------------------------
+case $0 in
+  */*) SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0") ;;
+  *)   SELF_PATH=$(readlink -f "$(command -v "$0" 2>/dev/null)" 2>/dev/null || printf '%s' "$0") ;;
+esac
+SELF_DIR=$(dirname "$SELF_PATH")
+
+# The start logic is a separate program installed beside
+# this entry (and, in a repository checkout, beside this
+# source file).
+if [ -x "$SELF_DIR/xtee-start" ]; then
+  XTEE_START=$SELF_DIR/xtee-start
+elif command -v xtee-start >/dev/null 2>&1; then
+  XTEE_START=$(command -v xtee-start)
+else
+  XTEE_START=$SELF_DIR/xtee-start
+fi
+
+# The installed form is <install>/bin/xtee with the assets in
+# <install>/lib; run from a repository checkout, the assets
+# sit next to this script (and the trusted-file generator in
+# docker/). Both forms are located here, once. Which
+# templates the lib directory carries is the form's: the
+# node form's carries the node and program templates, the
+# embedded form's the embed template.
+if [ -f "$SELF_DIR/../lib/gen-trusted-files.py" ]; then
+  LIB_DIR=$(cd "$SELF_DIR/../lib" && pwd)
+elif [ -f "$SELF_DIR/gen-trusted-files.py" ]; then
+  LIB_DIR=$SELF_DIR
+else
+  LIB_DIR=$SELF_DIR
+fi
+GEN_TRUSTED=$LIB_DIR/gen-trusted-files.py
+NODE_TEMPLATE=$LIB_DIR/node.manifest.template
+PROG_TEMPLATE=$LIB_DIR/program.manifest.template
+EMBED_TEMPLATE=$LIB_DIR/embed.manifest.template
+# In a repository checkout the templates live in the form's
+# own directories; fall back to them when the lib directory
+# carries none.
+if [ ! -f "$NODE_TEMPLATE" ] && [ -f "$SELF_DIR/node.manifest.template" ]; then
+  NODE_TEMPLATE=$SELF_DIR/node.manifest.template
+fi
+if [ ! -f "$PROG_TEMPLATE" ] && [ -f "$SELF_DIR/program.manifest.template" ]; then
+  PROG_TEMPLATE=$SELF_DIR/program.manifest.template
+fi
+if [ ! -f "$EMBED_TEMPLATE" ] && [ -f "$SELF_DIR/../../docker/manifests/embed.manifest.template" ]; then
+  EMBED_TEMPLATE=$SELF_DIR/../../docker/manifests/embed.manifest.template
+fi
+if [ ! -f "$GEN_TRUSTED" ] && [ -f "$SELF_DIR/../../docker/gen-trusted-files.py" ]; then
+  GEN_TRUSTED=$SELF_DIR/../../docker/gen-trusted-files.py
+fi
+
+CONFIG_FILE=/etc/xtee/config.env
+# The prepared environment is the only parameter channel
+# besides the operands: the configuration file the
+# preparation wrote (read when it exists; its values win),
+# and the process environment for what the file does not
+# set, which in the container form is the image's prepared
+# environment. Nothing is taken from the caller's ad-hoc
+# environment over the file, and no value is defaulted.
+CONFIG_KEYS="FORM REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM PROGRAM PLUGIN_FILE EMBED_LIBRARY STATE_DIR APP_DIR DATA_DIR QCNL_DIR SIGN_KEY CA_BUNDLE ARCH_LIBDIR RATLS_MODE PAYLOAD_DIR XTEE_SERVE"
+declare -A ENV_ENV=()
+for k in $CONFIG_KEYS; do
+  if [ -n "${!k:-}" ]; then ENV_ENV[$k]=${!k}; fi
+done
+if [ -f "$CONFIG_FILE" ]; then
+  # The config file is operator-owned shell assignments in
+  # the .env key style; it is read, never written, by this
+  # entry.
+  set -a
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+  set +a
+  # A key the file does not set keeps the environment's
+  # value; a key the file sets wins over the environment.
+  FILE_KEYS=$(grep -o '^[A-Za-z_][A-Za-z0-9_]*=' "$CONFIG_FILE" | tr -d '=' || true)
+  for k in "${!ENV_ENV[@]}"; do
+    case " $FILE_KEYS " in
+      *" $k "*) ;;
+      *) export "$k=${ENV_ENV[$k]}" ;;
+    esac
+  done
+fi
+
+# The locations and the remaining channels carry no values
+# here: each is read from the prepared environment (the
+# configuration file or the image's environment), and the
+# step that consumes one fails, naming it, when it is unset.
+FORM=${FORM-}
+APP_DIR=${APP_DIR-}
+STATE_DIR=${STATE_DIR-}
+DATA_DIR=${DATA_DIR-}
+QCNL_DIR=${QCNL_DIR-}
+SIGN_KEY=${SIGN_KEY-}
+CA_BUNDLE=${CA_BUNDLE-}
+ARCH_LIBDIR=${ARCH_LIBDIR-}
+# The payload designation defaults: the configuration's
+# PROGRAM names the deployment's main program (the node
+# program in the node form, the embedding host program in
+# the embedded form); a call's own <program> argument is the
+# designation for that call and wins over these.
+PROGRAM=${PROGRAM:-}
+PLUGIN_FILE=${PLUGIN_FILE:-}
+PLUGIN_MECHANISM=${RATLS_HOST_PLUGIN_MECHANISM-}
+# EMBED_LIBRARY is a declared parameter: its declaration is
+# the parameter (the framework library's file name, or empty
+# for the import route, which produces no library). An
+# undeclared EMBED_LIBRARY is not a default: the render
+# refuses it by name. There are no defaults for it, for
+# PROGRAM or for PLUGIN_FILE in this logic: the values live
+# in the parameter files (.env, the seeded configuration),
+# and a consumer that finds its parameter unset fails,
+# naming it.
+EMBED_LIBRARY_DECLARED=0
+[ -n "${EMBED_LIBRARY+x}" ] && EMBED_LIBRARY_DECLARED=1
+EMBED_LIBRARY=${EMBED_LIBRARY-}
+# The run mode: sgx on hardware, direct for gramine-direct
+# test runs; a value of the prepared environment, recorded
+# with the preparation and read back by the start logic.
+RATLS_MODE=${RATLS_MODE-}
+
+RUN_DIR=$STATE_DIR/run
+PROG_DIR=$STATE_DIR/program
+BACKUPS_DIR=$STATE_DIR/backups
+F_PREPARED=$STATE_DIR/prepared
+F_ARGS=$STATE_DIR/prepared.args
+F_HASH=$STATE_DIR/payload.hash
+F_MEAS=$STATE_DIR/measurement
+F_MEAS_TIME=$STATE_DIR/measurement.time
+F_SOURCE=$STATE_DIR/source
+F_CONFIG=$STATE_DIR/config.inforce
+
+# The run verb's default allow set (the program target's
+# manifest carries it verbatim): the resolver and clock files
+# an arbitrary program needs for working DNS, readable inside
+# the enclave but never measured. The CA root bundle is
+# deliberately absent: it is the trust root, and a bundle the
+# host could swap would let a fake site pass, so it goes into
+# the trusted files instead (see render_program).
+RUN_DEFAULT_ALLOWED=(
+  /etc/resolv.conf
+  /etc/hosts
+  /etc/nsswitch.conf
+  /etc/localtime
+)
+
+# The product's own defaults for the four bootstrap values a
+# call may omit (the repository .env's NTP list, the node's
+# DefaultTCBPolicy, DefaultCollateralBaseURL and
+# DefaultPCCSURL): an omitted value renders with its default,
+# and the default is what the measurement block reports as in
+# force.
+
+log() {
+  printf '%s xtee: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" "$*" >&2
+}
+
+die() {
+  log "error: $*"
+  exit 1
+}
+
+# require_params KEY...: every value the logic consumes
+# comes from the prepared environment or the invocation;
+# a parameter no channel supplied is a hard failure naming
+# the parameter, never a silent default.
+require_params() {
+  local k
+  for k in "$@"; do
+    [ -n "${!k:-}" ] || die "$k is not set: it is a parameter of the prepared environment (the configuration file or the image's environment) and has no default"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Records and content hashes
+# ---------------------------------------------------------------------------
+read_rec() {
+  # read_rec <file>: print contents, empty when absent
+  [ -f "$1" ] && tr -d ' \t\r\n' < "$1" || true
+}
+
+write_rec() {
+  # write_rec <file> <value>: atomic record write
+  local tmp="$1.tmp.$$"
+  printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$1"
+}
+
+prec_get() {
+  # prec_get <key>: one value from the prepared record,
+  # empty when the record or the key is absent.
+  [ -f "$F_PREPARED" ] || return 0
+  sed -n "s/^$1=//p" "$F_PREPARED" | head -n 1
+}
+
+dir_file_hashes() {
+  # dir_file_hashes <dir>: the sha256sum lines of the
+  # directory's regular files, in sorted relative-path
+  # order: the exact stream payload_hash hashes.
+  local target
+  target=$(readlink -f "$1" 2>/dev/null) || return 1
+  [ -d "$target" ] || return 1
+  ( cd "$target" && \
+    find . -type f -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' f; do sha256sum "$f"; done )
+}
+
+payload_hash() {
+  # payload_hash [dir]: content hash of a payload directory.
+  dir_file_hashes "$1" | sha256sum | cut -d' ' -f1
+}
+
+overlay_dir() {
+  # overlay_dir <from> <onto>: copy every regular file of
+  # the source tree over the destination tree, replacing
+  # same-path files and leaving the rest in place.
+  local from=$1 onto=$2 f
+  ( cd "$from" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    mkdir -p "$onto/$(dirname "$f")"
+    cp -a "$from/$f" "$onto/$f" || exit 1
+  done
+}
+
+copy_tree() {
+  # copy_tree <from> <onto>: copy a tree's regular files
+  # and symlinks (special files, such as the node's Unix
+  # socket in the data directory, are not content and are
+  # skipped: the node recreates them).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$from" && find . \( -type f -o -type l \) -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    mkdir -p "$onto/$(dirname "$f")"
+    cp -a "$from/$f" "$onto/$f" || exit 1
+  done
+}
+
+restore_tree() {
+  # restore_tree <from> <target>: make the target tree's
+  # regular files exactly the source's (copy over, remove
+  # what the source does not carry).
+  local from=$1 onto=$2 f
+  mkdir -p "$onto"
+  ( cd "$onto" && find . -type f -print0 | LC_ALL=C sort -z ) | \
+  while IFS= read -r -d '' f; do
+    [ -f "$from/$f" ] || rm -f "$onto/$f"
+  done
+  copy_tree "$from" "$onto"
+}
+
+toml_str() {
+  # toml_str <string>: print the string as a TOML basic
+  # string (quoted and escaped), for the rendered argv
+  # array. JSON string escaping is a subset of TOML's.
+  python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"
+}
+
+runtime_dir() {
+  local ld
+  ld=$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' 2>/dev/null | head -n 1)
+  [ -n "$ld" ] || return 1
+  dirname "$ld"
+}
+
+measurement_of() {
+  # measurement_of <sig-file>: the MRENCLAVE in a Gramine
+  # SIGSTRUCT (offset 960 of 1808), printed as 0x-hex. The
+  # same extraction docker/measure.py performs.
+  python3 - "$1" <<'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+if len(data) != 1808:
+    raise SystemExit("sigstruct has %d bytes, expected 1808" % len(data))
+print("0x" + data[960:992].hex())
+PYEOF
+}
+
+# ---------------------------------------------------------------------------
+# Render and sign. The manifest is rendered from the form's
+# template against the payload set as installed in the run
+# location, with the deployment configuration set the
+# container build uses (same names, same defines), and signed
+# with the operator key. The rendered and signed files live
+# in the state run directory, never in the payload directory:
+# the payload is the deployment system's, the render is the
+# framework's. In direct mode the render carries the direct
+# defines and there is no signature: gramine-direct runs the
+# unsigned manifest, and no measurement exists to record.
+# ---------------------------------------------------------------------------
+argv_fragment() {
+  # argv_fragment [args...]: the TOML lines of an argv
+  # array's tail, one quoted argument per line.
+  local a
+  for a in "$@"; do
+    printf '  %s,\n' "$(toml_str "$a")"
+  done
+}
+
+sign_rendered() {
+  # sign_rendered <main>: sign $RUN_DIR/<main>.manifest into
+  # the run directory and print the measurement. In direct
+  # mode there is nothing to sign and nothing to print.
+  local main=$1
+  [ "$RATLS_MODE" = "direct" ] && return 0
+  gramine-sgx-sign --manifest "$RUN_DIR/$main.manifest" \
+    --output "$RUN_DIR/$main.manifest.sgx" \
+    --key "$SIGN_KEY" >/dev/null || die "gramine-sgx-sign failed for $main"
+  measurement_of "$RUN_DIR/$main.sig"
+}
+
+render_node() {
+  # render_node <main> [args...]: the node form's render.
+  # The caller has installed the set in the run location.
+  # The arguments are the call's own (after --), appended
+  # verbatim to the template's fixed loader.argv.
+  require_params REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES \
+    TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS \
+    PLUGIN_MECHANISM SIGN_KEY CA_BUNDLE ARCH_LIBDIR QCNL_DIR
+  local main=$1; shift
+  local rt deps frag
+  frag=$(argv_fragment "$@")
+  [ "$RATLS_MODE" = "direct" ] || [ -e /dev/sgx_enclave ] || \
+    die "no SGX device at /dev/sgx_enclave; the node form needs SGX hardware (or RATLS_MODE=direct for a test run)"
+  [ -f "$APP_DIR/$main" ] || die "the designated main program $main is not in the payload set at $APP_DIR; the set must carry the main program its designation names"
+  [ -n "${PLUGIN_FILE:-}" ] || die "PLUGIN_FILE is not set (neither with the call nor in $CONFIG_FILE); it names the business plugin's file inside the payload set"
+  [ -f "$APP_DIR/$PLUGIN_FILE" ] || die "the payload set at $APP_DIR does not carry the configured plugin file $PLUGIN_FILE (PLUGIN_FILE); the node cannot start without its business plugin"
+  if [ -n "${PLUGIN_SHA256:-}" ]; then
+    local actual
+    actual=$(sha256sum "$APP_DIR/$PLUGIN_FILE" | cut -d' ' -f1)
+    [ "$actual" = "$PLUGIN_SHA256" ] || die "the plugin file $PLUGIN_FILE hashes to $actual, not the configured PLUGIN_SHA256 $PLUGIN_SHA256; refusing to render a set whose plugin is not the pinned one"
+  fi
+  [ "$RATLS_MODE" = "direct" ] || [ -f "$SIGN_KEY" ] || \
+    die "the signing key $SIGN_KEY does not exist; run the preparation (xtee.sh) first, and keep the key: losing it loses the enclave's sealed data"
+  [ -f "$NODE_TEMPLATE" ] || die "the node manifest template $NODE_TEMPLATE does not exist; run the preparation (xtee.sh) first"
+  [ -f "$GEN_TRUSTED" ] || die "the trusted-file generator $GEN_TRUSTED does not exist; run the preparation (xtee.sh) first"
+  [ -f "$CA_BUNDLE" ] || die "the host CA bundle $CA_BUNDLE does not exist; the node form's render trusts the host's CA roots as its local bundle"
+  rt=$(runtime_dir) || die "no Gramine runtime found under /usr; install the patched Gramine build first"
+  # The pristine local bundle rides in the payload directory
+  # under a fixed name, outside the measured set: the
+  # manifest trusts this exact file, and the node's
+  # framework code reads it from the same path.
+  cp -a "$CA_BUNDLE" "$APP_DIR/ca-bundle.local.pem" || \
+    die "cannot stage the local CA bundle into $APP_DIR"
+  local trusted
+  trusted=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
+    --program "$main" --ca-bundle "$APP_DIR/ca-bundle.local.pem") || \
+    die "the trusted-file analysis failed for the set at $APP_DIR (the main program is $main)"
+  # The plugin dependency set is the plugin's own dependency
+  # closure packaged beside it, computed by the same
+  # generator that computes the trusted files: exactly the
+  # libraries the plugin's DT_NEEDED names resolve to inside
+  # the set, each before the library that needs it, and the
+  # node's loader opens these before the plugin. A library
+  # merely present in the set is not a dependency and is
+  # never loaded: loading one would start whatever runtime
+  # it carries inside the enclave, beside the node, unasked.
+  local deps_names dep_name
+  deps_names=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
+    --plugin-deps "$PLUGIN_FILE") || \
+    die "computing the dependency libraries of the plugin $PLUGIN_FILE failed for the set at $APP_DIR"
+  deps=""
+  if [ -n "$deps_names" ]; then
+    local old_ifs=$IFS
+    IFS=','
+    for dep_name in $deps_names; do
+      deps="${deps:+$deps, }\"/app/$dep_name\""
+    done
+    IFS=$old_ifs
+  fi
+  mkdir -p "$RUN_DIR"
+  local out=$RUN_DIR/$main.manifest
+  [ "$RATLS_MODE" = "direct" ] && out=$RUN_DIR/$main.direct.manifest
+  if [ "$RATLS_MODE" = "direct" ]; then
+    DIRECT=1 DATA_KEY_MODE=plain gramine-manifest \
+      -Dprogram="$main" \
+      -Dregistry_rpc="${REGISTRY_RPC:-}" \
+      -Dcontract_addr="${CONTRACT_ADDR:-}" \
+      -Dchain_id="${CHAIN_ID:-}" \
+      -Dgoogle_ids="${GOOGLE_IDS:-}" -Dapple_ids="${APPLE_IDS:-}" \
+      -Dgoogle_jwks_url="${GOOGLE_JWKS_URL:-}" -Dapple_jwks_url="${APPLE_JWKS_URL:-}" \
+      -Ddemo_ids="${DEMO_IDS:-}" -Ddemo_jwks_url="${DEMO_JWKS_URL:-}" -Ddemo_issuer="${DEMO_ISSUER:-}" \
+      -Dtcb_policy="$TCB_POLICY" \
+      -Dcollateral_url="$COLLATERAL_URL" \
+      -Dpccs_url="$PCCS_URL" \
+      -Dntp_servers="$NTP_SERVERS" \
+      -Dnodes="${NODES:-}" \
+      -Dplugin="/app/$PLUGIN_FILE" \
+      -Dplugin_deps="$deps" \
+      -Dplugin_mechanism="$PLUGIN_MECHANISM" \
+      -Dextra_argv="$frag" \
+      -Dtrusted_files="$trusted" \
+      -Darch_libdir="$ARCH_LIBDIR" \
+      "$NODE_TEMPLATE" "$out" || die "gramine-manifest failed for the node template"
+  else
+    gramine-manifest \
+      -Dprogram="$main" \
+      -Dregistry_rpc="${REGISTRY_RPC:-}" \
+      -Dcontract_addr="${CONTRACT_ADDR:-}" \
+      -Dchain_id="${CHAIN_ID:-}" \
+      -Dgoogle_ids="${GOOGLE_IDS:-}" -Dapple_ids="${APPLE_IDS:-}" \
+      -Dgoogle_jwks_url="${GOOGLE_JWKS_URL:-}" -Dapple_jwks_url="${APPLE_JWKS_URL:-}" \
+      -Ddemo_ids="${DEMO_IDS:-}" -Ddemo_jwks_url="${DEMO_JWKS_URL:-}" -Ddemo_issuer="${DEMO_ISSUER:-}" \
+      -Dtcb_policy="$TCB_POLICY" \
+      -Dcollateral_url="$COLLATERAL_URL" \
+      -Dpccs_url="$PCCS_URL" \
+      -Dntp_servers="$NTP_SERVERS" \
+      -Dnodes="${NODES:-}" \
+      -Dplugin="/app/$PLUGIN_FILE" \
+      -Dplugin_deps="$deps" \
+      -Dplugin_mechanism="$PLUGIN_MECHANISM" \
+      -Dextra_argv="$frag" \
+      -Dtrusted_files="$trusted" \
+      -Darch_libdir="$ARCH_LIBDIR" \
+      "$NODE_TEMPLATE" "$out" || die "gramine-manifest failed for the node template"
+  fi
+}
+
+render_embed() {
+  # render_embed <main> [args...]: the embedded form's
+  # render against the set installed in the run location.
+  require_params SIGN_KEY CA_BUNDLE ARCH_LIBDIR
+  local main=$1; shift
+  [ "$RATLS_MODE" = "direct" ] || [ -e /dev/sgx_enclave ] || \
+    die "no SGX device at /dev/sgx_enclave; the embedded form needs SGX hardware (or RATLS_MODE=direct for a test run)"
+  [ -f "$APP_DIR/$main" ] || die "the designated main program $main is not in the payload set at $APP_DIR; the set must carry the main program its designation names"
+  [ -n "${REGISTRY_RPC:-}" ] || die "REGISTRY_RPC is not set (neither with the call nor in $CONFIG_FILE); the embedded form's framework reads its chain endpoint from the rendered manifest"
+  [ -n "${CONTRACT_ADDR:-}" ] || die "CONTRACT_ADDR is not set (neither with the call nor in $CONFIG_FILE); the embedded form's framework reads its registry contract from the rendered manifest"
+  [ "$EMBED_LIBRARY_DECLARED" = "1" ] || die "EMBED_LIBRARY is not declared (neither with the call nor in $CONFIG_FILE); declare it: the framework library's file name for the dynamic routes, or empty for the import route, which produces no library"
+  if [ -n "$EMBED_LIBRARY" ]; then
+    [ -f "$APP_DIR/$EMBED_LIBRARY" ] || die "the payload set at $APP_DIR does not carry the declared framework library $EMBED_LIBRARY (EMBED_LIBRARY); a dynamic route's set carries the library beside the host program, and the import route declares EMBED_LIBRARY empty"
+  fi
+  [ "$RATLS_MODE" = "direct" ] || [ -f "$SIGN_KEY" ] || \
+    die "the signing key $SIGN_KEY does not exist; run the preparation (xtee.sh) first, and keep the key: losing it loses the enclave's sealed data"
+  [ -f "$EMBED_TEMPLATE" ] || die "the embed manifest template $EMBED_TEMPLATE does not exist; run the preparation (xtee.sh) first"
+  [ -f "$GEN_TRUSTED" ] || die "the trusted-file generator $GEN_TRUSTED does not exist; run the preparation (xtee.sh) first"
+  [ -f "$CA_BUNDLE" ] || die "the host CA bundle $CA_BUNDLE does not exist; the embedded form's render trusts the host's CA roots"
+  local rt libpath frag trusted
+  rt=$(runtime_dir) || die "no Gramine runtime found under /usr; install the patched Gramine build first"
+  trusted=$(python3 "$GEN_TRUSTED" --app-dir "$APP_DIR" --runtime-dir "$rt" \
+    --program "$main" --ca-bundle "$CA_BUNDLE") || \
+    die "the trusted-file analysis failed for the set at $APP_DIR (the main program is $main)"
+  libpath=""
+  [ -n "$EMBED_LIBRARY" ] && libpath="/app/$EMBED_LIBRARY"
+  frag=$(argv_fragment "$@")
+  mkdir -p "$RUN_DIR"
+  local out=$RUN_DIR/$main.manifest
+  [ "$RATLS_MODE" = "direct" ] && out=$RUN_DIR/$main.direct.manifest
+  if [ "$RATLS_MODE" = "direct" ]; then
+    DIRECT=1 DATA_KEY_MODE=plain gramine-manifest \
+      -Dprogram="$main" \
+      -Dregistry_rpc="$REGISTRY_RPC" \
+      -Dcontract_addr="$CONTRACT_ADDR" \
+      -Dembed_library="$libpath" \
+      -Dextra_argv="$frag" \
+      -Dtrusted_files="$trusted" \
+      -Darch_libdir="$ARCH_LIBDIR" \
+      "$EMBED_TEMPLATE" "$out" || die "gramine-manifest failed for the embed template"
+  else
+    gramine-manifest \
+      -Dprogram="$main" \
+      -Dregistry_rpc="$REGISTRY_RPC" \
+      -Dcontract_addr="$CONTRACT_ADDR" \
+      -Dembed_library="$libpath" \
+      -Dextra_argv="$frag" \
+      -Dtrusted_files="$trusted" \
+      -Darch_libdir="$ARCH_LIBDIR" \
+      "$EMBED_TEMPLATE" "$out" || die "gramine-manifest failed for the embed template"
+  fi
+}
+
+render_program() {
+  # render_program <main> [args...]: the program target's
+  # render against the closure mirrored at $PROG_DIR. The
+  # mirror is the run location; the manifest mounts it at
+  # /app inside the enclave.
+  require_params SIGN_KEY CA_BUNDLE ARCH_LIBDIR
+  local main=$1; shift
+  [ "$RATLS_MODE" = "direct" ] || [ -e /dev/sgx_enclave ] || \
+    die "no SGX device at /dev/sgx_enclave; a program run needs SGX hardware (or RATLS_MODE=direct for a test run)"
+  [ -f "$PROG_DIR/$main" ] || die "the designated main program $main is not in the program set at $PROG_DIR"
+  [ -x "$PROG_DIR/$main" ] || die "the main program $PROG_DIR/$main is not executable"
+  [ "$RATLS_MODE" = "direct" ] || [ -f "$SIGN_KEY" ] || \
+    die "the signing key $SIGN_KEY does not exist; run the preparation (xtee.sh) first"
+  [ -f "$PROG_TEMPLATE" ] || die "the program manifest template $PROG_TEMPLATE does not exist; run the preparation (xtee.sh) first"
+  [ -f "$GEN_TRUSTED" ] || die "the trusted-file generator $GEN_TRUSTED does not exist; run the preparation (xtee.sh) first"
+  local rt bundle argv allowed a trusted
+  rt=$(runtime_dir) || die "no Gramine runtime found under /usr; install the patched Gramine build first"
+  # The bundle the enclave trusts: the closure's own root
+  # bundle when it carries one at its root, else the host's.
+  # It is copied next to the rendered manifest and mounted as
+  # a single file, so no host directory is ever exposed.
+  mkdir -p "$RUN_DIR"
+  if [ -f "$PROG_DIR/ca-certificates.crt" ]; then
+    bundle=$PROG_DIR/ca-certificates.crt
+  elif [ -f "$CA_BUNDLE" ]; then
+    bundle=$CA_BUNDLE
+  else
+    die "no CA bundle: neither the program set's own ca-certificates.crt nor the host bundle $CA_BUNDLE exists"
+  fi
+  cp -a "$bundle" "$RUN_DIR/ca-certificates.crt" || die "cannot stage the CA bundle into $RUN_DIR"
+  local extra_args=()
+  local f
+  while IFS= read -r -d '' f; do
+    extra_args+=(--extra "$PROG_DIR/${f#./}")
+  done < <(cd "$PROG_DIR" && find . \( -type f -o -type l \) -print0 | LC_ALL=C sort -z)
+  trusted=$(python3 "$GEN_TRUSTED" --app-dir "$PROG_DIR" --runtime-dir "$rt" \
+    --program "$main" --ca-bundle "$RUN_DIR/ca-certificates.crt" \
+    "${extra_args[@]}") || \
+    die "the trusted-file analysis failed for the program set at $PROG_DIR (the main program is $main)"
+  argv=$(toml_str "/app/$main")
+  local arg
+  for arg in "$@"; do
+    argv="$argv, $(toml_str "$arg")"
+  done
+  allowed=""
+  for a in "${RUN_DEFAULT_ALLOWED[@]}"; do
+    [ -e "$a" ] || continue
+    allowed="${allowed:+$allowed, }\"file:$a\""
+  done
+  local out=$RUN_DIR/$main.manifest
+  [ "$RATLS_MODE" = "direct" ] && out=$RUN_DIR/$main.direct.manifest
+  if [ "$RATLS_MODE" = "direct" ]; then
+    DIRECT=1 DATA_KEY_MODE=plain gramine-manifest \
+      -Dentrypoint="/app/$main" \
+      -Dargv="$argv" \
+      -Dapp_dir="$PROG_DIR" \
+      -Dbundle_file="$RUN_DIR/ca-certificates.crt" \
+      -Dtrusted_files="$trusted" \
+      -Dallowed_files="$allowed" \
+      -Darch_libdir="$ARCH_LIBDIR" \
+      "$PROG_TEMPLATE" "$out" || die "gramine-manifest failed for the program template"
+  else
+    gramine-manifest \
+      -Dentrypoint="/app/$main" \
+      -Dargv="$argv" \
+      -Dapp_dir="$PROG_DIR" \
+      -Dbundle_file="$RUN_DIR/ca-certificates.crt" \
+      -Dtrusted_files="$trusted" \
+      -Dallowed_files="$allowed" \
+      -Darch_libdir="$ARCH_LIBDIR" \
+      "$PROG_TEMPLATE" "$out" || die "gramine-manifest failed for the program template"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# The configuration in force. One canonical rendering of the
+# values a target's render consumes: the prepare decision
+# hashes it, and after a render it is written to the in-force
+# record the start logic and the operator read.
+# ---------------------------------------------------------------------------
+config_lines() {
+  # config_lines <target> <main>
+  local target=$1 main=$2
+  case $target in
+    node)
+      printf 'PROGRAM=%s\n' "$main"
+      printf 'REGISTRY_RPC=%s\n' "${REGISTRY_RPC:-}"
+      printf 'CONTRACT_ADDR=%s\n' "${CONTRACT_ADDR:-}"
+      printf 'CHAIN_ID=%s\n' "${CHAIN_ID:-}"
+      printf 'NODES=%s\n' "${NODES:-}"
+      printf 'GOOGLE_IDS=%s\n' "${GOOGLE_IDS:-}"
+      printf 'APPLE_IDS=%s\n' "${APPLE_IDS:-}"
+      printf 'GOOGLE_JWKS_URL=%s\n' "${GOOGLE_JWKS_URL:-}"
+      printf 'APPLE_JWKS_URL=%s\n' "${APPLE_JWKS_URL:-}"
+      printf 'DEMO_IDS=%s\n' "${DEMO_IDS:-}"
+      printf 'DEMO_JWKS_URL=%s\n' "${DEMO_JWKS_URL:-}"
+      printf 'DEMO_ISSUER=%s\n' "${DEMO_ISSUER:-}"
+      printf 'TCB_POLICY=%s\n' "$TCB_POLICY"
+      printf 'COLLATERAL_URL=%s\n' "$COLLATERAL_URL"
+      printf 'PCCS_URL=%s\n' "$PCCS_URL"
+      printf 'NTP_SERVERS=%s\n' "$NTP_SERVERS"
+      printf 'PLUGIN_FILE=%s\n' "$PLUGIN_FILE"
+      printf 'PLUGIN_MECHANISM=%s\n' "$PLUGIN_MECHANISM"
+      ;;
+    embed)
+      printf 'PROGRAM=%s\n' "$main"
+      printf 'REGISTRY_RPC=%s\n' "${REGISTRY_RPC:-}"
+      printf 'CONTRACT_ADDR=%s\n' "${CONTRACT_ADDR:-}"
+      printf 'EMBED_LIBRARY=%s\n' "$EMBED_LIBRARY"
+      ;;
+    program)
+      printf 'PROGRAM=%s\n' "$main"
+      ;;
+  esac
+}
+
+write_config_inforce() {
+  config_lines "$1" "$2" > "$F_CONFIG.tmp.$$" && mv -f "$F_CONFIG.tmp.$$" "$F_CONFIG"
+}
+
+# ---------------------------------------------------------------------------
+# Process liveness against the start logic's records. The
+# records live in the shared state; this entry only reads
+# them (the start logic writes them).
+# ---------------------------------------------------------------------------
+F_ENC_PID=$RUN_DIR/enclave.pid
+F_ENC_START=$RUN_DIR/enclave.start
+
+proc_start() {
+  # print the start-time field (22) of /proc/<pid>/stat
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  stat=${stat##*) }
+  set -- $stat
+  # after the comm field, $1 is field 3 (state); field 22 is $20
+  printf '%s' "${20:-}"
+}
+
+pid_alive() {
+  # pid_alive <pid> [start]
+  [ -n "${1:-}" ] || return 1
+  kill -0 "$1" 2>/dev/null || return 1
+  if [ -n "${2:-}" ]; then
+    [ "$(proc_start "$1")" = "$2" ] || return 1
+  fi
+  return 0
+}
+
+enclave_alive() {
+  pid_alive "$(read_rec "$F_ENC_PID")" "$(read_rec "$F_ENC_START")"
+}
+
+# ---------------------------------------------------------------------------
+# Backups. Before a re-render replaces the prepared set, the
+# whole outgoing enclave is preserved as one complete
+# restore unit under $BACKUPS_DIR/<id>: the payload set as
+# installed, the rendered and signed artifacts, the prepared
+# record and the configuration it was rendered with, and the
+# entire data area as stored, plus the host files the
+# rendered manifest allows. Restoring one brings the old
+# enclave back under its original measurement, able to
+# decrypt its own data.
+#
+# Coexistence and dedup: backups are never overwritten. The
+# decision to take a new one compares the variable parts:
+# the data area's contents and the allowed files' contents,
+# fingerprinted below. A prospective backup whose
+# measurement and variable fingerprint match an existing
+# backup is not taken again.
+# ---------------------------------------------------------------------------
+allowed_targets() {
+  # allowed_targets <manifest>: print the host paths the
+  # manifest's sgx.allowed_files entries name (file: URIs).
+  [ -f "$1" ] || return 1
+  awk '/^sgx\.allowed_files = \[/{inb=1; next} inb && /^\]/{inb=0} inb{print}' \
+    "$1" | sed -n 's/.*"file:\([^"]*\)".*/\1/p'
+}
+
+variable_fingerprint() {
+  # variable_fingerprint <target> <main>: a hash over the
+  # variable parts of the currently prepared enclave: the
+  # data area's file contents (the program target has no
+  # data area) and the allowed files' contents.
+  local target=$1 main=$2 manifest=$RUN_DIR/$main.manifest t
+  {
+    if [ "$target" != "program" ] && [ -d "$DATA_DIR" ]; then
+      dir_file_hashes "$DATA_DIR" || true
+    fi
+    if [ -f "$manifest" ]; then
+      while IFS= read -r t; do
+        [ -n "$t" ] || continue
+        if [ -d "$t" ]; then dir_file_hashes "$t" || true
+        elif [ -f "$t" ]; then sha256sum "$t" || true; fi
+      done <<EOF_ALLOWED
+$(allowed_targets "$manifest")
+EOF_ALLOWED
+    fi
+  } | sha256sum | cut -d' ' -f1
+}
+
+backup_take() {
+  # backup_take: preserve the currently prepared set as a
+  # new backup, unless an existing backup already carries
+  # the same measurement and variable parts. The caller has
+  # stopped the enclave: the data area is copied quiescent.
+  local target main varfp id tmp a i t existing
+  target=$(prec_get TARGET); main=$(prec_get PROGRAM)
+  [ -n "$target" ] && [ -n "$main" ] || return 0
+  varfp=$(variable_fingerprint "$target" "$main")
+  for existing in "$BACKUPS_DIR"/*/meta; do
+    [ -f "$existing" ] || continue
+    if [ "$(sed -n 's/^MEASUREMENT=//p' "$existing" | head -n 1)" = "$(prec_get MEASUREMENT)" ] && \
+       [ "$(sed -n 's/^VAR_FP=//p' "$existing" | head -n 1)" = "$varfp" ]; then
+      log "backup: an existing backup ($(basename "$(dirname "$existing")")) already carries this enclave's measurement and variable parts; not backing up again"
+      return 0
+    fi
+  done
+  id="$(date -u +%Y%m%dT%H%M%SZ)-g$(prec_get GENERATION)"
+  tmp=$BACKUPS_DIR/.tmp.$$
+  rm -rf "$tmp"
+  mkdir -p "$tmp/payload" "$tmp/artifacts"
+  case $target in
+    program) copy_tree "$PROG_DIR" "$tmp/payload" || { rm -rf "$tmp"; return 1; } ;;
+    *)       copy_tree "$APP_DIR" "$tmp/payload" || { rm -rf "$tmp"; return 1; } ;;
+  esac
+  for a in "$main.manifest" "$main.manifest.sgx" "$main.sig" "$main.pagelist" "$main.direct.manifest"; do
+    if [ -f "$RUN_DIR/$a" ]; then
+      cp -a "$RUN_DIR/$a" "$tmp/artifacts/" || { rm -rf "$tmp"; return 1; }
+    fi
+  done
+  [ -f "$RUN_DIR/$main.manifest.sgx" ] || [ -f "$RUN_DIR/$main.direct.manifest" ] || {
+    log "error: backup: there is no rendered manifest for $main in $RUN_DIR; no coherent set to preserve"
+    rm -rf "$tmp"; return 1
+  }
+  if [ "$target" != "program" ]; then
+    mkdir -p "$tmp/data"
+    copy_tree "$DATA_DIR" "$tmp/data" || { rm -rf "$tmp"; return 1; }
+  fi
+  mkdir -p "$tmp/allowed"
+  : > "$tmp/allowed.list"
+  i=0
+  while IFS= read -r t; do
+    [ -n "$t" ] || continue
+    i=$((i + 1))
+    printf '%s\t%s\n' "$i" "$t" >> "$tmp/allowed.list"
+    if [ -d "$t" ]; then
+      mkdir -p "$tmp/allowed/$i"
+      copy_tree "$t" "$tmp/allowed/$i" || { rm -rf "$tmp"; return 1; }
+    elif [ -e "$t" ]; then
+      cp -a "$t" "$tmp/allowed/$i" || { rm -rf "$tmp"; return 1; }
+    else
+      log "error: backup: the allowed target $t does not exist; the backup would be incomplete"
+      rm -rf "$tmp"; return 1
+    fi
+  done <<EOF_ALLOWED
+$(allowed_targets "$RUN_DIR/$main.manifest")
+EOF_ALLOWED
+  {
+    printf 'ID=%s\n' "$id"
+    printf 'FORM=%s\n' "$(prec_get FORM)"
+    printf 'TARGET=%s\n' "$target"
+    printf 'PROGRAM=%s\n' "$main"
+    printf 'PAYLOAD_HASH=%s\n' "$(prec_get PAYLOAD_HASH)"
+    printf 'MEASUREMENT=%s\n' "$(prec_get MEASUREMENT)"
+    printf 'VAR_FP=%s\n' "$varfp"
+    printf 'GENERATION=%s\n' "$(prec_get GENERATION)"
+    printf 'TIME=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$tmp/meta"
+  [ -f "$F_CONFIG" ] && cp -a "$F_CONFIG" "$tmp/config"
+  [ -f "$F_PREPARED" ] && cp -a "$F_PREPARED" "$tmp/prepared"
+  [ -f "$F_ARGS" ] && cp -a "$F_ARGS" "$tmp/prepared.args"
+  ( cd "$tmp" && find . -type f ! -name checklist.sha256 -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' f; do sha256sum "$f"; done ) > "$tmp/checklist.sha256"
+  if ! ( cd "$tmp" && sha256sum -c --quiet checklist.sha256 ); then
+    log "error: backup: the preserved set failed its checklist verification; discarding it"
+    rm -rf "$tmp"; return 1
+  fi
+  mkdir -p "$BACKUPS_DIR"
+  mv "$tmp" "$BACKUPS_DIR/$id"
+  log "backup: preserved the outgoing enclave as $id (measurement $(prec_get MEASUREMENT)) in $BACKUPS_DIR/$id"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Prepare. One pass folds the named set into the run
+# location, renders and signs, and writes the prepared
+# record. The decision to render is content-based: the
+# prepared hash covers the form, the target, the main
+# program, the set's content hash, the recorded arguments
+# and the configuration in force; a call whose hash matches
+# the record renders nothing.
+# ---------------------------------------------------------------------------
+PREPARED_TARGET=""
+
+prepare_set() {
+  # prepare_set <main-program> [files-or-directories...] [-- args...]
+  #
+  # The command-line grammar, as ruled: the first operand
+  # designates the main program by its path; the operands
+  # after it are payload files or whole directories added to
+  # the set; everything after the explicit -- is the main
+  # program's arguments, rendered verbatim into the
+  # manifest's loader.argv. The boundary is the -- alone,
+  # never a filesystem test. The prepared set is the main
+  # file, the listed files and directories, and the
+  # dependency closure the trusted-file analysis computes
+  # over them.
+  require_params STATE_DIR RATLS_MODE
+  local main_path=$1; shift
+  [ -n "$FORM" ] || die "FORM is not set (neither with the call nor in $CONFIG_FILE); the preparation seeds it (node or embed), and this entry serves one form per install"
+  local set_ops=() prog_args=() seen_dd=0 a
+  for a in "$@"; do
+    if [ "$seen_dd" = "1" ]; then
+      prog_args+=("$a")
+    elif [ "$a" = "--" ]; then
+      seen_dd=1
+    else
+      set_ops+=("$a")
+    fi
+  done
+  local main main_abs
+  main=$(basename "$main_path")
+  main_abs=$(readlink -f "$main_path" 2>/dev/null || printf '%s' "$main_path")
+  [ -f "$main_abs" ] || die "the designated main program $main_path does not exist; the first operand names the payload set's main program by its path"
+  [ -x "$main_abs" ] || die "the designated main program $main_path is not executable"
+  local target
+  case $FORM in
+    node)
+      [ -n "${PROGRAM:-}" ] || die "PROGRAM is not set (neither with the call nor in $CONFIG_FILE); it names the deployment's designated main program, against which this call's main program is classified (the node target or a program target)"
+      if [ "$main" = "$PROGRAM" ]; then target=node; else target=program; fi
+      ;;
+    embed) target=embed ;;
+    *) die "FORM=$FORM is not a form this entry serves (node or embed)" ;;
+  esac
+  # Stage the set: the main file, then each listed file (by
+  # its basename) and each listed directory (its whole
+  # tree), into one staging tree whose content is the set.
+  local stage=$STATE_DIR/set-stage.tmp.$$
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  cp -a "$main_abs" "$stage/$main" || { rm -rf "$stage"; die "cannot stage the main program $main_path"; }
+  local op op_abs
+  for op in ${set_ops[@]+"${set_ops[@]}"}; do
+    op_abs=$(readlink -f "$op" 2>/dev/null || printf '%s' "$op")
+    if [ -d "$op_abs" ]; then
+      copy_tree "$op_abs" "$stage" || { rm -rf "$stage"; die "cannot stage the payload directory $op"; }
+    elif [ -f "$op_abs" ]; then
+      cp -a "$op_abs" "$stage/$(basename "$op_abs")" || { rm -rf "$stage"; die "cannot stage the payload file $op"; }
+    else
+      rm -rf "$stage"
+      die "the payload operand $op is neither a file nor a directory; operands before -- name payload files or directories, and the main program's arguments go after --"
+    fi
+  done
+  local set_hash args_hash cfg_hash prepare_hash
+  set_hash=$(payload_hash "$stage") || { rm -rf "$stage"; die "cannot hash the staged payload set"; }
+  args_hash=$(printf '%s\n' ${prog_args[@]+"${prog_args[@]}"} | sha256sum | cut -d' ' -f1)
+  cfg_hash=$(config_lines "$target" "$main" | sha256sum | cut -d' ' -f1)
+  prepare_hash=$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+    "$FORM" "$target" "$main" "$set_hash" "$args_hash" "$cfg_hash" "$RATLS_MODE" | \
+    sha256sum | cut -d' ' -f1)
+  case $target in
+    node|embed) require_params APP_DIR DATA_DIR ;;
+  esac
+  mkdir -p "$STATE_DIR" "$RUN_DIR" "$BACKUPS_DIR"
+  if [ "$(prec_get PREPARE_HASH)" = "$prepare_hash" ] && \
+     [ -n "$(prec_get GENERATION)" ]; then
+    # The render is skipped; the set's install is not the
+    # render. A fresh container's application directory
+    # starts empty (the image carries no payload), so a
+    # restart that skips the render must still install the
+    # staged set when the target directory does not hold
+    # it. Where the set already sits (the host form's
+    # persistent directory), nothing is touched.
+    local install_dir=$APP_DIR
+    [ "$target" = "program" ] && install_dir=$PROG_DIR
+    if [ ! -f "$install_dir/$main" ]; then
+      restore_tree "$stage" "$install_dir" || { rm -rf "$stage"; die "cannot install the payload set into $install_dir"; }
+    fi
+    rm -rf "$stage"
+    log "prepare: the set (hash $set_hash), the arguments and the configuration match prepared generation $(prec_get GENERATION); nothing to render"
+    PREPARED_TARGET=$target
+    return 0
+  fi
+  # A re-render replaces a prepared set. The changeover
+  # order: stop the running instance first (its data area
+  # is copied quiescent, and two generations never run at
+  # once), then preserve the whole outgoing enclave as a
+  # backup, then install and render the new set.
+  if [ -n "$(prec_get GENERATION)" ]; then
+    if enclave_alive; then
+      log "prepare: a new render replaces prepared generation $(prec_get GENERATION) while its enclave is running; stopping it first"
+      "$XTEE_START" stop || { rm -rf "$stage"; die "the start logic could not stop the running enclave; the prepared set is untouched"; }
+    fi
+    backup_take || { rm -rf "$stage"; die "the backup of the outgoing enclave failed; the prepared set is untouched and nothing was rendered"; }
+  fi
+  case $target in
+    program)
+      restore_tree "$stage" "$PROG_DIR" || { rm -rf "$stage"; die "cannot install the program set into $PROG_DIR"; }
+      render_program "$main" ${prog_args[@]+"${prog_args[@]}"}
+      ;;
+    embed)
+      restore_tree "$stage" "$APP_DIR" || { rm -rf "$stage"; die "cannot install the payload set into $APP_DIR"; }
+      render_embed "$main" ${prog_args[@]+"${prog_args[@]}"}
+      ;;
+    node)
+      restore_tree "$stage" "$APP_DIR" || { rm -rf "$stage"; die "cannot install the payload set into $APP_DIR"; }
+      render_node "$main" ${prog_args[@]+"${prog_args[@]}"}
+      ;;
+  esac
+  rm -rf "$stage"
+  local measurement=""
+  if [ "$RATLS_MODE" != "direct" ]; then
+    measurement=$(sign_rendered "$main") || die "signing failed for $main"
+  fi
+  local generation=1
+  [ -n "$(prec_get GENERATION)" ] && generation=$(( $(prec_get GENERATION) + 1 ))
+  write_rec "$F_HASH" "$set_hash"
+  write_rec "$F_MEAS" "$measurement"
+  write_rec "$F_MEAS_TIME" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  write_rec "$F_SOURCE" "$main_abs"
+  : > "$F_ARGS.tmp.$$"
+  for a in ${prog_args[@]+"${prog_args[@]}"}; do printf '%s\n' "$a" >> "$F_ARGS.tmp.$$"; done
+  mv -f "$F_ARGS.tmp.$$" "$F_ARGS"
+  write_config_inforce "$target" "$main"
+  {
+    printf 'FORM=%s\n' "$FORM"
+    printf 'TARGET=%s\n' "$target"
+    printf 'PROGRAM=%s\n' "$main"
+    printf 'PAYLOAD_HASH=%s\n' "$set_hash"
+    printf 'PREPARE_HASH=%s\n' "$prepare_hash"
+    printf 'MEASUREMENT=%s\n' "$measurement"
+    printf 'MODE=%s\n' "$RATLS_MODE"
+    printf 'GENERATION=%s\n' "$generation"
+    printf 'SOURCE=%s\n' "$main_abs"
+    printf 'TIME=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$F_PREPARED.tmp.$$" && mv -f "$F_PREPARED.tmp.$$" "$F_PREPARED"
+  PREPARED_TARGET=$target
+  log "prepare: generation $generation prepared (target $target, main $main, payload hash $set_hash)"
+  if [ "$target" = "node" ] && [ "$RATLS_MODE" != "direct" ]; then
+    print_measurement_block "$measurement"
+  elif [ -n "$measurement" ]; then
+    log "prepare: measurement $measurement"
+  fi
+}
+
+
+print_measurement_block() {
+  # The block the operator registers: the measurement of the
+  # prepared node and the bootstrap configuration in force.
+  printf '\n'
+  printf '  node measurement (register this value):\n'
+  printf '    %s\n' "$1"
+  printf '  rendered at %s with this configuration in force:\n' "$(read_rec "$F_MEAS_TIME")"
+  sed 's/^/    /' "$F_CONFIG"
+  printf '\n'
+}
+
+cmd_serve() {
+  # The container entrypoint form, entered when the image's
+  # prepared environment marks this entry as the entrypoint
+  # (XTEE_SERVE). With operands, they are the grammar's set;
+  # without, the supplied set comes from the environment:
+  # PAYLOAD_DIR names the directory holding it, PROGRAM its
+  # main program. Prepare (or skip), then exec into the
+  # start logic's foreground mode: the container's life is
+  # the enclave's life.
+  if [ $# -gt 0 ]; then
+    prepare_set "$@"
+    log "serve: prepared; exec into the start logic's foreground mode"
+    exec "$XTEE_START" foreground
+  fi
+  require_params PAYLOAD_DIR PROGRAM
+  prepare_set "$PAYLOAD_DIR/$PROGRAM" "$PAYLOAD_DIR"
+  log "serve: prepared; exec into the start logic's foreground mode"
+  exec "$XTEE_START" foreground
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage:
+  xtee <main> [files-or-directories...] [-- args...]
+                             prepare the set the operands name
+                             (the main program, then payload
+                             files or directories; the main
+                             program's arguments after --), hand
+                             it to the start logic, and follow
+                             the enclave log. The command takes
+                             no other parameters: every other
+                             value comes from the environment
+                             prepared for it.
+EOF
+}
+
+main() {
+  if [ -n "${XTEE_SERVE:-}" ]; then
+    cmd_serve "$@"
+    exit $?
+  fi
+  [ $# -ge 1 ] || { usage; exit 2; }
+  case $1 in
+    -h|--help|help) usage; exit 2 ;;
+  esac
+  local prog=$1; shift
+  prepare_set "$prog" "$@"
+  "$XTEE_START" ensure
+  exec "$XTEE_START" follow
+}
+
+main "$@"

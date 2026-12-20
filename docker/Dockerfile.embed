@@ -8,7 +8,7 @@
 # other.
 # Build from the repository root:
 #
-#   docker build -f docker/Dockerfile.embed --target embed -t ratls-embed:latest .
+#   docker build -f docker/Dockerfile.embed --target embed --build-arg PROGRAM=embed-host -t embed-host:latest .
 #
 # docker/build-embed.sh builds everything, including the
 # measurement artifacts.
@@ -35,11 +35,13 @@
 #             framework is compiled into the host program
 #             itself and the payload is that one binary
 #
-# The payload is staged under the uniform names the manifest
-# template names: /app/embed-host and, on the dynamic
-# routes, /app/ratls-embed.so beside it. The enclave's
-# layout does not depend on the route, only the payload's
-# contents do.
+# The payload is staged under the names the deployment's
+# parameters give it: the host program under PROGRAM (the
+# payload set's designated main program) and, on the dynamic
+# routes, the framework library under EMBED_LIBRARY beside
+# it (the key is empty on the import route, where no library
+# exists). The enclave's layout does not depend on the
+# route, only the payload's contents do.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/golang:1.27-bookworm AS go-build
 # The archive hosts are swapped for a fast mirror before the
@@ -94,17 +96,35 @@ RUN best=; best_time=; \
     echo "go module proxy: $chosen"; \
     GOPROXY="$chosen" go mod download
 ENV GOPROXY=off GOFLAGS=-mod=mod
-ARG EMBED_MECHANISM=capi
-RUN if [ "$EMBED_MECHANISM" = "capi" ]; then \
-      go build -tags "ratls_embed ratls_embed_capi" -buildmode=c-shared -o /out/ratls-embed.so ./cmd/ratls \
-      && go build -o /out/embed-host ./examples/embed-host/capi; \
-    elif [ "$EMBED_MECHANISM" = "goplugin" ]; then \
-      go build -tags "ratls_embed ratls_embed_goplugin" -buildmode=plugin -o /out/ratls-embed.so ./cmd/ratls \
-      && go build -o /out/embed-host ./examples/embed-host/goplugin; \
+ARG EMBED_MECHANISM
+# PROGRAM names the host program this stage mints (the
+# payload set's designated main program) and EMBED_LIBRARY
+# the framework library's file name on the dynamic routes;
+# both are parameters of the deployment, passed by
+# docker/build-embed.sh, and the route and the library key
+# must agree: a dynamic route without a library name, or the
+# import route with one, is a configuration error named here.
+ARG PROGRAM
+ARG EMBED_LIBRARY
+RUN if [ "$EMBED_MECHANISM" = "capi" ] || [ "$EMBED_MECHANISM" = "goplugin" ]; then \
+      if [ -z "$EMBED_LIBRARY" ]; then \
+        echo "EMBED_MECHANISM=$EMBED_MECHANISM builds the framework as a separate library, so EMBED_LIBRARY must name its file (the deployment's EMBED_LIBRARY parameter)" >&2; exit 1; \
+      fi; \
     elif [ "$EMBED_MECHANISM" = "import" ]; then \
-      go build -o /out/embed-host ./examples/embed-host/importgo; \
+      if [ -n "$EMBED_LIBRARY" ]; then \
+        echo "EMBED_MECHANISM=import compiles the framework into the host program, so EMBED_LIBRARY must be empty (it names a library this route does not produce)" >&2; exit 1; \
+      fi; \
     else \
       echo "unknown EMBED_MECHANISM \"$EMBED_MECHANISM\" (accepted values: capi, goplugin, import)" >&2; exit 1; \
+    fi \
+ && if [ "$EMBED_MECHANISM" = "capi" ]; then \
+      go build -tags "ratls_embed ratls_embed_capi" -buildmode=c-shared -o "/out/$EMBED_LIBRARY" ./cmd/ratls \
+      && go build -o "/out/$PROGRAM" ./examples/embed-host/capi; \
+    elif [ "$EMBED_MECHANISM" = "goplugin" ]; then \
+      go build -tags "ratls_embed ratls_embed_goplugin" -buildmode=plugin -o "/out/$EMBED_LIBRARY" ./cmd/ratls \
+      && go build -o "/out/$PROGRAM" ./examples/embed-host/goplugin; \
+    else \
+      go build -o "/out/$PROGRAM" ./examples/embed-host/importgo; \
     fi
 
 # ---------------------------------------------------------------------------
@@ -159,96 +179,61 @@ RUN mkdir -p /etc/apt/keyrings \
 RUN sed -i -E 's|"pccs_url": "[^"]*"|"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"|' /etc/sgx_default_qcnl.conf \
  && grep -q '"pccs_url": "https://api.trustedservices.intel.com/sgx/certification/v4/"' /etc/sgx_default_qcnl.conf \
  && cp /etc/sgx_default_qcnl.conf /etc/sgx_default_qpl.conf
-ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
-ARG REGISTRY_RPC=http://127.0.0.1:8545
-ARG EMBED_MECHANISM=capi
-ARG DEBUG=
-# FINALIZE is 1 only in the finalize run's build (the build
-# scripts pass it from their own FINALIZE flag). The signing
-# step below keys on it: a mounted secret is not part of any
-# cache key, so without this the finalize build could be
-# served the unsigned build's cached signing layer (a no-op
-# without the key) whenever every other input is unchanged.
-ARG FINALIZE=0
-ENV CONTRACT_ADDR=$CONTRACT_ADDR REGISTRY_RPC=$REGISTRY_RPC \
-    EMBED_MECHANISM=$EMBED_MECHANISM DEBUG=$DEBUG
-WORKDIR /app
-COPY --from=go-build /out/ /app/
-COPY docker/manifests/embed.manifest.template /app/embed.manifest.template
-COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
-COPY docker/run-embed.sh /app/run.sh
-# The CA root bundle at /etc/ssl/certs/ca-certificates.crt
-# comes from the base image's ca-certificates package; the
-# trusted-file generator takes it as a named required input,
-# so a build without it fails there, naming the file.
-RUN EMBED_LIBRARY= \
- && if [ -f /app/ratls-embed.so ]; then EMBED_LIBRARY=/app/ratls-embed.so; fi \
- && chmod +x /app/run.sh && mkdir -p /data \
- && python3 /tmp/gen-trusted-files.py \
-      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
-      --app-dir /app \
-      --program embed-host \
-      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
-      > /tmp/trusted_files.txt \
- && cp /tmp/trusted_files.txt /app/trusted-files.txt \
- && gramine-manifest \
-      -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
-      -Dembed_library="$EMBED_LIBRARY" \
-      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
-      -Darch_libdir=/lib/x86_64-linux-gnu \
-      /app/embed.manifest.template /app/embed.manifest
-RUN --mount=type=secret,id=enclave_key \
-    if [ "$FINALIZE" = "1" ] && [ ! -f /run/secrets/enclave_key ]; then \
-      echo "finalize build without the enclave key secret" >&2; exit 1; \
-    fi; \
-    if [ -f /run/secrets/enclave_key ]; then \
-      gramine-sgx-sign --manifest /app/embed.manifest --key /run/secrets/enclave_key \
-        --output /app/embed.manifest.sgx; \
-    fi
-ENTRYPOINT ["/app/run.sh"]
+# ---------------------------------------------------------------------------
+# The framework shell, embedded form. The image carries no
+# payload and no rendered manifest: it carries the
+# framework's two programs (the preparation entry xtee and
+# the start logic xtee-start), the embed manifest template
+# and the trusted-file generator, installed at the same
+# layout the host form's preparation installs (/opt/xtee,
+# the two programs linked into PATH). The program set is
+# supplied inside the container instance at /payload (a
+# volume): the dynamic routes' pair (the host program and
+# the framework library EMBED_LIBRARY names) or the import
+# route's single host binary (EMBED_LIBRARY empty). The
+# signing key sits at the path SIGN_KEY names (a mounted
+# secret), and the framework state lives on the
+# /var/lib/xtee volume, so the prepared record survives the
+# container's restarts.
+#
+# The entrypoint is the entry's serve verb: it takes its
+# parameters from the container environment (PROGRAM,
+# EMBED_LIBRARY, REGISTRY_RPC, CONTRACT_ADDR), prepares the
+# supplied set (or skips: the state volume's prepared
+# record decides), and execs into the start logic's
+# foreground mode. Swapping the executable inside the
+# instance needs no image rebuild: replace the /payload
+# set, restart the container, and the entrypoint renders
+# and signs the new set and runs it; the measurement
+# follows the prepared product and is read back from the
+# state volume.
+# ---------------------------------------------------------------------------
+COPY deploy/host-embed/xtee /opt/xtee/bin/xtee
+COPY deploy/host-embed/xtee-start /opt/xtee/bin/xtee-start
+COPY docker/manifests/embed.manifest.template /opt/xtee/lib/embed.manifest.template
+COPY docker/gen-trusted-files.py /opt/xtee/lib/gen-trusted-files.py
+RUN chmod 0755 /opt/xtee/bin/xtee /opt/xtee/bin/xtee-start /opt/xtee/lib/gen-trusted-files.py \
+ && ln -sfn /opt/xtee/bin/xtee /usr/local/bin/xtee \
+ && ln -sfn /opt/xtee/bin/xtee-start /usr/local/bin/xtee-start \
+ && mkdir -p /app /data /payload /var/lib/xtee
+ENV FORM=embed \
+    XTEE_SERVE=1 \
+    CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    ARCH_LIBDIR=/lib/x86_64-linux-gnu \
+    STATE_DIR=/var/lib/xtee \
+    APP_DIR=/app \
+    DATA_DIR=/data \
+    PAYLOAD_DIR=/payload \
+    SIGN_KEY=/run/secrets/enclave-key
+ENTRYPOINT ["/opt/xtee/bin/xtee"]
 
 # ---------------------------------------------------------------------------
-# Artifacts: the signed SGX manifest and this form's one
-# measurement. Extracted by docker/build-embed.sh.
+# Payload: the program set this build produced (the host
+# program and, for the dynamic routes, the framework
+# library), exported for the flows that supply a set to an
+# instance or a host (docker/build-embed.sh extracts it into
+# dist-embed/payload/). The set is a build product, not part
+# of the shell image.
 # ---------------------------------------------------------------------------
-FROM gramine-base AS artifacts-build
-ARG CONTRACT_ADDR=0x0000000000000000000000000000000000000001
-ARG REGISTRY_RPC=http://127.0.0.1:8545
-ARG EMBED_MECHANISM=capi
-ARG DEBUG=
-ENV DEBUG=$DEBUG
-WORKDIR /work
-COPY --from=go-build /out/ /work/embed/
-# The manifest template names the binaries by their runtime
-# paths under /app (see sgx.trusted_files in the template), so
-# the same files must also exist at those paths in this
-# stage, or gramine-manifest cannot hash them when expanding
-# trusted files.
-COPY --from=go-build /out/ /app/
-COPY docker/manifests/ /work/manifests/
-COPY docker/measure.py /work/measure.py
-COPY docker/gen-trusted-files.py /tmp/gen-trusted-files.py
-RUN --mount=type=secret,id=enclave_key EMBED_LIBRARY= \
- && if [ -f /app/ratls-embed.so ]; then EMBED_LIBRARY=/app/ratls-embed.so; fi \
- && mkdir -p /work/out \
- && cp /run/secrets/enclave_key /work/enclave-key.pem \
- && cd /work/embed \
- && python3 /tmp/gen-trusted-files.py \
-      --runtime-dir "$(dirname "$(find /usr -path '*gramine/runtime*' -name 'ld-linux-x86-64.so.2' | head -n 1)")" \
-      --app-dir /app \
-      --program embed-host \
-      --ca-bundle /etc/ssl/certs/ca-certificates.crt \
-      > /tmp/trusted_files.txt \
- && gramine-manifest \
-      -Dregistry_rpc=$REGISTRY_RPC -Dcontract_addr=$CONTRACT_ADDR \
-      -Dembed_library="$EMBED_LIBRARY" \
-      -Dtrusted_files="$(cat /tmp/trusted_files.txt)" \
-      -Darch_libdir=/lib/x86_64-linux-gnu \
-      /work/manifests/embed.manifest.template embed.manifest \
- && gramine-sgx-sign --manifest embed.manifest --key /work/enclave-key.pem --output embed.manifest.sgx \
- && cp /work/embed/embed.manifest.sgx /work/embed/embed.sig /work/out/ \
- && python3 /work/measure.py /work/embed/embed.sig > /work/out/measurements.json \
- && cat /work/out/measurements.json
-
-FROM scratch AS artifacts
-COPY --from=artifacts-build /work/out/ /
+FROM scratch AS payload-out
+COPY --from=go-build /out/ /
