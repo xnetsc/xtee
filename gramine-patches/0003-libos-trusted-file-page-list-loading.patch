@@ -501,7 +501,7 @@ index 719d281b..be40b41a 100644
       * report size == 0 during fstat() and may provide device-specific lseek() logic; this emulation
       * breaks for such device-specific cases */
 diff --git a/libos/src/fs/chroot/trusted.c b/libos/src/fs/chroot/trusted.c
-index a050ea6f..f9653f9a 100644
+index a050ea6f..af3e2ba0 100644
 --- a/libos/src/fs/chroot/trusted.c
 +++ b/libos/src/fs/chroot/trusted.c
 @@ -25,9 +25,13 @@
@@ -569,6 +569,15 @@ index a050ea6f..f9653f9a 100644
  /* initialized once at startup and read-only afterwards, so doesn't require locking */
  DEFINE_LISTP(trusted_file);
  static LISTP_TYPE(trusted_file) g_trusted_file_list = LISTP_INIT;
+@@ -53,7 +97,7 @@ static int read_file_exact(PAL_HANDLE handle, void* buffer, uint64_t offset, size_t size) {
+         size_t count = remaining;
+         int ret = PalStreamRead(handle, offset + buffer_offset, &count, buffer + buffer_offset);
+         if (ret < 0) {
+-            if (ret == -PAL_ERROR_INTERRUPTED || ret == -PAL_ERROR_TRYAGAIN) {
++            if (ret == PAL_ERROR_INTERRUPTED || ret == PAL_ERROR_TRYAGAIN) {
+                 continue;
+             }
+             return pal_to_unix_errno(ret);
 @@ -291,7 +335,98 @@ out:
      return ret;
  }
@@ -850,7 +859,7 @@ index a050ea6f..f9653f9a 100644
      }
 diff --git a/libos/src/fs/libos_trusted_pages.c b/libos/src/fs/libos_trusted_pages.c
 new file mode 100644
-index 00000000..13454648
+index 00000000..1875e96f
 --- /dev/null
 +++ b/libos/src/fs/libos_trusted_pages.c
 @@ -0,0 +1,276 @@
@@ -938,7 +947,7 @@ index 00000000..13454648
 +        size_t count = size - done;
 +        int ret = PalStreamRead(file->pal_handle, offset + done, &count, (uint8_t*)buf + done);
 +        if (ret < 0) {
-+            if (ret == -PAL_ERROR_INTERRUPTED || ret == -PAL_ERROR_TRYAGAIN)
++            if (ret == PAL_ERROR_INTERRUPTED || ret == PAL_ERROR_TRYAGAIN)
 +                continue;
 +            return pal_to_unix_errno(ret);
 +        }
