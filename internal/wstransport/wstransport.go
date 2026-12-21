@@ -147,13 +147,56 @@ func (s *Server) Layer(path string) *Layer {
 	return l
 }
 
-// Serve serves WSS until Close is called or the listener fails.
+// Serve serves WSS until Close is called.
 func (s *Server) Serve() error {
-	err := s.srv.Serve(tls.NewListener(s.ln, s.tlsCfg))
+	err := s.srv.Serve(tls.NewListener(&acceptRetryListener{Listener: s.ln}, s.tlsCfg))
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
 	return err
+}
+
+// acceptRetryListener wraps the server's listening socket so
+// that a failed accept cannot end serving. http.Server.Serve
+// returns on the first accept error it classifies as
+// non-temporary, closing the listener on its way out, and an
+// accept error is not necessarily a property of the listener:
+// a one-second episode in which every socket operation in the
+// process failed with EPERM, accept included, permanently cost
+// a node its listener while the process stayed healthy and
+// even won an election. Accept therefore treats an error as a
+// failed attempt, not a verdict on the socket: it logs the
+// error and retries after a bounded backoff (the schedule
+// http.Server itself uses for the errors it does retry). The
+// one error Accept returns is the closed-listener error, which
+// is how shutdown arrives: Close closes the socket, and a
+// closed socket is the one accept failure no retry can outlive.
+type acceptRetryListener struct {
+	net.Listener
+}
+
+const (
+	acceptRetryMinDelay = 5 * time.Millisecond
+	acceptRetryMaxDelay = 1 * time.Second
+)
+
+func (l *acceptRetryListener) Accept() (net.Conn, error) {
+	delay := acceptRetryMinDelay
+	for {
+		conn, err := l.Listener.Accept()
+		if err == nil {
+			return conn, nil
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return nil, err
+		}
+		log.Printf("WSS transport: accept failed, retrying in %v: %v", delay, err)
+		time.Sleep(delay)
+		delay *= 2
+		if delay > acceptRetryMaxDelay {
+			delay = acceptRetryMaxDelay
+		}
+	}
 }
 
 // Close shuts the server down.
