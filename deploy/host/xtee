@@ -1049,6 +1049,22 @@ prepare_set() {
     if [ ! -f "$install_dir/$main" ]; then
       restore_tree "$stage" "$install_dir" || { rm -rf "$stage"; die "cannot install the payload set into $install_dir"; }
     fi
+    # The node render also stages the local CA bundle into
+    # the application directory, outside the measured set;
+    # the install above restores the set only, so a fresh
+    # container would hold the set without the bundle the
+    # signed manifest trusts. Stage it as the render does,
+    # only when missing: the manifest pins the rendered
+    # bytes, and an existing staged copy is never
+    # overwritten.
+    if [ "$target" = "node" ]; then
+      require_params CA_BUNDLE
+      if [ ! -f "$APP_DIR/ca-bundle.local.pem" ]; then
+        [ -f "$CA_BUNDLE" ] || die "the host CA bundle $CA_BUNDLE does not exist; the node form's render trusts the host's CA roots as its local bundle"
+        cp -a "$CA_BUNDLE" "$APP_DIR/ca-bundle.local.pem" || \
+          die "cannot stage the local CA bundle into $APP_DIR"
+      fi
+    fi
     rm -rf "$stage"
     log "prepare: the set (hash $set_hash), the arguments and the configuration match prepared generation $(prec_get GENERATION); nothing to render"
     PREPARED_TARGET=$target
