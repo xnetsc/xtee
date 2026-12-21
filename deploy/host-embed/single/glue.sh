@@ -61,8 +61,10 @@
 # REGISTRY_RPC and CONTRACT_ADDR, plus FORM (this install's
 # form, embed; seeded by the preparation), PROGRAM and
 # EMBED_LIBRARY. Values given here are
-# written into /etc/xtee/config.env, the prepared
-# environment the entry and the start logic consume. No
+# written into $CONFIG_DIR/config.env, the prepared
+# environment the entry and the start logic consume (they
+# locate it through the record this file leaves in the
+# install's lib directory, config.path). No
 # value in the set has a default anywhere in the logic: a
 # value the prepared environment does not supply fails the
 # step that consumes it, naming the parameter.
@@ -382,6 +384,8 @@ chmod 0755 "$INSTALL_DIR/bin/xtee-start"
 write_template "$INSTALL_DIR/lib/embed.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
+printf '%s\n' "$CONFIG_DIR/config.env" > "$INSTALL_DIR/lib/config.path"
+say "recorded this install's configuration file location in $INSTALL_DIR/lib/config.path ($CONFIG_DIR/config.env)"
 ln -sfn "$INSTALL_DIR/bin/xtee" "$PATH_LINK"
 ln -sfn "$INSTALL_DIR/bin/xtee-start" "$START_LINK"
 say "installed the entry program at $INSTALL_DIR/bin/xtee and the start logic at $INSTALL_DIR/bin/xtee-start (PATH links $PATH_LINK, $START_LINK)"

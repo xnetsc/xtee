@@ -57,8 +57,22 @@ case $0 in
   */*) SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0") ;;
   *)   SELF_PATH=$(readlink -f "$(command -v "$0" 2>/dev/null)" 2>/dev/null || printf '%s' "$0") ;;
 esac
+SELF_DIR=$(dirname "$SELF_PATH")
 
-CONFIG_FILE=/etc/xtee/config.env
+# The configuration file's location is a fact of the
+# installation, established when the environment was
+# prepared: the preparation recorded the path of the file
+# it seeded in the install's lib directory (config.path,
+# beside the entry this program is installed with). A
+# start logic with no such record (a repository checkout,
+# the container form, whose prepared environment is the
+# image's environment) reads no configuration file.
+CONFIG_FILE=
+if [ -f "$SELF_DIR/../lib/config.path" ]; then
+  CONFIG_FILE=$(head -n 1 "$SELF_DIR/../lib/config.path" | tr -d ' \t\r')
+elif [ -f "$SELF_DIR/config.path" ]; then
+  CONFIG_FILE=$(head -n 1 "$SELF_DIR/config.path" | tr -d ' \t\r')
+fi
 # The prepared environment is the only parameter channel:
 # the configuration file the preparation wrote (read when
 # it exists; its values win), and the process environment
@@ -67,6 +81,9 @@ CONFIG_FILE=/etc/xtee/config.env
 # defaulted anywhere in this logic: a value a step consumes
 # that no channel supplies fails the step, naming the
 # parameter.
+# How the messages below name the file channel: the file
+# itself when this install has one, the channel otherwise.
+CONFIG_NAME=${CONFIG_FILE:-the configuration file}
 CONFIG_KEYS="RATLS_RAFT_ADV PCCS_URL STATE_DIR APP_DIR DATA_DIR CA_DIR CACHE_DIR QCNL_DIR"
 declare -A ENV_ENV=()
 for k in $CONFIG_KEYS; do
@@ -408,7 +425,7 @@ start_enclave_current() {
       for v in REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES; do
         [ -n "$(cfg_get "$v")" ] || { log "error: $v is not in the prepared configuration ($F_CONFIG); the node cannot start without the configuration its manifest was rendered with"; return 1; }
       done
-      [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_FILE (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
+      [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_NAME (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
       mkdir -p "$DATA_DIR/db" "$CA_DIR" "$CACHE_DIR" "$QCNL_DIR" "$RUN_DIR"
       if [ "$mode" = "direct" ]; then
         launch_and_record node env RATLS_RAFT_ADV="$RATLS_RAFT_ADV" \

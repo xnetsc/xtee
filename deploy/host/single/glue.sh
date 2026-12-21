@@ -96,8 +96,10 @@
 # DEMO_JWKS_URL, DEMO_ISSUER), TCB_POLICY, COLLATERAL_URL,
 # PCCS_URL, NTP_SERVERS, PLUGIN_SHA256 and
 # RATLS_HOST_PLUGIN_MECHANISM. Values given here are written
-# into /etc/xtee/config.env, the prepared environment the
-# entry and the start logic consume; there are no default
+# into $CONFIG_DIR/config.env, the prepared environment the
+# entry and the start logic consume (they locate it through
+# the record this file leaves in the install's lib
+# directory, config.path); there are no default
 # values anywhere in the logic, so a value no channel
 # supplies fails the step that consumes it, naming the
 # parameter. This run also seeds the deployment's standing
@@ -154,14 +156,18 @@
 #     the preparation entry, and bin/xtee-start, the start
 #     logic; lib/node.manifest.template,
 #     lib/program.manifest.template and
-#     lib/gen-trusted-files.py, the assets they run with;
-#     and the Gramine release marker.
+#     lib/gen-trusted-files.py, the assets they run with,
+#     and lib/config.path, the record of this install's
+#     configuration file location, through which the entry
+#     and the start logic locate the file below; and the
+#     Gramine release marker.
 #   /usr/local/bin/xtee and /usr/local/bin/xtee-start:
 #     symlinks to the two programs, so the deployment
 #     system calls them by bare name.
 #   /etc/xtee (CONFIG_DIR): config.env, the
-#     standing configuration file the entry reads, and
-#     enclave-key.pem, the signing key generated once.
+#     standing configuration file the entry and the start
+#     logic read, and enclave-key.pem, the signing key
+#     generated once.
 #   /var/lib/xtee (STATE_DIR): the framework state:
 #     the prepared record and the records around it, the
 #     run directory with the enclave log, the supervisor
@@ -492,6 +498,8 @@ write_template "$INSTALL_DIR/lib/node.manifest.template"
 write_program_template "$INSTALL_DIR/lib/program.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
+printf '%s\n' "$CONFIG_DIR/config.env" > "$INSTALL_DIR/lib/config.path"
+say "recorded this install's configuration file location in $INSTALL_DIR/lib/config.path ($CONFIG_DIR/config.env)"
 ln -sfn "$INSTALL_DIR/bin/xtee" "$PATH_LINK"
 ln -sfn "$INSTALL_DIR/bin/xtee-start" "$START_LINK"
 say "installed the entry program at $INSTALL_DIR/bin/xtee and the start logic at $INSTALL_DIR/bin/xtee-start (PATH links $PATH_LINK, $START_LINK)"

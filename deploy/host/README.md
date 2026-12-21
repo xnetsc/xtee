@@ -149,9 +149,9 @@ from Spug's path.
 | `/app` | the payload's run location: a real directory owned by the environment, into which the entry folds every drop. The manifest template mounts the payload at the host path `/app`. Spug's own drop point is not in this table: it is Spug-side configuration, anywhere. |
 | `/data/db` | the node's data directory (the encrypted mount's host side): the database, the node ID, the adopted-configuration cache. The node's own affair; never pushed, never in the payload. |
 | `/qcnl` | the PCCS control channel between the node and the start logic (one public value, the PCCS URL in force). |
-| `/opt/xtee` | the installed environment: `bin/xtee`, `bin/xtee-start`, `lib/node.manifest.template`, `lib/program.manifest.template`, `lib/gen-trusted-files.py`, and the `gramine-release` marker recording the installed asset. |
+| `/opt/xtee` | the installed environment: `bin/xtee`, `bin/xtee-start`, `lib/node.manifest.template`, `lib/program.manifest.template`, `lib/gen-trusted-files.py`, `lib/config.path` (the record of this install's configuration file location, through which the entry and the start logic locate the file), and the `gramine-release` marker recording the installed asset. |
 | `/usr/local/bin/xtee`, `/usr/local/bin/xtee-start` | the PATH links. |
-| `/etc/xtee/config.env` | the prepared environment (above). |
+| `/etc/xtee/config.env` | the prepared environment (above), at this path under the default layout; the preparation's `CONFIG_DIR` knob seeds it elsewhere, and the entry reads the file its own install's `lib/config.path` records. |
 | `/etc/xtee/enclave-key.pem` | the operator signing key (mode 0600). |
 | `/var/lib/xtee` | the framework state: the prepared record (`prepared`, with `prepared.args`, `payload.hash`, `measurement`, `measurement.time`, `config.inforce`), `run/` (the rendered and signed artifacts, the enclave and supervisor logs and process records), `backups/` (below), and, while a program is the target, the `program/` run location holding the mirrored closure. |
 

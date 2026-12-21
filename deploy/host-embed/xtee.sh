@@ -61,8 +61,10 @@
 # REGISTRY_RPC and CONTRACT_ADDR, plus FORM (this install's
 # form, embed; seeded by the preparation), PROGRAM and
 # EMBED_LIBRARY. Values given here are
-# written into /etc/xtee/config.env, the prepared
-# environment the entry and the start logic consume. No
+# written into $CONFIG_DIR/config.env, the prepared
+# environment the entry and the start logic consume (they
+# locate it through the record this file leaves in the
+# install's lib directory, config.path). No
 # value in the set has a default anywhere in the logic: a
 # value the prepared environment does not supply fails the
 # step that consumes it, naming the parameter.
@@ -530,10 +532,15 @@ write_entry() {
 #
 # Configuration: every value this command consumes beyond
 # its operands was established when the environment was
-# prepared: /etc/xtee/config.env (written by the
-# preparation, then operator-owned) is read when it exists
-# and its values win; the process environment, which in the
-# container form is the image's prepared environment,
+# prepared: the configuration file the preparation seeded
+# (then operator-owned) is read when it exists and its
+# values win; where that file lives is a fact of the
+# installation, recorded by the preparation itself in the
+# install's lib directory (config.path, beside the assets
+# this entry runs with), and an entry with no such record
+# (a repository checkout, the container form) reads no
+# configuration file. The process environment, which in
+# the container form is the image's prepared environment,
 # supplies what the file does not set. There are no default
 # values anywhere in this logic: a value a step consumes
 # that no channel supplies fails the step, naming the
@@ -596,7 +603,20 @@ if [ ! -f "$GEN_TRUSTED" ] && [ -f "$SELF_DIR/../../docker/gen-trusted-files.py"
   GEN_TRUSTED=$SELF_DIR/../../docker/gen-trusted-files.py
 fi
 
-CONFIG_FILE=/etc/xtee/config.env
+# The configuration file's location is a fact of the
+# installation, established when the environment was
+# prepared: the preparation recorded the path of the file
+# it seeded in the install's lib directory (config.path,
+# beside the assets located above). An entry with no such
+# record (a repository checkout, the container form, whose
+# prepared environment is the image's environment) reads
+# no configuration file.
+CONFIG_FILE=
+if [ -f "$SELF_DIR/../lib/config.path" ]; then
+  CONFIG_FILE=$(head -n 1 "$SELF_DIR/../lib/config.path" | tr -d ' \t\r')
+elif [ -f "$SELF_DIR/config.path" ]; then
+  CONFIG_FILE=$(head -n 1 "$SELF_DIR/config.path" | tr -d ' \t\r')
+fi
 # The prepared environment is the only parameter channel
 # besides the operands: the configuration file the
 # preparation wrote (read when it exists; its values win),
@@ -604,6 +624,9 @@ CONFIG_FILE=/etc/xtee/config.env
 # set, which in the container form is the image's prepared
 # environment. Nothing is taken from the caller's ad-hoc
 # environment over the file, and no value is defaulted.
+# How the messages below name the file channel: the file
+# itself when this install has one, the channel otherwise.
+CONFIG_NAME=${CONFIG_FILE:-the configuration file}
 CONFIG_KEYS="FORM REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES RATLS_RAFT_ADV GOOGLE_IDS APPLE_IDS GOOGLE_JWKS_URL APPLE_JWKS_URL DEMO_IDS DEMO_JWKS_URL DEMO_ISSUER TCB_POLICY COLLATERAL_URL PCCS_URL NTP_SERVERS PLUGIN_SHA256 RATLS_HOST_PLUGIN_MECHANISM PROGRAM PLUGIN_FILE EMBED_LIBRARY STATE_DIR APP_DIR DATA_DIR CA_DIR CACHE_DIR QCNL_DIR SIGN_KEY CA_BUNDLE ARCH_LIBDIR RATLS_MODE PAYLOAD_DIR XTEE_SERVE"
 declare -A ENV_ENV=()
 for k in $CONFIG_KEYS; do
@@ -870,7 +893,7 @@ render_node() {
   [ "$RATLS_MODE" = "direct" ] || [ -e /dev/sgx_enclave ] || \
     die "no SGX device at /dev/sgx_enclave; the node form needs SGX hardware (or RATLS_MODE=direct for a test run)"
   [ -f "$APP_DIR/$main" ] || die "the designated main program $main is not in the payload set at $APP_DIR; the set must carry the main program its designation names"
-  [ -n "${PLUGIN_FILE:-}" ] || die "PLUGIN_FILE is not set (neither with the call nor in $CONFIG_FILE); it names the business plugin's file inside the payload set"
+  [ -n "${PLUGIN_FILE:-}" ] || die "PLUGIN_FILE is not set (neither with the call nor in $CONFIG_NAME); it names the business plugin's file inside the payload set"
   [ -f "$APP_DIR/$PLUGIN_FILE" ] || die "the payload set at $APP_DIR does not carry the configured plugin file $PLUGIN_FILE (PLUGIN_FILE); the node cannot start without its business plugin"
   if [ -n "${PLUGIN_SHA256:-}" ]; then
     local actual
@@ -999,9 +1022,9 @@ render_embed() {
   [ "$RATLS_MODE" = "direct" ] || [ -e /dev/sgx_enclave ] || \
     die "no SGX device at /dev/sgx_enclave; the embedded form needs SGX hardware (or RATLS_MODE=direct for a test run)"
   [ -f "$APP_DIR/$main" ] || die "the designated main program $main is not in the payload set at $APP_DIR; the set must carry the main program its designation names"
-  [ -n "${REGISTRY_RPC:-}" ] || die "REGISTRY_RPC is not set (neither with the call nor in $CONFIG_FILE); the embedded form's framework reads its chain endpoint from the rendered manifest"
-  [ -n "${CONTRACT_ADDR:-}" ] || die "CONTRACT_ADDR is not set (neither with the call nor in $CONFIG_FILE); the embedded form's framework reads its registry contract from the rendered manifest"
-  [ "$EMBED_LIBRARY_DECLARED" = "1" ] || die "EMBED_LIBRARY is not declared (neither with the call nor in $CONFIG_FILE); declare it: the framework library's file name for the dynamic routes, or empty for the import route, which produces no library"
+  [ -n "${REGISTRY_RPC:-}" ] || die "REGISTRY_RPC is not set (neither with the call nor in $CONFIG_NAME); the embedded form's framework reads its chain endpoint from the rendered manifest"
+  [ -n "${CONTRACT_ADDR:-}" ] || die "CONTRACT_ADDR is not set (neither with the call nor in $CONFIG_NAME); the embedded form's framework reads its registry contract from the rendered manifest"
+  [ "$EMBED_LIBRARY_DECLARED" = "1" ] || die "EMBED_LIBRARY is not declared (neither with the call nor in $CONFIG_NAME); declare it: the framework library's file name for the dynamic routes, or empty for the import route, which produces no library"
   if [ -n "$EMBED_LIBRARY" ]; then
     [ -f "$APP_DIR/$EMBED_LIBRARY" ] || die "the payload set at $APP_DIR does not carry the declared framework library $EMBED_LIBRARY (EMBED_LIBRARY); a dynamic route's set carries the library beside the host program, and the import route declares EMBED_LIBRARY empty"
   fi
@@ -1432,7 +1455,7 @@ prepare_set() {
   # over them.
   require_params STATE_DIR RATLS_MODE
   local main_path=$1; shift
-  [ -n "$FORM" ] || die "FORM is not set (neither with the call nor in $CONFIG_FILE); the preparation seeds it (node or embed), and this entry serves one form per install"
+  [ -n "$FORM" ] || die "FORM is not set (neither with the call nor in $CONFIG_NAME); the preparation seeds it (node or embed), and this entry serves one form per install"
   local set_ops=() prog_args=() seen_dd=0 a
   for a in "$@"; do
     if [ "$seen_dd" = "1" ]; then
@@ -1451,7 +1474,7 @@ prepare_set() {
   local target
   case $FORM in
     node)
-      [ -n "${PROGRAM:-}" ] || die "PROGRAM is not set (neither with the call nor in $CONFIG_FILE); it names the deployment's designated main program, against which this call's main program is classified (the node target or a program target)"
+      [ -n "${PROGRAM:-}" ] || die "PROGRAM is not set (neither with the call nor in $CONFIG_NAME); it names the deployment's designated main program, against which this call's main program is classified (the node target or a program target)"
       if [ "$main" = "$PROGRAM" ]; then target=node; else target=program; fi
       ;;
     embed) target=embed ;;
@@ -1697,8 +1720,22 @@ case $0 in
   */*) SELF_PATH=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0") ;;
   *)   SELF_PATH=$(readlink -f "$(command -v "$0" 2>/dev/null)" 2>/dev/null || printf '%s' "$0") ;;
 esac
+SELF_DIR=$(dirname "$SELF_PATH")
 
-CONFIG_FILE=/etc/xtee/config.env
+# The configuration file's location is a fact of the
+# installation, established when the environment was
+# prepared: the preparation recorded the path of the file
+# it seeded in the install's lib directory (config.path,
+# beside the entry this program is installed with). A
+# start logic with no such record (a repository checkout,
+# the container form, whose prepared environment is the
+# image's environment) reads no configuration file.
+CONFIG_FILE=
+if [ -f "$SELF_DIR/../lib/config.path" ]; then
+  CONFIG_FILE=$(head -n 1 "$SELF_DIR/../lib/config.path" | tr -d ' \t\r')
+elif [ -f "$SELF_DIR/config.path" ]; then
+  CONFIG_FILE=$(head -n 1 "$SELF_DIR/config.path" | tr -d ' \t\r')
+fi
 # The prepared environment is the only parameter channel:
 # the configuration file the preparation wrote (read when
 # it exists; its values win), and the process environment
@@ -1707,6 +1744,9 @@ CONFIG_FILE=/etc/xtee/config.env
 # defaulted anywhere in this logic: a value a step consumes
 # that no channel supplies fails the step, naming the
 # parameter.
+# How the messages below name the file channel: the file
+# itself when this install has one, the channel otherwise.
+CONFIG_NAME=${CONFIG_FILE:-the configuration file}
 CONFIG_KEYS="RATLS_RAFT_ADV PCCS_URL STATE_DIR APP_DIR DATA_DIR CA_DIR CACHE_DIR QCNL_DIR"
 declare -A ENV_ENV=()
 for k in $CONFIG_KEYS; do
@@ -2048,7 +2088,7 @@ start_enclave_current() {
       for v in REGISTRY_RPC CONTRACT_ADDR CHAIN_ID NODES; do
         [ -n "$(cfg_get "$v")" ] || { log "error: $v is not in the prepared configuration ($F_CONFIG); the node cannot start without the configuration its manifest was rendered with"; return 1; }
       done
-      [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_FILE (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
+      [ -n "${RATLS_RAFT_ADV:-}" ] || { log "error: RATLS_RAFT_ADV is not configured; set it in $CONFIG_NAME (this node's advertised raft address, host:port; it is passed through to the node and never enters the signed manifest)"; return 1; }
       mkdir -p "$DATA_DIR/db" "$CA_DIR" "$CACHE_DIR" "$QCNL_DIR" "$RUN_DIR"
       if [ "$mode" = "direct" ]; then
         launch_and_record node env RATLS_RAFT_ADV="$RATLS_RAFT_ADV" \
@@ -4108,6 +4148,8 @@ chmod 0755 "$INSTALL_DIR/bin/xtee-start"
 write_template "$INSTALL_DIR/lib/embed.manifest.template"
 write_gen_trusted "$INSTALL_DIR/lib/gen-trusted-files.py"
 chmod 0755 "$INSTALL_DIR/lib/gen-trusted-files.py"
+printf '%s\n' "$CONFIG_DIR/config.env" > "$INSTALL_DIR/lib/config.path"
+say "recorded this install's configuration file location in $INSTALL_DIR/lib/config.path ($CONFIG_DIR/config.env)"
 ln -sfn "$INSTALL_DIR/bin/xtee" "$PATH_LINK"
 ln -sfn "$INSTALL_DIR/bin/xtee-start" "$START_LINK"
 say "installed the entry program at $INSTALL_DIR/bin/xtee and the start logic at $INSTALL_DIR/bin/xtee-start (PATH links $PATH_LINK, $START_LINK)"

@@ -40,7 +40,11 @@ reboot brings the deployment back with no further command.
 ## The configuration set
 
 Every value the machinery consumes was established when the
-environment was prepared, in `/etc/xtee/config.env`:
+environment was prepared, in the install's configuration
+file (at `/etc/xtee/config.env` under the default layout;
+the entry and the start logic locate it through the record
+the preparation leaves in the install's lib directory,
+`config.path`):
 the preparation seeds it from its own command's environment
 and seeds this deployment's standing values as values in the
 file. There are no default values anywhere in the logic: a
@@ -77,6 +81,9 @@ channels, the first form's own.
     /opt/xtee/lib/                   the manifest template
                                                  and the trusted-file
                                                  generator
+    /opt/xtee/lib/config.path        the record of this install's
+                                                 configuration file
+                                                 location
     /usr/local/bin/xtee              PATH link to the entry
     /usr/local/bin/xtee-start        PATH link to the start logic
     /etc/xtee/config.env             the prepared environment
