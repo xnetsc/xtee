@@ -7,14 +7,17 @@ import (
 	"os"
 	"sort"
 	"sync"
+
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
 // MemoryRegistry is an in-process Registry, for tests and direct-mode
 // runs.
 type MemoryRegistry struct {
-	mu    sync.RWMutex
-	Nodes [][32]byte
-	Pairs map[[32]byte][32]byte
+	mu     sync.RWMutex
+	Nodes  [][32]byte
+	Pairs  map[[32]byte][32]byte
+	policy *ratls.TCBPolicy
 }
 
 func (r *MemoryRegistry) NodeMeasurements(context.Context) ([][32]byte, error) {
@@ -34,6 +37,27 @@ func (r *MemoryRegistry) Set(nodes [][32]byte, pairs map[[32]byte][32]byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Nodes, r.Pairs = nodes, pairs
+}
+
+// TCBPolicy returns the policy set with SetTCBPolicy; the
+// boolean result is false while none is set, so this registry
+// carries no policy entry.
+func (r *MemoryRegistry) TCBPolicy(context.Context) (ratls.TCBPolicy, bool, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.policy == nil {
+		return ratls.TCBPolicy{}, false, nil
+	}
+	return *r.policy, true, nil
+}
+
+// SetTCBPolicy sets the TCB policy this registry sources, the
+// in-process form of the contract's policy entry. A nil policy
+// clears it, so the registry again carries no policy entry.
+func (r *MemoryRegistry) SetTCBPolicy(p *ratls.TCBPolicy) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.policy = p
 }
 
 // clonePairs copies a pairs map, so a caller cannot mutate the
@@ -68,6 +92,11 @@ type fileFormat struct {
 	// object: each key is a cluster's current measurement and
 	// its value is the measurement that succeeds it.
 	UpgradePairs map[string]string `json:"upgradePairs,omitempty"`
+	// TCBPolicy is the deployment's TCB policy (the
+	// ratls.TCBPolicy shape), the file form of the contract's
+	// ratls.config.tcbPolicy entry. Absent means this source
+	// carries no policy entry.
+	TCBPolicy *ratls.TCBPolicy `json:"tcbPolicy,omitempty"`
 }
 
 // FileRegistry reads the list from a JSON file on every call, so
@@ -75,8 +104,12 @@ type fileFormat struct {
 //
 //	{
 //	  "nodeMeasurements": ["0x..."],
-//	  "upgradePairs": {"0x...": "0x..."}
+//	  "upgradePairs": {"0x...": "0x..."},
+//	  "tcbPolicy": {"allowedStatuses": ["..."], "qeAllowedStatuses": ["..."]}
 //	}
+//
+// The tcbPolicy member is optional: a file without one carries
+// no policy entry (see TCBPolicy).
 type FileRegistry struct {
 	Path string
 }
@@ -157,4 +190,17 @@ func (r *FileRegistry) UpgradePairs(context.Context) (map[[32]byte][32]byte, err
 		return nil, err
 	}
 	return parsePairs(f.UpgradePairs)
+}
+
+// TCBPolicy returns the policy the registry file carries; the
+// boolean result is false when the file has no policy entry.
+func (r *FileRegistry) TCBPolicy(context.Context) (ratls.TCBPolicy, bool, error) {
+	f, err := r.load()
+	if err != nil {
+		return ratls.TCBPolicy{}, false, err
+	}
+	if f.TCBPolicy == nil {
+		return ratls.TCBPolicy{}, false, nil
+	}
+	return *f.TCBPolicy, true, nil
 }

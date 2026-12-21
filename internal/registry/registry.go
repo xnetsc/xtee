@@ -30,6 +30,21 @@ type Registry interface {
 	UpgradePairs(ctx context.Context) (map[[32]byte][32]byte, error)
 }
 
+// TCBPolicySource is a source of the deployment's TCB policy:
+// the registry contract's ratls.config.tcbPolicy entry, the
+// same configuration entry the deployment's nodes follow. A
+// registry that can read the contract's configuration
+// implements it. The boolean result reports whether the source
+// carries a policy entry at all: an entry the contract does
+// not carry is absent, and the consumer then keeps its
+// bootstrap or default policy, exactly as a node does while no
+// contract policy has been adopted. The FollowingRegistry (the
+// node's configuration follower) satisfies this interface with
+// the adopted configuration's policy.
+type TCBPolicySource interface {
+	TCBPolicy(ctx context.Context) (ratls.TCBPolicy, bool, error)
+}
+
 // Snapshot is one consistent read of the list.
 type Snapshot struct {
 	Nodes map[[32]byte]bool

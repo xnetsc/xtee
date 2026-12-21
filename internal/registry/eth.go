@@ -10,6 +10,8 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/ethclient"
+
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
 // contractABI is the read surface of MeasurementRegistry used
@@ -218,6 +220,25 @@ func (r *EthRegistry) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyTyp
 		return "", nil, false, nil
 	}
 	return keyType, kemTypes, true, nil
+}
+
+// TCBPolicy returns the deployment's TCB policy from the
+// contract's ratls.config.tcbPolicy configuration entry, the
+// same entry the deployment's nodes follow. The boolean result
+// is false when the contract carries no policy entry.
+func (r *EthRegistry) TCBPolicy(ctx context.Context) (ratls.TCBPolicy, bool, error) {
+	b, err := r.GetConfig(ctx, KeyTCBPolicy)
+	if err != nil {
+		return ratls.TCBPolicy{}, false, err
+	}
+	if len(b) == 0 {
+		return ratls.TCBPolicy{}, false, nil
+	}
+	p, err := ParseTCBPolicy(b)
+	if err != nil {
+		return ratls.TCBPolicy{}, false, err
+	}
+	return p, true, nil
 }
 
 // ConfigVersion returns the contract's configuration version.

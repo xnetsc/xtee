@@ -581,13 +581,18 @@ type AuthResponse struct {
 //     PCS endpoint at collateralURL (the default Intel PCS
 //     endpoint when empty) and evaluated in full, passes
 //     (ratls.Verifier.VerifyQuote). The platform TCB policy the
-//     collateral is evaluated against is the embedding app's
-//     own deployment configuration, supplied as policy (the
-//     same policy value the deployment's nodes take from the
-//     registry contract's ratls.config.tcbPolicy entry or its
-//     bootstrap value); a nil policy applies the verifier's
-//     strict default, which accepts only fully up to date
-//     platforms;
+//     collateral is evaluated against is the deployment's
+//     policy, supplied as policy: the value the deployment's
+//     nodes take from the registry contract's
+//     ratls.config.tcbPolicy entry, or the deployment's
+//     bootstrap value for the same entry. A client verifying
+//     through FingerprintCache passes its bootstrap value here
+//     and the cache substitutes the contract's entry once it
+//     has fetched one, so the client is judged against the
+//     deployment's policy in force. A nil policy leaves the
+//     verifier's default in force (ratls.DefaultTCBPolicy,
+//     which accepts UpToDate and
+//     ConfigurationAndSWHardeningNeeded platforms);
 //  2. the quote's measurement is in the expected set;
 //  3. the quote's report data is the SHA-512 hash of the
 //     response's negotiation key bytes: the proof was issued
