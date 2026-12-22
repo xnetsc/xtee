@@ -1,0 +1,63 @@
+# Manifest for the in-enclave multi-process tests (see README.md in this directory).
+#
+# Render with the patched Gramine's manifest tool, e.g.:
+#   gramine-manifest -Dentrypoint=inproc_test -Dexecdir=<dir with inproc_test> \
+#       -Dinproc_processes=true inproc.manifest.template inproc.manifest
+# Render the feature-off variant with -Dinproc_processes=false under the base
+# name `inprocoff` (used only by the single_process_compat comparison in
+# run-tests.sh). For SGX, sign afterwards with gramine-sgx-sign as usual. The
+# SGX1 comparison leg renders the same manifest with sgx.edmm_enable and
+# sgx.use_exinfo set to false.
+#
+# The knobs that matter:
+#   libos.inproc_processes: enables the feature when the PAL reports page
+#     protection support (PalPageProtectSupported: EDMM on SGX, always on the
+#     Linux PAL). Without EDMM the feature stays off and fork falls back to
+#     cross-enclave processes.
+#   libos.inproc_region_size: fixed at 256 MiB so the test program can compute
+#     the zone layout (INPROC_REGION_SIZE in inproc_test.c must match).
+#   sgx.enclave_size = "4G": a virtual reservation only (EDMM commits pages on
+#     demand); the zones need (max_processes + 3) * region_size = 1.75 GiB of
+#     user address range.
+
+libos.entrypoint = "{{ entrypoint }}"
+
+loader.env.LD_LIBRARY_PATH = "/lib"
+loader.env.PATH = "/bin"
+loader.insecure__use_cmdline_argv = true
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir(libc) }}" },
+  { path = "/{{ entrypoint }}", uri = "file:{{ execdir }}/{{ entrypoint }}" },
+  # A shell and `cat` for the popen/system case: glibc popen hardcodes
+  # /bin/sh, and the case's command line names `cat`. Both are the host's
+  # stock binaries (dash and coreutils cat on Ubuntu), linked only against
+  # the glibc in /lib.
+  { path = "/bin/sh", uri = "file:/usr/bin/dash" },
+  { path = "/bin/cat", uri = "file:/usr/bin/cat" },
+  # The dlopen cases' test DSO, built from libinproc_probe.c beside
+  # the test source and placed beside the test binary.
+  { path = "/libinproc_probe.so", uri = "file:{{ execdir }}/libinproc_probe.so" },
+  { type = "tmpfs", path = "/tmp" },
+  { type = "tmpfs", path = "/dev/shm" },
+]
+
+sys.experimental__enable_flock = true
+
+libos.inproc_processes = {{ inproc_processes }}
+libos.inproc_max_processes = 4
+libos.inproc_region_size = 268435456
+
+sgx.enclave_size = "4G"
+sgx.max_threads = 16
+sgx.debug = true
+sgx.edmm_enable = true
+sgx.use_exinfo = true
+
+sgx.trusted_files = [
+  "file:{{ gramine.runtimedir(libc) }}/",
+  "file:{{ execdir }}/{{ entrypoint }}",
+  "file:/usr/bin/dash",
+  "file:/usr/bin/cat",
+  "file:{{ execdir }}/libinproc_probe.so",
+]

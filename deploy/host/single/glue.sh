@@ -198,7 +198,7 @@
 set -euo pipefail
 
 PROG=$(basename "$0")
-GRAMINE_TAG_PIN=gramine-1.9-8e35f57e5cc5
+GRAMINE_TAG_PIN=gramine-1.9-6f8feceff247
 
 PCCS_URL=${PCCS_URL:-}
 GRAMINE_TAG=${GRAMINE_TAG:-$GRAMINE_TAG_PIN}
