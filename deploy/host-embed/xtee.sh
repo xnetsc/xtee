@@ -1946,6 +1946,7 @@ restart_aesm() {
 }
 
 pccs_seed() {
+  local restart_fn=$1
   mkdir -p "$QCNL_DIR"
   PCCS_APPLIED=$(qcnl_conf_value || true)
   if [ -z "$PCCS_APPLIED" ]; then
@@ -1956,7 +1957,7 @@ pccs_seed() {
     if [ -f "$QCNL_CONF" ] && [ -f "$QPL_CONF" ]; then
       log "applying the configured initial PCCS URL ($PCCS_URL): rewriting the QCNL configuration and restarting the AESM service"
       render_qcnl "$PCCS_URL"
-      if restart_aesm; then
+      if "$restart_fn"; then
         PCCS_APPLIED=$PCCS_URL
       else
         log "error: the AESM service did not come back after the initial PCCS URL change; the published channel keeps governing from here"
@@ -2264,7 +2265,7 @@ cmd_supervise() {
   log "supervisor $token running (pid $$), serving prepared generation $(prec_get GENERATION) (target $(prec_get TARGET), main $(prec_get PROGRAM)), state $STATE_DIR"
   register_boot_autostart
   if [ "$(prec_get TARGET)" = "node" ] && [ "$(prec_get MODE)" != "direct" ]; then
-    pccs_seed
+    pccs_seed restart_aesm
   fi
   trap 'STOP=1' TERM INT
   while [ "$STOP" = "0" ]; do
@@ -2437,11 +2438,16 @@ FG_CHILD=""
 fg_start_aesm() {
   if [ -S /var/run/aesmd/aesm.socket ]; then return 0; fi
   mkdir -p /var/run/aesmd /var/opt/aesmd
+  # The service's one network duty is the deployment's PCCS named
+  # in the QCNL configuration; proxy variables the container
+  # runtime injects into the environment would divert that fetch
+  # through an unrelated proxy, so the service starts with them
+  # removed.
   if [ -x /opt/intel/sgx-aesm-service/aesm/aesm_service ]; then
-    ( cd /opt/intel/sgx-aesm-service/aesm && NAME=aesm_service AESM_PATH=/opt/intel/sgx-aesm-service/aesm LD_LIBRARY_PATH=/opt/intel/sgx-aesm-service/aesm exec ./aesm_service --no-daemon ) >/dev/null 2>&1 &
+    ( cd /opt/intel/sgx-aesm-service/aesm && unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY && NAME=aesm_service AESM_PATH=/opt/intel/sgx-aesm-service/aesm LD_LIBRARY_PATH=/opt/intel/sgx-aesm-service/aesm exec ./aesm_service --no-daemon ) >/dev/null 2>&1 &
     AESM_PID=$!
   elif command -v aesm_service >/dev/null 2>&1; then
-    aesm_service --no-daemon >/dev/null 2>&1 &
+    ( unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; exec aesm_service --no-daemon ) >/dev/null 2>&1 &
     AESM_PID=$!
   else
     log "error: no AESM service found in this container (looked for /opt/intel/sgx-aesm-service/aesm/aesm_service); the enclave cannot attest"
@@ -2463,7 +2469,7 @@ fg_restart_aesm() {
 fg_pccs_watch() {
   # The watcher loop, backgrounded beside the enclave for
   # the foreground run's whole life.
-  pccs_seed
+  pccs_seed fg_restart_aesm
   while :; do
     sleep 5
     if [ -f "$QCNL_REQUEST" ]; then
