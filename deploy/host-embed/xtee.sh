@@ -1797,6 +1797,7 @@ F_MEAS=$STATE_DIR/measurement
 START_SETTLE_SECONDS=5
 CHECK_INTERVAL=5
 START_TIMEOUT=180
+PCCS_CHECK_TIMEOUT=10
 BOOT_UNIT=/etc/systemd/system/xtee.service
 
 log() {
@@ -1967,6 +1968,42 @@ pccs_seed() {
     fi
   fi
   printf '%s\n' "$PCCS_APPLIED" > "$QCNL_APPLIED"
+}
+
+pccs_check() {
+  # pccs_check: the startup reachability check on the PCCS
+  # URL in force (the value pccs_seed applied, resolved
+  # here from the same sources when the seed has not run
+  # in this process). The AESM service fetches this
+  # platform's PCK certificate chain from that address
+  # when the enclave first attests; an address this host
+  # cannot reach leaves the fetch retrying inside the
+  # service and the enclave hung in the loader with no
+  # diagnosable message, so the start logic tests the
+  # address itself before any enclave starts: it names
+  # the address, states the access it needs, and fails
+  # the start when the address does not answer. The
+  # probe runs with the proxy variables removed, the
+  # same conditions the AESM service itself fetches
+  # under. Any HTTP answer, of any status, proves the
+  # address answers; only a failed connection, a name
+  # that does not resolve, or the timeout counts as
+  # unreachable.
+  local addr=$PCCS_APPLIED
+  if [ -z "$addr" ]; then
+    addr=$(qcnl_conf_value || true)
+  fi
+  if [ -z "$addr" ]; then
+    addr=${PCCS_URL:-}
+  fi
+  [ -n "$addr" ] || die "PCCS_URL is not set and $QCNL_CONF carries no pccs_url: the initial PCCS URL is a parameter of the prepared environment and has no default"
+  log "the PCCS in force is $addr: network access to that address must be opened; the AESM service fetches this platform's PCK certificate chain from it when the enclave attests"
+  if ! ( unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY; \
+         curl -sS -o /dev/null --max-time "$PCCS_CHECK_TIMEOUT" "$addr" ); then
+    log "warning: the PCCS at $addr did not answer (the probe is bounded at $PCCS_CHECK_TIMEOUT seconds)"
+    die "the PCCS at $addr is unreachable; open network access to that address and start again (no enclave was started)"
+  fi
+  log "the PCCS at $addr answered"
 }
 
 pccs_watch_step() {
@@ -2266,6 +2303,7 @@ cmd_supervise() {
   register_boot_autostart
   if [ "$(prec_get TARGET)" = "node" ] && [ "$(prec_get MODE)" != "direct" ]; then
     pccs_seed restart_aesm
+    pccs_check
   fi
   trap 'STOP=1' TERM INT
   while [ "$STOP" = "0" ]; do
@@ -2503,6 +2541,7 @@ cmd_foreground() {
   case $target in
     node)
       mkdir -p "$DATA_DIR/db" "$CA_DIR" "$CACHE_DIR" "$QCNL_DIR"
+      pccs_check
       fg_start_aesm || die "the AESM service did not come up"
       fg_pccs_watch &
       ;;
