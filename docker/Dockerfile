@@ -91,7 +91,7 @@ ARG RATLS_HOST_PLUGIN_SOURCE=
 # the name from the same parameter.
 ARG PROGRAM
 ARG PLUGIN_FILE
-RUN go build -o /out/$PROGRAM ./cmd/ratls \
+RUN go build -buildmode=pie -o /out/$PROGRAM ./cmd/ratls \
  && go build -o /out/ratls-softauth ./cmd/ratls-softauth \
  && go build -o /out/contract-calls ./tools/contract-calls \
  && go build -o /out/contract-deploy ./tools/contract-deploy \
