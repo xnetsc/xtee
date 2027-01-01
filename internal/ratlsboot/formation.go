@@ -537,7 +537,7 @@ const (
 	// announceDialTimeout bounds one announcement dial. The
 	// dial runs a full RA-TLS handshake; the timeout only
 	// sizes a single round inside the window.
-	announceDialTimeout = 10 * time.Second
-	announceIOTimeout   = 15 * time.Second
+	announceDialTimeout = 60 * time.Second
+	announceIOTimeout   = 60 * time.Second
 	announceMaxBytes    = 64 << 10
 )

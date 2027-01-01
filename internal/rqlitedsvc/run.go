@@ -922,10 +922,16 @@ func createClusterClient(cfg *Config, clstr *cluster.Service) (*cluster.Client, 
 // own remaining formation (its announce window may close
 // after this node's, and in the enclave its startup is slow),
 // so a fresh node started at the same moment as the winner
-// still lands its join.
+// still lands its join. The formation joins (the follow join,
+// the announce verdict's join, and the yield join, which
+// shares the verdict join's construction) carry the join
+// exchange timeout formationJoinExchangeTimeout on their
+// Joiner; every other Joiner consumer keeps the Joiner's
+// one-second default.
 const (
-	formationFollowDeadline        = 60 * time.Second
+	formationFollowDeadline        = 300 * time.Second
 	formationFollowInterval        = 4 * time.Second
+	formationJoinExchangeTimeout   = 30 * time.Second
 	formationAnnounceWindow        = 10 * time.Second
 	formationAnnounceRoundInterval = 2 * time.Second
 	formationReannounceInterval    = 5 * time.Second
@@ -1016,18 +1022,19 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 		// window: the cluster client's connect timeout is the
 		// per-attempt dial timeout, so no attempt can run past
 		// the deadline by more than the joiner's own response
-		// window. With several addresses the budget is split
-		// across them, since one attempt walks them all.
+		// window. The cap is the whole remaining window, not a
+		// share of it per address: one attempt walks the
+		// addresses inside that single bound.
 		attemptTimeout := cfg.ClusterConnectTimeout
-		perAddr := remaining / time.Duration(max(len(addrs), 1))
-		if attemptTimeout <= 0 || attemptTimeout > perAddr {
-			attemptTimeout = perAddr
+		if attemptTimeout <= 0 || attemptTimeout > remaining {
+			attemptTimeout = remaining
 		}
 		attemptClient := client
 		if wsClusterDialer != nil {
 			attemptClient = cluster.NewClient(wsClusterDialer, attemptTimeout)
 		}
 		joiner := cluster.NewJoiner(attemptClient, 1, formationFollowInterval)
+		joiner.SetExchangeTimeout(formationJoinExchangeTimeout)
 		joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
 		j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
 		if err == nil {
@@ -1062,6 +1069,7 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 func joinClusterTarget(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
 	credStr *auth.CredentialsStore, addr string) bool {
 	joiner := cluster.NewJoiner(client, formationJoinAttempts, formationJoinInterval)
+	joiner.SetExchangeTimeout(formationJoinExchangeTimeout)
 	joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
 	j, err := joiner.Do(ctx, []string{addr}, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
 	if err != nil {

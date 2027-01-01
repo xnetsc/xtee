@@ -29,18 +29,24 @@ var (
 type Joiner struct {
 	numAttempts     int
 	attemptInterval time.Duration
+	exchangeTimeout time.Duration
 
 	client *Client
 	creds  *proto.Credentials
 	logger *log.Logger
 }
 
-// NewJoiner returns an instantiated Joiner.
+// NewJoiner returns an instantiated Joiner. The join exchange
+// timeout (the bound on one join request/response exchange once
+// a connection stands) starts at one second; a consumer whose
+// exchanges run over a slow path sets its own value with
+// SetExchangeTimeout.
 func NewJoiner(client *Client, numAttempts int, attemptInterval time.Duration) *Joiner {
 	return &Joiner{
 		client:          client,
 		numAttempts:     numAttempts,
 		attemptInterval: attemptInterval,
+		exchangeTimeout: time.Second,
 		logger:          log.New(clock.LogWriter(), "[cluster-join] ", 0),
 	}
 }
@@ -48,6 +54,12 @@ func NewJoiner(client *Client, numAttempts int, attemptInterval time.Duration) *
 // SetCredentials sets the credentials for the Joiner.
 func (j *Joiner) SetCredentials(creds *proto.Credentials) {
 	j.creds = creds
+}
+
+// SetExchangeTimeout sets the timeout bounding one join
+// request/response exchange for this Joiner.
+func (j *Joiner) SetExchangeTimeout(timeout time.Duration) {
+	j.exchangeTimeout = timeout
 }
 
 // Do makes the actual join request. If the join is successful with any address,
@@ -99,7 +111,11 @@ func (j *Joiner) join(ctx context.Context, targetAddr, id, addr string, suf comm
 	}
 
 	// Attempt to join.
-	if err := j.client.Join(ctx, req, targetAddr, j.creds, time.Second); err != nil {
+	exchangeTimeout := j.exchangeTimeout
+	if exchangeTimeout <= 0 {
+		exchangeTimeout = time.Second
+	}
+	if err := j.client.Join(ctx, req, targetAddr, j.creds, exchangeTimeout); err != nil {
 		return "", err
 	}
 	return targetAddr, nil

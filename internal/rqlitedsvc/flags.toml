@@ -430,7 +430,7 @@ short_help = "Timeout for initial connection to other nodes"
 long_help = """
 This sets the maximum time a node will wait when attempting to connect to another node over the inter-node network connection.
 """
-default = "30s"
+default = "90s"
 
 [[flags]]
 name = "CompressSnapTransport"
