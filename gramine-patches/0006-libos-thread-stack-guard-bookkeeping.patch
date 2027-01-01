@@ -1,8 +1,8 @@
 diff --git a/libos/src/bookkeep/libos_thread.c b/libos/src/bookkeep/libos_thread.c
-index f2db3831..8e17cb05 100644
+index 58a26a34..8e17cb05 100644
 --- a/libos/src/bookkeep/libos_thread.c
 +++ b/libos/src/bookkeep/libos_thread.c
-@@ -103,6 +104,17 @@ int alloc_thread_libos_stack(struct libos_thread* thread) {
+@@ -104,6 +104,17 @@ int alloc_thread_libos_stack(struct libos_thread* thread) {
          goto unmap;
      }
  
