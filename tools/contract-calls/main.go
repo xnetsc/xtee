@@ -309,10 +309,10 @@ func parseNodeList(s string) ([]byte, error) {
 // setConfig call from the finalize inputs, in the order
 // contracts/scripts/admin.js writes them: rpc, chainId, nodes,
 // tcbPolicy, then ntpServers, collateralUrl, pccsUrl,
-// oidcSigningAlg and the CA bundle pair when supplied. An entry
-// whose input is empty or unset is skipped, never written
-// empty.
-func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL, oidcSigningAlg, caBundleURL, caBundleHash string) ([]configEntry, error) {
+// oidcSigningAlg, the OIDC issuer certificate bundle and the CA
+// bundle pair when supplied. An entry whose input is empty or
+// unset is skipped, never written empty.
+func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL, oidcSigningAlg, oidcIssuerCert, caBundleURL, caBundleHash string) ([]configEntry, error) {
 	var entries []configEntry
 	if rpc != "" {
 		entries = append(entries, configEntry{"ratls.config.rpc", []byte(rpc)})
@@ -368,6 +368,23 @@ func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers
 			return nil, err
 		}
 		entries = append(entries, configEntry{"ratls.config.oidcSigningAlg", []byte(alg)})
+	}
+	// The OIDC issuer certificate entry is optional in exactly
+	// the same way: it carries the certificate a CA issued for
+	// the cluster's signing key (the PEM bundle the operator
+	// read from the file named on the command line), and while
+	// no entry stands the nodes' identity certificates are
+	// self-signed under that key. A supplied bundle is
+	// validated here against the same parser the node
+	// validates with, so a malformed bundle is refused by this
+	// tool rather than by the node's configuration adoption;
+	// the entry's value is the file's bytes exactly as they
+	// stand.
+	if oidcIssuerCert != "" {
+		if _, err := registry.ParseOIDCIssuerCert([]byte(oidcIssuerCert)); err != nil {
+			return nil, err
+		}
+		entries = append(entries, configEntry{"ratls.config.oidcIssuerCert", []byte(oidcIssuerCert)})
 	}
 	// The CA bundle entries are a pair: the URL the contract
 	// bundle's standalone bytes are fetched from, and the
@@ -556,6 +573,7 @@ func runCalls(args []string) error {
 	collateralURL := fs.String("collateral-url", "", "PCS base URL (ratls.config.collateralUrl); skipped when empty")
 	pccsURL := fs.String("pccs-url", "", "PCCS URL for quote generation (ratls.config.pccsUrl); skipped when empty")
 	oidcSigningAlg := fs.String("oidc-signing-alg", "", "OIDC issuer signing algorithm, a TLS-standard name (ratls.config.oidcSigningAlg); skipped when empty, and the issuer then creates its key under the default ecdsa_secp256r1_sha256")
+	oidcIssuerCert := fs.String("oidc-issuer-cert", "", "path to the PEM bundle a CA issued for the cluster's signing key (ratls.config.oidcIssuerCert): the issued certificate first, then the chain toward the root, the root last when included; skipped when empty, and the nodes' identity certificates then stay self-signed under the key")
 	caBundleURL := fs.String("ca-bundle-url", "", "URL the contract CA bundle's standalone bytes are fetched from (ratls.config.caBundleUrl); a pair with --ca-bundle-hash, both or neither")
 	caBundleHash := fs.String("ca-bundle-hash", "", "SHA-256 of the contract CA bundle's bytes, in hex (ratls.config.caBundleHash); a pair with --ca-bundle-url, both or neither")
 	if err := fs.Parse(args); err != nil {
@@ -572,7 +590,15 @@ func runCalls(args []string) error {
 	if err != nil {
 		return err
 	}
-	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg, *caBundleURL, *caBundleHash)
+	var issuerCertPEM string
+	if *oidcIssuerCert != "" {
+		raw, err := os.ReadFile(*oidcIssuerCert)
+		if err != nil {
+			return fmt.Errorf("read the OIDC issuer certificate bundle: %w", err)
+		}
+		issuerCertPEM = string(raw)
+	}
+	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg, issuerCertPEM, *caBundleURL, *caBundleHash)
 	if err != nil {
 		return err
 	}
