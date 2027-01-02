@@ -41,17 +41,24 @@
 #     measurement changeover resets all three areas
 #     together: the new generation starts from a fresh CA
 #     area and a fresh cache area and re-derives both,
-#   - there are no other writable or encrypted paths. The one
-#     plain host mount beyond the program files is /qcnl (SGX
-#     form only): a narrow control channel carrying a single
-#     public value, the PCCS URL for quote generation, from the
-#     node to the container entrypoint, which owns the AESM
-#     service the quote provider runs in. The mount is neither
-#     encrypted nor measured, and nothing the node reads back
-#     from it is trusted as configuration: the URL the node
-#     publishes always comes from its own adopted configuration,
-#     and the entrypoint's applied marker on the same mount is
-#     only a status signal (see internal/ratlsboot/pccs.go).
+#   - there are no other writable or encrypted paths. Two
+#     plain host mounts stand beyond the program files. /qcnl
+#     (SGX form only) is a narrow control channel carrying a
+#     single public value, the PCCS URL for quote generation,
+#     from the node to the container entrypoint, which owns
+#     the AESM service the quote provider runs in. The mount
+#     is neither encrypted nor measured, and nothing the node
+#     reads back from it is trusted as configuration: the URL
+#     the node publishes always comes from its own adopted
+#     configuration, and the entrypoint's applied marker on
+#     the same mount is only a status signal (see
+#     internal/ratlsboot/pccs.go). /publish is the issuer
+#     publish area: the node's public issuer documents,
+#     created and replaced at run time, and the certificate
+#     the operator places back, none of it
+#     integrity-protected and none of it trusted beyond the
+#     checks the issuer itself applies to the placed
+#     certificate.
 #
 # Deployment configuration is written here, in the manifest: the
 # database takes its configuration from the entrypoint's argv
@@ -241,6 +248,12 @@ sgx.trusted_files = [
 # a property of the container runtime, not of the node.
 sgx.allowed_files = [
 {{ resolv_conf_allowed }}
+  # The issuer publish area: the node must be able to create
+  # and replace its public issuer documents under the
+  # /publish mount and read the certificate the operator
+  # places there, none of which is integrity-protected, by
+  # the area's design (see above).
+  "file:/publish/",
 {% if env.get('DIRECT') != '1' %}
   # The PCCS control channel: the node must be able to create
   # and replace the request file (and read the entrypoint's

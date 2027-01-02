@@ -2876,6 +2876,11 @@ sgx.trusted_files = [
 # of the runtime environment, not of the measured set.
 sgx.allowed_files = [
 {{ resolv_conf_allowed }}
+  # The issuer publish area, as in the node manifest: the
+  # host program creates and replaces the public issuer
+  # documents under the /publish mount and reads the
+  # placed certificate there.
+  "file:/publish/",
 {% if env.get('DIRECT') == '1' %}
   # In direct mode the LibOS applies these lists too: without
   # the entry below the host program can neither create its
