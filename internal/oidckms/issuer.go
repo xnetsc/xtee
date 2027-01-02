@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 )
 
 // tokenLifetime is the lifetime of a minted token: five
@@ -417,6 +419,37 @@ func (iss *Issuer) SigningKey(ctx context.Context) (crypto.Signer, bool, error) 
 		return nil, false, err
 	}
 	return key, true, nil
+}
+
+// IssuedCert returns the CA-issued certificate bundle
+// the operator placed in the publish directory for the
+// standing key (IssuerCertFile): the issued certificate
+// first, then the chain toward the root, the root last
+// when the bundle carries one. The second result is
+// false when no certificate has been placed. A placed
+// file that does not parse wholly as certificates is an
+// error by name: a malformed placement is a defect to
+// surface, never a silent absence. Whether the placed
+// bundle is in force — its first certificate matching a
+// pair of the contract's information record for the
+// standing key, inside its window — is the consumer's
+// judgement, made where the record and the key are (see
+// internal/ratls PlacedCertInForce and
+// internal/ratlsboot).
+func (iss *Issuer) IssuedCert(ctx context.Context) ([]*x509.Certificate, bool, error) {
+	path := filepath.Join(iss.cfg.PublishDir, IssuerCertFile)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read the placed issuer certificate %s: %w", path, err)
+	}
+	certs, err := ratls.ParseCertificateBundle(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("the placed issuer certificate %s is malformed: %w", path, err)
+	}
+	return certs, true, nil
 }
 
 // CompleteCSR stores a certificate signing request into

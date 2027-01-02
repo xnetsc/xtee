@@ -21,10 +21,16 @@ import (
 // other documents. The operator picks it up from those
 // outlets — the publish directory files, the node's
 // document endpoints, the registration information — and
-// takes it to a CA; the CA-issued certificate comes back
-// through the contract's configuration (the
-// ratls.config.oidcIssuerCert entry), not through any
-// surface of this package.
+// takes it to a CA. The CA-issued certificate then comes
+// back in two halves, neither of them a new channel: its
+// information is recorded on the contract (the
+// ratls.config.oidcIssuerCert entry, a set of
+// information pairs keyed by certificate fingerprint —
+// the certificate body is far too large for the
+// contract, user ruling 2027-01-02), and its body is
+// placed back onto the node as a file in this same
+// publish directory, the CSR's path in reverse (see
+// Issuer.IssuedCert).
 //
 // The subject is the issuer itself: the issuer URL's
 // host, as CommonName and as the one subject alternative
@@ -52,6 +58,20 @@ const (
 // CSRContentType is the content type the CSR is served
 // and published under: the PKCS#10 media type.
 const CSRContentType = "application/pkcs10"
+
+// IssuerCertFile is the publish-directory file name of
+// the CA-issued certificate bundle for the cluster's
+// signing key: the placement position the operator puts
+// the issued bundle at, in the same directory the CSR
+// was picked up from. The bundle is the issued
+// certificate first, then the chain toward the root, the
+// root last when the bundle carries one. The file is the
+// operator's placement, not one of this package's
+// artifacts: PublishArtifacts neither writes nor removes
+// it, and no endpoint serves it — it is read in place by
+// Issuer.IssuedCert and judged against the contract's
+// information record (see internal/ratls).
+const IssuerCertFile = "issuer-cert.pem"
 
 // basicConstraintsCAExtension is the requested extension
 // asking the CA to certify the key as an issuing key:

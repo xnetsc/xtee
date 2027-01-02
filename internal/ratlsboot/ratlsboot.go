@@ -198,6 +198,17 @@ type Boot struct {
 	// pre-key form for its whole life.
 	IssuerKeySource func(ctx context.Context) (crypto.Signer, bool, error)
 
+	// IssuerCertSource, when wired by the caller after its
+	// OIDC issuer is set up, returns the CA-issued
+	// certificate bundle placed on this node for the
+	// cluster's signing key (see internal/oidckms
+	// Issuer.IssuedCert): the bundle the identity is
+	// generated under once it stands in force against the
+	// contract's information record. It is nil under the
+	// same conditions as IssuerKeySource, and a nil source
+	// reports no placed certificate on every pass.
+	IssuerCertSource func(ctx context.Context) ([]*x509.Certificate, bool, error)
+
 	identity atomic.Pointer[ratls.Identity]
 	configID atomic.Pointer[configIDValue]
 	// basis is the identity key basis the last rotation
@@ -249,12 +260,17 @@ type Boot struct {
 type configIDValue struct{ id [32]byte }
 
 // basisValue is one computed identity key basis: the
-// ratls.KeyBasis the identity is generated from, and the
+// ratls.KeyBasis the identity is generated from, the
 // thumbprint naming its key (empty when no key stands, the
-// pre-key form).
+// pre-key form), and the contract's issuer certificate
+// information set the basis was computed against, which
+// the verifier's certificate expectation reads: what this
+// node presents and what it expects of peers are the same
+// record's two sides.
 type basisValue struct {
 	basis      ratls.KeyBasis
 	thumbprint string
+	pairs      map[[32]byte]ratls.IssuerCertPair
 }
 
 // Identity returns the current identity. It changes when the
@@ -485,12 +501,11 @@ func (b *Boot) OIDCSigningAlg(ctx context.Context) (string, bool, error) {
 }
 
 // OIDCIssuerCert returns the adopted contract state's OIDC
-// issuer certificate bundle (see registry.KeyOIDCIssuerCert):
-// the certificates in bundle order, the issued certificate
-// first and the root last when present. The second result
-// is false when the adopted configuration carries no such
-// entry.
-func (b *Boot) OIDCIssuerCert(ctx context.Context) ([]*x509.Certificate, bool, error) {
+// issuer certificate information set (see
+// registry.KeyOIDCIssuerCert): the information pairs keyed
+// by certificate fingerprint. The second result is false
+// when the adopted configuration carries no such entry.
+func (b *Boot) OIDCIssuerCert(ctx context.Context) (map[[32]byte]ratls.IssuerCertPair, bool, error) {
 	if b.follower == nil {
 		return nil, false, nil
 	}
@@ -500,15 +515,17 @@ func (b *Boot) OIDCIssuerCert(ctx context.Context) ([]*x509.Certificate, bool, e
 // computeBasis computes the identity key basis in force
 // and stores it as the boot's current basis: the cluster's
 // signing key from the wired issuer key source, with the
-// contract's recorded certificate bundle attached when a
-// recorded certificate stands AND is in force for that key
-// at the coordinated clock (see ratls.RecordedCertInForce).
-// A recorded bundle that is out of force (expired, or
-// issued for a different key) is logged by name and the
-// basis is the un-certified state, exactly the state the
-// verifier's expectation judges from the same record. With
-// no key source wired, or no key standing yet, the basis
-// is empty: the pre-key form.
+// CA-issued certificate bundle placed on this node
+// attached when the placed certificate is in force
+// against the contract's information record for that key
+// at the coordinated clock (see ratls.PlacedCertInForce).
+// A placed certificate that keys no pair of the record
+// set, or whose pair is out of force (its record names a
+// different key, or its window has closed), is logged by
+// name and the basis is the un-certified state, exactly
+// the state the verifier's expectation judges from the
+// same record set. With no key source wired, or no key
+// standing yet, the basis is empty: the pre-key form.
 func (b *Boot) computeBasis(ctx context.Context) {
 	var bv basisValue
 	if b.IssuerKeySource != nil {
@@ -527,19 +544,27 @@ func (b *Boot) computeBasis(ctx context.Context) {
 		}
 	}
 	if bv.basis.Signer != nil {
-		certs, present, err := b.OIDCIssuerCert(ctx)
+		set, present, err := b.OIDCIssuerCert(ctx)
 		if err != nil {
 			b.logSourceError("OIDC issuer certificate", err)
-		} else if present && len(certs) > 0 {
-			recorded := certs[0]
-			if ratls.RecordedCertInForce(recorded, bv.basis.Signer.Public(), b.now()) {
-				bv.basis.Recorded = recorded
-				bv.basis.RecordedDER = recorded.Raw
-				for _, c := range certs[1:] {
-					bv.basis.ChainDER = append(bv.basis.ChainDER, c.Raw)
+		} else if present {
+			bv.pairs = set
+		}
+		if bv.pairs != nil && b.IssuerCertSource != nil {
+			placed, placedPresent, err := b.IssuerCertSource(ctx)
+			if err != nil {
+				b.logSourceError("placed issuer certificate", err)
+			} else if placedPresent && len(placed) > 0 {
+				cert := placed[0]
+				if ratls.PlacedCertInForce(bv.pairs, cert, bv.basis.Signer.Public(), b.now()) {
+					bv.basis.Recorded = cert
+					bv.basis.RecordedDER = cert.Raw
+					for _, c := range placed[1:] {
+						bv.basis.ChainDER = append(bv.basis.ChainDER, c.Raw)
+					}
+				} else {
+					log.Printf("RA-TLS: the placed issuer certificate (subject %q, fingerprint %x, expires %s) is not in force against the contract's certificate information record for the cluster signing key; identities are generated in the un-certified state under that key", cert.Subject.CommonName, ratls.CertificateFingerprint(cert), cert.NotAfter)
 				}
-			} else {
-				log.Printf("RA-TLS: the contract's recorded issuer certificate (subject %q, expires %s) is not in force for the cluster signing key; identities are generated in the un-certified state under that key", recorded.Subject.CommonName, recorded.NotAfter)
 			}
 		}
 	}
@@ -547,24 +572,24 @@ func (b *Boot) computeBasis(ctx context.Context) {
 }
 
 // certExpectation is the verifier's certificate-expectation
-// hook: the expectation is the boot's current basis, read
-// from the same stored value the identity generation uses,
-// so what this node presents and what it expects of peers
-// are the same state's two sides. It reports no expectation
-// while no cluster key stands (the pre-key form: the legacy
-// rules judge), and an expectation keyed to the cluster key
-// from the moment one does.
+// hook: the expectation is the boot's current basis state,
+// read from the same stored value the identity generation
+// uses, so what this node presents and what it expects of
+// peers are the same record's two sides: the cluster key,
+// and the contract's whole information set (a peer may
+// hold a different recorded certificate than this node's
+// placed one — during a renewal both pairs stand — so the
+// expectation carries the set, and the verifier reduces
+// it to the pairs in force). It reports no expectation
+// while no cluster key stands (the pre-key form: the
+// legacy rules judge), and an expectation keyed to the
+// cluster key from the moment one does.
 func (b *Boot) certExpectation() (ratls.CertExpectation, bool) {
 	bv := b.basis.Load()
 	if bv == nil || bv.basis.Signer == nil {
 		return ratls.CertExpectation{}, false
 	}
-	exp := ratls.CertExpectation{PublicKey: bv.basis.Signer.Public()}
-	if bv.basis.Recorded != nil {
-		exp.Recorded = bv.basis.Recorded
-		exp.ChainDER = append([][]byte{bv.basis.RecordedDER}, bv.basis.ChainDER...)
-	}
-	return exp, true
+	return ratls.CertExpectation{PublicKey: bv.basis.Signer.Public(), Pairs: bv.pairs}, true
 }
 
 func envFallback(p *Params) error {

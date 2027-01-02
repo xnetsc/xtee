@@ -415,6 +415,13 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 		// boot, whose identity is the cluster transport's.
 		boot.IssuerKeySource = issuer.SigningKey
 		rqlitedsvc.SetIssuerKeySource(issuer.SigningKey)
+		// The same two installs for the placed issuer
+		// certificate (see ratlsboot.Boot.IssuerCertSource):
+		// the bundle the operator placed in the issuer's
+		// publish directory, judged against the contract's
+		// information record on every rotation pass.
+		boot.IssuerCertSource = issuer.IssuedCert
+		rqlitedsvc.SetIssuerCertSource(issuer.IssuedCert)
 	}
 
 	// Expired sessions are swept periodically, rows and replay

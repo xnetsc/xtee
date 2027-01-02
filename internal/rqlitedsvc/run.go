@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log"
 	"net"
@@ -104,6 +105,29 @@ func SetIssuerKeySource(src func(ctx context.Context) (crypto.Signer, bool, erro
 	issuerKeySource = src
 	if ratlsBoot != nil {
 		ratlsBoot.IssuerKeySource = src
+	}
+}
+
+// issuerCertSource is the placed issuer certificate
+// source the framework host installs for the RA-TLS boot
+// (see SetIssuerCertSource), through the same rendezvous
+// as issuerKeySource.
+var issuerCertSource func(ctx context.Context) ([]*x509.Certificate, bool, error)
+
+// SetIssuerCertSource installs the placed issuer
+// certificate source (the bundle the operator placed in
+// the OIDC issuer's publish directory, see
+// internal/oidckms Issuer.IssuedCert) on the process-wide
+// RA-TLS boot, so the node's cluster identity is
+// generated under the placed certificate once it stands
+// in force against the contract's information record. It
+// is called by the framework host after its issuer is set
+// up; when the boot does not exist yet, Run applies the
+// stored source at the boot's creation.
+func SetIssuerCertSource(src func(ctx context.Context) ([]*x509.Certificate, bool, error)) {
+	issuerCertSource = src
+	if ratlsBoot != nil {
+		ratlsBoot.IssuerCertSource = src
 	}
 }
 
@@ -210,6 +234,9 @@ func Run(ctx context.Context, argv []string) {
 		}
 		if issuerKeySource != nil {
 			ratlsBoot.IssuerKeySource = issuerKeySource
+		}
+		if issuerCertSource != nil {
+			ratlsBoot.IssuerCertSource = issuerCertSource
 		}
 		if ratlsBoot.Software {
 			log.Printf("RA-TLS enabled, measurement %x, software quote source in use (hardware quote failed: %v)",
