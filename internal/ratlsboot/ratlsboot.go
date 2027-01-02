@@ -209,6 +209,41 @@ type Boot struct {
 	// reports no placed certificate on every pass.
 	IssuerCertSource func(ctx context.Context) ([]*x509.Certificate, bool, error)
 
+	// IssuerCandidateSource, when wired by the caller
+	// after its OIDC issuer is set up, returns the
+	// candidate certificate bundle standing in the issuer
+	// state beside the serving one (see internal/oidckms
+	// Issuer.CandidateCert): the alternation's incoming
+	// certificate. The basis presents it tentatively once
+	// it stands in force against the contract's record,
+	// while the serving certificate stands in the table
+	// and on the contract (see computeBasis). It is nil
+	// under the same conditions as IssuerCertSource.
+	IssuerCandidateSource func(ctx context.Context) ([]*x509.Certificate, bool, error)
+
+	// OnCertServed, when wired by the caller, receives the
+	// certificate side's served event of the alternation:
+	// the fingerprint of a candidate certificate under
+	// which this node has completed an error-free verified
+	// service for a client (see the verifier's OnServed).
+	// It is one half of the switch's combined condition
+	// (the JWKS side's event is the other half; the
+	// combined switch and its owner consume both, user
+	// rulings 2027-01-02); this package reports its half
+	// and never deletes anything on it alone.
+	OnCertServed func(fp [32]byte)
+
+	// servedFP records the candidate fingerprint this
+	// process has already reported a served event for, so
+	// the event is reported once per candidate.
+	servedFP atomic.Pointer[[32]byte]
+
+	// candidateLogged records the candidate fingerprint
+	// whose tentative presentation has been logged, so the
+	// announcement is made once per candidate. Written by
+	// the rotation pass alone.
+	candidateLogged [32]byte
+
 	identity atomic.Pointer[ratls.Identity]
 	configID atomic.Pointer[configIDValue]
 	// basis is the identity key basis the last rotation
@@ -271,6 +306,14 @@ type basisValue struct {
 	basis      ratls.KeyBasis
 	thumbprint string
 	pairs      map[[32]byte]ratls.IssuerCertPair
+	// candidateFP is the fingerprint of the candidate
+	// certificate this basis presents tentatively (the
+	// alternation's overlap: the candidate stands in
+	// force and is presented, the serving certificate
+	// still standing behind it in the table and on the
+	// contract). It is zero when the basis presents the
+	// serving certificate or no certificate.
+	candidateFP [32]byte
 }
 
 // Identity returns the current identity. It changes when the
@@ -567,8 +610,65 @@ func (b *Boot) computeBasis(ctx context.Context) {
 				}
 			}
 		}
+		// The alternation's tentative adoption: a
+		// candidate certificate standing in force is
+		// presented in place of the serving one, while the
+		// serving certificate stands — in the table, and
+		// its pair on the contract — until the switch.
+		// A candidate not in force changes nothing: the
+		// serving certificate (or the un-certified state)
+		// continues, exactly as before the candidate
+		// existed.
+		if bv.pairs != nil && b.IssuerCandidateSource != nil {
+			cand, candPresent, err := b.IssuerCandidateSource(ctx)
+			if err != nil {
+				b.logSourceError("candidate issuer certificate", err)
+			} else if candPresent && len(cand) > 0 {
+				cert := cand[0]
+				if ratls.PlacedCertInForce(bv.pairs, cert, bv.basis.Signer.Public(), b.now()) {
+					bv.basis.Recorded = cert
+					bv.basis.RecordedDER = cert.Raw
+					bv.basis.ChainDER = nil
+					for _, c := range cand[1:] {
+						bv.basis.ChainDER = append(bv.basis.ChainDER, c.Raw)
+					}
+					bv.candidateFP = ratls.CertificateFingerprint(cert)
+					if b.candidateLogged != bv.candidateFP {
+						b.candidateLogged = bv.candidateFP
+						log.Printf("RA-TLS: the candidate issuer certificate (fingerprint %x) stands in force and is presented; the serving certificate stands until the switch", bv.candidateFP)
+					}
+				}
+			}
+		}
 	}
 	b.basis.Store(&bv)
+}
+
+// noteServed is the verifier's served-event observation
+// (see ratls.Verifier.OnServed): a completed, error-free
+// verified handshake under the candidate certificate the
+// current basis presents tentatively. The event is
+// reported once per candidate, through OnCertServed, and
+// changes nothing by itself: the deletion of the old
+// certificate waits for the switch's combined condition,
+// whose owner consumes this report.
+func (b *Boot) noteServed(fp [32]byte) {
+	if fp == ([32]byte{}) {
+		return
+	}
+	bv := b.basis.Load()
+	if bv == nil || bv.candidateFP != fp {
+		return
+	}
+	if prev := b.servedFP.Load(); prev != nil && *prev == fp {
+		return
+	}
+	fpCopy := fp
+	b.servedFP.Store(&fpCopy)
+	log.Printf("RA-TLS: the candidate issuer certificate (fingerprint %x) has completed an error-free verified service for a client; the certificate side's switch condition stands", fp)
+	if b.OnCertServed != nil {
+		b.OnCertServed(fp)
+	}
 }
 
 // certExpectation is the verifier's certificate-expectation
@@ -990,7 +1090,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 		return ratls.TCBPolicy{}, false
 	}
-	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, CertExpectation: b.certExpectation, Collateral: collateral, Policy: policyFn, Now: clk.Now}
+	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, CertExpectation: b.certExpectation, Collateral: collateral, Policy: policyFn, Now: clk.Now, OnServed: b.noteServed}
 	b.Classifier = registry.NewNodeClassifier(id.Measurement, b.Holder)
 
 	period := p.RefreshPeriod

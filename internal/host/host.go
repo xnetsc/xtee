@@ -422,6 +422,8 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 		// information record on every rotation pass.
 		boot.IssuerCertSource = issuer.IssuedCert
 		rqlitedsvc.SetIssuerCertSource(issuer.IssuedCert)
+		boot.IssuerCandidateSource = issuer.CandidateCert
+		rqlitedsvc.SetIssuerCandidateSource(issuer.CandidateCert)
 	}
 
 	// Expired sessions are swept periodically, rows and replay

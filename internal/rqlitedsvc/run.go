@@ -131,6 +131,29 @@ func SetIssuerCertSource(src func(ctx context.Context) ([]*x509.Certificate, boo
 	}
 }
 
+// issuerCandidateSource is the candidate issuer
+// certificate source the framework host installs for the
+// RA-TLS boot (see SetIssuerCandidateSource), through the
+// same rendezvous as issuerCertSource.
+var issuerCandidateSource func(ctx context.Context) ([]*x509.Certificate, bool, error)
+
+// SetIssuerCandidateSource installs the candidate issuer
+// certificate source (the bundle standing in the issuer
+// state beside the serving certificate, see
+// internal/oidckms Issuer.CandidateCert) on the
+// process-wide RA-TLS boot, so the identity basis can
+// present the candidate tentatively once it stands in
+// force, the alternation's overlap. It is called by the
+// framework host after its issuer is set up; when the
+// boot does not exist yet, Run applies the stored source
+// at the boot's creation.
+func SetIssuerCandidateSource(src func(ctx context.Context) ([]*x509.Certificate, bool, error)) {
+	issuerCandidateSource = src
+	if ratlsBoot != nil {
+		ratlsBoot.IssuerCandidateSource = src
+	}
+}
+
 // Run starts the rqlite server and blocks until ctx is
 // cancelled, then shuts the server down. argv is the argument
 // list after the program name and is parsed exactly as the
@@ -237,6 +260,9 @@ func Run(ctx context.Context, argv []string) {
 		}
 		if issuerCertSource != nil {
 			ratlsBoot.IssuerCertSource = issuerCertSource
+		}
+		if issuerCandidateSource != nil {
+			ratlsBoot.IssuerCandidateSource = issuerCandidateSource
 		}
 		if ratlsBoot.Software {
 			log.Printf("RA-TLS enabled, measurement %x, software quote source in use (hardware quote failed: %v)",

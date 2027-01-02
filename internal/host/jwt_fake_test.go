@@ -454,7 +454,7 @@ func setupJWT(t *testing.T) *jwtTestSetup {
 	// creates its issuer key under rsa_pkcs1_sha256, naming
 	// the algorithm at creation as a leader would from the
 	// contract entry.
-	if _, err := issuer.CreateKey(context.Background(), "rsa_pkcs1_sha256"); err != nil {
+	if _, err := issuer.CreateKey(context.Background(), "rsa_pkcs1_sha256", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := issuer.PublishArtifacts(context.Background()); err != nil {

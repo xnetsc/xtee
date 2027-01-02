@@ -464,6 +464,73 @@ func TestExpectationHandshake(t *testing.T) {
 	}
 }
 
+// TestServedEventObservation pins the alternation's
+// served event (Item 12): a completed, error-free verified
+// handshake under a certificate registers that
+// certificate's fingerprint on both sides' verifiers; a
+// handshake that errors in its process registers nothing;
+// an un-certified handshake registers the zero
+// fingerprint.
+func TestServedEventObservation(t *testing.T) {
+	auth, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := clusterSigner(t)
+	rootKey := caKey(t)
+	root := makeCA(t, rootKey, "rig root", nil, nil, basisNow.Add(-time.Hour), basisNow.Add(30*24*time.Hour))
+	issued := issueForKey(t, root, rootKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(48*time.Hour))
+	bundle := []*x509.Certificate{issued, root}
+	idCertified := basisIdentity(t, auth, basisFromBundle(signer, bundle), basisNow)
+	idUncertified := basisIdentity(t, auth, KeyBasis{Signer: signer}, basisNow)
+	exp := expectationFromBundle(t, signer.Public(), bundle)
+	policy := func([32]byte) error { return nil }
+	wantFP := CertificateFingerprint(issued)
+
+	var serverServed, clientServed [][32]byte
+	serverV := expectVerifier(t, auth, exp, true, basisNow)
+	serverV.OnServed = func(fp [32]byte) { serverServed = append(serverServed, fp) }
+	clientV := expectVerifier(t, auth, exp, true, basisNow)
+	clientV.OnServed = func(fp [32]byte) { clientServed = append(clientServed, fp) }
+
+	if err := handshake(t, serverV.ServerConfig(idCertified, policy), clientV.ClientConfig(idCertified, policy)); err != nil {
+		t.Fatalf("certified handshake failed: %v", err)
+	}
+	if len(serverServed) != 1 || serverServed[0] != wantFP {
+		t.Fatalf("server side served events: %x, want exactly the issued fingerprint %x", serverServed, wantFP)
+	}
+	if len(clientServed) != 1 || clientServed[0] != wantFP {
+		t.Fatalf("client side served events: %x, want exactly the issued fingerprint %x", clientServed, wantFP)
+	}
+
+	// A refused handshake registers nothing on either
+	// side: the service errored in its process.
+	if err := handshake(t, serverV.ServerConfig(idUncertified, policy), clientV.ClientConfig(idCertified, policy)); err == nil {
+		t.Fatal("the expectation client completed a handshake with an un-certified server")
+	}
+	if len(serverServed) != 1 || len(clientServed) != 1 {
+		t.Fatalf("the refused handshake registered a served event: server %x, client %x", serverServed, clientServed)
+	}
+
+	// An un-certified handshake (the expectation in force
+	// on the key, no recorded certificate in force for it)
+	// completes and registers the zero fingerprint.
+	expU := CertExpectation{PublicKey: signer.Public()}
+	plainServer := expectVerifier(t, auth, expU, true, basisNow)
+	plainServer.OnServed = func(fp [32]byte) { serverServed = append(serverServed, fp) }
+	plainClient := expectVerifier(t, auth, expU, true, basisNow)
+	plainClient.OnServed = func(fp [32]byte) { clientServed = append(clientServed, fp) }
+	if err := handshake(t, plainServer.ServerConfig(idUncertified, policy), plainClient.ClientConfig(idUncertified, policy)); err != nil {
+		t.Fatalf("un-certified handshake failed: %v", err)
+	}
+	if len(serverServed) != 2 || serverServed[1] != ([32]byte{}) {
+		t.Fatalf("server side after the un-certified handshake: %x", serverServed)
+	}
+	if len(clientServed) != 2 || clientServed[1] != ([32]byte{}) {
+		t.Fatalf("client side after the un-certified handshake: %x", clientServed)
+	}
+}
+
 // TestPairSetDeletion pins the deletion case of the
 // round's Item 9 (the user's words: two pairs written,
 // one deleted by its fingerprint, the other standing

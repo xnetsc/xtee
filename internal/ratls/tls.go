@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/mldsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -71,6 +72,22 @@ type Verifier struct {
 	// time, not the system wall clock. When unset, time.Now is
 	// used.
 	Now func() time.Time
+	// OnServed, when set, is called with the fingerprint of
+	// the recorded certificate this process's identity chain
+	// was anchored at (zero when the identity carried no
+	// recorded certificate) each time a TLS handshake
+	// presenting that identity completes its verification
+	// phase without error, on either side of the connection:
+	// on a dialed connection the peer accepted this node's
+	// presentation, and on an accepted connection the client
+	// completed against it. A handshake that errors anywhere
+	// in its process never reaches the call (user ruling,
+	// 2027-01-02: a service that errors in its process does
+	// not count). It is the certificate alternation's
+	// served-event observation (see internal/ratlsboot); the
+	// callback is observational and cannot affect the
+	// handshake.
+	OnServed func(anchorFP [32]byte)
 }
 
 // effectivePolicy returns the TCB policy a verification is
@@ -557,6 +574,33 @@ var pqGroups = []tls.CurveID{
 	tls.X25519MLKEM768,
 }
 
+// servedAnchorFP is the fingerprint a served-event report
+// names for an identity: the recorded certificate's, when
+// the identity's chain carries one (the certified state),
+// and zero otherwise.
+func servedAnchorFP(id *Identity) [32]byte {
+	if id == nil || len(id.Certificate.Certificate) < 2 {
+		return [32]byte{}
+	}
+	return sha256.Sum256(id.Certificate.Certificate[1])
+}
+
+// verifyConnectionServed returns the VerifyConnection
+// callback that reports a completed, error-free verified
+// handshake to the verifier's OnServed hook (see the
+// field): it runs only when the handshake's verification
+// phase has completed without error, and it never fails
+// the handshake itself.
+func (v *Verifier) verifyConnectionServed(get func() *Identity) func(tls.ConnectionState) error {
+	if v.OnServed == nil {
+		return nil
+	}
+	return func(tls.ConnectionState) error {
+		v.OnServed(servedAnchorFP(get()))
+		return nil
+	}
+}
+
 // ServerConfig returns the server side TLS configuration for an
 // identity: the identity certificate is served, and every connecting
 // peer must present an RA-TLS certificate accepted by policy.
@@ -569,6 +613,7 @@ func (v *Verifier) ServerConfig(id *Identity, policy PeerPolicy) *tls.Config {
 		ClientAuth:            tls.RequireAnyClientCert,
 		InsecureSkipVerify:    false, // unused on the server side
 		VerifyPeerCertificate: v.verifyPeerCertificateServer(policy),
+		VerifyConnection:      v.verifyConnectionServed(func() *Identity { return id }),
 		CurvePreferences:      pqGroups,
 		MinVersion:            tls.VersionTLS13,
 	}
@@ -588,6 +633,7 @@ func (v *Verifier) ServerConfigDynamic(get func() *Identity, policy PeerPolicy) 
 		}
 		return &id.Certificate, nil
 	}
+	cfg.VerifyConnection = v.verifyConnectionServed(get)
 	return cfg
 }
 
@@ -603,6 +649,7 @@ func (v *Verifier) ClientConfigDynamic(get func() *Identity, policy PeerPolicy) 
 		}
 		return &id.Certificate, nil
 	}
+	cfg.VerifyConnection = v.verifyConnectionServed(get)
 	return cfg
 }
 
@@ -617,6 +664,7 @@ func (v *Verifier) ClientConfig(id *Identity, policy PeerPolicy) *tls.Config {
 		},
 		InsecureSkipVerify:    true, // verification is done by VerifyPeerCertificate, quote-based
 		VerifyPeerCertificate: v.VerifyPeerCertificate(policy),
+		VerifyConnection:      v.verifyConnectionServed(func() *Identity { return id }),
 		CurvePreferences:      pqGroups,
 		MinVersion:            tls.VersionTLS13,
 	}
