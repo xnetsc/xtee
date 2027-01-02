@@ -312,7 +312,7 @@ elif ! docker image inspect "$PROGRAM:latest" >/dev/null 2>&1; then
   exit 1
 fi
 
-mkdir -p "$DATA_DIR" "$CACHE_DIR" "$CACHE_DIR/oidc-publish" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CACHE_DIR" "$STATE_DIR"
 
 exec docker run --rm --name "$NAME" \
   --device /dev/sgx_enclave --device /dev/sgx_provision \
@@ -323,7 +323,6 @@ exec docker run --rm --name "$NAME" \
   -e CONTRACT_ADDR="${CONTRACT_ADDR:-}" \
   -v "$DATA_DIR:/data" \
   -v "$CACHE_DIR:/config" \
-  -v "$CACHE_DIR/oidc-publish:/config-publish" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$KEY_FILE:/run/secrets/enclave-key:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \

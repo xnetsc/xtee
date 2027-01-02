@@ -198,7 +198,7 @@ if [ "$DRIVER" = docker ]; then
   docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
 fi
 
-mkdir -p "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$CACHE_DIR/oidc-publish" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$STATE_DIR"
 
 if [ -f .env ]; then
   set -a
@@ -236,7 +236,6 @@ if [ "$DRIVER" = buildah ]; then
       -v "$DATA_DIR:/data" \
     -v "$CA_DIR:/ca" \
     -v "$CACHE_DIR:/config" \
-    -v "$CACHE_DIR/oidc-publish:/config-publish" \
       -v "$PAYLOAD_DIR:/payload:ro" \
       -v "$STATE_DIR:/var/lib/xtee" \
       -v "$SOFT_NODE_FILE:/node/node.json:ro" \
@@ -258,7 +257,6 @@ if [ "$DRIVER" = buildah ]; then
     -v "$DATA_DIR:/data" \
     -v "$CA_DIR:/ca" \
     -v "$CACHE_DIR:/config" \
-    -v "$CACHE_DIR/oidc-publish:/config-publish" \
     -v "$PAYLOAD_DIR:/payload:ro" \
     -v "$STATE_DIR:/var/lib/xtee" \
     -v "$HOSTS_FILE:/etc/hosts" \
@@ -292,7 +290,6 @@ if [ -n "$SOFT_NODE_FILE" ]; then
     -v "$DATA_DIR:/data" \
     -v "$CA_DIR:/ca" \
     -v "$CACHE_DIR:/config" \
-    -v "$CACHE_DIR/oidc-publish:/config-publish" \
     -v "$PAYLOAD_DIR:/payload:ro" \
     -v "$STATE_DIR:/var/lib/xtee" \
     -v "$SOFT_NODE_FILE:/node/node.json:ro" \
@@ -325,7 +322,6 @@ exec docker run --rm --name "$NAME" --network ratls-net \
   -v "$DATA_DIR:/data" \
     -v "$CA_DIR:/ca" \
     -v "$CACHE_DIR:/config" \
-    -v "$CACHE_DIR/oidc-publish:/config-publish" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \
   "$PROGRAM:latest"

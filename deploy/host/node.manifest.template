@@ -207,10 +207,11 @@ fs.mounts = [
   # (the JWKS, the discovery and registration documents, the
   # CSR) and the one file the operator places back, the
   # CA-issued certificate: it is a plain mount in every mode,
-  # so the operator can pick the outputs up and place the
-  # certificate on the host. The configuration cache beside
-  # it keeps the encrypted form above.
-  { path = "/config/oidc-publish", uri = "file:/config-publish" },
+  # backed by a directory inside the configuration cache
+  # area, so the operator can pick the outputs up and place
+  # the certificate on the host. The configuration cache
+  # beside it keeps the encrypted form above.
+  { path = "/config/oidc-publish", uri = "file:/config/oidc-publish" },
 {{ resolv_conf_mount }}
 {% if env.get('DIRECT') != '1' %}
   { path = "/qcnl", uri = "file:/qcnl" },
