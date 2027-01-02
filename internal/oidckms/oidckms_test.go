@@ -210,7 +210,8 @@ func TestRegistrationCompleteness(t *testing.T) {
 	dir := t.TempDir()
 	cfg := testConfig(filepath.Join(dir, "publish"))
 	doc, err := RenderRegistration(cfg, KeyState{Exists: true, KID: "kid-1"},
-		[]byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`), "test render")
+		[]byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`),
+		[]byte("-----BEGIN CERTIFICATE REQUEST-----\nsample\n-----END CERTIFICATE REQUEST-----\n"), "test render")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +315,8 @@ func TestRegistrationCompleteness(t *testing.T) {
 	}
 	// Deterministic: the same inputs render the same bytes.
 	doc2, err := RenderRegistration(cfg, KeyState{Exists: true, KID: "kid-1"},
-		[]byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`), "test render")
+		[]byte(`{"issuer":"x"}`), []byte(`{"keys":[]}`),
+		[]byte("-----BEGIN CERTIFICATE REQUEST-----\nsample\n-----END CERTIFICATE REQUEST-----\n"), "test render")
 	if err != nil {
 		t.Fatal(err)
 	}

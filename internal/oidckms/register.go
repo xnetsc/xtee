@@ -48,6 +48,12 @@ type KeyState struct {
 	Exists    bool
 	KID       string
 	Algorithm string
+	// HasCSR reports whether the standing state's
+	// documents carry the key's certificate signing
+	// request. It is empty (false) for every state created
+	// before the CSR existed; the key manager's completion
+	// act (see Issuer.CompleteCSR) fills it in.
+	HasCSR bool
 }
 
 // registrationSet is one cloud's complete registration set.
@@ -122,19 +128,19 @@ type regStep struct {
 // section bytes inside it are exactly the bytes the startup
 // print shows per cloud and the bytes of that cloud's
 // registration file.
-func RenderRegistration(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) ([]byte, error) {
-	_, _, full, err := renderRegistrationSets(cfg, ks, discovery, jwks, generatedFrom)
+func RenderRegistration(cfg *Config, ks KeyState, discovery, jwks, csr []byte, generatedFrom string) ([]byte, error) {
+	_, _, full, err := renderRegistrationSets(cfg, ks, discovery, jwks, csr, generatedFrom)
 	return full, err
 }
 
 // renderRegistrationSets renders both sets and the combined
 // document from one pass over the inputs.
-func renderRegistrationSets(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) (aliyunSet, awsSet, full []byte, err error) {
-	a, err := renderAliyunSet(cfg, ks, discovery, jwks, generatedFrom)
+func renderRegistrationSets(cfg *Config, ks KeyState, discovery, jwks, csr []byte, generatedFrom string) (aliyunSet, awsSet, full []byte, err error) {
+	a, err := renderAliyunSet(cfg, ks, discovery, jwks, csr, generatedFrom)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	w, err := renderAWSSet(cfg, ks, discovery, jwks, generatedFrom)
+	w, err := renderAWSSet(cfg, ks, discovery, jwks, csr, generatedFrom)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -187,7 +193,7 @@ func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) regist
 	return set
 }
 
-func documentsFor(cfg *Config, discovery, jwks []byte, discoveryName, jwksName string) []regDocument {
+func documentsFor(cfg *Config, discovery, jwks, csr []byte, discoveryName, jwksName, csrName string) []regDocument {
 	mk := func(kind, name string, body []byte, url string) regDocument {
 		d := regDocument{
 			Kind:        kind,
@@ -203,13 +209,34 @@ func documentsFor(cfg *Config, discovery, jwks []byte, discoveryName, jwksName s
 		}
 		return d
 	}
-	return []regDocument{
+	docs := []regDocument{
 		mk("openid_configuration", discoveryName, discovery, cfg.IssuerURL+discoverySuffix),
 		mk("jwks", jwksName, jwks, cfg.IssuerURL+jwksSuffix),
 	}
+	// The certificate signing request rides the same
+	// documents list, under its own kind and media type.
+	// Its destination differs from the two publishable
+	// documents: it is not placed on the static hosting
+	// but taken to a certificate authority, so its publish
+	// URL names the node's own document endpoint the
+	// operator copies it from, and its status says where
+	// the issued certificate goes.
+	csrDoc := regDocument{
+		Kind:        "certificate_signing_request",
+		FileName:    csrName,
+		PublishURL:  cfg.IssuerURL + documentsPrefix + csrName,
+		ContentType: CSRContentType,
+	}
+	if csr == nil {
+		csrDoc.Status = "pending: the signing key has not been created yet; the leader creates it in provisioning and the signing request then renders here and lands in the publish directory"
+	} else {
+		csrDoc.Status = "ready: take the content exactly as it stands, change not one character, and give it to the certificate authority that is to certify the cluster's signing key; the certificate the CA issues is recorded on the contract as the ratls.config.oidcIssuerCert configuration entry, and until such a certificate stands there the nodes' identity certificates are self-signed under this same key"
+		csrDoc.Content = string(csr)
+	}
+	return append(docs, csrDoc)
 }
 
-func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) (*registrationSet, error) {
+func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks, csr []byte, generatedFrom string) (*registrationSet, error) {
 	set := baseSet(cfg, ks, generatedFrom, "aliyun", AliyunRegistrationFile)
 	set.Title = "Alibaba Cloud RAM registration information for this node's OIDC issuer"
 	set.Scope = "This set registers the issuer with Alibaba Cloud RAM (OIDC identity provider, role, and the least-privilege policy for the KMS work) and walks the whole chain from publishing the issuer documents to the first key. The runtime chain runs on this cloud, on the business plugin's side: the plugin takes a freshly signed token from the node's JWT interface suite and spends it itself (AssumeRoleWithOIDC, STS temporary credentials, KMS) through the framework's generic HTTP callback. The node only signs; it exchanges nothing and calls no KMS API."
@@ -288,7 +315,7 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 			},
 		},
 	}
-	set.Documents = documentsFor(cfg, discovery, jwks, AliyunDiscoveryFile, AliyunJWKSFile)
+	set.Documents = documentsFor(cfg, discovery, jwks, csr, AliyunDiscoveryFile, AliyunJWKSFile, AliyunCSRFile)
 	set.Feedback = []regFeedback{
 		{
 			Value:       "OIDC provider ARN (acs:ram::<account-id>:oidc-provider/ratls-node)",
@@ -333,7 +360,7 @@ func renderAliyunSet(cfg *Config, ks KeyState, discovery, jwks []byte, generated
 	return &set, nil
 }
 
-func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFrom string) (*registrationSet, error) {
+func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks, csr []byte, generatedFrom string) (*registrationSet, error) {
 	set := baseSet(cfg, ks, generatedFrom, "aws", AWSRegistrationFile)
 	set.Title = "AWS IAM registration information for this node's OIDC issuer"
 	set.Scope = "This set registers the same issuer with AWS IAM (OpenID Connect provider and role) so the issuer also federates into AWS. The business plugin's key work runs on Alibaba Cloud KMS (see the aliyun set); nothing in this set is needed for it, and this set needs nothing from that one."
@@ -381,7 +408,7 @@ func renderAWSSet(cfg *Config, ks KeyState, discovery, jwks []byte, generatedFro
 		},
 		"notes": "Replace <account-id> in the trust policy with the AWS account ID and confirm the provider host-and-path matches the provider created in the registration step; the provider ARN the registration hands back (arn:aws:iam::<account-id>:oidc-provider/<host-and-path>) is exactly the principal the trust policy names. Attach whatever permissions the AWS-side use needs; this issuer's design assigns the AWS role no permissions of its own.",
 	}
-	set.Documents = documentsFor(cfg, discovery, jwks, AWSDiscoveryFile, AWSJWKSFile)
+	set.Documents = documentsFor(cfg, discovery, jwks, csr, AWSDiscoveryFile, AWSJWKSFile, AWSCSRFile)
 	set.Feedback = []regFeedback{
 		{
 			Value:       "OIDC provider ARN (arn:aws:iam::<account-id>:oidc-provider/<host-and-path>)",

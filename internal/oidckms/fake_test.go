@@ -31,6 +31,13 @@ func (f *fakeDB) Execute(_ context.Context, sql string, params ...any) error {
 			f.issuerKey = params[0].(string)
 		}
 		return nil
+	case strings.Contains(sql, "SET issuer_key = ?") && strings.Contains(sql, "AND issuer_key = ?"):
+		// The compare-and-swap completion (CompleteIssuerState):
+		// params are (encoded, updated_at, expect).
+		if f.issuerKey == params[2].(string) {
+			f.issuerKey = params[0].(string)
+		}
+		return nil
 	default:
 		return errUnexpectedSQL(sql)
 	}

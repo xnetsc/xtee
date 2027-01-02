@@ -458,6 +458,7 @@ func TestPublishDirectoryRecovery(t *testing.T) {
 		AliyunRegistrationFile, AWSRegistrationFile,
 		AliyunDiscoveryFile, AliyunJWKSFile,
 		AWSDiscoveryFile, AWSJWKSFile,
+		AliyunCSRFile, AWSCSRFile,
 	}
 	before := map[string][]byte{}
 	for _, name := range files {

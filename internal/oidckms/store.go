@@ -111,6 +111,35 @@ func (s *Store) CreateIssuerKey(ctx context.Context, encoded string) (string, er
 	return st.IssuerKey, nil
 }
 
+// CompleteIssuerState replaces the stored issuer state
+// only if the stored value is exactly expect, the value
+// the caller read and based its replacement on, and
+// returns the value that stands afterwards: the caller's
+// replacement when its write won, or whatever a racing
+// write (a leadership change landing a different state)
+// left standing. It is the compare-and-swap companion of
+// CreateIssuerKey, for the one later completion the
+// state admits — storing a certificate signing request
+// into a state created before it existed (see
+// Issuer.CompleteCSR). The caller must adopt the
+// returned value either way.
+func (s *Store) CompleteIssuerState(ctx context.Context, expect, encoded string) (string, error) {
+	if err := s.ensureRow(ctx); err != nil {
+		return "", err
+	}
+	err := s.DB.Execute(ctx,
+		`UPDATE oidc_kms_state SET issuer_key = ?, updated_at = ? WHERE id = 1 AND issuer_key = ?`,
+		encoded, s.now().Unix(), expect)
+	if err != nil {
+		return "", err
+	}
+	st, err := s.Load(ctx)
+	if err != nil {
+		return "", err
+	}
+	return st.IssuerKey, nil
+}
+
 // IsLeader reports whether the node that owns the given
 // database client currently leads the cluster, judged from the
 // database service's own status: the store's leader node ID

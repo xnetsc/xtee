@@ -148,8 +148,30 @@ func (m *KeyManager) Step(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		m.logf("oidc-kms: issuer signing key created by the leader under %s, kid %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information)", alg, kid)
+		m.logf("oidc-kms: issuer signing key created by the leader under %s, kid %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information); the key's certificate signing request stands in the publish directory with them, for the CA that is to certify the key", alg, kid)
 		m.changed()
+		return nil
+	}
+
+	// The key stands. A state created before the
+	// certificate signing request existed carries none in
+	// its documents; completing it is a creation-class act
+	// like the key's own, so it is leader-gated the same
+	// way, and once stored the request serves from every
+	// surface like a created state's does.
+	if !ks.HasCSR {
+		if !m.leader(ctx) {
+			m.status("waiting: the leader completes the issuer state's certificate signing request")
+			return nil
+		}
+		done, err := m.issuer.CompleteCSR(ctx)
+		if err != nil {
+			return err
+		}
+		if done {
+			m.logf("oidc-kms: certificate signing request for the standing issuer key (kid %s) completed into the state; it serves from the publish directory and the registration information like the JWKS does", ks.KID)
+			m.changed()
+		}
 		return nil
 	}
 

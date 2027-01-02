@@ -127,6 +127,15 @@ type issuerDocuments struct {
 	RegistrationAliyun string `json:"registration_aliyun"`
 	RegistrationAWS    string `json:"registration_aws"`
 	RegistrationFull   string `json:"registration_full"`
+	// CSR is the certificate signing request for the
+	// signing key (see csr.go), in PEM form, generated in
+	// the act that created the key — or completed into a
+	// standing state by the leader afterwards
+	// (Issuer.CompleteCSR), since every state created
+	// before the CSR existed carries none. It is part of
+	// the stored documents under the same rule as the
+	// rest: the outlets serve these bytes verbatim.
+	CSR string `json:"csr,omitempty"`
 }
 
 // Issuer is the node's OIDC issuer: a live view over the
@@ -229,7 +238,9 @@ func (iss *Issuer) KeyState(ctx context.Context) (KeyState, error) {
 	if st == nil {
 		return KeyState{}, nil
 	}
-	return KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}, nil
+	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}
+	ks.HasCSR = st.Documents != nil && st.Documents.CSR != ""
+	return ks, nil
 }
 
 // newKey generates the signing key under the spec and its
@@ -315,7 +326,12 @@ func (iss *Issuer) generateDocuments(st *issuerState) (*issuerDocuments, error) 
 		return nil, err
 	}
 	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}
-	aliyun, aws, full, err := renderRegistrationSets(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
+	csr, err := iss.renderCSRForState(st)
+	if err != nil {
+		return nil, err
+	}
+	ks.HasCSR = true
+	aliyun, aws, full, err := renderRegistrationSets(iss.cfg, ks, discovery, jwks, []byte(csr), registrationGeneratedFrom)
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +341,155 @@ func (iss *Issuer) generateDocuments(st *issuerState) (*issuerDocuments, error) 
 		RegistrationAliyun: string(aliyun),
 		RegistrationAWS:    string(aws),
 		RegistrationFull:   string(full),
+		CSR:                csr,
 	}, nil
+}
+
+// renderCSRForState renders the certificate signing
+// request for a state's key: the request CreateKey stores
+// with the documents, and CompleteCSR stores into a
+// standing state that predates it. The CSR is a function
+// of the key and the issuer configuration (see
+// renderCSR); rendering it creates no key and changes no
+// state.
+func (iss *Issuer) renderCSRForState(st *issuerState) (string, error) {
+	key, err := iss.signerKey(&st.Key)
+	if err != nil {
+		return "", err
+	}
+	return renderCSR(iss.cfg, key)
+}
+
+// csrForState returns the CSR a state serves: the stored
+// one when the documents carry it, and otherwise one
+// rendered from the key on this read. The rendered form
+// is the recovery path, as in deriveDocuments: it
+// creates nothing and stores nothing, and it serves a
+// standing key that predates the CSR (or whose
+// completion has not landed yet) with a valid request
+// for its key; once the leader's completion act stores
+// one, every surface serves the stored bytes.
+func (iss *Issuer) csrForState(st *issuerState) (string, error) {
+	if st.Documents != nil && st.Documents.CSR != "" {
+		return st.Documents.CSR, nil
+	}
+	return iss.renderCSRForState(st)
+}
+
+// CSR returns the certificate signing request of the
+// standing state, in PEM form. It is nil when no key has
+// been created yet: there is no key to certify, and a
+// request naming one would be a false statement.
+func (iss *Issuer) CSR(ctx context.Context) ([]byte, error) {
+	st, err := iss.loadState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil {
+		return nil, nil
+	}
+	csr, err := iss.csrForState(st)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(csr), nil
+}
+
+// SigningKey returns the standing signing key itself, for
+// the one consumer outside this package that must sign
+// with the cluster's key rather than with a token it
+// mints: the node's RA-TLS identity, whose certificate
+// is generated under this key once the key stands (see
+// internal/ratlsboot). The second result is false when
+// no key has been created yet. The key never leaves the
+// process: the caller is the node's own identity
+// generation, in-process.
+func (iss *Issuer) SigningKey(ctx context.Context) (crypto.Signer, bool, error) {
+	st, err := iss.loadState(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if st == nil {
+		return nil, false, nil
+	}
+	key, err := iss.signerKey(&st.Key)
+	if err != nil {
+		return nil, false, err
+	}
+	return key, true, nil
+}
+
+// CompleteCSR stores a certificate signing request into
+// a standing state whose documents carry none — every
+// state created before the CSR existed — so that from
+// then on every surface serves the one stored request,
+// as it does for a state created with one. The write is
+// the store's compare-and-swap on the exact standing
+// bytes (Store.CompleteIssuerState): a racing
+// completion, or a state change in between, leaves
+// whatever stands afterwards, and this call adopts it.
+// It reports whether the standing state carries a CSR
+// when it returns. Completing a state whose documents
+// are absent altogether first regenerates the full
+// document set from the key, as creation would have
+// stored it; the key is never touched.
+func (iss *Issuer) CompleteCSR(ctx context.Context) (bool, error) {
+	raw, err := iss.store.Load(ctx)
+	if err != nil {
+		return false, err
+	}
+	if raw.IssuerKey == "" {
+		return false, nil
+	}
+	st, err := decodeIssuerState(raw.IssuerKey)
+	if err != nil {
+		return false, err
+	}
+	if st.Documents != nil && st.Documents.CSR != "" {
+		return true, nil
+	}
+	if st.Documents == nil {
+		docs, err := iss.generateDocuments(st)
+		if err != nil {
+			return false, err
+		}
+		st.Documents = docs
+	} else {
+		csr, err := iss.renderCSRForState(st)
+		if err != nil {
+			return false, err
+		}
+		docs := *st.Documents
+		// The stored registration documents embed the
+		// document set as rendered at creation, without a
+		// CSR; re-render them with the completed CSR so
+		// the stored bytes carry it like a created
+		// state's do.
+		ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm(), HasCSR: true}
+		aliyun, aws, full, err := renderRegistrationSets(iss.cfg, ks,
+			[]byte(docs.Discovery), []byte(docs.JWKS), []byte(csr), registrationGeneratedFrom)
+		if err != nil {
+			return false, err
+		}
+		docs.RegistrationAliyun = string(aliyun)
+		docs.RegistrationAWS = string(aws)
+		docs.RegistrationFull = string(full)
+		docs.CSR = csr
+		st.Documents = &docs
+	}
+	enc, err := encodeIssuerState(st)
+	if err != nil {
+		return false, err
+	}
+	standing, err := iss.store.CompleteIssuerState(ctx, raw.IssuerKey, enc)
+	if err != nil {
+		return false, err
+	}
+	adopted, err := decodeIssuerState(standing)
+	if err != nil {
+		return false, err
+	}
+	return adopted.Documents != nil && adopted.Documents.CSR != "", nil
 }
 
 // deriveDocuments re-derives the two publishable documents
@@ -476,7 +640,11 @@ func (iss *Issuer) Registration(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return RenderRegistration(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
+	csr, err := iss.CSR(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return RenderRegistration(iss.cfg, ks, discovery, jwks, csr, registrationGeneratedFrom)
 }
 
 // RegistrationSections returns the two per-cloud sections of
@@ -501,7 +669,11 @@ func (iss *Issuer) RegistrationSections(ctx context.Context) (aliyun, aws []byte
 	if err != nil {
 		return nil, nil, err
 	}
-	a, w, _, err := renderRegistrationSets(iss.cfg, ks, discovery, jwks, registrationGeneratedFrom)
+	csr, err := iss.CSR(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	a, w, _, err := renderRegistrationSets(iss.cfg, ks, discovery, jwks, csr, registrationGeneratedFrom)
 	return a, w, err
 }
 
@@ -615,6 +787,19 @@ func (iss *Issuer) Handler(next http.Handler) http.Handler {
 				return
 			}
 			writeJSON(w, jwks)
+		case prefix + documentsPrefix + AliyunCSRFile,
+			prefix + documentsPrefix + AWSCSRFile:
+			csr, err := iss.CSR(r.Context())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if csr == nil {
+				http.Error(w, "the issuer signing key has not been created yet; there is no certificate signing request to publish", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", CSRContentType)
+			_, _ = w.Write(csr)
 		default:
 			next.ServeHTTP(w, r)
 		}
@@ -626,7 +811,7 @@ func writeJSON(w http.ResponseWriter, body []byte) {
 	_, _ = w.Write(body)
 }
 
-// PublishArtifacts writes the feature's six output files
+// PublishArtifacts writes the feature's eight output files
 // from the standing state's documents and writes those whose
 // content changed into the publish directory (the node's
 // local allowed area for this feature): the two per-cloud
@@ -650,6 +835,10 @@ func (iss *Issuer) PublishArtifacts(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	csr, err := iss.CSR(ctx)
+	if err != nil {
+		return nil, err
+	}
 	files := []struct {
 		name string
 		body []byte
@@ -660,6 +849,8 @@ func (iss *Issuer) PublishArtifacts(ctx context.Context) ([]string, error) {
 		{AWSDiscoveryFile, discovery},
 		{AliyunJWKSFile, jwks},
 		{AWSJWKSFile, jwks},
+		{AliyunCSRFile, csr},
+		{AWSCSRFile, csr},
 	}
 	if err := os.MkdirAll(iss.cfg.PublishDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create the publish directory %s: %w", iss.cfg.PublishDir, err)
