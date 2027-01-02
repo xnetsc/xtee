@@ -6,6 +6,15 @@ name: gramine-release
 # product build (docker/build.sh) only downloads the asset
 # published here. Asset identity and naming rules live in
 # gramine-patches/README.md.
+#
+# After publishing, this workflow also stamps the published
+# asset's tag into the single-file deliverables: the
+# GRAMINE_TAG_PIN lines of deploy/host/single/glue.sh and
+# deploy/host-embed/single/glue.sh are set to the tag, both
+# deliverables are regenerated with their build-single.sh,
+# and the result is committed back to the branch. The pin is
+# written only here, never by hand; installs resolve the
+# pinned tag deterministically and never a moving "latest".
 
 on:
   push:
@@ -94,3 +103,22 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "Gramine ${{ steps.ident.outputs.version }} (patched, ${{ steps.ident.outputs.tag }})" \
             --notes "Upstream Gramine ${{ steps.ident.outputs.version }} at commit ${{ steps.ident.outputs.commit }} with the patches in gramine-patches/ applied (patch SHA-256 ${{ steps.ident.outputs.patch_sha256 }}). Built by the gramine-release workflow; consumed by docker/build.sh. See gramine-patches/README.md."
+
+      - name: Stamp the asset tag into the single-file deliverables
+        run: |
+          tag="${{ steps.ident.outputs.tag }}"
+          for glue in deploy/host/single/glue.sh deploy/host-embed/single/glue.sh; do
+            sed -i "s|^GRAMINE_TAG_PIN=.*|GRAMINE_TAG_PIN=$tag|" "$glue"
+          done
+          bash deploy/host/build-single.sh
+          bash deploy/host-embed/build-single.sh
+          targets="deploy/host/single/glue.sh deploy/host-embed/single/glue.sh deploy/host/xtee.sh deploy/host-embed/xtee.sh"
+          if git diff --quiet -- $targets; then
+            echo "the deliverables already carry $tag; nothing to stamp."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- $targets
+          git commit -m "Stamp GRAMINE_TAG_PIN=$tag into the single-file deliverables"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
