@@ -126,6 +126,7 @@ import (
 	"github.com/rqlite/rqlite/v10/internal/oidckms"
 	"github.com/rqlite/rqlite/v10/internal/plugindata"
 	"github.com/rqlite/rqlite/v10/internal/ratlsboot"
+	"github.com/rqlite/rqlite/v10/internal/rqlitedsvc"
 )
 
 // The plugin loading mechanisms RATLS_HOST_PLUGIN_MECHANISM
@@ -404,6 +405,16 @@ func Run(ctx context.Context, cfg *Config, lib *LoadedPlugin) error {
 			return err
 		}
 		oidcIssuer = issuer
+		// The node's RA-TLS identity is generated from the
+		// issuer's cluster signing key once the key stands
+		// (see ratlsboot.Boot.IssuerKeySource): the identity
+		// certificate's key is the certified key, no longer a
+		// fresh random one per issuance. The source is
+		// installed on this host's own boot and, through the
+		// service half's rendezvous, on the database half's
+		// boot, whose identity is the cluster transport's.
+		boot.IssuerKeySource = issuer.SigningKey
+		rqlitedsvc.SetIssuerKeySource(issuer.SigningKey)
 	}
 
 	// Expired sessions are swept periodically, rows and replay

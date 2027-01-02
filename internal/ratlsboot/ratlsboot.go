@@ -27,6 +27,7 @@ package ratlsboot
 
 import (
 	"context"
+	"crypto"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -186,8 +187,27 @@ type Boot struct {
 	// example while the contract has not been read yet.
 	RegistryErr error
 
+	// IssuerKeySource, when wired by the caller after its
+	// OIDC issuer is set up, returns the cluster's standing
+	// signing key (see internal/oidckms Issuer.SigningKey):
+	// the key the node's identity is generated from once it
+	// stands, instead of a fresh ephemeral key. It is nil
+	// when the process runs no issuer (the library form
+	// before its host wires one, and any form with the
+	// issuer feature off): the identity then keeps the
+	// pre-key form for its whole life.
+	IssuerKeySource func(ctx context.Context) (crypto.Signer, bool, error)
+
 	identity atomic.Pointer[ratls.Identity]
 	configID atomic.Pointer[configIDValue]
+	// basis is the identity key basis the last rotation
+	// pass computed (see computeBasis): the value the
+	// identity comparison and the verifier's certificate
+	// expectation both read, so the two never disagree
+	// about which state the cluster key stands in. It is
+	// updated on every rotation pass, including passes that
+	// do not re-issue.
+	basis    atomic.Pointer[basisValue]
 	source   *ratls.HardwareFirstSource
 	follower *registry.FollowingRegistry
 	filePath string
@@ -227,6 +247,15 @@ type Boot struct {
 }
 
 type configIDValue struct{ id [32]byte }
+
+// basisValue is one computed identity key basis: the
+// ratls.KeyBasis the identity is generated from, and the
+// thumbprint naming its key (empty when no key stands, the
+// pre-key form).
+type basisValue struct {
+	basis      ratls.KeyBasis
+	thumbprint string
+}
 
 // Identity returns the current identity. It changes when the
 // resolved configuration changes and the identity is re-issued.
@@ -453,6 +482,89 @@ func (b *Boot) OIDCSigningAlg(ctx context.Context) (string, bool, error) {
 		return "", false, nil
 	}
 	return b.follower.OIDCSigningAlg(ctx)
+}
+
+// OIDCIssuerCert returns the adopted contract state's OIDC
+// issuer certificate bundle (see registry.KeyOIDCIssuerCert):
+// the certificates in bundle order, the issued certificate
+// first and the root last when present. The second result
+// is false when the adopted configuration carries no such
+// entry.
+func (b *Boot) OIDCIssuerCert(ctx context.Context) ([]*x509.Certificate, bool, error) {
+	if b.follower == nil {
+		return nil, false, nil
+	}
+	return b.follower.OIDCIssuerCert(ctx)
+}
+
+// computeBasis computes the identity key basis in force
+// and stores it as the boot's current basis: the cluster's
+// signing key from the wired issuer key source, with the
+// contract's recorded certificate bundle attached when a
+// recorded certificate stands AND is in force for that key
+// at the coordinated clock (see ratls.RecordedCertInForce).
+// A recorded bundle that is out of force (expired, or
+// issued for a different key) is logged by name and the
+// basis is the un-certified state, exactly the state the
+// verifier's expectation judges from the same record. With
+// no key source wired, or no key standing yet, the basis
+// is empty: the pre-key form.
+func (b *Boot) computeBasis(ctx context.Context) {
+	var bv basisValue
+	if b.IssuerKeySource != nil {
+		signer, ok, err := b.IssuerKeySource(ctx)
+		if err != nil {
+			b.logSourceError("issuer signing key", err)
+		} else if ok && signer != nil {
+			bv.basis.Signer = signer
+			thumb, err := ratls.KeyThumbprintOf(signer.Public())
+			if err != nil {
+				b.logSourceError("issuer signing key", err)
+				bv.basis.Signer = nil
+			} else {
+				bv.thumbprint = thumb
+			}
+		}
+	}
+	if bv.basis.Signer != nil {
+		certs, present, err := b.OIDCIssuerCert(ctx)
+		if err != nil {
+			b.logSourceError("OIDC issuer certificate", err)
+		} else if present && len(certs) > 0 {
+			recorded := certs[0]
+			if ratls.RecordedCertInForce(recorded, bv.basis.Signer.Public(), b.now()) {
+				bv.basis.Recorded = recorded
+				bv.basis.RecordedDER = recorded.Raw
+				for _, c := range certs[1:] {
+					bv.basis.ChainDER = append(bv.basis.ChainDER, c.Raw)
+				}
+			} else {
+				log.Printf("RA-TLS: the contract's recorded issuer certificate (subject %q, expires %s) is not in force for the cluster signing key; identities are generated in the un-certified state under that key", recorded.Subject.CommonName, recorded.NotAfter)
+			}
+		}
+	}
+	b.basis.Store(&bv)
+}
+
+// certExpectation is the verifier's certificate-expectation
+// hook: the expectation is the boot's current basis, read
+// from the same stored value the identity generation uses,
+// so what this node presents and what it expects of peers
+// are the same state's two sides. It reports no expectation
+// while no cluster key stands (the pre-key form: the legacy
+// rules judge), and an expectation keyed to the cluster key
+// from the moment one does.
+func (b *Boot) certExpectation() (ratls.CertExpectation, bool) {
+	bv := b.basis.Load()
+	if bv == nil || bv.basis.Signer == nil {
+		return ratls.CertExpectation{}, false
+	}
+	exp := ratls.CertExpectation{PublicKey: bv.basis.Signer.Public()}
+	if bv.basis.Recorded != nil {
+		exp.Recorded = bv.basis.Recorded
+		exp.ChainDER = append([][]byte{bv.basis.RecordedDER}, bv.basis.ChainDER...)
+	}
+	return exp, true
 }
 
 func envFallback(p *Params) error {
@@ -853,7 +965,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 		return ratls.TCBPolicy{}, false
 	}
-	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, Collateral: collateral, Policy: policyFn, Now: clk.Now}
+	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, CertExpectation: b.certExpectation, Collateral: collateral, Policy: policyFn, Now: clk.Now}
 	b.Classifier = registry.NewNodeClassifier(id.Measurement, b.Holder)
 
 	period := p.RefreshPeriod
@@ -903,12 +1015,21 @@ func (b *Boot) updateConfigID() error {
 	return nil
 }
 
-// maybeRotate re-issues the identity when the resolved configuration
-// has changed since the current identity was issued. A failure is
-// logged: without the log the node keeps serving with the old
-// configuration identity while its peers require the new one, and
-// nothing explains the rejections.
+// maybeRotate re-issues the identity when what it is issued
+// from has changed since the current identity was issued: the
+// resolved configuration's identity, the identity key basis's
+// key, or the recorded certificate standing behind the basis
+// (see computeBasis). The basis is recomputed on every pass,
+// including passes that re-issue nothing, because the
+// verifier's certificate expectation reads the same stored
+// basis: a certificate recorded on the contract must reach
+// verification even before this node's own identity rotates
+// onto it. A failure is logged: without the log the node
+// keeps serving with the old configuration identity while its
+// peers require the new one, and nothing explains the
+// rejections.
 func (b *Boot) maybeRotate(ctx context.Context) {
+	b.computeBasis(ctx)
 	if err := b.updateConfigID(); err != nil {
 		log.Printf("RA-TLS: identity re-issuance skipped, configuration identity unavailable: %v", err)
 		return
@@ -917,11 +1038,26 @@ func (b *Boot) maybeRotate(ctx context.Context) {
 	if !ok {
 		return
 	}
+	bv := b.basis.Load()
+	var wantThumb string
+	var wantAnchor [32]byte
+	if bv != nil {
+		wantThumb = bv.thumbprint
+		if bv.basis.Recorded != nil {
+			wantAnchor = bv.basis.AnchorHash()
+		}
+	}
 	cur := b.Identity()
-	if cur != nil && cur.ConfigID == cfgID {
+	if cur != nil && cur.ConfigID == cfgID && cur.KeyThumbprint == wantThumb && cur.AnchorHash == wantAnchor {
 		return
 	}
-	id, err := ratls.GenerateIdentityAt(b.source, cfgID, b.now())
+	var id *ratls.Identity
+	var err error
+	if bv != nil && bv.basis.Signer != nil {
+		id, err = ratls.GenerateIdentityWithBasis(b.source, cfgID, b.now(), bv.basis)
+	} else {
+		id, err = ratls.GenerateIdentityAt(b.source, cfgID, b.now())
+	}
 	if err != nil {
 		log.Printf("RA-TLS: identity re-issuance failed: %v; keeping the current identity", err)
 		return

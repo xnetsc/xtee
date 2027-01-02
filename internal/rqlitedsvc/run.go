@@ -7,6 +7,7 @@ package rqlitedsvc
 
 import (
 	"context"
+	"crypto"
 	"crypto/tls"
 	"fmt"
 	"log"
@@ -80,6 +81,31 @@ var formationGate *ratlsboot.FormationGate
 // ratlsBoot holds the process-wide RA-TLS state when -ratls is set.
 // It is created once, before any listener is started.
 var ratlsBoot *ratlsboot.Boot
+
+// issuerKeySource is the cluster signing key source the
+// framework host installs for the RA-TLS boot (see
+// SetIssuerKeySource). The boot is created inside Run,
+// while the OIDC issuer that owns the key is set up by the
+// host in the same process (the combined node's two
+// halves), so the source is handed over through this
+// package-level rendezvous: whichever side comes second
+// applies it.
+var issuerKeySource func(ctx context.Context) (crypto.Signer, bool, error)
+
+// SetIssuerKeySource installs the cluster signing key
+// source (the OIDC issuer's signing key, see
+// internal/oidckms) on the process-wide RA-TLS boot, so
+// the node's cluster identity is generated from the
+// cluster key once the key stands. It is called by the
+// framework host after its issuer is set up; when the
+// boot does not exist yet, Run applies the stored source
+// at the boot's creation.
+func SetIssuerKeySource(src func(ctx context.Context) (crypto.Signer, bool, error)) {
+	issuerKeySource = src
+	if ratlsBoot != nil {
+		ratlsBoot.IssuerKeySource = src
+	}
+}
 
 // Run starts the rqlite server and blocks until ctx is
 // cancelled, then shuts the server down. argv is the argument
@@ -181,6 +207,9 @@ func Run(ctx context.Context, argv []string) {
 		})
 		if err != nil {
 			log.Fatalf("failed to set up RA-TLS: %s", err.Error())
+		}
+		if issuerKeySource != nil {
+			ratlsBoot.IssuerKeySource = issuerKeySource
 		}
 		if ratlsBoot.Software {
 			log.Printf("RA-TLS enabled, measurement %x, software quote source in use (hardware quote failed: %v)",
