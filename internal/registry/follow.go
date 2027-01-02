@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -131,6 +133,25 @@ var (
 	// from then on; a later change to this entry does not move
 	// a standing key.
 	KeyOIDCSigningAlg = crypto.Keccak256Hash([]byte("ratls.config.oidcSigningAlg"))
+	// KeyOIDCIssuerCert holds the certificate information of
+	// the OIDC cluster signing key (PEM bundle): the
+	// certificate a CA issued for that key first, then the
+	// chain toward the root, the root last when the bundle
+	// includes it — the root is optional in the bundle. The
+	// entry is how the CA-issued certificate comes back into
+	// the system (the CSR it answers is served with the JWKS,
+	// see internal/oidckms), and it is the trust anchor a
+	// client verifies the nodes' RA-TLS identity certificates
+	// against (see internal/ratls): while a valid entry
+	// stands, the nodes generate their identity certificates
+	// under the recorded certificate, and clients trace the
+	// presented chain back to this record; while none stands,
+	// or the standing one is out of force (expired, or issued
+	// for a different key), the identity certificates are
+	// self-signed under the same key. It is an ordinary
+	// configuration entry, read and adopted under the same
+	// rules as every other entry.
+	KeyOIDCIssuerCert = crypto.Keccak256Hash([]byte("ratls.config.oidcIssuerCert"))
 	// KeyCABundleURL and KeyCABundleHash together publish the
 	// contract's own CA root bundle: the URL the bundle's
 	// standalone bytes are fetched from, and the SHA-256 of
@@ -380,6 +401,45 @@ func ParseOIDCSigningAlg(b []byte) (string, error) {
 	return "", fmt.Errorf("parse contract OIDC signing algorithm: %q is not one of the TLS-standard names %s", s, strings.Join(OIDCSigningAlgorithms, ", "))
 }
 
+// ParseOIDCIssuerCert parses a contract OIDC issuer
+// certificate value: a PEM bundle in which every block is
+// a certificate, the first being the certificate issued
+// for the cluster's signing key, the rest the chain toward
+// the root in order, the last the root when the bundle
+// carries one. It returns the certificates in bundle
+// order. It errors on an empty value, on content outside
+// the PEM blocks, on any non-certificate block, and on any
+// block that does not parse: a bundle that is not wholly
+// certificates is not a partial record, it is a malformed
+// one, and the follower carries the parse error on the
+// adopted item like every other parse failure in this file.
+func ParseOIDCIssuerCert(b []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+	rest := b
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("parse contract OIDC issuer certificate: the entry holds a %q PEM block, not a certificate", block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse contract OIDC issuer certificate: %w", err)
+		}
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("parse contract OIDC issuer certificate: the entry holds no certificate")
+	}
+	if len(bytes.TrimSpace(rest)) > 0 {
+		return nil, fmt.Errorf("parse contract OIDC issuer certificate: the entry holds content outside its PEM blocks")
+	}
+	return certs, nil
+}
+
 // OIDCSigningAlg returns the OIDC issuer signing algorithm of
 // the adopted configuration: the algorithm a leader creating
 // the issuer key now would create it under. The second result
@@ -405,6 +465,35 @@ func (f *FollowingRegistry) OIDCSigningAlg(ctx context.Context) (string, bool, e
 		return "", false, nil
 	}
 	return it.oidcAlg, true, nil
+}
+
+// OIDCIssuerCert returns the adopted contract state's OIDC
+// issuer certificate bundle: the certificates of the
+// KeyOIDCIssuerCert entry in bundle order (the issued
+// certificate first, the root last when present). The
+// second result is false when the adopted contract state
+// carries no such entry. The bundle is returned as
+// recorded, without a force judgement: whether it is in
+// force (issued for the standing key, unexpired) is the
+// consumers' call, made where the key and the clock are
+// (see internal/ratls).
+func (f *FollowingRegistry) OIDCIssuerCert(ctx context.Context) ([]*x509.Certificate, bool, error) {
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return nil, false, err
+		}
+	}
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
+		return nil, false, nil
+	}
+	if it.oidcIssuerCertErr != nil {
+		return nil, false, it.oidcIssuerCertErr
+	}
+	if !it.oidcIssuerCertSet {
+		return nil, false, nil
+	}
+	return it.oidcIssuerCert, true, nil
 }
 
 // ParseCABundleURL parses a contract CA bundle URL value: a
@@ -559,6 +648,12 @@ type configItems struct {
 	oidcAlgErr  error
 	oidcAlgRead bool
 
+	oidcIssuerCert     []*x509.Certificate
+	oidcIssuerCertRaw  []byte
+	oidcIssuerCertSet  bool
+	oidcIssuerCertErr  error
+	oidcIssuerCertRead bool
+
 	caURL     string
 	caURLSet  bool
 	caURLErr  error
@@ -572,7 +667,7 @@ type configItems struct {
 
 // readFailed reports whether any entry's read failed.
 func (it *configItems) readFailed() bool {
-	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead || it.caURLRead || it.caHashRead
+	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead || it.oidcIssuerCertRead || it.caURLRead || it.caHashRead
 }
 
 // firstReadFailure returns the entry name and error of the
@@ -591,6 +686,8 @@ func (it *configItems) firstReadFailure() (string, error) {
 		return "PCCS URL", it.pccsErr
 	case it.oidcAlgRead:
 		return "OIDC signing algorithm", it.oidcAlgErr
+	case it.oidcIssuerCertRead:
+		return "OIDC issuer certificate", it.oidcIssuerCertErr
 	case it.caURLRead:
 		return "CA bundle URL", it.caURLErr
 	default:
@@ -603,7 +700,7 @@ func (it *configItems) firstReadFailure() (string, error) {
 // adopted record's own (see adoptedItems).
 func (it *configItems) clean() bool {
 	return !it.readFailed() &&
-		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil && it.caURLErr == nil && it.caHashErr == nil
+		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil && it.oidcIssuerCertErr == nil && it.caURLErr == nil && it.caHashErr == nil
 }
 
 // itemsEqual reports whether two reads of the configuration
@@ -621,11 +718,12 @@ func itemsEqual(a, b *configItems) bool {
 		a.collSet == b.collSet && a.collRead == b.collRead && (a.collErr == nil) == (b.collErr == nil) && a.coll == b.coll &&
 		a.pccsSet == b.pccsSet && a.pccsRead == b.pccsRead && (a.pccsErr == nil) == (b.pccsErr == nil) && a.pccs == b.pccs &&
 		a.oidcAlgSet == b.oidcAlgSet && a.oidcAlgRead == b.oidcAlgRead && (a.oidcAlgErr == nil) == (b.oidcAlgErr == nil) && a.oidcAlg == b.oidcAlg &&
+		a.oidcIssuerCertSet == b.oidcIssuerCertSet && a.oidcIssuerCertRead == b.oidcIssuerCertRead && (a.oidcIssuerCertErr == nil) == (b.oidcIssuerCertErr == nil) && bytes.Equal(a.oidcIssuerCertRaw, b.oidcIssuerCertRaw) &&
 		a.caURLSet == b.caURLSet && a.caURLRead == b.caURLRead && (a.caURLErr == nil) == (b.caURLErr == nil) && a.caURL == b.caURL &&
 		a.caHashSet == b.caHashSet && a.caHashRead == b.caHashRead && (a.caHashErr == nil) == (b.caHashErr == nil) && a.caHash == b.caHash
 }
 
-// readItems reads the eight configuration entries from one
+// readItems reads the nine configuration entries from one
 // contract binding and parses each. Every entry is attempted
 // independently: one entry's failure never masks another's
 // outcome.
@@ -691,6 +789,16 @@ func readItems(ctx context.Context, reg *EthRegistry) *configItems {
 			it.oidcAlg, it.oidcAlgSet = a, true
 		}
 	}
+	if b, err := reg.GetConfig(ctx, KeyOIDCIssuerCert); err != nil {
+		it.oidcIssuerCertErr, it.oidcIssuerCertRead = err, true
+	} else if len(b) > 0 {
+		certs, err := ParseOIDCIssuerCert(b)
+		if err != nil {
+			it.oidcIssuerCertErr = err
+		} else {
+			it.oidcIssuerCert, it.oidcIssuerCertRaw, it.oidcIssuerCertSet = certs, slices.Clone(b), true
+		}
+	}
 	if b, err := reg.GetConfig(ctx, KeyCABundleURL); err != nil {
 		it.caURLErr, it.caURLRead = err, true
 	} else if len(b) > 0 {
@@ -744,6 +852,10 @@ func (it *configItems) applyTo(cfg *ResolvedConfig) {
 		cfg.OIDCSigningAlg = it.oidcAlg
 		cfg.HasOIDCSigningAlg = true
 	}
+	if it.oidcIssuerCertSet {
+		cfg.OIDCIssuerCert = string(it.oidcIssuerCertRaw)
+		cfg.HasOIDCIssuerCert = true
+	}
 	if it.caURLSet && it.caHashSet {
 		cfg.CABundleURL = it.caURL
 		cfg.CABundleHash = hex.EncodeToString(it.caHash[:])
@@ -775,6 +887,11 @@ func itemsFromRecord(cfg *ResolvedConfig) *configItems {
 	}
 	if cfg.HasOIDCSigningAlg {
 		it.oidcAlg, it.oidcAlgSet = cfg.OIDCSigningAlg, true
+	}
+	if cfg.HasOIDCIssuerCert {
+		if certs, err := ParseOIDCIssuerCert([]byte(cfg.OIDCIssuerCert)); err == nil {
+			it.oidcIssuerCert, it.oidcIssuerCertRaw, it.oidcIssuerCertSet = certs, []byte(cfg.OIDCIssuerCert), true
+		}
 	}
 	if cfg.HasCABundle {
 		if h, err := ParseCABundleHash([]byte(cfg.CABundleHash)); err == nil {
@@ -818,7 +935,7 @@ type ResolvedConfig struct {
 	// The remaining configuration entries adopted with this
 	// configuration: the NTP server list, the TCB policy, the
 	// collateral URL, the PCCS URL, the OIDC signing
-	// algorithm and the CA bundle pair, each with its presence flag (an entry
+	// algorithm, the OIDC issuer certificate bundle and the CA bundle pair, each with its presence flag (an entry
 	// the contract does not carry is absent, and the consumer
 	// keeps its bootstrap or last resolved value, exactly as a
 	// live read reporting absence would leave it). The entries
@@ -837,6 +954,12 @@ type ResolvedConfig struct {
 	HasPCCSURL        bool     `json:"hasPccsUrl,omitempty"`
 	OIDCSigningAlg    string   `json:"oidcSigningAlg,omitempty"`
 	HasOIDCSigningAlg bool     `json:"hasOidcSigningAlg,omitempty"`
+	// OIDCIssuerCert is the adopted OIDC issuer certificate
+	// bundle (see KeyOIDCIssuerCert), persisted as the PEM
+	// text the contract entry carries. HasOIDCIssuerCert
+	// records that the adopted state carried the entry.
+	OIDCIssuerCert    string `json:"oidcIssuerCert,omitempty"`
+	HasOIDCIssuerCert bool   `json:"hasOidcIssuerCert,omitempty"`
 	// CABundleURL and CABundleHash are the contract CA bundle
 	// pair (see KeyCABundleURL): the URL the bundle's bytes are
 	// fetched from and the SHA-256 of those bytes, the hash
