@@ -358,7 +358,14 @@ func (v *Verifier) verifyRawCerts(rawCerts [][]byte, policy PeerPolicy, role ver
 // refused; a pair without root information sets no root
 // condition. The server role applies no chain condition
 // (see verifyRole), and with no expectation in force
-// there is no chain condition in either role.
+// there is no chain condition in either role. On the
+// cluster transport's verifier (AdmitPreKeyPeer) a
+// leaf-alone presentation carries no chain condition in
+// the client role either: it is judged by the leaf
+// rules alone, because a member that has not yet
+// received the key, or whose certificate has not yet
+// reached it, presents the leaf alone, and the leader's
+// dials are how what it waits for arrives.
 func (v *Verifier) verifyChain(rawCerts [][]byte, role verifyRole) error {
 	if role != roleClient {
 		return nil
@@ -368,6 +375,9 @@ func (v *Verifier) verifyChain(rawCerts [][]byte, role verifyRole) error {
 		return nil
 	}
 	presented := rawCerts[1:]
+	if v.AdmitPreKeyPeer && len(presented) == 0 {
+		return nil
+	}
 	if len(exp.Pairs) == 0 {
 		if len(presented) != 0 {
 			return fmt.Errorf("ratls: peer presented %d certificates behind its identity certificate, the contract's record set carries no pair in force for the cluster key and expects the leaf alone", len(presented))

@@ -378,13 +378,31 @@ func TestClusterTransportAdmitsPreKeyPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer := clusterSigner(t)
-	exp := expectationFromBundle(t, signer.Public(), nil)
+	// The expectation carries a pair in force, so the
+	// chain condition is engaged on the dialing side.
+	rootKey := caKey(t)
+	root := makeCA(t, rootKey, "rig root", nil, nil, basisNow.Add(-time.Hour), basisNow.Add(30*24*time.Hour))
+	issued := issueForKey(t, root, rootKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(48*time.Hour))
+	exp := expectationFromBundle(t, signer.Public(), []*x509.Certificate{issued, root})
 	v := expectVerifier(t, auth, exp, true, basisNow)
 	v.AdmitPreKeyPeer = true
 
 	preKey := testIdentityAt(t, auth, basisMR, basisNow)
 	if _, err := v.VerifyRawCerts(presentedOf(preKey), nil); err != nil {
 		t.Fatalf("the cluster transport's dialing side refused the pre-key form: %v", err)
+	}
+	// The expected key presenting its leaf alone (its
+	// certificate not yet standing) is admitted on the
+	// same terms.
+	uncertified := basisIdentity(t, auth, KeyBasis{Signer: signer}, basisNow)
+	if _, err := v.VerifyRawCerts(presentedOf(uncertified), nil); err != nil {
+		t.Fatalf("the cluster transport's dialing side refused the un-certified form: %v", err)
+	}
+	// A presentation carrying the recorded bundle is
+	// traced and admitted.
+	certified := basisIdentity(t, auth, basisFromBundle(signer, []*x509.Certificate{issued, root}), basisNow)
+	if _, err := v.VerifyRawCerts(presentedOf(certified), nil); err != nil {
+		t.Fatalf("the cluster transport's dialing side refused the certified form: %v", err)
 	}
 	// The admitted form's own checks still bind it: a
 	// pre-key identity outside its validity window is
