@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -131,6 +133,29 @@ var (
 	// from then on; a later change to this entry does not move
 	// a standing key.
 	KeyOIDCSigningAlg = crypto.Keccak256Hash([]byte("ratls.config.oidcSigningAlg"))
+	// KeyOIDCIssuerCert holds the certificate information of
+	// the OIDC cluster signing key: a set of information
+	// pairs keyed by certificate fingerprint (see
+	// ParseOIDCIssuerCert), each pair the information of a
+	// certificate a CA issued for that key together with
+	// its root's information when the record carries one —
+	// the root is optional in a pair, several pairs
+	// coexist, and a pair is deleted by its fingerprint.
+	// The entry carries information only, never a
+	// certificate body: the body is placed on the nodes as
+	// a file (the CSR it answers is served with the JWKS,
+	// see internal/oidckms), and the entry is the trust
+	// anchor a client verifies the nodes' RA-TLS identity
+	// certificates against (see internal/ratls): while a
+	// pair stands in force for the key, a node holding the
+	// matching placed certificate generates its identity
+	// certificates under it, and clients trace the
+	// presented chain back to its pair; while no pair
+	// stands in force, the identity certificates are
+	// self-signed under the same key. It is an ordinary
+	// configuration entry, read and adopted under the same
+	// rules as every other entry.
+	KeyOIDCIssuerCert = crypto.Keccak256Hash([]byte("ratls.config.oidcIssuerCert"))
 	// KeyCABundleURL and KeyCABundleHash together publish the
 	// contract's own CA root bundle: the URL the bundle's
 	// standalone bytes are fetched from, and the SHA-256 of
@@ -380,6 +405,148 @@ func ParseOIDCSigningAlg(b []byte) (string, error) {
 	return "", fmt.Errorf("parse contract OIDC signing algorithm: %q is not one of the TLS-standard names %s", s, strings.Join(OIDCSigningAlgorithms, ", "))
 }
 
+// The contract OIDC issuer certificate entry's value is
+// a set of certificate information pairs, keyed by
+// certificate fingerprint (user rulings, 2027-01-02): each
+// pair is the information of a certificate a CA issued
+// for the cluster's signing key, together with the
+// information of that certificate's root when the record
+// carries one, and several pairs coexist — a renewal
+// records its pair beside the standing one, and a pair is
+// deleted by its fingerprint. One certificate's
+// information is its public key (PKIX, base64), its
+// fingerprint (the SHA-256 of its DER, lower-case hex)
+// and its validity window (Unix seconds). The certificate
+// body is never in the entry: a certificate is far too
+// large for the contract, and the body is placed on the
+// nodes as a file (see internal/oidckms); what the
+// contract carries is the information a verifier judges
+// the placed and presented certificates against. The set
+// is one JSON object, fingerprint hex as its keys, inside
+// the one existing entry: the keying is the record's own
+// structure, because the follower reads a fixed entry set
+// and no consumer can enumerate per-fingerprint contract
+// keys.
+type issuerCertInfoJSON struct {
+	Pub string `json:"pub"`
+	FP  string `json:"fp"`
+	NB  int64  `json:"nb"`
+	NA  int64  `json:"na"`
+}
+
+type issuerCertPairJSON struct {
+	Cert issuerCertInfoJSON  `json:"cert"`
+	Root *issuerCertInfoJSON `json:"root,omitempty"`
+}
+
+func issuerCertInfoFromJSON(ij issuerCertInfoJSON) (ratls.IssuerCertInfo, error) {
+	der, err := base64.StdEncoding.DecodeString(ij.Pub)
+	if err != nil {
+		return ratls.IssuerCertInfo{}, fmt.Errorf("its public key is not base64: %w", err)
+	}
+	pub, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return ratls.IssuerCertInfo{}, fmt.Errorf("its public key does not parse: %w", err)
+	}
+	canon, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil || !bytes.Equal(canon, der) {
+		return ratls.IssuerCertInfo{}, fmt.Errorf("its public key is not in canonical PKIX form")
+	}
+	fp, err := hex.DecodeString(ij.FP)
+	if err != nil || len(fp) != 32 {
+		return ratls.IssuerCertInfo{}, fmt.Errorf("its fingerprint %q is not a SHA-256 in hex", ij.FP)
+	}
+	if ij.NA <= ij.NB {
+		return ratls.IssuerCertInfo{}, fmt.Errorf("its validity window [%d, %d] is empty", ij.NB, ij.NA)
+	}
+	var info ratls.IssuerCertInfo
+	info.PublicKey = pub
+	info.PublicKeyDER = der
+	copy(info.Fingerprint[:], fp)
+	info.NotBefore = time.Unix(ij.NB, 0).UTC()
+	info.NotAfter = time.Unix(ij.NA, 0).UTC()
+	return info, nil
+}
+
+func issuerCertInfoToJSON(info ratls.IssuerCertInfo) issuerCertInfoJSON {
+	return issuerCertInfoJSON{
+		Pub: base64.StdEncoding.EncodeToString(info.PublicKeyDER),
+		FP:  hex.EncodeToString(info.Fingerprint[:]),
+		NB:  info.NotBefore.Unix(),
+		NA:  info.NotAfter.Unix(),
+	}
+}
+
+// ParseOIDCIssuerCert parses a contract OIDC issuer
+// certificate value: the set of certificate information
+// pairs described above, keyed by certificate
+// fingerprint. It returns the set keyed by the
+// fingerprint each pair's key names, having validated
+// that the key is that pair's certificate fingerprint,
+// that every public key parses in canonical form, and
+// that every window is non-empty. An empty set (the
+// value {}) is a standing record of no pairs, not an
+// absence. A malformed value is refused whole, and the
+// follower carries the parse error on the adopted item
+// like every other parse failure in this file.
+func ParseOIDCIssuerCert(b []byte) (map[[32]byte]ratls.IssuerCertPair, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var raw map[string]issuerCertPairJSON
+	if err := dec.Decode(&raw); err != nil {
+		return nil, fmt.Errorf("parse contract OIDC issuer certificate information: %w", err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("parse contract OIDC issuer certificate information: the entry holds content after its record set")
+	}
+	set := make(map[[32]byte]ratls.IssuerCertPair, len(raw))
+	for key, pj := range raw {
+		keyBytes, err := hex.DecodeString(key)
+		if err != nil || len(keyBytes) != 32 {
+			return nil, fmt.Errorf("parse contract OIDC issuer certificate information: the record key %q is not a certificate fingerprint in hex", key)
+		}
+		cert, err := issuerCertInfoFromJSON(pj.Cert)
+		if err != nil {
+			return nil, fmt.Errorf("parse contract OIDC issuer certificate information: the pair under %s: %w", key, err)
+		}
+		var fp [32]byte
+		copy(fp[:], keyBytes)
+		if cert.Fingerprint != fp {
+			return nil, fmt.Errorf("parse contract OIDC issuer certificate information: the pair under %s carries the certificate fingerprint %s", key, hex.EncodeToString(cert.Fingerprint[:]))
+		}
+		pair := ratls.IssuerCertPair{Cert: cert}
+		if pj.Root != nil {
+			root, err := issuerCertInfoFromJSON(*pj.Root)
+			if err != nil {
+				return nil, fmt.Errorf("parse contract OIDC issuer certificate information: the root of the pair under %s: %w", key, err)
+			}
+			pair.Root = &root
+		}
+		set[fp] = pair
+	}
+	return set, nil
+}
+
+// EncodeOIDCIssuerCert renders a set of certificate
+// information pairs as a contract OIDC issuer certificate
+// value, in the form ParseOIDCIssuerCert reads: one JSON
+// object, fingerprint hex as its keys (the encoding's map
+// order is the JSON encoder's sorted key order, so one
+// set has one encoding). It is the form the operator's
+// tool writes (see tools/contract-calls).
+func EncodeOIDCIssuerCert(set map[[32]byte]ratls.IssuerCertPair) ([]byte, error) {
+	raw := make(map[string]issuerCertPairJSON, len(set))
+	for fp, pair := range set {
+		pj := issuerCertPairJSON{Cert: issuerCertInfoToJSON(pair.Cert)}
+		if pair.Root != nil {
+			rj := issuerCertInfoToJSON(*pair.Root)
+			pj.Root = &rj
+		}
+		raw[hex.EncodeToString(fp[:])] = pj
+	}
+	return json.Marshal(raw)
+}
+
 // OIDCSigningAlg returns the OIDC issuer signing algorithm of
 // the adopted configuration: the algorithm a leader creating
 // the issuer key now would create it under. The second result
@@ -405,6 +572,40 @@ func (f *FollowingRegistry) OIDCSigningAlg(ctx context.Context) (string, bool, e
 		return "", false, nil
 	}
 	return it.oidcAlg, true, nil
+}
+
+// OIDCIssuerCert returns the adopted contract state's OIDC
+// issuer certificate information set: the pairs of the
+// KeyOIDCIssuerCert entry, keyed by certificate
+// fingerprint. The second result is false when the adopted
+// contract state carries no such entry; an entry carrying
+// the empty set reports an empty set standing, which is a
+// different state (every pair deleted). The set is
+// returned as recorded, without a force judgement:
+// whether a pair is in force (issued for the standing key,
+// unexpired) is the consumers' call, made where the key
+// and the clock are (see internal/ratls).
+func (f *FollowingRegistry) OIDCIssuerCert(ctx context.Context) (map[[32]byte]ratls.IssuerCertPair, bool, error) {
+	if _, err := f.ensure(ctx); err != nil {
+		if _, ok := f.Resolved(); !ok {
+			return nil, false, err
+		}
+	}
+	it, ok := f.adoptedItems(ctx)
+	if !ok || it == nil {
+		return nil, false, nil
+	}
+	if it.oidcIssuerCertErr != nil {
+		return nil, false, it.oidcIssuerCertErr
+	}
+	if !it.oidcIssuerCertSet {
+		return nil, false, nil
+	}
+	set := make(map[[32]byte]ratls.IssuerCertPair, len(it.oidcIssuerCert))
+	for fp, pair := range it.oidcIssuerCert {
+		set[fp] = pair
+	}
+	return set, true, nil
 }
 
 // ParseCABundleURL parses a contract CA bundle URL value: a
@@ -559,6 +760,12 @@ type configItems struct {
 	oidcAlgErr  error
 	oidcAlgRead bool
 
+	oidcIssuerCert     map[[32]byte]ratls.IssuerCertPair
+	oidcIssuerCertRaw  []byte
+	oidcIssuerCertSet  bool
+	oidcIssuerCertErr  error
+	oidcIssuerCertRead bool
+
 	caURL     string
 	caURLSet  bool
 	caURLErr  error
@@ -572,7 +779,7 @@ type configItems struct {
 
 // readFailed reports whether any entry's read failed.
 func (it *configItems) readFailed() bool {
-	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead || it.caURLRead || it.caHashRead
+	return it.nodesRead || it.ntpRead || it.tcbRead || it.collRead || it.pccsRead || it.oidcAlgRead || it.oidcIssuerCertRead || it.caURLRead || it.caHashRead
 }
 
 // firstReadFailure returns the entry name and error of the
@@ -591,6 +798,8 @@ func (it *configItems) firstReadFailure() (string, error) {
 		return "PCCS URL", it.pccsErr
 	case it.oidcAlgRead:
 		return "OIDC signing algorithm", it.oidcAlgErr
+	case it.oidcIssuerCertRead:
+		return "OIDC issuer certificate", it.oidcIssuerCertErr
 	case it.caURLRead:
 		return "CA bundle URL", it.caURLErr
 	default:
@@ -603,7 +812,7 @@ func (it *configItems) firstReadFailure() (string, error) {
 // adopted record's own (see adoptedItems).
 func (it *configItems) clean() bool {
 	return !it.readFailed() &&
-		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil && it.caURLErr == nil && it.caHashErr == nil
+		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil && it.oidcIssuerCertErr == nil && it.caURLErr == nil && it.caHashErr == nil
 }
 
 // itemsEqual reports whether two reads of the configuration
@@ -621,11 +830,12 @@ func itemsEqual(a, b *configItems) bool {
 		a.collSet == b.collSet && a.collRead == b.collRead && (a.collErr == nil) == (b.collErr == nil) && a.coll == b.coll &&
 		a.pccsSet == b.pccsSet && a.pccsRead == b.pccsRead && (a.pccsErr == nil) == (b.pccsErr == nil) && a.pccs == b.pccs &&
 		a.oidcAlgSet == b.oidcAlgSet && a.oidcAlgRead == b.oidcAlgRead && (a.oidcAlgErr == nil) == (b.oidcAlgErr == nil) && a.oidcAlg == b.oidcAlg &&
+		a.oidcIssuerCertSet == b.oidcIssuerCertSet && a.oidcIssuerCertRead == b.oidcIssuerCertRead && (a.oidcIssuerCertErr == nil) == (b.oidcIssuerCertErr == nil) && bytes.Equal(a.oidcIssuerCertRaw, b.oidcIssuerCertRaw) &&
 		a.caURLSet == b.caURLSet && a.caURLRead == b.caURLRead && (a.caURLErr == nil) == (b.caURLErr == nil) && a.caURL == b.caURL &&
 		a.caHashSet == b.caHashSet && a.caHashRead == b.caHashRead && (a.caHashErr == nil) == (b.caHashErr == nil) && a.caHash == b.caHash
 }
 
-// readItems reads the eight configuration entries from one
+// readItems reads the nine configuration entries from one
 // contract binding and parses each. Every entry is attempted
 // independently: one entry's failure never masks another's
 // outcome.
@@ -691,6 +901,16 @@ func readItems(ctx context.Context, reg *EthRegistry) *configItems {
 			it.oidcAlg, it.oidcAlgSet = a, true
 		}
 	}
+	if b, err := reg.GetConfig(ctx, KeyOIDCIssuerCert); err != nil {
+		it.oidcIssuerCertErr, it.oidcIssuerCertRead = err, true
+	} else if len(b) > 0 {
+		certs, err := ParseOIDCIssuerCert(b)
+		if err != nil {
+			it.oidcIssuerCertErr = err
+		} else {
+			it.oidcIssuerCert, it.oidcIssuerCertRaw, it.oidcIssuerCertSet = certs, slices.Clone(b), true
+		}
+	}
 	if b, err := reg.GetConfig(ctx, KeyCABundleURL); err != nil {
 		it.caURLErr, it.caURLRead = err, true
 	} else if len(b) > 0 {
@@ -744,6 +964,10 @@ func (it *configItems) applyTo(cfg *ResolvedConfig) {
 		cfg.OIDCSigningAlg = it.oidcAlg
 		cfg.HasOIDCSigningAlg = true
 	}
+	if it.oidcIssuerCertSet {
+		cfg.OIDCIssuerCert = string(it.oidcIssuerCertRaw)
+		cfg.HasOIDCIssuerCert = true
+	}
 	if it.caURLSet && it.caHashSet {
 		cfg.CABundleURL = it.caURL
 		cfg.CABundleHash = hex.EncodeToString(it.caHash[:])
@@ -775,6 +999,11 @@ func itemsFromRecord(cfg *ResolvedConfig) *configItems {
 	}
 	if cfg.HasOIDCSigningAlg {
 		it.oidcAlg, it.oidcAlgSet = cfg.OIDCSigningAlg, true
+	}
+	if cfg.HasOIDCIssuerCert {
+		if certs, err := ParseOIDCIssuerCert([]byte(cfg.OIDCIssuerCert)); err == nil {
+			it.oidcIssuerCert, it.oidcIssuerCertRaw, it.oidcIssuerCertSet = certs, []byte(cfg.OIDCIssuerCert), true
+		}
 	}
 	if cfg.HasCABundle {
 		if h, err := ParseCABundleHash([]byte(cfg.CABundleHash)); err == nil {
@@ -818,7 +1047,7 @@ type ResolvedConfig struct {
 	// The remaining configuration entries adopted with this
 	// configuration: the NTP server list, the TCB policy, the
 	// collateral URL, the PCCS URL, the OIDC signing
-	// algorithm and the CA bundle pair, each with its presence flag (an entry
+	// algorithm, the OIDC issuer certificate information set and the CA bundle pair, each with its presence flag (an entry
 	// the contract does not carry is absent, and the consumer
 	// keeps its bootstrap or last resolved value, exactly as a
 	// live read reporting absence would leave it). The entries
@@ -837,6 +1066,13 @@ type ResolvedConfig struct {
 	HasPCCSURL        bool     `json:"hasPccsUrl,omitempty"`
 	OIDCSigningAlg    string   `json:"oidcSigningAlg,omitempty"`
 	HasOIDCSigningAlg bool     `json:"hasOidcSigningAlg,omitempty"`
+	// OIDCIssuerCert is the adopted OIDC issuer certificate
+	// information set (see KeyOIDCIssuerCert), persisted as
+	// the record-set text the contract entry carries.
+	// HasOIDCIssuerCert records that the adopted state
+	// carried the entry.
+	OIDCIssuerCert    string `json:"oidcIssuerCert,omitempty"`
+	HasOIDCIssuerCert bool   `json:"hasOidcIssuerCert,omitempty"`
 	// CABundleURL and CABundleHash are the contract CA bundle
 	// pair (see KeyCABundleURL): the URL the bundle's bytes are
 	// fetched from and the SHA-256 of those bytes, the hash
@@ -2137,31 +2373,13 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 	// that failed, and the adopted configuration stays in
 	// force. Nothing here ever re-checks a configuration that
 	// is already in force.
-	finish := func() error {
+	finish := func() {
 		if candidate == nil {
-			return nil
+			return
 		}
 		cand := candidate
 		candidate = nil
-		final, rej, verr := f.validateCandidate(ctx, cand)
-		if verr != nil {
-			// The validation read itself failed under the
-			// multi-endpoint selection: not a verdict on the
-			// candidate. A walk that already adopted a level
-			// settles on it; otherwise the resolution fails
-			// with the error.
-			if adopted {
-				version := uint64(0)
-				if f.resolved != nil {
-					version = f.resolved.Version
-				}
-				log.Printf("RA-TLS: configuration candidate validation failed: contract %s version %d: %v; the adopted configuration (version %d) stays in force",
-					cand.contract, cand.version, verr, version)
-				f.resolvedAt = time.Now()
-				return nil
-			}
-			return verr
-		}
+		final, rej := f.validateCandidate(ctx, cand)
 		if rej != nil {
 			version := uint64(0)
 			if f.resolved != nil {
@@ -2170,7 +2388,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			log.Printf("RA-TLS: configuration candidate rejected: contract %s version %d: %v; the adopted configuration (version %d) stays in force",
 				cand.contract, cand.version, rej, version)
 			f.resolvedAt = time.Now()
-			return nil
+			return
 		}
 		prev := uint64(0)
 		if f.resolved != nil {
@@ -2180,7 +2398,6 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 		adopted = true
 		log.Printf("RA-TLS: configuration candidate adopted: contract %s version %d; it replaces the adopted configuration (version %d)",
 			final.contract, final.version, prev)
-		return nil
 	}
 	hops := 0
 	type levelKey struct {
@@ -2201,9 +2418,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// holds a candidate): it settles on the adopted
 				// level, and the truncation is recorded — the
 				// chain continues past what was examined.
-				if err := finish(); err != nil {
-					return err
-				}
+				finish()
 				obs.trunc = true
 				return nil
 			}
@@ -2229,17 +2444,13 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// the cap means earlier reads succeeded and
 				// were adopted or are held as the candidate, so
 				// lvl is set.)
-				if err := finish(); err != nil {
-					return err
-				}
+				finish()
 				return nil
 			}
 			l, err := f.readLevelDual(ctx, endpoints, chainID, contract)
 			if err != nil {
 				if adopted || candidate != nil {
-					if ferr := finish(); ferr != nil {
-						return ferr
-					}
+					finish()
 					return nil
 				}
 				return err
@@ -2265,9 +2476,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// look like a clean resolution.
 				obs.rbSeen, obs.rbFloor, obs.rbOK = l.version, floor, true
 				if adopted || candidate != nil {
-					if err := finish(); err != nil {
-						return err
-					}
+					finish()
 					return nil
 				}
 				if f.active != nil {
@@ -2293,9 +2502,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// The declared endpoint value does not
 				// parse: settle on the level as read, as
 				// for an endpoint that cannot be dialled.
-				if err := finish(); err != nil {
-					return err
-				}
+				finish()
 				return nil
 			}
 			if len(declared) == 0 || encodeEndpoints(declared) == encodeEndpoints(endpoints) {
@@ -2308,10 +2515,8 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			// Settled: this is the active contract. A zero
 			// successor and a self-successor are the normal end
 			// of a chain, not a cycle.
-			if err := finish(); err != nil {
-				return err
-			}
 			obs.cleanSettle = true
+			finish()
 			return nil
 		}
 		if visited[levelKey{lvl.chainID, lvl.successor}] {
@@ -2339,9 +2544,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			}
 			cycle = append(cycle, lvl.successor)
 			obs.cycle = cycle
-			if err := finish(); err != nil {
-				return err
-			}
+			finish()
 			return nil
 		}
 		contract = lvl.successor
@@ -2388,11 +2591,7 @@ func (e *candidateRejection) Error() string {
 //     answer an HTTP request.
 //
 // A check that fails rejects the whole candidate: nothing is
-// adopted and nothing is partially adopted. A failure of a
-// validation read itself under the multi-endpoint selection
-// (the endpoints disagreed, or too few of them answered) is
-// not a check on the candidate: it is returned as an error
-// and fails the resolution that ran the validation. On success the
+// adopted and nothing is partially adopted. On success the
 // candidate is returned in its final form (re-read through its
 // declared endpoint when it declared one) with its entries
 // attached, so the adoption installs exactly the state that
@@ -2410,7 +2609,7 @@ func sameCandidateVerdict(a, b error) bool {
 	return oka && okb && ra.item == rb.item && ra.check == rb.check
 }
 
-func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelState) (*levelState, *candidateRejection, error) {
+func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelState) (*levelState, *candidateRejection) {
 	cand := lvl
 	// codeCheck names the code check in the entries read
 	// below: through the declared endpoints when the candidate
@@ -2420,7 +2619,7 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelSta
 	if lvl.declaredRPC != "" && lvl.declaredRPC != lvl.rpc {
 		declared, perr := parseEndpoints(lvl.declaredRPC)
 		if perr != nil {
-			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", perr}, nil
+			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", perr}
 		}
 		if encodeEndpoints(declared) != encodeEndpoints(lvl.endpoints) {
 			l2, err := dualRead(ctx, "contract level through the declared endpoints", declared, lvl.contract,
@@ -2438,12 +2637,9 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelSta
 			if err != nil {
 				var rej *candidateRejection
 				if errors.As(err, &rej) {
-					return nil, rej, nil
+					return nil, rej
 				}
-				if isDualSelectionError(err) {
-					return nil, nil, err
-				}
-				return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}, nil
+				return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}
 			}
 			l2.endpoints = slices.Clone(declared)
 			l2.rpc = encodeEndpoints(declared)
@@ -2488,63 +2684,60 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelSta
 	if err != nil {
 		var rej *candidateRejection
 		if errors.As(err, &rej) {
-			return nil, rej, nil
+			return nil, rej
 		}
-		if isDualSelectionError(err) {
-			return nil, nil, err
-		}
-		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", err}, nil
+		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", err}
 	}
 	if items.readFailed() {
 		name, rerr := items.firstReadFailure()
-		return nil, &candidateRejection{name, "read the candidate's entry", rerr}, nil
+		return nil, &candidateRejection{name, "read the candidate's entry", rerr}
 	}
 	if len(items.nodesRaw) > 0 {
 		if err := checkNodeListAddresses(items.nodesRaw); err != nil {
-			return nil, &candidateRejection{"node list", "entry addresses well-formed", err}, nil
+			return nil, &candidateRejection{"node list", "entry addresses well-formed", err}
 		}
 	}
 	if items.ntpErr != nil {
-		return nil, &candidateRejection{"NTP server list", "shape", items.ntpErr}, nil
+		return nil, &candidateRejection{"NTP server list", "shape", items.ntpErr}
 	}
 	if items.tcbErr != nil {
-		return nil, &candidateRejection{"TCB policy", "shape", items.tcbErr}, nil
+		return nil, &candidateRejection{"TCB policy", "shape", items.tcbErr}
 	}
 	if items.collErr != nil {
-		return nil, &candidateRejection{"collateral URL", "shape", items.collErr}, nil
+		return nil, &candidateRejection{"collateral URL", "shape", items.collErr}
 	}
 	if items.pccsErr != nil {
-		return nil, &candidateRejection{"PCCS URL", "shape", items.pccsErr}, nil
+		return nil, &candidateRejection{"PCCS URL", "shape", items.pccsErr}
 	}
 	if items.oidcAlgErr != nil {
-		return nil, &candidateRejection{"OIDC signing algorithm", "shape", items.oidcAlgErr}, nil
+		return nil, &candidateRejection{"OIDC signing algorithm", "shape", items.oidcAlgErr}
 	}
 	if items.caURLErr != nil {
-		return nil, &candidateRejection{"CA bundle URL", "shape", items.caURLErr}, nil
+		return nil, &candidateRejection{"CA bundle URL", "shape", items.caURLErr}
 	}
 	if items.caHashErr != nil {
-		return nil, &candidateRejection{"CA bundle hash", "shape", items.caHashErr}, nil
+		return nil, &candidateRejection{"CA bundle hash", "shape", items.caHashErr}
 	}
 	if items.caURLSet != items.caHashSet {
-		return nil, &candidateRejection{"CA bundle", "the pair adopted whole", fmt.Errorf("the candidate carries only one of the CA bundle entries (URL present: %v, hash present: %v)", items.caURLSet, items.caHashSet)}, nil
+		return nil, &candidateRejection{"CA bundle", "the pair adopted whole", fmt.Errorf("the candidate carries only one of the CA bundle entries (URL present: %v, hash present: %v)", items.caURLSet, items.caHashSet)}
 	}
 	if items.ntpSet && len(items.ntp) > 0 {
 		if err := f.probeNTP(items.ntp); err != nil {
-			return nil, &candidateRejection{"NTP server list", "at least one server answers", err}, nil
+			return nil, &candidateRejection{"NTP server list", "at least one server answers", err}
 		}
 	}
 	if items.collSet {
 		if err := f.probeCollateral(ctx, items.coll); err != nil {
-			return nil, &candidateRejection{"collateral URL", "the endpoint answers", err}, nil
+			return nil, &candidateRejection{"collateral URL", "the endpoint answers", err}
 		}
 	}
 	if items.pccsSet {
 		if err := f.probePCCS(ctx, items.pccs); err != nil {
-			return nil, &candidateRejection{"PCCS URL", "the endpoint answers", err}, nil
+			return nil, &candidateRejection{"PCCS URL", "the endpoint answers", err}
 		}
 	}
 	cand.items = items
-	return cand, nil, nil
+	return cand, nil
 }
 
 // checkNodeListAddresses verifies the one property of a
@@ -2644,13 +2837,6 @@ func (f *FollowingRegistry) ReadSnapshot(ctx context.Context) ([][32]byte, map[[
 					return &pairResult{nodes: n, pairs: p}, nil
 				},
 				dualOptions[*pairResult]{equal: pairResultsEqual})
-			if err != nil && isDualDisagreement(err) {
-				// The endpoints disagree about the lists: a
-				// data anomaly between them, reported as an
-				// error rather than answered from the last
-				// adopted pair.
-				return nil, nil, err
-			}
 			if err == nil {
 				nodes, pairs = pr.nodes, pr.pairs
 			}

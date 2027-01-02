@@ -1,7 +1,6 @@
 package ratls
 
 import (
-	"bytes"
 	"crypto"
 	"crypto/mldsa"
 	"crypto/rand"
@@ -102,34 +101,34 @@ func GenerateIdentityAt(src QuoteSource, configID [32]byte, now time.Time) (*Ide
 // KeyBasis is the standing key an identity is generated
 // from, in place of a fresh ephemeral key: the cluster's
 // signing key (the OIDC issuer's key, see
-// internal/oidckms), together with the certificate
-// information the contract records for it.
+// internal/oidckms), together with the CA-issued
+// certificate placed on this node for that key.
 //
 // The basis puts the identity in one of two states. While
 // Recorded is nil the identity is in the un-certified
 // state: its certificate is self-signed under the basis
 // key. While Recorded stands — the certificate a CA
-// issued for the basis key, with the recorded chain
-// toward its root in ChainDER — the identity is in the
-// certified state: its certificate is signed under the
-// recorded certificate and the presented chain is the leaf
-// followed by the recorded bundle's DER bytes verbatim.
-// Which state a basis is in is decided by the caller that
-// assembled it (see recordedCertInForce): this type only
-// carries the decision's inputs.
+// issued for the basis key, placed on this node and in
+// force against the contract's information record for it
+// (see PlacedCertInForce), with its chain toward its root
+// in ChainDER — the identity is in the certified state:
+// its certificate is signed under that certificate and
+// the presented chain is the leaf followed by the placed
+// bundle's DER bytes verbatim. Which state a basis is in
+// is decided by the caller that assembled it: this type
+// only carries the decision's inputs.
 type KeyBasis struct {
 	// Signer is the basis key: the cluster's signing key.
 	Signer crypto.Signer
-	// Recorded is the parsed certificate the contract
-	// records for the basis key, or nil in the
-	// un-certified state.
+	// Recorded is the placed certificate in force for
+	// the basis key, or nil in the un-certified state.
 	Recorded *x509.Certificate
 	// RecordedDER is Recorded's DER encoding, the bytes
 	// the presented chain carries after the leaf.
 	RecordedDER []byte
-	// ChainDER is the recorded chain after Recorded, in
-	// order toward the root, the root last when the record
-	// carries one.
+	// ChainDER is the placed chain after Recorded, in
+	// order toward the root, the root last when the
+	// placed bundle carries one.
 	ChainDER [][]byte
 }
 
@@ -197,35 +196,6 @@ func KeyThumbprintOf(pub crypto.PublicKey) (string, error) {
 	}
 	sum := sha256.Sum256(der)
 	return hex.EncodeToString(sum[:]), nil
-}
-
-// RecordedCertInForce reports whether a recorded
-// certificate is in force for a key at a moment: the
-// certificate's public key is the key's, and the moment
-// stands inside the certificate's validity window. It is
-// the one force judgement, shared by the generation side
-// (a basis whose record is out of force generates the
-// un-certified state) and the verification side (a
-// presented chain tracing to a record out of force is
-// refused): expiry and key mismatch are the two ways a
-// record stops being in force, and both sides name the
-// same two.
-func RecordedCertInForce(recorded *x509.Certificate, pub crypto.PublicKey, now time.Time) bool {
-	if recorded == nil {
-		return false
-	}
-	recDER, err := x509.MarshalPKIXPublicKey(recorded.PublicKey)
-	if err != nil {
-		return false
-	}
-	pubDER, err := x509.MarshalPKIXPublicKey(pub)
-	if err != nil {
-		return false
-	}
-	if !bytes.Equal(recDER, pubDER) {
-		return false
-	}
-	return !now.Before(recorded.NotBefore) && !now.After(recorded.NotAfter)
 }
 
 // buildIdentity is the one identity construction: a quote

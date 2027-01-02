@@ -9,7 +9,6 @@ package registry
 
 import (
 	"context"
-	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -47,18 +46,20 @@ type TCBPolicySource interface {
 }
 
 // OIDCIssuerCertSource is a source of the contract's OIDC
-// issuer certificate bundle: the ratls.config.oidcIssuerCert
-// entry, the certificate information of the cluster's
-// signing key (see KeyOIDCIssuerCert). A registry that can
-// read the contract's configuration implements it. The
-// boolean result reports whether the source carries the
-// entry at all: an entry the contract does not carry is
-// absent, and the consumer then judges in the un-certified
-// state, exactly as a node does while no certificate has
-// been recorded. The FollowingRegistry satisfies this
-// interface with the adopted configuration's bundle.
+// issuer certificate information set: the
+// ratls.config.oidcIssuerCert entry, the certificate
+// information pairs of the cluster's signing key keyed by
+// certificate fingerprint (see KeyOIDCIssuerCert). A
+// registry that can read the contract's configuration
+// implements it. The boolean result reports whether the
+// source carries the entry at all: an entry the contract
+// does not carry is absent, and the consumer then judges
+// in the un-certified state, exactly as a node does while
+// no certificate has been recorded. The FollowingRegistry
+// satisfies this interface with the adopted configuration's
+// set.
 type OIDCIssuerCertSource interface {
-	OIDCIssuerCert(ctx context.Context) ([]*x509.Certificate, bool, error)
+	OIDCIssuerCert(ctx context.Context) (map[[32]byte]ratls.IssuerCertPair, bool, error)
 }
 
 // Snapshot is one consistent read of the list.

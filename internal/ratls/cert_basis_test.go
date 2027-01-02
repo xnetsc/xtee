@@ -17,15 +17,18 @@ import (
 
 // This file pins the key-basis identity generation and the
 // certificate-expectation verification of round 39:214x
-// (test matrix T5 and T6): an identity generated from the
+// (test matrix T5 and T6, in the corrected shape of the
+// round's Item 9): an identity generated from the
 // cluster's signing key is self-signed under it while no
-// certificate is recorded (the un-certified state), and is
-// signed under the recorded certificate presenting the
-// recorded bundle once one stands (the certified state);
-// a verifier holding the contract-side expectation accepts
-// exactly the presentations that trace to the record and
-// refuses the rest, with the quote checks running in every
-// state and both roles.
+// certificate is in force for it (the un-certified state),
+// and is signed under the placed certificate presenting
+// the placed bundle once one stands in force against the
+// contract's information record (the certified state); a
+// verifier holding the contract-side expectation — the
+// record set of information pairs keyed by certificate
+// fingerprint — accepts exactly the presentations that
+// trace to a pair of the set and refuses the rest, with
+// the quote checks running in every state and both roles.
 
 var (
 	basisNow = time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
@@ -121,15 +124,24 @@ func basisFromBundle(signer crypto.Signer, bundle []*x509.Certificate) KeyBasis 
 	return b
 }
 
-func expectationFromBundle(pub crypto.PublicKey, bundle []*x509.Certificate) CertExpectation {
-	exp := CertExpectation{PublicKey: pub}
-	if len(bundle) > 0 {
-		exp.Recorded = bundle[0]
-		for _, c := range bundle {
-			exp.ChainDER = append(exp.ChainDER, c.Raw)
-		}
+// pairsFromBundle extracts the record set a bundle
+// stands for: the one pair its information forms, keyed
+// by the issued certificate's fingerprint.
+func pairsFromBundle(t *testing.T, bundle []*x509.Certificate) map[[32]byte]IssuerCertPair {
+	t.Helper()
+	if len(bundle) == 0 {
+		return nil
 	}
-	return exp
+	pair, err := IssuerCertInfoFromBundle(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[[32]byte]IssuerCertPair{pair.Cert.Fingerprint: pair}
+}
+
+func expectationFromBundle(t *testing.T, pub crypto.PublicKey, bundle []*x509.Certificate) CertExpectation {
+	t.Helper()
+	return CertExpectation{PublicKey: pub, Pairs: pairsFromBundle(t, bundle)}
 }
 
 func basisIdentity(t *testing.T, auth *SoftAuthority, basis KeyBasis, now time.Time) *Identity {
@@ -205,7 +217,7 @@ func TestBasisGenerationStates(t *testing.T) {
 		t.Fatalf("certified presentation carries %d certificates, want leaf + bundle (2)", len(presented))
 	}
 	if !bytes.Equal(presented[1], issued.Raw) || !bytes.Equal(presented[2], root.Raw) {
-		t.Fatal("the presented bundle is not the recorded bundle byte-for-byte")
+		t.Fatal("the presented bundle is not the placed bundle byte-for-byte")
 	}
 	leaf, err = id.Leaf()
 	if err != nil {
@@ -242,8 +254,8 @@ func TestExpectationVerificationMatrix(t *testing.T) {
 	foreign := clusterSigner(t)
 	idForeign := basisIdentity(t, auth, KeyBasis{Signer: foreign}, basisNow)
 
-	expCertified := expectationFromBundle(signer.Public(), bundleRoot)
-	expUncertified := expectationFromBundle(signer.Public(), nil)
+	expCertified := expectationFromBundle(t, signer.Public(), bundleRoot)
+	expUncertified := expectationFromBundle(t, signer.Public(), nil)
 
 	accept := func(name string, v *Verifier, id *Identity) {
 		t.Helper()
@@ -258,9 +270,9 @@ func TestExpectationVerificationMatrix(t *testing.T) {
 		}
 	}
 
-	// Certified state, presentations tracing to the record.
+	// Certified state, presentations tracing to a pair.
 	v := expectVerifier(t, auth, expCertified, true, basisNow)
-	accept("certified + recorded bundle", v, idCertified)
+	accept("certified + its pair's bundle", v, idCertified)
 	refuse("certified expectation + un-certified presentation", v, idUncertified)
 	refuse("certified expectation + foreign key", v, idForeign)
 
@@ -270,13 +282,13 @@ func TestExpectationVerificationMatrix(t *testing.T) {
 	idWrongRoot := basisIdentity(t, auth, basisFromBundle(signer, []*x509.Certificate{issued, otherRoot}), basisNow)
 	refuse("certified + different root presented", v, idWrongRoot)
 	// The recorded bundle without its root, presented whole,
-	// against a record that carries the root: refused (the
-	// trace is byte-exact).
+	// against a pair that carries the root: refused (the
+	// presented chain stops before the pair's root).
 	idShort := basisIdentity(t, auth, basisFromBundle(signer, bundleNoRoot), basisNow)
 	refuse("certified + root missing from presentation", v, idShort)
 
 	// Record without a root: no root condition.
-	vNoRoot := expectVerifier(t, auth, expectationFromBundle(signer.Public(), bundleNoRoot), true, basisNow)
+	vNoRoot := expectVerifier(t, auth, expectationFromBundle(t, signer.Public(), bundleNoRoot), true, basisNow)
 	accept("record without root + its presentation", vNoRoot, idShort)
 
 	// Un-certified state.
@@ -293,7 +305,7 @@ func TestExpectationVerificationMatrix(t *testing.T) {
 	// as one.
 	shortIssued := issueForKey(t, root, rootKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(30*time.Minute))
 	idShortLived := basisIdentity(t, auth, basisFromBundle(signer, []*x509.Certificate{shortIssued, root}), basisNow)
-	expShort := expectationFromBundle(signer.Public(), []*x509.Certificate{shortIssued, root})
+	expShort := expectationFromBundle(t, signer.Public(), []*x509.Certificate{shortIssued, root})
 	vLater := expectVerifier(t, auth, expShort, true, basisNow.Add(2*time.Hour))
 	refuse("expired record + certified presentation", vLater, idShortLived)
 	accept("expired record + un-certified presentation", vLater, idUncertified)
@@ -328,7 +340,7 @@ func TestExpectationFormationAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer := clusterSigner(t)
-	exp := expectationFromBundle(signer.Public(), nil)
+	exp := expectationFromBundle(t, signer.Public(), nil)
 	v := expectVerifier(t, auth, exp, true, basisNow)
 
 	preKey := testIdentityAt(t, auth, basisMR, basisNow)
@@ -371,7 +383,7 @@ func TestExpectationBadQuoteRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	signer := clusterSigner(t)
-	exp := expectationFromBundle(signer.Public(), nil)
+	exp := expectationFromBundle(t, signer.Public(), nil)
 	v := expectVerifier(t, auth, exp, true, basisNow)
 
 	foreignQuote := basisIdentity(t, other, KeyBasis{Signer: signer}, basisNow)
@@ -414,7 +426,7 @@ func TestNoExpectationLegacyRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	mlID := basisIdentity(t, auth, KeyBasis{Signer: mlKey}, basisNow)
-	exp := expectationFromBundle(mlKey.Public(), nil)
+	exp := expectationFromBundle(t, mlKey.Public(), nil)
 	vML := expectVerifier(t, auth, exp, true, basisNow)
 	if _, err := vML.VerifyRawCerts(presentedOf(mlID), nil); err != nil {
 		t.Fatalf("an ML-DSA cluster key identity was refused under its expectation: %v", err)
@@ -436,7 +448,7 @@ func TestExpectationHandshake(t *testing.T) {
 	bundle := []*x509.Certificate{issued, root}
 	idCertified := basisIdentity(t, auth, basisFromBundle(signer, bundle), basisNow)
 	idUncertified := basisIdentity(t, auth, KeyBasis{Signer: signer}, basisNow)
-	exp := expectationFromBundle(signer.Public(), bundle)
+	exp := expectationFromBundle(t, signer.Public(), bundle)
 
 	serverV := expectVerifier(t, auth, exp, true, basisNow)
 	clientV := expectVerifier(t, auth, exp, true, basisNow)
@@ -449,5 +461,97 @@ func TestExpectationHandshake(t *testing.T) {
 	err = handshake(t, serverV.ServerConfig(idUncertified, policy), clientV.ClientConfig(idUncertified, policy))
 	if err == nil {
 		t.Fatal("the expectation client completed a handshake with an un-certified server")
+	}
+}
+
+// TestPairSetDeletion pins the deletion case of the
+// round's Item 9 (the user's words: two pairs written,
+// one deleted by its fingerprint, the other standing
+// untouched, and a presentation whose pair was deleted no
+// longer verifying): two pairs for the one cluster key
+// stand in the record set and both presentations verify;
+// the set without the first pair refuses the first
+// presentation and still accepts the second.
+func TestPairSetDeletion(t *testing.T) {
+	auth, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := clusterSigner(t)
+	rootAKey, rootBKey := caKey(t), caKey(t)
+	rootA := makeCA(t, rootAKey, "rig root a", nil, nil, basisNow.Add(-time.Hour), basisNow.Add(30*24*time.Hour))
+	rootB := makeCA(t, rootBKey, "rig root b", nil, nil, basisNow.Add(-time.Hour), basisNow.Add(30*24*time.Hour))
+	issuedA := issueForKey(t, rootA, rootAKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(48*time.Hour))
+	issuedB := issueForKey(t, rootB, rootBKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(48*time.Hour))
+	bundleA := []*x509.Certificate{issuedA, rootA}
+	bundleB := []*x509.Certificate{issuedB, rootB}
+	idA := basisIdentity(t, auth, basisFromBundle(signer, bundleA), basisNow)
+	idB := basisIdentity(t, auth, basisFromBundle(signer, bundleB), basisNow)
+
+	set := pairsFromBundle(t, bundleA)
+	for fp, pair := range pairsFromBundle(t, bundleB) {
+		set[fp] = pair
+	}
+	exp := CertExpectation{PublicKey: signer.Public(), Pairs: set}
+	v := expectVerifier(t, auth, exp, true, basisNow)
+	if _, err := v.VerifyRawCerts(presentedOf(idA), nil); err != nil {
+		t.Fatalf("pair A standing: refused: %v", err)
+	}
+	if _, err := v.VerifyRawCerts(presentedOf(idB), nil); err != nil {
+		t.Fatalf("pair B standing: refused: %v", err)
+	}
+
+	// Pair A deleted by its fingerprint; pair B untouched.
+	delete(set, CertificateFingerprint(issuedA))
+	if len(set) != 1 {
+		t.Fatalf("after the deletion the set carries %d pairs, want 1", len(set))
+	}
+	if _, ok := set[CertificateFingerprint(issuedB)]; !ok {
+		t.Fatal("the deletion removed the wrong pair")
+	}
+	v = expectVerifier(t, auth, exp, true, basisNow)
+	if _, err := v.VerifyRawCerts(presentedOf(idA), nil); err == nil {
+		t.Fatal("a presentation whose pair was deleted verified")
+	}
+	if _, err := v.VerifyRawCerts(presentedOf(idB), nil); err != nil {
+		t.Fatalf("pair B standing after the deletion: refused: %v", err)
+	}
+}
+
+// TestPlacedCertForceJudgement pins the generation side's
+// force judgement of Item 9: a placed certificate is in
+// force exactly when the record set carries a pair under
+// its fingerprint and that pair is in force for the
+// standing key — a placed certificate keying no pair, a
+// pair recorded for another key, and a pair whose window
+// has closed are each judged not in force.
+func TestPlacedCertForceJudgement(t *testing.T) {
+	signer := clusterSigner(t)
+	rootKey := caKey(t)
+	root := makeCA(t, rootKey, "rig root", nil, nil, basisNow.Add(-time.Hour), basisNow.Add(30*24*time.Hour))
+	issued := issueForKey(t, root, rootKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(48*time.Hour))
+	set := pairsFromBundle(t, []*x509.Certificate{issued, root})
+
+	if !PlacedCertInForce(set, issued, signer.Public(), basisNow) {
+		t.Fatal("the placed certificate matching its pair is not in force")
+	}
+	// A different certificate for the same key, keying no
+	// pair of the set.
+	unrecorded := issueForKey(t, root, rootKey, signer.Public(), basisNow.Add(-time.Hour), basisNow.Add(72*time.Hour))
+	if PlacedCertInForce(set, unrecorded, signer.Public(), basisNow) {
+		t.Fatal("a placed certificate keying no pair is in force")
+	}
+	// The pair recorded for another key.
+	foreign := clusterSigner(t)
+	if PlacedCertInForce(set, issued, foreign.Public(), basisNow) {
+		t.Fatal("a pair recorded for another key is in force")
+	}
+	// The pair's window closed.
+	if PlacedCertInForce(set, issued, signer.Public(), basisNow.Add(72*time.Hour)) {
+		t.Fatal("a pair whose window has closed is in force")
+	}
+	// No set at all.
+	if PlacedCertInForce(nil, issued, signer.Public(), basisNow) {
+		t.Fatal("a placed certificate is in force with no record set")
 	}
 }

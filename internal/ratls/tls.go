@@ -158,51 +158,51 @@ func (v *Verifier) verifyAnchored(leaf *x509.Certificate, intermediates *x509.Ce
 // identity certificate is verified against when the
 // Verifier's CertExpectation hook supplies one: the
 // cluster's signing key, and the certificate information
-// the contract records for that key.
+// the contract records for it.
 //
-// The expectation is in one of the generation side's two
-// key states (see KeyBasis). In the un-certified state
-// (Recorded nil) the expected certificate is the leaf
-// alone, self-signed under the key. In the certified state
-// the expected presentation is the leaf followed by the
-// recorded bundle byte-for-byte: ChainDER holds the
-// recorded certificate first and the chain toward its root
-// after it, the root last when the record carries one
-// (the root is optional in the record; when one is
-// recorded, the presented chain's top must be that root —
-// the root comparison — and when none is recorded there
-// is no root condition). The judgement is a trace to this
-// record, not path validation: no verifier-side root is
-// consulted, because the contract's record is the trust
-// anchor (user rulings, 2027-01-02: the app pre-trusts no
-// CA root; the contract's certificate information is the
-// sole anchor; an app-side copy of the record is a cache,
-// never the authority).
+// The record is a set of pairs keyed by certificate
+// fingerprint (see IssuerCertPair): the information of a
+// CA-issued certificate for the key, together with its
+// root's information, several pairs coexisting. The
+// expectation is in the certified state while the set
+// carries a pair in force for the key: the expected
+// presentation is then the leaf followed by a certificate
+// whose fingerprint keys an in-force pair, the presented
+// certificates above it linking by signature up to the
+// top, and the top being that pair's root when the pair
+// carries root information — the root comparison (the
+// root is optional in a pair; a pair without root
+// information sets no root condition). While no pair is
+// in force for the key the expectation is in the
+// un-certified state and the expected certificate is the
+// leaf alone, self-signed under the key. The judgement is
+// a trace to this record, not path validation: no
+// verifier-side root is consulted, because the contract's
+// record is the trust anchor (user rulings, 2027-01-02:
+// the app pre-trusts no CA root; the contract's
+// certificate information is the sole anchor; an app-side
+// copy of the record is a cache, never the authority).
 type CertExpectation struct {
 	// PublicKey is the expected identity key: the cluster's
 	// signing key. A presented leaf keyed with anything else
 	// is refused.
 	PublicKey crypto.PublicKey
-	// Recorded is the certificate the contract records for
-	// the key, or nil in the un-certified state.
-	Recorded *x509.Certificate
-	// ChainDER is the recorded bundle in DER, in presented
-	// order: the recorded certificate first, then the
-	// chain toward the root, the root last when present.
-	// Empty in the un-certified state.
-	ChainDER [][]byte
+	// Pairs is the contract's issuer certificate record
+	// set, keyed by certificate fingerprint. Empty in the
+	// un-certified state.
+	Pairs map[[32]byte]IssuerCertPair
 }
 
 // certExpectation returns the expectation in force, if
-// any: the hook's value, with the recorded certificate
-// dropped when it is not in force for the expectation's
-// key at the verifier's clock (expired, or issued for a
-// different key — see RecordedCertInForce), so an out-of-
-// force record judges exactly as the un-certified state
-// does, the state the generation side is in under the same
-// record: a peer presenting the certified chain under an
-// expired record then fails the chain trace, and a peer
-// presenting the un-certified leaf is judged as one.
+// any: the hook's value, with the record set reduced to
+// the pairs in force for the expectation's key at the
+// verifier's clock (a pair out of force — its window
+// closed, or its certificate issued for a different key —
+// see IssuerCertInfoInForce), so an out-of-force pair
+// judges exactly as no pair does: a peer presenting a
+// chain tracing to an expired pair fails the trace, and a
+// peer presenting the un-certified leaf is judged as one
+// when no pair stands in force.
 func (v *Verifier) certExpectation() (CertExpectation, bool) {
 	if v.CertExpectation == nil {
 		return CertExpectation{}, false
@@ -211,9 +211,14 @@ func (v *Verifier) certExpectation() (CertExpectation, bool) {
 	if !ok || exp.PublicKey == nil {
 		return CertExpectation{}, false
 	}
-	if exp.Recorded != nil && !RecordedCertInForce(exp.Recorded, exp.PublicKey, v.now()) {
-		exp.Recorded = nil
-		exp.ChainDER = nil
+	if len(exp.Pairs) > 0 {
+		kept := make(map[[32]byte]IssuerCertPair, len(exp.Pairs))
+		for fp, pair := range exp.Pairs {
+			if IssuerCertInfoInForce(pair.Cert, exp.PublicKey, v.now()) {
+				kept[fp] = pair
+			}
+		}
+		exp.Pairs = kept
 	}
 	return exp, true
 }
@@ -307,18 +312,22 @@ func (v *Verifier) verifyRawCerts(rawCerts [][]byte, policy PeerPolicy, role ver
 	return m, nil
 }
 
-// verifyChain applies the client role's chain trace: the
-// presented certificates after the leaf must be the
-// expectation's recorded bundle byte-for-byte, in order.
-// In the un-certified state the presentation is the leaf
-// alone. In the certified state the trace is what makes
-// the recorded CA root the presented chain's root: the
-// last recorded certificate is the root when the bundle
-// carries one (a self-signed top), and a presented chain
-// topping out at any other root does not byte-match the
-// record and is refused. The server role applies no chain
-// condition (see verifyRole), and with no expectation in
-// force there is no chain condition in either role.
+// verifyChain applies the client role's chain trace
+// against the expectation's record set. In the
+// un-certified state (no pair in force for the key) the
+// presentation is the leaf alone. In the certified state
+// the presented certificate behind the leaf is checked
+// against the pair stored under its fingerprint: that
+// fingerprint must key an in-force pair, the presented
+// certificates above it must link by signature up to the
+// top (each signed by the next), and when the pair
+// carries root information the top must be that root —
+// the root comparison — a chain topping at a different
+// root, or stopping before the recorded root, is
+// refused; a pair without root information sets no root
+// condition. The server role applies no chain condition
+// (see verifyRole), and with no expectation in force
+// there is no chain condition in either role.
 func (v *Verifier) verifyChain(rawCerts [][]byte, role verifyRole) error {
 	if role != roleClient {
 		return nil
@@ -328,12 +337,37 @@ func (v *Verifier) verifyChain(rawCerts [][]byte, role verifyRole) error {
 		return nil
 	}
 	presented := rawCerts[1:]
-	if len(presented) != len(exp.ChainDER) {
-		return fmt.Errorf("ratls: peer presented %d certificates behind its identity certificate, the contract record expects %d", len(presented), len(exp.ChainDER))
+	if len(exp.Pairs) == 0 {
+		if len(presented) != 0 {
+			return fmt.Errorf("ratls: peer presented %d certificates behind its identity certificate, the contract's record set carries no pair in force for the cluster key and expects the leaf alone", len(presented))
+		}
+		return nil
 	}
-	for i, want := range exp.ChainDER {
-		if !bytes.Equal(presented[i], want) {
-			return fmt.Errorf("ratls: presented certificate %d does not match the contract's recorded certificate information", i+1)
+	if len(presented) == 0 {
+		return errors.New("ratls: the contract's record set carries a pair in force for the cluster key, but the peer presented no certificate behind its identity certificate")
+	}
+	certs := make([]*x509.Certificate, len(presented))
+	for i, raw := range presented {
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return fmt.Errorf("ratls: parse presented certificate %d: %w", i+1, err)
+		}
+		certs[i] = cert
+	}
+	pair, ok := exp.Pairs[CertificateFingerprint(certs[0])]
+	if !ok {
+		return errors.New("ratls: the presented certificate matches no certificate information the contract records for the cluster key")
+	}
+	for i := 0; i+1 < len(certs); i++ {
+		next := certs[i+1]
+		if err := next.CheckSignature(certs[i].SignatureAlgorithm, certs[i].RawTBSCertificate, certs[i].Signature); err != nil {
+			return fmt.Errorf("ratls: presented certificate %d is not signed by the certificate presented above it: %w", i+1, err)
+		}
+	}
+	if pair.Root != nil {
+		top := certs[len(certs)-1]
+		if len(certs) < 2 || CertificateFingerprint(top) != pair.Root.Fingerprint {
+			return errors.New("ratls: the presented chain does not top out at the root the contract's record carries for its certificate")
 		}
 	}
 	return nil
