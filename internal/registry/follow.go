@@ -1,10 +1,12 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"maps"
@@ -604,6 +606,25 @@ func (it *configItems) clean() bool {
 		it.nodesErr == nil && it.ntpErr == nil && it.tcbErr == nil && it.collErr == nil && it.pccsErr == nil && it.oidcAlgErr == nil && it.caURLErr == nil && it.caHashErr == nil
 }
 
+// itemsEqual reports whether two reads of the configuration
+// entries agree on every entry's outcome: its presence, its
+// read-failure flag, the presence of a parse failure, and its
+// value. Error texts are not compared: two endpoints failing
+// the same entry's read produce different transport errors for
+// the same outcome, and a parse failure is a deterministic
+// property of the entry's bytes, so presence is the outcome.
+func itemsEqual(a, b *configItems) bool {
+	return a.nodesSet == b.nodesSet && a.nodesRead == b.nodesRead && (a.nodesErr == nil) == (b.nodesErr == nil) &&
+		bytes.Equal(a.nodesRaw, b.nodesRaw) && slices.Equal(a.nodes, b.nodes) &&
+		a.ntpSet == b.ntpSet && a.ntpRead == b.ntpRead && (a.ntpErr == nil) == (b.ntpErr == nil) && slices.Equal(a.ntp, b.ntp) &&
+		a.tcbSet == b.tcbSet && a.tcbRead == b.tcbRead && (a.tcbErr == nil) == (b.tcbErr == nil) && a.tcb == b.tcb &&
+		a.collSet == b.collSet && a.collRead == b.collRead && (a.collErr == nil) == (b.collErr == nil) && a.coll == b.coll &&
+		a.pccsSet == b.pccsSet && a.pccsRead == b.pccsRead && (a.pccsErr == nil) == (b.pccsErr == nil) && a.pccs == b.pccs &&
+		a.oidcAlgSet == b.oidcAlgSet && a.oidcAlgRead == b.oidcAlgRead && (a.oidcAlgErr == nil) == (b.oidcAlgErr == nil) && a.oidcAlg == b.oidcAlg &&
+		a.caURLSet == b.caURLSet && a.caURLRead == b.caURLRead && (a.caURLErr == nil) == (b.caURLErr == nil) && a.caURL == b.caURL &&
+		a.caHashSet == b.caHashSet && a.caHashRead == b.caHashRead && (a.caHashErr == nil) == (b.caHashErr == nil) && a.caHash == b.caHash
+}
+
 // readItems reads the eight configuration entries from one
 // contract binding and parses each. Every entry is attempted
 // independently: one entry's failure never masks another's
@@ -935,7 +956,7 @@ func tcbPolicyText(present bool, v string) string {
 func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string) {
 	if prev == nil {
 		log.Printf("RA-TLS: configuration adopted from %s: contract %s, chain ID %d, RPC endpoint %s, version %d",
-			source, next.Contract, next.ChainID, endpointText(next.RPC), next.Version)
+			source, next.Contract, next.ChainID, rpcText(next.RPC), next.Version)
 		prev = &ResolvedConfig{}
 	} else {
 		if prev.Contract != next.Contract {
@@ -944,7 +965,7 @@ func logConfigAdoption(prev *ResolvedConfig, next *ResolvedConfig, source string
 		}
 		if prev.RPC != next.RPC {
 			log.Printf("RA-TLS: configuration item changed: RPC endpoint: %s -> %s (source: %s, contract %s, version %d)",
-				endpointText(prev.RPC), endpointText(next.RPC), source, next.Contract, next.Version)
+				rpcText(prev.RPC), rpcText(next.RPC), source, next.Contract, next.Version)
 		}
 		if prev.ChainID != next.ChainID {
 			log.Printf("RA-TLS: configuration item changed: chain ID: %d -> %d (source: %s, contract %s, version %d)",
@@ -1323,6 +1344,49 @@ func (f *FollowingRegistry) Resolved() (ResolvedConfig, bool) {
 // while its entries were being read; the getter then serves
 // its fallback (the persisted record, the value in force),
 // never the superseded state's entries.
+// itemsReadOutcome is one complete adopted-items read: the
+// configuration version before the entries, the entries, and
+// the version after them.
+type itemsReadOutcome struct {
+	before uint64
+	items  *configItems
+	after  uint64
+}
+
+func itemsReadOutcomesEqual(a, b *itemsReadOutcome) bool {
+	return a.before == b.before && a.after == b.after && itemsEqual(a.items, b.items)
+}
+
+// readAdoptedItems performs the adopted state's bracketed
+// entries read as one complete read unit: through the
+// dual-endpoint selection when the adopted configuration's
+// endpoint value carries several endpoints, and through the
+// active binding when it carries one (or does not parse, in
+// which case the active binding is the standing read path).
+func (f *FollowingRegistry) readAdoptedItems(ctx context.Context, rpc string, reg *EthRegistry) (*itemsReadOutcome, error) {
+	unit := func(ctx context.Context, reg *EthRegistry) (*itemsReadOutcome, error) {
+		before, err := reg.ConfigVersion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		it := readItems(ctx, reg)
+		after, err := reg.ConfigVersion(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &itemsReadOutcome{before: before, items: it, after: after}, nil
+	}
+	endpoints, perr := parseEndpoints(rpc)
+	if perr != nil || len(endpoints) <= 1 {
+		return unit(ctx, reg)
+	}
+	return dualRead(ctx, "adopted configuration entries", endpoints, reg.ContractAddr(),
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (*itemsReadOutcome, error) {
+			return unit(ctx, reg)
+		},
+		dualOptions[*itemsReadOutcome]{equal: itemsReadOutcomesEqual})
+}
+
 func (f *FollowingRegistry) adoptedItems(ctx context.Context) (*configItems, bool) {
 	f.mu.Lock()
 	if f.resolved == nil {
@@ -1346,6 +1410,7 @@ func (f *FollowingRegistry) adoptedItems(ctx context.Context) (*configItems, boo
 		return nil, true
 	}
 	reg := f.active
+	rpc := f.resolved.RPC
 	f.mu.Unlock()
 	if reg == nil {
 		return nil, true
@@ -1362,9 +1427,16 @@ func (f *FollowingRegistry) adoptedItems(ctx context.Context) (*configItems, boo
 	// marked stale and the fill is not retried for it. A
 	// contract still behind the adopted version (a persisted
 	// record ahead of the chain) may catch up, so that fill is
-	// left to a later call.
-	current, err := reg.ConfigVersion(ctx)
-	if err == nil && current > key.version {
+	// left to a later call. The bracketed read is one complete
+	// read unit, run under the dual-endpoint selection when
+	// the adopted configuration carries several endpoints.
+	out, err := f.readAdoptedItems(ctx, rpc, reg)
+	if err != nil {
+		f.logFillMiss(key, "RA-TLS: reading the contract version to fill the adopted configuration's (version %d) entries failed: %v; the fill is retried on a later call", key.version, err)
+		return nil, true
+	}
+	current := out.before
+	if current > key.version {
 		f.mu.Lock()
 		if f.resolved != nil && f.resolved.Contract == key.contract && f.resolved.Version == key.version {
 			f.fillStale, f.fillStaleKey = true, key
@@ -1373,22 +1445,13 @@ func (f *FollowingRegistry) adoptedItems(ctx context.Context) (*configItems, boo
 		f.logFillMiss(key, "RA-TLS: the contract has moved past the adopted configuration (version %d) to version %d, which has not been adopted; the adopted configuration's entries are not read from it", key.version, current)
 		return nil, true
 	}
-	if err != nil {
-		f.logFillMiss(key, "RA-TLS: reading the contract version to fill the adopted configuration's (version %d) entries failed: %v; the fill is retried on a later call", key.version, err)
-		return nil, true
-	}
 	if current != key.version {
 		f.logFillMiss(key, "RA-TLS: the contract is at version %d, behind the adopted configuration (version %d); the adopted configuration's entries cannot be read from it yet", current, key.version)
 		return nil, true
 	}
-	it := readItems(ctx, reg)
-	after, err := reg.ConfigVersion(ctx)
-	if err != nil {
-		f.logFillMiss(key, "RA-TLS: reading the contract version to fill the adopted configuration's (version %d) entries failed: %v; the fill is retried on a later call", key.version, err)
-		return nil, true
-	}
-	if after != key.version {
-		f.logFillMiss(key, "RA-TLS: the contract version moved from %d to %d while the adopted configuration's entries were read; the read was discarded and the fill is retried on a later call", key.version, after)
+	it := out.items
+	if out.after != key.version {
+		f.logFillMiss(key, "RA-TLS: the contract version moved from %d to %d while the adopted configuration's entries were read; the read was discarded and the fill is retried on a later call", key.version, out.after)
 		return nil, true
 	}
 	f.mu.Lock()
@@ -1570,7 +1633,11 @@ func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) (bool, 
 	if saved.Version > f.maxVersion {
 		f.maxVersion = saved.Version
 	}
-	client, err := ethclient.Dial(saved.RPC)
+	savedEndpoints, perr := parseEndpoints(saved.RPC)
+	if perr != nil || len(savedEndpoints) == 0 {
+		return false, nil
+	}
+	client, err := ethclient.Dial(savedEndpoints[0])
 	if err != nil {
 		return false, nil
 	}
@@ -1595,10 +1662,12 @@ func (f *FollowingRegistry) adoptSavedStateLocked(saved *ResolvedConfig) (bool, 
 // read during a resolution walk: the chain id and RPC entries it
 // carries, its configuration version, its measurement lists and
 // upgrade pairs, and its successor. The location recorded here
-// is the endpoint the level was read through.
+// is the endpoint set the level was read through, in the
+// encoded value form (see encodeEndpoints).
 type levelState struct {
 	reg       *EthRegistry
 	rpc       string
+	endpoints []string
 	chainID   uint64
 	contract  common.Address
 	version   uint64
@@ -1690,6 +1759,43 @@ func (f *FollowingRegistry) readLevelOnce(ctx context.Context, client *ethclient
 		successor:   successor,
 		declaredRPC: declaredRPC,
 	}, nil
+}
+
+// levelStatesEqual reports whether two complete reads of one
+// contract level agree on every field the level carries: the
+// chain id, the configuration version, the measurement lists
+// and upgrade pairs, the successor, and the RPC entry the
+// level declares. The endpoint a read came through is not part
+// of the comparison: it is a property of the read, not of the
+// contract state.
+func levelStatesEqual(a, b *levelState) bool {
+	return a.chainID == b.chainID &&
+		a.version == b.version &&
+		a.contract == b.contract &&
+		a.successor == b.successor &&
+		a.declaredRPC == b.declaredRPC &&
+		slices.Equal(a.lists.nodes, b.lists.nodes) &&
+		maps.Equal(a.lists.pairs, b.lists.pairs)
+}
+
+// readLevelDual reads one contract level completely under the
+// dual-endpoint selection (see dualRead): the level counts as
+// read only when the selection stands, and the level returned
+// is one endpoint's complete read of it, with the endpoint set
+// it was read through recorded on it for the resolved
+// configuration it may become.
+func (f *FollowingRegistry) readLevelDual(ctx context.Context, endpoints []string, chainID uint64, contract common.Address) (*levelState, error) {
+	lvl, err := dualRead(ctx, "contract level", endpoints, contract,
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (*levelState, error) {
+			return f.readLevelOnce(ctx, reg.Client(), endpoint, chainID, contract)
+		},
+		dualOptions[*levelState]{equal: levelStatesEqual})
+	if err != nil {
+		return nil, err
+	}
+	lvl.endpoints = slices.Clone(endpoints)
+	lvl.rpc = encodeEndpoints(endpoints)
+	return lvl, nil
 }
 
 // adoptLevel installs a completely read level as the resolved
@@ -1956,19 +2062,21 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 	// is used only when there is no cache record, and is never a
 	// bypass around an existing cache. Once a configuration has
 	// been resolved in this process, the walk continues from it.
-	rpcURL := f.bootstrapRPC
+	pointer := f.bootstrapRPC
 	chainID := f.bootstrapChainID
 	contract := f.bootstrapContract
 	if saved != nil {
-		rpcURL, chainID, contract = saved.RPC, saved.ChainID, saved.Contract
+		pointer, chainID, contract = saved.RPC, saved.ChainID, saved.Contract
 	}
 	if f.resolved != nil {
-		rpcURL, chainID, contract = f.resolved.RPC, f.resolved.ChainID, f.resolved.Contract
+		pointer, chainID, contract = f.resolved.RPC, f.resolved.ChainID, f.resolved.Contract
 	}
-
-	client, err := ethclient.Dial(rpcURL)
+	endpoints, err := parseEndpoints(pointer)
 	if err != nil {
 		return err
+	}
+	if len(endpoints) == 0 {
+		return fmt.Errorf("no RPC endpoint is configured")
 	}
 
 	// The walk reads one contract level at a time and adopts each
@@ -2035,7 +2143,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 		}
 		cand := candidate
 		candidate = nil
-		final, rej := f.validateCandidate(ctx, client, cand)
+		final, rej := f.validateCandidate(ctx, cand)
 		if rej != nil {
 			version := uint64(0)
 			if f.resolved != nil {
@@ -2103,7 +2211,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				finish()
 				return nil
 			}
-			l, err := f.readLevelOnce(ctx, client, rpcURL, chainID, contract)
+			l, err := f.readLevelDual(ctx, endpoints, chainID, contract)
 			if err != nil {
 				if adopted || candidate != nil {
 					finish()
@@ -2153,16 +2261,19 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				adopted = true
 				lvl = l
 			}
-			if l.declaredRPC == "" || l.declaredRPC == rpcURL {
+			declared, derr := parseEndpoints(l.declaredRPC)
+			if derr != nil {
+				// The declared endpoint value does not
+				// parse: settle on the level as read, as
+				// for an endpoint that cannot be dialled.
+				finish()
+				return nil
+			}
+			if len(declared) == 0 || encodeEndpoints(declared) == encodeEndpoints(endpoints) {
 				break
 			}
-			log.Printf("RA-TLS: the configuration at contract %s declares RPC endpoint %s, different from the endpoint in use (%s); reconnecting to read on from the declared endpoint", l.contract, endpointText(l.declaredRPC), endpointText(rpcURL))
-			nc, err := ethclient.Dial(l.declaredRPC)
-			if err != nil {
-				finish()
-				return nil // settle on the level as read
-			}
-			client, rpcURL, chainID = nc, l.declaredRPC, l.chainID
+			log.Printf("RA-TLS: the configuration at contract %s declares RPC endpoints %s, different from the endpoints in use (%s); reconnecting to read on from the declared endpoints", l.contract, endpointsText(declared), endpointsText(endpoints))
+			endpoints, chainID = declared, l.chainID
 		}
 		if lvl.successor == (common.Address{}) || lvl.successor == contract {
 			// Settled: this is the active contract. A zero
@@ -2251,32 +2362,53 @@ func (e *candidateRejection) Error() string {
 // was validated. The check is the gate's whole duty: it runs
 // only here, on a candidate that has not been adopted, and
 // never again on a configuration in force.
-func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethclient.Client, lvl *levelState) (*levelState, *candidateRejection) {
+// sameCandidateVerdict reports whether two state verdicts are
+// the same candidate rejection: the same entry failing the
+// same check. The failures' own texts may differ (each
+// endpoint's read words its own), the verdict is the entry and
+// the check.
+func sameCandidateVerdict(a, b error) bool {
+	ra, oka := a.(*candidateRejection)
+	rb, okb := b.(*candidateRejection)
+	return oka && okb && ra.item == rb.item && ra.check == rb.check
+}
+
+func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelState) (*levelState, *candidateRejection) {
 	cand := lvl
+	// codeCheck names the code check in the entries read
+	// below: through the declared endpoints when the candidate
+	// is re-read through them, through the serving endpoints
+	// otherwise.
+	codeCheck := "code at the candidate address"
 	if lvl.declaredRPC != "" && lvl.declaredRPC != lvl.rpc {
-		nc, err := ethclient.Dial(lvl.declaredRPC)
-		if err != nil {
-			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", err}
+		declared, perr := parseEndpoints(lvl.declaredRPC)
+		if perr != nil {
+			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", perr}
 		}
-		code, err := nc.CodeAt(ctx, lvl.contract, nil)
-		if err != nil {
-			return nil, &candidateRejection{"contract", "code at the candidate address through the declared RPC endpoint", err}
-		}
-		if len(code) == 0 {
-			return nil, &candidateRejection{"contract", "code at the candidate address through the declared RPC endpoint", fmt.Errorf("no contract code at %s", lvl.contract)}
-		}
-		l2, err := f.readLevelOnce(ctx, nc, lvl.declaredRPC, lvl.chainID, lvl.contract)
-		if err != nil {
-			return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}
-		}
-		cand = l2
-	} else {
-		code, err := serving.CodeAt(ctx, lvl.contract, nil)
-		if err != nil {
-			return nil, &candidateRejection{"contract", "code at the candidate address", err}
-		}
-		if len(code) == 0 {
-			return nil, &candidateRejection{"contract", "code at the candidate address", fmt.Errorf("no contract code at %s", lvl.contract)}
+		if encodeEndpoints(declared) != encodeEndpoints(lvl.endpoints) {
+			l2, err := dualRead(ctx, "contract level through the declared endpoints", declared, lvl.contract,
+				func(ctx context.Context, reg *EthRegistry, endpoint string) (*levelState, error) {
+					code, err := reg.Client().CodeAt(ctx, lvl.contract, nil)
+					if err != nil {
+						return nil, err
+					}
+					if len(code) == 0 {
+						return nil, stateVerdict(&candidateRejection{"contract", "code at the candidate address through the declared RPC endpoint", fmt.Errorf("no contract code at %s", lvl.contract)})
+					}
+					return f.readLevelOnce(ctx, reg.Client(), endpoint, lvl.chainID, lvl.contract)
+				},
+				dualOptions[*levelState]{equal: levelStatesEqual, sameVerdict: sameCandidateVerdict})
+			if err != nil {
+				var rej *candidateRejection
+				if errors.As(err, &rej) {
+					return nil, rej
+				}
+				return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}
+			}
+			l2.endpoints = slices.Clone(declared)
+			l2.rpc = encodeEndpoints(declared)
+			cand = l2
+			codeCheck = "code at the candidate address through the declared RPC endpoint"
 		}
 	}
 	// The candidate's entries are read bracketed by two reads
@@ -2285,17 +2417,40 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, serving *ethc
 	// moved while the entries were read, they are not the
 	// candidate's own, and the candidate is rejected for this
 	// round — the next resolution reads the moved state fresh.
-	before, err := cand.reg.ConfigVersion(ctx)
+	// The bracketed read is one complete read unit under the
+	// dual-endpoint selection, over the candidate's endpoint
+	// set: the code check, both version reads and the entries
+	// all come from the one selection.
+	items, err := dualRead(ctx, "candidate configuration entries", cand.endpoints, cand.contract,
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (*configItems, error) {
+			code, err := reg.Client().CodeAt(ctx, cand.contract, nil)
+			if err != nil {
+				return nil, err
+			}
+			if len(code) == 0 {
+				return nil, stateVerdict(&candidateRejection{"contract", codeCheck, fmt.Errorf("no contract code at %s", cand.contract)})
+			}
+			before, err := reg.ConfigVersion(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if before != cand.version {
+				return nil, stateVerdict(&candidateRejection{"configuration entries", "the entries read are the candidate version's own", fmt.Errorf("the contract version moved from %d to %d while the candidate was being validated", cand.version, before)})
+			}
+			it := readItems(ctx, reg)
+			after, err := reg.ConfigVersion(ctx)
+			if err != nil || after != cand.version {
+				return nil, stateVerdict(&candidateRejection{"configuration entries", "the entries read are the candidate version's own", fmt.Errorf("the contract version moved from %d while the candidate's entries were read", cand.version)})
+			}
+			return it, nil
+		},
+		dualOptions[*configItems]{equal: itemsEqual, sameVerdict: sameCandidateVerdict})
 	if err != nil {
+		var rej *candidateRejection
+		if errors.As(err, &rej) {
+			return nil, rej
+		}
 		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", err}
-	}
-	if before != cand.version {
-		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", fmt.Errorf("the contract version moved from %d to %d while the candidate was being validated", cand.version, before)}
-	}
-	items := readItems(ctx, cand.reg)
-	after, err := cand.reg.ConfigVersion(ctx)
-	if err != nil || after != cand.version {
-		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", fmt.Errorf("the contract version moved from %d while the candidate's entries were read", cand.version)}
 	}
 	if items.readFailed() {
 		name, rerr := items.firstReadFailure()
@@ -2374,6 +2529,36 @@ func (f *FollowingRegistry) storeCachedLists(c *listCache) {
 	f.cached = c
 }
 
+// resolvedEndpoints returns the endpoint set and contract of
+// the currently resolved configuration, for a serving read
+// under the dual-endpoint selection. ok is false when no
+// configuration is resolved or its endpoint value does not
+// parse to a non-empty set, in which case the caller reads
+// through the active binding exactly as it always has.
+func (f *FollowingRegistry) resolvedEndpoints() ([]string, common.Address, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.resolved == nil {
+		return nil, common.Address{}, false
+	}
+	endpoints, err := parseEndpoints(f.resolved.RPC)
+	if err != nil || len(endpoints) == 0 {
+		return nil, common.Address{}, false
+	}
+	return endpoints, f.resolved.Contract, true
+}
+
+// pairResult is one complete paired read of the measurement
+// lists: the node list and the upgrade pairs from one read.
+type pairResult struct {
+	nodes [][32]byte
+	pairs map[[32]byte][32]byte
+}
+
+func pairResultsEqual(a, b *pairResult) bool {
+	return slices.Equal(a.nodes, b.nodes) && maps.Equal(a.pairs, b.pairs)
+}
+
 // readPair reads the node list and the upgrade pairs from one
 // contract binding as one pair. The two values are only ever
 // used together, and they are only ever cached together: a pair
@@ -2405,7 +2590,23 @@ func (f *FollowingRegistry) ReadSnapshot(ctx context.Context) ([][32]byte, map[[
 	if err == nil {
 		var nodes [][32]byte
 		var pairs map[[32]byte][32]byte
-		nodes, pairs, err = readPair(ctx, reg)
+		if endpoints, contract, ok := f.resolvedEndpoints(); ok && len(endpoints) > 1 {
+			var pr *pairResult
+			pr, err = dualRead(ctx, "measurement lists", endpoints, contract,
+				func(ctx context.Context, reg *EthRegistry, endpoint string) (*pairResult, error) {
+					n, p, err := readPair(ctx, reg)
+					if err != nil {
+						return nil, err
+					}
+					return &pairResult{nodes: n, pairs: p}, nil
+				},
+				dualOptions[*pairResult]{equal: pairResultsEqual})
+			if err == nil {
+				nodes, pairs = pr.nodes, pr.pairs
+			}
+		} else {
+			nodes, pairs, err = readPair(ctx, reg)
+		}
 		if err == nil {
 			f.storeCachedLists(&listCache{nodes: nodes, pairs: pairs})
 			return nodes, pairs, nil
@@ -2444,10 +2645,38 @@ func (f *FollowingRegistry) UpgradePairs(ctx context.Context) (map[[32]byte][32]
 // key must stop authenticating when its removal is read, and
 // must never authenticate on the strength of a copy the contract
 // can no longer confirm.
+// loginKeyResult is one complete login key read: the
+// registration's key type, its key-negotiation types, and
+// whether a registration stands under the hash at all.
+type loginKeyResult struct {
+	keyType  string
+	kemTypes []string
+	found    bool
+}
+
+func loginKeyResultsEqual(a, b *loginKeyResult) bool {
+	return a.keyType == b.keyType && a.found == b.found && slices.Equal(a.kemTypes, b.kemTypes)
+}
+
 func (f *FollowingRegistry) LoginKey(ctx context.Context, pubKeyHash [32]byte) (keyType string, kemTypes []string, found bool, err error) {
 	reg, err := f.ensure(ctx)
 	if err != nil {
 		return "", nil, false, err
+	}
+	if endpoints, contract, ok := f.resolvedEndpoints(); ok && len(endpoints) > 1 {
+		r, err := dualRead(ctx, "login key", endpoints, contract,
+			func(ctx context.Context, reg *EthRegistry, endpoint string) (*loginKeyResult, error) {
+				keyType, kemTypes, found, err := reg.LoginKey(ctx, pubKeyHash)
+				if err != nil {
+					return nil, err
+				}
+				return &loginKeyResult{keyType: keyType, kemTypes: kemTypes, found: found}, nil
+			},
+			dualOptions[*loginKeyResult]{equal: loginKeyResultsEqual})
+		if err != nil {
+			return "", nil, false, err
+		}
+		return r.keyType, r.kemTypes, r.found, nil
 	}
 	return reg.LoginKey(ctx, pubKeyHash)
 }
