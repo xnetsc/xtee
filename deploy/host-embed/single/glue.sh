@@ -93,7 +93,7 @@
 set -euo pipefail
 
 PROG=$(basename "$0")
-GRAMINE_TAG_PIN=gramine-1.9-6f8feceff247
+GRAMINE_TAG_PIN=gramine-1.9-107f90133b79
 
 GRAMINE_TAG=${GRAMINE_TAG:-$GRAMINE_TAG_PIN}
 GRAMINE_RELEASE_REPO=${GRAMINE_RELEASE_REPO:-xnetsc/xtee}
