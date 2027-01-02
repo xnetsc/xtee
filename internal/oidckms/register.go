@@ -54,6 +54,16 @@ type KeyState struct {
 	// before the CSR existed; the key manager's completion
 	// act (see Issuer.CompleteCSR) fills it in.
 	HasCSR bool
+	// CertVersion is the certificate version the standing
+	// key was created under: the value of the contract's
+	// certificate-version marker at the key's creation,
+	// bound into the state in the creation act (the
+	// rotation ruling, 2027-01-02: the leader saves the
+	// version marker synchronously at every creation, and
+	// the version comes out together with the creation's
+	// outputs). It is empty for a key created when no
+	// version was named.
+	CertVersion string
 }
 
 // registrationSet is one cloud's complete registration set.
@@ -88,9 +98,10 @@ type regIssuer struct {
 }
 
 type regSigningKey struct {
-	Status    string `json:"status"`
-	KID       string `json:"kid,omitempty"`
-	Algorithm string `json:"algorithm"`
+	Status      string `json:"status"`
+	KID         string `json:"kid,omitempty"`
+	Algorithm   string `json:"algorithm"`
+	CertVersion string `json:"cert_version,omitempty"`
 }
 
 type regFingerprints struct {
@@ -187,6 +198,7 @@ func baseSet(cfg *Config, ks KeyState, generatedFrom, cloud, file string) regist
 	if ks.Exists {
 		set.SigningKey.Status = "created; the cluster's nodes all sign with this one key and serve the same JWKS"
 		set.SigningKey.KID = ks.KID
+		set.SigningKey.CertVersion = ks.CertVersion
 	} else {
 		set.SigningKey.Status = "not created yet; the leader creates it as cluster state, under the signing algorithm the contract's ratls.config.oidcSigningAlg entry names at creation time, or " + DefaultSigningAlgorithm + " when the contract carries no such entry, and it then appears here, in the JWKS, and in the publish directory without any operator action"
 	}

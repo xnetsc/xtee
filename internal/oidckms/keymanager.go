@@ -16,6 +16,19 @@ import (
 // the contract follower's adopted-configuration read.
 type SigningAlgSource func(ctx context.Context) (string, bool, error)
 
+// CertVersionSource returns the certificate version the
+// contract's certificate-version marker currently carries:
+// the value and whether a marker is present. It is read at
+// a key's creation only, when the created state binds the
+// version beside the key (the rotation ruling, 2027-01-02:
+// the leader saves the version marker synchronously at
+// every private-key creation). The marker itself, its
+// contract entry and the rotation trigger that replaces a
+// key on a version mismatch belong to the marker's own
+// line; this source is the creation's one read of its
+// value, shaped exactly like SigningAlgSource.
+type CertVersionSource func(ctx context.Context) (string, bool, error)
+
 // KeyManager drives the signing key's one lifecycle event:
 // its creation. The key's life is creation only (user
 // ruling, 2026-12-17): the leader generates it once, it is
@@ -52,6 +65,15 @@ type KeyManager struct {
 	// source means no contract channel is wired, and creation
 	// uses the default.
 	SigningAlgSource SigningAlgSource
+
+	// CertVersionSource is the manager's read of the
+	// contract's certificate-version marker. It is consulted
+	// at the key's creation only: the value it names is
+	// bound into the created state beside the key, and a
+	// standing key's version never changes. A nil source, or
+	// a marker the source does not name, means the creation
+	// binds no version.
+	CertVersionSource CertVersionSource
 
 	Now func() time.Time
 
@@ -127,6 +149,28 @@ func (m *KeyManager) creationAlgorithm(ctx context.Context) (string, error) {
 	return alg, nil
 }
 
+// creationVersion resolves the certificate version a
+// creation now would bind: the contract marker's value
+// when the source names one, and no version when it does
+// not. A source error is the caller's to refuse on, for
+// the same reason as the algorithm: a key bound to a
+// guessed version while the contract's marker is
+// unreadable would misstate what the key was created
+// under for the key's whole life.
+func (m *KeyManager) creationVersion(ctx context.Context) (string, error) {
+	if m.CertVersionSource == nil {
+		return "", nil
+	}
+	v, ok, err := m.CertVersionSource(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", nil
+	}
+	return v, nil
+}
+
 // Step runs one key-lifecycle pass. Waiting states are not
 // errors; they are reported through status and the pass
 // returns nil.
@@ -144,11 +188,19 @@ func (m *KeyManager) Step(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read the contract's signing algorithm entry for the creation: %w", err)
 		}
-		kid, err := m.issuer.CreateKey(ctx, alg)
+		version, err := m.creationVersion(ctx)
+		if err != nil {
+			return fmt.Errorf("read the contract's certificate version marker for the creation: %w", err)
+		}
+		kid, err := m.issuer.CreateKey(ctx, alg, version)
 		if err != nil {
 			return err
 		}
-		m.logf("oidc-kms: issuer signing key created by the leader under %s, kid %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information); the key's certificate signing request stands in the publish directory with them, for the CA that is to certify the key", alg, kid)
+		if version != "" {
+			m.logf("oidc-kms: issuer signing key created by the leader under %s, kid %s, certificate version %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information); the key's certificate signing request stands in the publish directory with them, for the CA that is to certify the key", alg, kid, version)
+		} else {
+			m.logf("oidc-kms: issuer signing key created by the leader under %s, kid %s; publish the JWKS and discovery document from the publish directory, then register the issuer (see the registration information); the key's certificate signing request stands in the publish directory with them, for the CA that is to certify the key", alg, kid)
+		}
 		m.changed()
 		return nil
 	}
@@ -173,6 +225,35 @@ func (m *KeyManager) Step(ctx context.Context) error {
 			m.changed()
 		}
 		return nil
+	}
+
+	// The placed certificate's write-back (user ruling,
+	// 2027-01-02): a certificate placed in this node's
+	// publish directory stands only locally until it is in
+	// the replicated state, and the other nodes would never
+	// obtain it, so the node that finds it writes it back
+	// into the state through the store's normal write path.
+	// The pass is not gated on this node leading: creation's
+	// leader gate protects the singularity of the key's
+	// creation, while the write-back is one value adopted
+	// identically by every writer, and the ruling names the
+	// discovering node as the writer. A placed certificate
+	// that does not certify the standing key is never
+	// written, and the refusal is reported like every
+	// waiting state.
+	outcome, fp, err := m.issuer.PropagatePlacedCert(ctx)
+	if err != nil {
+		return err
+	}
+	switch outcome {
+	case PlacedCertWritten:
+		m.logf("oidc-kms: the placed issuer certificate (fingerprint %x) is written back into the issuer state; every node serves it from the state from here, and the contract carries its information only", fp)
+		m.changed()
+	case PlacedCertCandidate:
+		m.logf("oidc-kms: the placed issuer certificate (fingerprint %x) is written back into the issuer state as the candidate; the serving certificate stands until the switch", fp)
+		m.changed()
+	case PlacedCertForeign:
+		m.status("the placed issuer certificate (fingerprint %x) does not certify the standing issuer key; it is not written back into the state", fp)
 	}
 
 	// The key stands, and its state row's algorithm governs.

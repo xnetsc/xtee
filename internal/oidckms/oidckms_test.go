@@ -194,7 +194,7 @@ func TestTokenNegativeCases(t *testing.T) {
 	store2 := testStore(db2)
 	iss2 := NewIssuer(rig.cfg, store2)
 	iss2.Now = rig.issuer.Now
-	if _, err := iss2.CreateKey(ctx, "rsa_pkcs1_sha256"); err != nil {
+	if _, err := iss2.CreateKey(ctx, "rsa_pkcs1_sha256", ""); err != nil {
 		t.Fatal(err)
 	}
 	tokWrongKey, err := iss2.Mint(ctx)

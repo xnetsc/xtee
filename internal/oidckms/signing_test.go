@@ -277,7 +277,7 @@ func TestInvalidSigningAlgorithmRefused(t *testing.T) {
 	}
 	// The issuer refuses the same way when called directly.
 	rig := newTestRig(t)
-	if _, err := rig.issuer.CreateKey(ctx, "RS256"); err == nil || !strings.Contains(err.Error(), "rsa_pkcs1_sha256") {
+	if _, err := rig.issuer.CreateKey(ctx, "RS256", ""); err == nil || !strings.Contains(err.Error(), "rsa_pkcs1_sha256") {
 		t.Fatalf("CreateKey with a JOSE name: err = %v, want a refusal naming the expected set", err)
 	}
 }

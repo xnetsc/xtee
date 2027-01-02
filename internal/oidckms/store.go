@@ -118,10 +118,12 @@ func (s *Store) CreateIssuerKey(ctx context.Context, encoded string) (string, er
 // replacement when its write won, or whatever a racing
 // write (a leadership change landing a different state)
 // left standing. It is the compare-and-swap companion of
-// CreateIssuerKey, for the one later completion the
-// state admits — storing a certificate signing request
-// into a state created before it existed (see
-// Issuer.CompleteCSR). The caller must adopt the
+// CreateIssuerKey, for the later completions the state
+// admits — storing a certificate signing request into a
+// state created before it existed (see
+// Issuer.CompleteCSR), and writing a placed certificate
+// bundle back into the state (see
+// Issuer.PropagatePlacedCert). The caller must adopt the
 // returned value either way.
 func (s *Store) CompleteIssuerState(ctx context.Context, expect, encoded string) (string, error) {
 	if err := s.ensureRow(ctx); err != nil {

@@ -23,7 +23,7 @@ func TestCSRGeneratedWithKey(t *testing.T) {
 	ctx := context.Background()
 	for _, alg := range []string{"ecdsa_secp256r1_sha256", "mldsa65", "rsa_pkcs1_sha256", "ecdsa_secp384r1_sha384"} {
 		iss := NewIssuer(testConfig(t.TempDir()), testStore(&fakeDB{}))
-		kid, err := iss.CreateKey(ctx, alg)
+		kid, err := iss.CreateKey(ctx, alg, "")
 		if err != nil {
 			t.Fatalf("%s: %v", alg, err)
 		}
@@ -168,7 +168,7 @@ func TestCSRCompletionForStandingState(t *testing.T) {
 	// its stored documents to model a pre-CSR state, and
 	// plant that state on a fresh store.
 	src := NewIssuer(cfg, testStore(&fakeDB{}))
-	if _, err := src.CreateKey(ctx, "ecdsa_secp256r1_sha256"); err != nil {
+	if _, err := src.CreateKey(ctx, "ecdsa_secp256r1_sha256", ""); err != nil {
 		t.Fatal(err)
 	}
 	st, err := src.loadState(ctx)

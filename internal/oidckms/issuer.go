@@ -1,6 +1,7 @@
 package oidckms
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -83,6 +84,44 @@ type issuerState struct {
 	Version   int              `json:"version"`
 	Key       issuerKey        `json:"key"`
 	Documents *issuerDocuments `json:"documents,omitempty"`
+	// IssuedCert is the CA-issued certificate bundle for
+	// the key (the PEM text of the bundle as placed),
+	// written back into the state by whichever node found
+	// it placed in its publish directory (user ruling,
+	// 2027-01-02: a certificate that stands only in one
+	// node's local placement never reaches the others, so
+	// the discovering node writes it back into the table
+	// through the normal write logic). It certifies this
+	// state's key only: a state encoded by a fresh key
+	// creation carries none, so the certificate is deleted
+	// in the same act that creates a new key (user ruling,
+	// 2027-01-02), and the write-back's compare-and-swap
+	// on the exact standing encoding keeps a write based
+	// on a replaced key's state from landing over the new
+	// key's.
+	IssuedCert string `json:"issuedCert,omitempty"`
+	// CandidateCert is the next certificate bundle for
+	// the key, written back from a placement exactly as
+	// IssuedCert is, while IssuedCert still stands: the
+	// alternation's overlap (user ruling, 2027-01-02: the
+	// old certificate is deleted only after the new one
+	// is fully ready, and until then the old keeps being
+	// used). The candidate displaces nothing; the switch
+	// act (SwitchToCandidate) moves it into IssuedCert
+	// and deletes the old bundle in the same act, when
+	// the switch's conditions stand. A state with no
+	// serving certificate takes a placement directly into
+	// IssuedCert: there is no old to alternate with.
+	CandidateCert string `json:"candidateCert,omitempty"`
+	// CertVersion is the certificate version this key was
+	// created under, fixed into the state in the creation
+	// act from the value the key manager read off the
+	// contract's certificate-version marker at that moment
+	// (the rotation ruling, 2027-01-02). A later divergence
+	// between the contract's marker and this value is what
+	// tells the cluster to replace the key; the state's own
+	// value never changes under a standing key.
+	CertVersion string `json:"certVersion,omitempty"`
 }
 
 type issuerKey struct {
@@ -240,7 +279,7 @@ func (iss *Issuer) KeyState(ctx context.Context) (KeyState, error) {
 	if st == nil {
 		return KeyState{}, nil
 	}
-	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}
+	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm(), CertVersion: st.CertVersion}
 	ks.HasCSR = st.Documents != nil && st.Documents.CSR != ""
 	return ks, nil
 }
@@ -273,8 +312,23 @@ func (iss *Issuer) newKey(spec algSpec) (*issuerKey, crypto.Signer, error) {
 // ruling, 2026-12-18): generation happens only here, where
 // no key exists yet. Leader-gated by its only caller. It is
 // the key's one creation: the stored key is the signing key
-// for the issuer's whole life.
-func (iss *Issuer) CreateKey(ctx context.Context, algName string) (string, error) {
+// for the issuer's whole life. The state this creation
+// encodes is fresh and carries no issued certificate: a
+// certificate certifies the key it was issued to, so any
+// creation of a new key — the first creation, or the
+// re-creation the contract's certificate-version marker
+// drives when its version no longer matches the standing
+// key's (user rulings, 2027-01-02) — deletes the table's
+// certificate in the same act, and the documents this
+// creation generates carry the new key's own certificate
+// signing request. The creation binds the certificate
+// version the caller read off the contract's marker into
+// the state beside the key, and every output of the
+// creation — the registration renders, the print, the
+// publish files — carries it with the key's material
+// (user ruling, 2027-01-02: the version information comes
+// out together with the creation's outputs).
+func (iss *Issuer) CreateKey(ctx context.Context, algName, certVersion string) (string, error) {
 	spec, err := specFor(algName)
 	if err != nil {
 		return "", err
@@ -284,7 +338,7 @@ func (iss *Issuer) CreateKey(ctx context.Context, algName string) (string, error
 		return "", err
 	}
 	entry.CreatedAt = iss.now().Unix()
-	st := &issuerState{Version: 2, Key: *entry}
+	st := &issuerState{Version: 2, Key: *entry, CertVersion: certVersion}
 	docs, err := iss.generateDocuments(st)
 	if err != nil {
 		return "", err
@@ -327,7 +381,7 @@ func (iss *Issuer) generateDocuments(st *issuerState) (*issuerDocuments, error) 
 	if err != nil {
 		return nil, err
 	}
-	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm()}
+	ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm(), CertVersion: st.CertVersion}
 	csr, err := iss.renderCSRForState(st)
 	if err != nil {
 		return nil, err
@@ -422,21 +476,55 @@ func (iss *Issuer) SigningKey(ctx context.Context) (crypto.Signer, bool, error) 
 }
 
 // IssuedCert returns the CA-issued certificate bundle
-// the operator placed in the publish directory for the
-// standing key (IssuerCertFile): the issued certificate
-// first, then the chain toward the root, the root last
-// when the bundle carries one. The second result is
-// false when no certificate has been placed. A placed
-// file that does not parse wholly as certificates is an
-// error by name: a malformed placement is a defect to
-// surface, never a silent absence. Whether the placed
-// bundle is in force — its first certificate matching a
-// pair of the contract's information record for the
-// standing key, inside its window — is the consumer's
-// judgement, made where the record and the key are (see
+// for the standing key: the issued certificate first,
+// then the chain toward the root, the root last when the
+// bundle carries one. The bundle's standing source is
+// the issuer state itself, which carries the bundle
+// cluster-wide once a node has written a placement back
+// into it (PropagatePlacedCert); a node whose state
+// carries none yet reads its own locally placed file
+// (IssuerCertFile in the publish directory). The second
+// result is false when neither source holds a bundle. A
+// bundle that does not parse wholly as certificates is
+// an error by name: a malformed placement is a defect to
+// surface, never a silent absence. Whether the bundle is
+// in force — its first certificate matching a pair of
+// the contract's information record for the standing
+// key, inside its window — is the consumer's judgement,
+// made where the record and the key are (see
 // internal/ratls PlacedCertInForce and
 // internal/ratlsboot).
 func (iss *Issuer) IssuedCert(ctx context.Context) ([]*x509.Certificate, bool, error) {
+	st, err := iss.loadState(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if st != nil && st.IssuedCert != "" {
+		certs, err := ratls.ParseCertificateBundle([]byte(st.IssuedCert))
+		if err != nil {
+			return nil, false, fmt.Errorf("the issuer certificate carried in the state is malformed: %w", err)
+		}
+		return certs, true, nil
+	}
+	return iss.placedCert()
+}
+
+// placedCert reads the locally placed bundle alone (see
+// IssuedCert for the full read).
+func (iss *Issuer) placedCert() ([]*x509.Certificate, bool, error) {
+	raw, ok, err := iss.placedCertPEM()
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	certs, err := ratls.ParseCertificateBundle(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("the placed issuer certificate %s is malformed: %w", filepath.Join(iss.cfg.PublishDir, IssuerCertFile), err)
+	}
+	return certs, true, nil
+}
+
+// placedCertPEM reads the placed bundle's exact bytes.
+func (iss *Issuer) placedCertPEM() ([]byte, bool, error) {
 	path := filepath.Join(iss.cfg.PublishDir, IssuerCertFile)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -445,11 +533,217 @@ func (iss *Issuer) IssuedCert(ctx context.Context) ([]*x509.Certificate, bool, e
 		}
 		return nil, false, fmt.Errorf("read the placed issuer certificate %s: %w", path, err)
 	}
-	certs, err := ratls.ParseCertificateBundle(raw)
+	return raw, true, nil
+}
+
+// PlacedCertOutcome is the result of one write-back pass
+// (PropagatePlacedCert).
+type PlacedCertOutcome int
+
+const (
+	// PlacedCertNone: nothing was written by this pass
+	// and the state does not carry the placed
+	// certificate: no certificate is placed on this node,
+	// no key stands yet, or a racing write landed first
+	// (a later pass retries).
+	PlacedCertNone PlacedCertOutcome = iota
+	// PlacedCertCarried: the state already carries the
+	// placed certificate.
+	PlacedCertCarried
+	// PlacedCertWritten: the placed certificate was
+	// written back into the state by this pass, into the
+	// serving slot (no serving certificate stood).
+	PlacedCertWritten
+	// PlacedCertCandidate: the placed certificate was
+	// written back into the state's candidate slot by
+	// this pass; the serving certificate stands.
+	PlacedCertCandidate
+	// PlacedCertForeign: the placed certificate does not
+	// certify the standing key and was refused the write.
+	PlacedCertForeign
+)
+
+// PropagatePlacedCert writes this node's locally placed
+// certificate bundle back into the issuer state, so every
+// node obtains it by the state's own replication (user
+// ruling, 2027-01-02: a certificate that stands only in
+// one node's local placement never reaches the others, so
+// any node that finds a placed certificate corresponding
+// to the JWKS key writes it back into the table through
+// the normal write logic). The write happens only when
+// the placed bundle's first certificate certifies the
+// standing key: a certificate for any other key is never
+// written. The write is the store's compare-and-swap on
+// the exact standing encoding (Store.CompleteIssuerState),
+// the same write the CSR completion uses: a racing write
+// or a state change in between (a new key created, whose
+// state carries no certificate) leaves whatever stands
+// afterwards, and the outcome reports what stands — the
+// placed certificate carried, or not.
+func (iss *Issuer) PropagatePlacedCert(ctx context.Context) (PlacedCertOutcome, [32]byte, error) {
+	var zero [32]byte
+	raw, ok, err := iss.placedCertPEM()
 	if err != nil {
-		return nil, false, fmt.Errorf("the placed issuer certificate %s is malformed: %w", path, err)
+		return PlacedCertNone, zero, err
+	}
+	if !ok {
+		return PlacedCertNone, zero, nil
+	}
+	chain, err := ratls.ParseCertificateBundle(raw)
+	if err != nil {
+		return PlacedCertNone, zero, fmt.Errorf("the placed issuer certificate %s is malformed: %w", filepath.Join(iss.cfg.PublishDir, IssuerCertFile), err)
+	}
+	fp := ratls.CertificateFingerprint(chain[0])
+	rawState, err := iss.store.Load(ctx)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	if rawState.IssuerKey == "" {
+		return PlacedCertNone, zero, nil
+	}
+	st, err := decodeIssuerState(rawState.IssuerKey)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	key, err := iss.signerKey(&st.Key)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	keyDER, err := x509.MarshalPKIXPublicKey(key.Public())
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	certDER, err := x509.MarshalPKIXPublicKey(chain[0].PublicKey)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	if !bytes.Equal(keyDER, certDER) {
+		return PlacedCertForeign, fp, nil
+	}
+	// The alternation's slot choice: a placement matching
+	// the serving certificate or the standing candidate
+	// is already carried; with no serving certificate the
+	// placement takes the serving slot (there is no old
+	// to alternate with); otherwise it takes the
+	// candidate slot and the serving certificate stands.
+	carries := func(field string) bool {
+		if field == "" {
+			return false
+		}
+		carried, err := ratls.ParseCertificateBundle([]byte(field))
+		return err == nil && ratls.CertificateFingerprint(carried[0]) == fp
+	}
+	if carries(st.IssuedCert) || carries(st.CandidateCert) {
+		return PlacedCertCarried, fp, nil
+	}
+	toCandidate := st.IssuedCert != ""
+	if toCandidate {
+		st.CandidateCert = string(raw)
+	} else {
+		st.IssuedCert = string(raw)
+	}
+	enc, err := encodeIssuerState(st)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	standing, err := iss.store.CompleteIssuerState(ctx, rawState.IssuerKey, enc)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	adopted, err := decodeIssuerState(standing)
+	if err != nil {
+		return PlacedCertNone, zero, err
+	}
+	if toCandidate {
+		if carries(adopted.CandidateCert) {
+			return PlacedCertCandidate, fp, nil
+		}
+		return PlacedCertNone, fp, nil
+	}
+	if carries(adopted.IssuedCert) {
+		return PlacedCertWritten, fp, nil
+	}
+	return PlacedCertNone, fp, nil
+}
+
+// CandidateCert returns the state's candidate certificate
+// bundle (see issuerState.CandidateCert): the bundle a
+// renewal placed and the write-back carried into the
+// table, standing ready beside the serving certificate.
+// The second result is false when no candidate stands.
+// The candidate's source is the table alone: it exists
+// as cluster state or not at all, which is what makes
+// its readiness judgement the same on every node.
+func (iss *Issuer) CandidateCert(ctx context.Context) ([]*x509.Certificate, bool, error) {
+	st, err := iss.loadState(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if st == nil || st.CandidateCert == "" {
+		return nil, false, nil
+	}
+	certs, err := ratls.ParseCertificateBundle([]byte(st.CandidateCert))
+	if err != nil {
+		return nil, false, fmt.Errorf("the candidate issuer certificate carried in the state is malformed: %w", err)
 	}
 	return certs, true, nil
+}
+
+// SwitchToCandidate moves the candidate certificate into
+// the serving slot and deletes the old serving bundle
+// from the state in the same act (the alternation's
+// switch, user rulings 2027-01-02: the old is truly
+// deleted only after the new has successfully served,
+// under the combined conditions the switch's owner
+// judges; this act is the deletion's node-side half, and
+// the old pair's deletion from the contract is executed
+// through the contract-calls deletion operation). The
+// write is the store's compare-and-swap on the exact
+// standing encoding, and the result reports whether the
+// standing state carries the candidate as its serving
+// certificate when the call returns.
+func (iss *Issuer) SwitchToCandidate(ctx context.Context) (bool, error) {
+	rawState, err := iss.store.Load(ctx)
+	if err != nil {
+		return false, err
+	}
+	if rawState.IssuerKey == "" {
+		return false, nil
+	}
+	st, err := decodeIssuerState(rawState.IssuerKey)
+	if err != nil {
+		return false, err
+	}
+	if st.CandidateCert == "" {
+		return false, nil
+	}
+	candidate, err := ratls.ParseCertificateBundle([]byte(st.CandidateCert))
+	if err != nil {
+		return false, fmt.Errorf("the candidate issuer certificate carried in the state is malformed: %w", err)
+	}
+	fp := ratls.CertificateFingerprint(candidate[0])
+	st.IssuedCert = st.CandidateCert
+	st.CandidateCert = ""
+	enc, err := encodeIssuerState(st)
+	if err != nil {
+		return false, err
+	}
+	standing, err := iss.store.CompleteIssuerState(ctx, rawState.IssuerKey, enc)
+	if err != nil {
+		return false, err
+	}
+	adopted, err := decodeIssuerState(standing)
+	if err != nil {
+		return false, err
+	}
+	if adopted.IssuedCert == "" {
+		return false, nil
+	}
+	serving, err := ratls.ParseCertificateBundle([]byte(adopted.IssuedCert))
+	if err != nil {
+		return false, err
+	}
+	return ratls.CertificateFingerprint(serving[0]) == fp, nil
 }
 
 // CompleteCSR stores a certificate signing request into
@@ -498,7 +792,7 @@ func (iss *Issuer) CompleteCSR(ctx context.Context) (bool, error) {
 		// CSR; re-render them with the completed CSR so
 		// the stored bytes carry it like a created
 		// state's do.
-		ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm(), HasCSR: true}
+		ks := KeyState{Exists: true, KID: st.Key.KID, Algorithm: st.Key.algorithm(), HasCSR: true, CertVersion: st.CertVersion}
 		aliyun, aws, full, err := renderRegistrationSets(iss.cfg, ks,
 			[]byte(docs.Discovery), []byte(docs.JWKS), []byte(csr), registrationGeneratedFrom)
 		if err != nil {
