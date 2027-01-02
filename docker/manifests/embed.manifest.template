@@ -156,6 +156,10 @@ fs.mounts = [
   { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
   { type = "encrypted", path = "/config", uri = "file:/config", key_name = "_sgx_mrenclave" },
 {% endif %}
+  # the issuer publish area carries only public artifacts
+  # and the operator-placed certificate: a plain mount in
+  # every mode, as in the node manifest.
+  { path = "/config/oidc-publish", uri = "file:/config-publish" },
 ]
 
 sgx.trusted_files = [

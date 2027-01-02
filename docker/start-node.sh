@@ -57,7 +57,14 @@
 #   --cache-dir   host directory holding this node's
 #                 configuration cache area, mounted at
 #                 /config and created when missing
-#                 (required)
+#                 (required); its oidc-publish
+#                 subdirectory is the issuer publish
+#                 area, mounted plainly at
+#                 /config-publish: the node's public
+#                 issuer outputs (JWKS, registration,
+#                 CSR) land there in plaintext, and
+#                 the CA-issued certificate is placed
+#                 there as issuer-cert.pem
 #   --port        host port published to the node's gateway
 #                 port 3000 (default: 3000)
 #   --name        container name (default: the deployment's
@@ -340,7 +347,7 @@ fi
 
 docker network inspect ratls-net >/dev/null 2>&1 || docker network create ratls-net >/dev/null
 
-mkdir -p "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$STATE_DIR"
+mkdir -p "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$CACHE_DIR/oidc-publish" "$STATE_DIR"
 
 # The deployment configuration reaches the instance in its
 # environment: the .env next to this script is the packaging's
@@ -380,6 +387,7 @@ exec docker run --rm --name "$NAME" --network ratls-net \
   -v "$DATA_DIR:/data" \
   -v "$CA_DIR:/ca" \
   -v "$CACHE_DIR:/config" \
+  -v "$CACHE_DIR/oidc-publish:/config-publish" \
   -v "$PAYLOAD_DIR:/payload:ro" \
   -v "$KEY_FILE:/run/secrets/enclave-key:ro" \
   -v "$STATE_DIR:/var/lib/xtee" \

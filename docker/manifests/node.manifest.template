@@ -203,6 +203,14 @@ fs.mounts = [
   { type = "encrypted", path = "/etc/ssl/certs", uri = "file:/ca", key_name = "_sgx_mrenclave" },
   { type = "encrypted", path = "/config", uri = "file:/config", key_name = "_sgx_mrenclave" },
 {% endif %}
+  # the issuer publish area carries only public artifacts
+  # (the JWKS, the discovery and registration documents, the
+  # CSR) and the one file the operator places back, the
+  # CA-issued certificate: it is a plain mount in every mode,
+  # so the operator can pick the outputs up and place the
+  # certificate on the host. The configuration cache beside
+  # it keeps the encrypted form above.
+  { path = "/config/oidc-publish", uri = "file:/config-publish" },
 {{ resolv_conf_mount }}
 {% if env.get('DIRECT') != '1' %}
   { path = "/qcnl", uri = "file:/qcnl" },
