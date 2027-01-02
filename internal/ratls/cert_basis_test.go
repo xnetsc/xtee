@@ -363,6 +363,49 @@ func TestExpectationFormationAdmission(t *testing.T) {
 	}
 }
 
+// TestClusterTransportAdmitsPreKeyPeer pins the cluster
+// transport's form of the admission (the legs' Item 38
+// finding): a verifier marked AdmitPreKeyPeer admits the
+// pre-key form on its dialing side as well, because the
+// leader's dials are how replication reaches a member
+// that has not yet received the key; the quote checks
+// and the measurement policy are unchanged, and a
+// classical key that is not the cluster key is refused
+// on every side.
+func TestClusterTransportAdmitsPreKeyPeer(t *testing.T) {
+	auth, err := NewSoftAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := clusterSigner(t)
+	exp := expectationFromBundle(t, signer.Public(), nil)
+	v := expectVerifier(t, auth, exp, true, basisNow)
+	v.AdmitPreKeyPeer = true
+
+	preKey := testIdentityAt(t, auth, basisMR, basisNow)
+	if _, err := v.VerifyRawCerts(presentedOf(preKey), nil); err != nil {
+		t.Fatalf("the cluster transport's dialing side refused the pre-key form: %v", err)
+	}
+	// The admitted form's own checks still bind it: a
+	// pre-key identity outside its validity window is
+	// refused on the dialing side too. (The measurement
+	// policy itself is judged by the transport against
+	// the registry, not at this layer.)
+	stale := testIdentityAt(t, auth, basisMR, basisNow.Add(-25*time.Hour))
+	if _, err := v.VerifyRawCerts(presentedOf(stale), nil); err == nil {
+		t.Fatal("the cluster transport's dialing side admitted an expired pre-key form")
+	}
+	// A classical key that is not the cluster key is no
+	// admitted form on any side.
+	stranger := basisIdentity(t, auth, KeyBasis{Signer: clusterSigner(t)}, basisNow)
+	if _, err := v.VerifyRawCerts(presentedOf(stranger), nil); err == nil {
+		t.Fatal("the cluster transport's dialing side admitted a foreign classical key")
+	}
+	if _, err := v.VerifyLeaf(mustLeaf(t, stranger)); err == nil {
+		t.Fatal("the accepting side admitted a foreign classical key")
+	}
+}
+
 func testIdentityAt(t *testing.T, auth *SoftAuthority, mr [32]byte, now time.Time) *Identity {
 	t.Helper()
 	src, err := auth.IssueNode(mr, [32]byte{9})

@@ -72,6 +72,20 @@ type Verifier struct {
 	// time, not the system wall clock. When unset, time.Now is
 	// used.
 	Now func() time.Time
+	// AdmitPreKeyPeer, when true, extends the pre-key
+	// admission (see verifyLeaf) to the dialing side:
+	// this verifier serves the cluster transport, whose
+	// leader must be able to dial a member that has not
+	// yet received the cluster key, because replication
+	// is what carries the key to it and the dial is how
+	// replication flows; a dialing side that admitted
+	// nothing but the expected key would leave the
+	// joined member unserved forever. Verifiers serving
+	// clients leave it false, and their dialing side
+	// admits nothing but the expected key. The admission
+	// never relaxes the quote checks or the measurement
+	// policy, in either role.
+	AdmitPreKeyPeer bool
 	// OnServed, when set, is called with the fingerprint of
 	// the recorded certificate this process's identity chain
 	// was anchored at (zero when the identity carried no
@@ -417,15 +431,19 @@ func (v *Verifier) verifyLeaf(leaf *x509.Certificate, role verifyRole) ([32]byte
 			return zero, fmt.Errorf("ratls: marshal expected public key: %w", err)
 		}
 		if !bytes.Equal(leafDER, expDER) {
-			// The accepting side admits one further form:
-			// the pre-key form, an ephemeral ML-DSA-65
-			// identity, under the quote checks and the
-			// measurement policy below — the form a node
-			// that has not yet adopted the cluster key
-			// presents, without which no node could ever
-			// join once a key stands. The dialing side
+			// One further form is admitted: the pre-key
+			// form, an ephemeral ML-DSA-65 identity, under
+			// the quote checks and the measurement policy
+			// below — the form a node that has not yet
+			// adopted the cluster key presents, without
+			// which no node could ever join once a key
+			// stands. The accepting side admits it; the
+			// dialing side admits it only on the cluster
+			// transport's verifier (AdmitPreKeyPeer),
+			// whose dials are how replication reaches the
+			// joining member. A client's dialing side
 			// admits nothing but the expected key.
-			admitted := role == roleServer &&
+			admitted := (role == roleServer || v.AdmitPreKeyPeer) &&
 				isMLDSA65IdentityKey(leaf) &&
 				leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) == nil
 			if !admitted {

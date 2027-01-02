@@ -1152,7 +1152,7 @@ func Setup(ctx context.Context, p Params) (*Boot, error) {
 		}
 		return ratls.TCBPolicy{}, false
 	}
-	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, CertExpectation: b.certExpectation, Collateral: collateral, Policy: policyFn, Now: clk.Now, OnServed: b.noteServed}
+	b.Verifier = &ratls.Verifier{AnchorHook: anchorHook, ExpectedConfigID: b.ConfigID, CertExpectation: b.certExpectation, Collateral: collateral, Policy: policyFn, Now: clk.Now, OnServed: b.noteServed, AdmitPreKeyPeer: true}
 	b.Classifier = registry.NewNodeClassifier(id.Measurement, b.Holder)
 
 	period := p.RefreshPeriod
