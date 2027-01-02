@@ -29,6 +29,15 @@ import (
 //     wall-clock window it tries to join the other list
 //     entries. A cluster that already exists (or forms in the
 //     meantime) answers, and formation is done.
+//   - During the follow phase the node also exchanges
+//     announcements, one round after each follow round, and
+//     judges them at once (DecideFormationEarly): a
+//     bootstrapped announcement preempts, and when the
+//     announcers present form a majority of the adopted
+//     list the node settles immediately on the same verdict
+//     the announce phase computes. A minority never settles
+//     early; the follow deadline remains the fallback for
+//     when even a majority cannot assemble.
 //   - If no join succeeded in the window, the node enters the
 //     announce phase: over a short window it exchanges
 //     formation announcements with the other entries over the
@@ -226,6 +235,73 @@ func DecideFormation(self Announcement, seen []Announcement) FormationDecision {
 		return FormationDecision{Action: ActionBootstrap, Winner: self}
 	}
 	return FormationDecision{Action: ActionJoinWinner, Winner: winner}
+}
+
+// MajorityThreshold returns how many of the configured
+// list's entries must be present (this node included) for
+// the present set to form a majority of the list:
+// listSize/2 + 1. For an even count that is half plus one;
+// for an odd count it is the natural majority (user
+// definition, 2027-01-02).
+func MajorityThreshold(listSize int) int {
+	return listSize/2 + 1
+}
+
+// DecideFormationEarly is the follow phase's early
+// settlement judgement: it reports whether formation may
+// settle now, before the follow deadline, and if so the
+// verdict, computed by DecideFormation over the same
+// inputs the announce phase uses. Two grounds settle
+// early:
+//
+//   - An existing cluster announced itself: a
+//     bootstrapped announcement is in seen. That preempts
+//     at any presence, majority or not, exactly as it
+//     outranks every candidacy inside DecideFormation.
+//   - The announcers present form a majority of the
+//     adopted list: presence is counted by advertised
+//     address against the list, the distinct list
+//     addresses covered by this node's own address and
+//     the seen announcements' addresses, and the count
+//     reaches MajorityThreshold(len(list)). An
+//     announcement whose address is not in the list adds
+//     nothing to the count (the majority is of the list)
+//     but still feeds the verdict, whose inputs remain
+//     announcements, not list positions. A list that does
+//     not name this node's own address gives it no
+//     presence credit.
+//
+// Below a majority, with no bootstrapped announcement,
+// the judgement is not-ok and nothing settles: a minority
+// never settles before the deadline. The safety basis is
+// majority intersection: two majorities of one list share
+// at least one entry, so two nodes cannot settle early on
+// disjoint present sets, and every early settler computes
+// the same verdict over announcements that include the
+// shared entries.
+func DecideFormationEarly(self Announcement, seen []Announcement, list []string) (FormationDecision, bool) {
+	for _, a := range seen {
+		if a.Bootstrapped && a.ID != self.ID {
+			return DecideFormation(self, seen), true
+		}
+	}
+	inList := make(map[string]bool, len(list))
+	for _, addr := range list {
+		inList[addr] = true
+	}
+	present := make(map[string]bool, len(list))
+	if inList[self.Addr] {
+		present[self.Addr] = true
+	}
+	for _, a := range seen {
+		if inList[a.Addr] {
+			present[a.Addr] = true
+		}
+	}
+	if len(present) < MajorityThreshold(len(list)) {
+		return FormationDecision{}, false
+	}
+	return DecideFormation(self, seen), true
 }
 
 // YieldDecision is the verdict when a node that bootstrapped

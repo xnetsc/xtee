@@ -1052,8 +1052,11 @@ func nodeListNamesPeers(list []string, ownAddr string) bool {
 // for a fresh node facing a non-empty contract list, and
 // reports whether formation settled through it. One cycle is:
 // follow (join attempts against every list address inside the
-// follow deadline), then the announce window and its verdict
-// (ratlsboot.DecideFormation). A cycle that cannot settle --
+// follow deadline, with announcement rounds interleaved and
+// the majority judgement applied after each, see
+// followJoinCluster), then the announce window and its verdict
+// (ratlsboot.DecideFormation), which is the fallback when no
+// early verdict fired. A cycle that cannot settle --
 // the announced winner never appears within its join budget
 // -- is followed by another cycle; the formation write gate
 // stays closed throughout, so an unsettled node serves no
@@ -1067,7 +1070,7 @@ func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, 
 		// Follow: any cluster that already exists, including
 		// one a fellow fresh node is in the middle of
 		// forming, answers a join inside the deadline.
-		if followJoinCluster(ctx, cfg, client, str, credStr, addrs) {
+		if followJoinCluster(ctx, cfg, client, str, httpServ, credStr, addrs) {
 			log.Printf("RA-TLS formation: joined an existing cluster during the follow phase")
 			return true
 		}
@@ -1083,29 +1086,45 @@ func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, 
 			return false
 		}
 		d := ratlsboot.DecideFormation(formationAnn.Own(), seen)
-		switch d.Action {
-		case ratlsboot.ActionJoinExisting:
-			log.Printf("RA-TLS formation: peer address %s, peer node ID %s, peer measurement %s announced an existing cluster; joining it (own node ID %s, own measurement %x)", d.Winner.Addr, d.Winner.ID, peerMeasurementText(d.Winner.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
-			if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
-				return true
-			}
-		case ratlsboot.ActionJoinWinner:
-			log.Printf("RA-TLS formation: peer address %s, peer node ID %s, peer measurement %s is the smallest announcer; joining it (own node ID %s, own measurement %x)", d.Winner.Addr, d.Winner.ID, peerMeasurementText(d.Winner.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
-			if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
-				return true
-			}
-		case ratlsboot.ActionBootstrap:
-			log.Printf("RA-TLS formation: this node (own node ID %s, own measurement %x) is the smallest announcer; bootstrapping a new cluster", cfg.NodeID, ratlsBoot.Identity().Measurement)
-			formationAnn.SetBootstrapped()
-			formationAnn.AnnounceNow(ctx, addrs)
-			if err := createCluster(ctx, cfg, false, client, str, httpServ, credStr); err != nil {
-				log.Fatalf("clustering failure: %s", err.Error())
-			}
-			go singletonAnnounceLoop(ctx, str, addrs)
+		if actOnFormationDecision(ctx, cfg, client, str, httpServ, credStr, addrs, d) {
 			return true
 		}
 		log.Printf("RA-TLS formation: the announce phase did not settle formation; cycling back to the follow phase")
 	}
+}
+
+// actOnFormationDecision carries out a formation verdict:
+// it joins the winner or the existing cluster the verdict
+// names, or bootstraps when this node is the winner. It is
+// the one acting code path for both verdict sources, the
+// announce phase's (ratlsboot.DecideFormation) and the
+// follow phase's early judgement
+// (ratlsboot.DecideFormationEarly). It reports whether
+// formation settled.
+func actOnFormationDecision(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+	httpServ *httpd.Service, credStr *auth.CredentialsStore, addrs []string, d ratlsboot.FormationDecision) bool {
+	switch d.Action {
+	case ratlsboot.ActionJoinExisting:
+		log.Printf("RA-TLS formation: peer address %s, peer node ID %s, peer measurement %s announced an existing cluster; joining it (own node ID %s, own measurement %x)", d.Winner.Addr, d.Winner.ID, peerMeasurementText(d.Winner.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
+		if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
+			return true
+		}
+	case ratlsboot.ActionJoinWinner:
+		log.Printf("RA-TLS formation: peer address %s, peer node ID %s, peer measurement %s is the smallest announcer; joining it (own node ID %s, own measurement %x)", d.Winner.Addr, d.Winner.ID, peerMeasurementText(d.Winner.Addr), cfg.NodeID, ratlsBoot.Identity().Measurement)
+		if joinClusterTarget(ctx, cfg, client, str, credStr, d.Winner.Addr) {
+			return true
+		}
+	case ratlsboot.ActionBootstrap:
+		log.Printf("RA-TLS formation: this node (own node ID %s, own measurement %x) is the smallest announcer; bootstrapping a new cluster", cfg.NodeID, ratlsBoot.Identity().Measurement)
+		formationAnn.SetBootstrapped()
+		formationAnn.AnnounceNow(ctx, addrs)
+		if err := createCluster(ctx, cfg, false, client, str, httpServ, credStr); err != nil {
+			log.Fatalf("clustering failure: %s", err.Error())
+		}
+		go singletonAnnounceLoop(ctx, str, addrs)
+		return true
+	}
+	return false
 }
 
 // followJoinCluster is the follow phase: it tries to join an
@@ -1115,12 +1134,20 @@ func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, 
 // (followJoinRound): each round issues every address's join
 // at once, each dial capped at the time remaining, no round
 // starts after the deadline, and the retry sleep is
-// truncated at the deadline. It reports whether the node
-// joined; a peer with no leader yet (a fellow fresh node
+// truncated at the deadline. After each failed round it also
+// exchanges one round of announcements and judges the
+// accumulated table at once (ratlsboot.DecideFormationEarly):
+// a bootstrapped announcement preempts, and when the
+// announcers present form a majority of the adopted list the
+// node settles on that verdict without waiting out the
+// deadline. A minority never settles early, so when no early
+// verdict fires the phase simply runs to the deadline as
+// before. It reports whether the node joined or otherwise
+// settled; a peer with no leader yet (a fellow fresh node
 // still forming) refuses the join, so a fully fresh
 // deployment never produces a false success here.
 func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
-	credStr *auth.CredentialsStore, addrs []string) bool {
+	httpServ *httpd.Service, credStr *auth.CredentialsStore, addrs []string) bool {
 	deadline := time.Now().Add(formationFollowDeadline)
 	for {
 		remaining := time.Until(deadline)
@@ -1144,6 +1171,22 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 		}
 		if ctx.Err() != nil {
 			return false
+		}
+		// Early settlement: one announcement round, then the
+		// judgement over the accumulated table. AnnounceNow
+		// is one AnnounceOnce round carrying this node's
+		// current announcement; the table also holds every
+		// announcement accepted on the Serve side since the
+		// phase began.
+		formationAnn.AnnounceNow(ctx, addrs)
+		if ctx.Err() != nil {
+			return false
+		}
+		if d, ok := ratlsboot.DecideFormationEarly(formationAnn.Own(), formationAnn.Seen(), addrs); ok {
+			if actOnFormationDecision(ctx, cfg, client, str, httpServ, credStr, addrs, d) {
+				return true
+			}
+			log.Printf("RA-TLS formation: the early verdict did not settle formation; continuing the follow phase (own node ID %s, own measurement %x)", cfg.NodeID, ratlsBoot.Identity().Measurement)
 		}
 		// Sleep between rounds, never past the deadline.
 		sleep := formationFollowInterval

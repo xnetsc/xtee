@@ -127,6 +127,170 @@ func TestDecideFormation(t *testing.T) {
 	}
 }
 
+func TestMajorityThreshold(t *testing.T) {
+	// The user's definition: an even count takes half plus
+	// one, an odd count its natural majority; one formula,
+	// listSize/2 + 1, gives both.
+	want := map[int]int{1: 1, 2: 2, 3: 2, 4: 3, 5: 3, 6: 4}
+	for n, w := range want {
+		if got := MajorityThreshold(n); got != w {
+			t.Fatalf("MajorityThreshold(%d) = %d, want %d", n, got, w)
+		}
+	}
+}
+
+func TestDecideFormationEarly(t *testing.T) {
+	list2 := []string{"db1:4002", "db2:4002"}
+	list3 := []string{"db1:4002", "db2:4002", "db3:4002"}
+	list4 := []string{"db1:4002", "db2:4002", "db3:4002", "db4:4002"}
+	tests := []struct {
+		name       string
+		self       Announcement
+		seen       []Announcement
+		list       []string
+		wantOK     bool
+		wantAction FormationAction
+		wantWinner string
+	}{
+		{
+			name:       "two of two is a majority: settle at once",
+			self:       ann("db2", false),
+			seen:       []Announcement{ann("db1", false)},
+			list:       list2,
+			wantOK:     true,
+			wantAction: ActionJoinWinner,
+			wantWinner: "db1",
+		},
+		{
+			name:   "one of two is a minority: never settle early",
+			self:   ann("db2", false),
+			seen:   nil,
+			list:   list2,
+			wantOK: false,
+		},
+		{
+			name:       "two of three is a majority: settle at once",
+			self:       ann("db3", false),
+			seen:       []Announcement{ann("db1", false)},
+			list:       list3,
+			wantOK:     true,
+			wantAction: ActionJoinWinner,
+			wantWinner: "db1",
+		},
+		{
+			name:       "majority with self smallest: bootstrap",
+			self:       ann("db2", false),
+			seen:       []Announcement{ann("db3", false)},
+			list:       list3,
+			wantOK:     true,
+			wantAction: ActionBootstrap,
+			wantWinner: "db2",
+		},
+		{
+			name:   "one of three is a minority: never settle early",
+			self:   ann("db1", false),
+			seen:   nil,
+			list:   list3,
+			wantOK: false,
+		},
+		{
+			name:       "three of four is a majority: settle at once",
+			self:       ann("db4", false),
+			seen:       []Announcement{ann("db1", false), ann("db2", false)},
+			list:       list4,
+			wantOK:     true,
+			wantAction: ActionJoinWinner,
+			wantWinner: "db1",
+		},
+		{
+			name:   "two of four is a minority even when the present set outranks self",
+			self:   ann("db4", false),
+			seen:   []Announcement{ann("db1", false)},
+			list:   list4,
+			wantOK: false,
+		},
+		{
+			name:   "an off-list announcement does not advance the count",
+			self:   ann("db2", false),
+			seen:   []Announcement{{ID: "db0", Addr: "zz9:4002"}},
+			list:   list2,
+			wantOK: false,
+		},
+		{
+			name:       "duplicate addresses count once",
+			self:       ann("db3", false),
+			seen:       []Announcement{ann("db1", false), {ID: "db1b", Addr: "db1:4002"}},
+			list:       list3,
+			wantOK:     true,
+			wantAction: ActionJoinWinner,
+			wantWinner: "db1",
+		},
+		{
+			name:   "a node the list does not name earns no presence credit",
+			self:   Announcement{ID: "db9", Addr: "db9:4002"},
+			seen:   []Announcement{ann("db1", false)},
+			list:   list2,
+			wantOK: false,
+		},
+		{
+			name:       "a bootstrapped announcement preempts below a majority",
+			self:       ann("db4", false),
+			seen:       []Announcement{ann("db9", true)},
+			list:       list4,
+			wantOK:     true,
+			wantAction: ActionJoinExisting,
+			wantWinner: "db9",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := DecideFormationEarly(tc.self, tc.seen, tc.list)
+			if ok != tc.wantOK {
+				t.Fatalf("DecideFormationEarly(%s, %v, %v) ok = %v, want %v",
+					tc.self.ID, tc.seen, tc.list, ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if got.Action != tc.wantAction || got.Winner.ID != tc.wantWinner {
+				t.Fatalf("DecideFormationEarly(%s, %v, %v) = (%d, %s), want (%d, %s)",
+					tc.self.ID, tc.seen, tc.list, got.Action, got.Winner.ID, tc.wantAction, tc.wantWinner)
+			}
+		})
+	}
+}
+
+func TestDecideFormationEarlySameWinnerFromEverySeat(t *testing.T) {
+	// Every node holding the same majority computes the same
+	// winner: the verdict run from each member's own seat
+	// over the same announcements names db1, as bootstrap
+	// from db1's seat and as the join target from the rest.
+	list := []string{"db1:4002", "db2:4002", "db3:4002"}
+	all := []Announcement{ann("db1", false), ann("db2", false), ann("db3", false)}
+	for _, self := range all {
+		var seen []Announcement
+		for _, a := range all {
+			if a.ID != self.ID {
+				seen = append(seen, a)
+			}
+		}
+		got, ok := DecideFormationEarly(self, seen, list)
+		if !ok {
+			t.Fatalf("seat %s: no early verdict over a full majority", self.ID)
+		}
+		if got.Winner.ID != "db1" {
+			t.Fatalf("seat %s: winner = %s, want db1", self.ID, got.Winner.ID)
+		}
+		wantAction := ActionJoinWinner
+		if self.ID == "db1" {
+			wantAction = ActionBootstrap
+		}
+		if got.Action != wantAction {
+			t.Fatalf("seat %s: action = %d, want %d", self.ID, got.Action, wantAction)
+		}
+	}
+}
+
 func TestDecideYield(t *testing.T) {
 	tests := []struct {
 		name      string
