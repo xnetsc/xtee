@@ -27,16 +27,17 @@ import (
 // The contract is the sole authority for both halves (user
 // rulings, 2027-01-02): the key is the one the issuer's
 // JWKS names — the same public key the contract-side
-// registration stands behind — and the recorded bundle is
-// read from the contract's ratls.config.oidcIssuerCert
-// entry through the client's own registry channel. The app
-// pre-trusts no CA root and holds no information of its
-// own: everything this builder returns is a cache of the
-// contract's record and of the issuer's published key,
-// refreshed on the cache's TTL like the fingerprint set
-// beside it (see FingerprintCache), and verification
-// correctness never depends on the cache beyond what the
-// registry read channel itself guarantees.
+// registration stands behind — and the recorded
+// information set is read from the contract's
+// ratls.config.oidcIssuerCert entry through the client's
+// own registry channel. The app pre-trusts no CA root and
+// holds no information of its own: everything this builder
+// returns is a cache of the contract's record and of the
+// issuer's published key, refreshed on the cache's TTL
+// like the fingerprint set beside it (see
+// FingerprintCache), and verification correctness never
+// depends on the cache beyond what the registry read
+// channel itself guarantees.
 
 // JWKSSource fetches the issuer's JWKS document: the bytes
 // the node's issuer serves at its documents endpoint (the
@@ -53,8 +54,7 @@ type CertExpectationCache struct {
 	// interval: the two caches of contract-side state share
 	// one freshness rule.
 	TTL time.Duration
-	// Now supplies the current time for cache expiry and
-	// for the recorded certificate's force judgement. When
+	// Now supplies the current time for cache expiry. When
 	// nil, time.Now is used.
 	Now func() time.Time
 
@@ -69,9 +69,9 @@ type CertExpectationCache struct {
 }
 
 // NewCertExpectationCache creates a cache reading the
-// recorded certificate bundle from reg (when reg is a
-// registry.OIDCIssuerCertSource) and the cluster's signing
-// key from jwks.
+// recorded certificate information set from reg (when reg
+// is a registry.OIDCIssuerCertSource) and the cluster's
+// signing key from jwks.
 func NewCertExpectationCache(reg registry.Registry, jwks JWKSSource) *CertExpectationCache {
 	return &CertExpectationCache{reg: reg, jwks: jwks}
 }
@@ -99,7 +99,7 @@ func (c *CertExpectationCache) ttl() time.Duration {
 // certificates against beyond attestation, and says so
 // rather than judging against an empty key. A build
 // failure (a registry read error, a malformed JWKS, a
-// malformed recorded bundle) is an error, never a silent
+// malformed recorded information set) is an error, never a silent
 // absence: the consumer hears that its trust anchor could
 // not be read.
 func (c *CertExpectationCache) Expectation(ctx context.Context) (ratls.CertExpectation, bool, error) {
@@ -128,15 +128,16 @@ func (c *CertExpectationCache) fetchLocked(ctx context.Context) error {
 		c.exp.PublicKey = key
 		c.has = true
 		if src, ok := c.reg.(registry.OIDCIssuerCertSource); ok {
-			certs, present, err := src.OIDCIssuerCert(ctx)
+			set, present, err := src.OIDCIssuerCert(ctx)
 			if err != nil {
 				return fmt.Errorf("fetch the contract's issuer certificate entry for the certificate expectation: %w", err)
 			}
-			if present && len(certs) > 0 && ratls.RecordedCertInForce(certs[0], key, c.now()) {
-				c.exp.Recorded = certs[0]
-				for _, cert := range certs {
-					c.exp.ChainDER = append(c.exp.ChainDER, cert.Raw)
-				}
+			if present {
+				// The set is carried whole, as recorded:
+				// which of its pairs stand in force for
+				// the key is the verifier's judgement,
+				// made at its clock on the same record.
+				c.exp.Pairs = set
 			}
 		}
 	}

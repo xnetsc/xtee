@@ -23,11 +23,11 @@ import (
 )
 
 // certSourceRegistry is a registry whose contract side
-// carries an OIDC issuer certificate entry (or fails to
-// read one), over a memory measurement registry.
+// carries an OIDC issuer certificate information set (or
+// fails to read one), over a memory measurement registry.
 type certSourceRegistry struct {
 	inner   *registry.MemoryRegistry
-	certs   []*x509.Certificate
+	set     map[[32]byte]ratls.IssuerCertPair
 	present bool
 	err     error
 	reads   int
@@ -41,9 +41,29 @@ func (c *certSourceRegistry) UpgradePairs(ctx context.Context) (map[[32]byte][32
 	return c.inner.UpgradePairs(ctx)
 }
 
-func (c *certSourceRegistry) OIDCIssuerCert(context.Context) ([]*x509.Certificate, bool, error) {
+func (c *certSourceRegistry) OIDCIssuerCert(context.Context) (map[[32]byte]ratls.IssuerCertPair, bool, error) {
 	c.reads++
-	return c.certs, c.present, c.err
+	return c.set, c.present, c.err
+}
+
+func mustPKIX(t *testing.T, pub any) []byte {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}
+
+// pairSetOf builds the record set a bundle stands for:
+// the one pair its information forms.
+func pairSetOf(t *testing.T, certs ...*x509.Certificate) map[[32]byte]ratls.IssuerCertPair {
+	t.Helper()
+	pair, err := ratls.IssuerCertInfoFromBundle(certs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[[32]byte]ratls.IssuerCertPair{pair.Cert.Fingerprint: pair}
 }
 
 func ecJWKS(t *testing.T, pub *ecdsa.PublicKey) []byte {
@@ -96,11 +116,14 @@ func issueCertFor(t *testing.T, pub any, notBefore, notAfter time.Time) *x509.Ce
 }
 
 // TestCertExpectationCacheStates pins T7 of round
-// 39:214x's test matrix: the builder's states over the
-// contract read channel — recorded bundle present and in
-// force, absent, expired, issued for another key — plus
-// the JWKS key families, the no-key state, the failure
-// forms, and the cache's TTL behaviour.
+// 39:214x's test matrix in the corrected shape of the
+// round's Item 9: the builder's states over the contract
+// read channel — the record set carried whole, as
+// recorded (which of its pairs stand in force for the key
+// is the verifier's judgement on the same record, pinned
+// in internal/ratls), the absent entry, the no-key state,
+// the failure forms, and the cache's TTL behaviour — plus
+// the JWKS key families below.
 func TestCertExpectationCacheStates(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
@@ -113,16 +136,23 @@ func TestCertExpectationCacheStates(t *testing.T) {
 	mem := &registry.MemoryRegistry{}
 	recorded := issueCertFor(t, key.Public(), now.Add(-time.Hour), now.Add(24*time.Hour))
 
-	// Recorded and in force: the certified expectation.
-	reg := &certSourceRegistry{inner: mem, certs: []*x509.Certificate{recorded}, present: true}
+	// Recorded: the expectation carries the pair under
+	// the recorded certificate's fingerprint, with the
+	// JWKS key.
+	reg := &certSourceRegistry{inner: mem, set: pairSetOf(t, recorded), present: true}
 	cache := appclient.NewCertExpectationCache(reg, source)
 	cache.Now = func() time.Time { return now }
 	exp, has, err := cache.Expectation(ctx)
 	if err != nil || !has {
 		t.Fatalf("expectation: has=%v err=%v", has, err)
 	}
-	if exp.Recorded == nil || !exp.Recorded.Equal(recorded) || len(exp.ChainDER) != 1 || !bytes.Equal(exp.ChainDER[0], recorded.Raw) {
-		t.Fatal("the certified expectation does not carry the recorded bundle")
+	fp := ratls.CertificateFingerprint(recorded)
+	pair, ok := exp.Pairs[fp]
+	if !ok || len(exp.Pairs) != 1 {
+		t.Fatalf("the expectation carries %d pairs, want the recorded one", len(exp.Pairs))
+	}
+	if pair.Cert.Fingerprint != fp || !bytes.Equal(pair.Cert.PublicKeyDER, mustPKIX(t, key.Public())) {
+		t.Fatal("the carried pair is not the recorded certificate's information")
 	}
 	thumb, err := ratls.KeyThumbprintOf(exp.PublicKey)
 	if err != nil {
@@ -149,32 +179,42 @@ func TestCertExpectationCacheStates(t *testing.T) {
 	cache2 := appclient.NewCertExpectationCache(reg2, source)
 	cache2.Now = func() time.Time { return now }
 	exp, has, err = cache2.Expectation(ctx)
-	if err != nil || !has || exp.Recorded != nil || len(exp.ChainDER) != 0 {
+	if err != nil || !has || len(exp.Pairs) != 0 {
 		t.Fatalf("absent entry: exp=%+v has=%v err=%v", exp, has, err)
 	}
 
-	// Expired record: dropped to the un-certified state.
+	// An expired record is carried as recorded: the
+	// builder caches the contract's record, and the
+	// pair's force is judged by the verifier, not here.
 	expired := issueCertFor(t, key.Public(), now.Add(-48*time.Hour), now.Add(-time.Hour))
-	reg3 := &certSourceRegistry{inner: mem, certs: []*x509.Certificate{expired}, present: true}
+	reg3 := &certSourceRegistry{inner: mem, set: pairSetOf(t, expired), present: true}
 	cache3 := appclient.NewCertExpectationCache(reg3, source)
 	cache3.Now = func() time.Time { return now }
 	exp, has, err = cache3.Expectation(ctx)
-	if err != nil || !has || exp.Recorded != nil {
-		t.Fatalf("expired record: exp.Recorded=%v has=%v err=%v", exp.Recorded, has, err)
+	if err != nil || !has {
+		t.Fatalf("expired record: has=%v err=%v", has, err)
+	}
+	if _, ok := exp.Pairs[ratls.CertificateFingerprint(expired)]; !ok {
+		t.Fatal("the expired record's pair was not carried")
 	}
 
-	// Record issued for another key: dropped the same way.
+	// A record issued for another key is carried the same
+	// way, under its own certificate's fingerprint.
 	otherKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	foreign := issueCertFor(t, otherKey.Public(), now.Add(-time.Hour), now.Add(24*time.Hour))
-	reg4 := &certSourceRegistry{inner: mem, certs: []*x509.Certificate{foreign}, present: true}
+	reg4 := &certSourceRegistry{inner: mem, set: pairSetOf(t, foreign), present: true}
 	cache4 := appclient.NewCertExpectationCache(reg4, source)
 	cache4.Now = func() time.Time { return now }
 	exp, has, err = cache4.Expectation(ctx)
-	if err != nil || !has || exp.Recorded != nil {
-		t.Fatalf("foreign record: exp.Recorded=%v has=%v err=%v", exp.Recorded, has, err)
+	if err != nil || !has {
+		t.Fatalf("foreign record: has=%v err=%v", has, err)
+	}
+	fpair, ok := exp.Pairs[ratls.CertificateFingerprint(foreign)]
+	if !ok || !bytes.Equal(fpair.Cert.PublicKeyDER, mustPKIX(t, otherKey.Public())) {
+		t.Fatal("the foreign record's pair was not carried as recorded")
 	}
 
 	// A registry read failure is an error, not an absence.
