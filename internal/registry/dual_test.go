@@ -186,6 +186,8 @@ func TestParseEndpoints(t *testing.T) {
 	}{
 		{"", nil},
 		{"http://a:8545", []string{"http://a:8545"}},
+		{"http://a:8545,http://b:8545", []string{"http://a:8545", "http://b:8545"}},
+		{"http://a:8545, http://b:8545", []string{"http://a:8545", "http://b:8545"}},
 		{`["http://a:8545","http://b:8545"]`, []string{"http://a:8545", "http://b:8545"}},
 		{`[ "http://a:8545" , "http://a:8545" ]`, []string{"http://a:8545"}},
 		{`[]`, nil},

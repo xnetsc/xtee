@@ -11,17 +11,23 @@ import (
 // the contract's own ratls.config.rpc entry), names the
 // endpoint set contract reads are served through. The value
 // is one endpoint written as its bare URL, exactly as it has
-// always been, or several endpoints written as a JSON array
-// of URL strings — the same list encoding the channel's node
-// list and NTP server entries already use (ParseNodeList,
-// ParseNTPServers). There is no other configuration surface:
-// the set multiplies in the place the single address has
-// always lived.
+// always been, or several endpoints written comma-separated.
+// The comma form is the one list form that travels every
+// transport the value already travels unchanged: an .env
+// line, the manifest's quoted strings (the manifest template
+// substitutes the value inside TOML string literals, where a
+// JSON array's quotes would corrupt it), and the contract
+// entry's bytes. A value that opens with '[' is also read as
+// a JSON array of endpoint strings, the encoding the
+// channel's contract-carried list entries (the node list, the
+// NTP servers) already use, so a contract may carry the set
+// in that form. There is no other configuration surface: the
+// set multiplies in the place the single address has always
+// lived. An endpoint is written without a comma in it: the
+// comma is the separator.
 
 // parseEndpoints parses an endpoint value into its endpoint
-// set. An empty value parses to no endpoints. A value that
-// opens with '[' must be a JSON array of endpoint strings;
-// anything else is the bare single endpoint. Duplicate
+// set. An empty value parses to no endpoints. Duplicate
 // endpoints collapse, keeping the first occurrence's place:
 // an endpoint listed twice is one endpoint, and drawing it
 // twice is not a pair.
@@ -30,12 +36,13 @@ func parseEndpoints(raw string) ([]string, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	if !strings.HasPrefix(raw, "[") {
-		return []string{raw}, nil
-	}
 	var list []string
-	if err := json.Unmarshal([]byte(raw), &list); err != nil {
-		return nil, fmt.Errorf("RPC endpoint list is not a JSON array of endpoint strings: %w", err)
+	if strings.HasPrefix(raw, "[") {
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			return nil, fmt.Errorf("RPC endpoint list is not a JSON array of endpoint strings: %w", err)
+		}
+	} else {
+		list = strings.Split(raw, ",")
 	}
 	out := make([]string, 0, len(list))
 	seen := make(map[string]bool, len(list))
@@ -53,21 +60,11 @@ func parseEndpoints(raw string) ([]string, error) {
 // encodeEndpoints renders an endpoint set in the value form:
 // no endpoints render empty, one endpoint renders as its bare
 // URL (the form a single-endpoint configuration has always
-// carried), and several render as the JSON array. Two sets
-// with the same endpoints in the same order encode
-// identically, so encoded values compare directly.
+// carried), and several render comma-separated. Two sets with
+// the same endpoints in the same order encode identically, so
+// encoded values compare directly.
 func encodeEndpoints(endpoints []string) string {
-	switch len(endpoints) {
-	case 0:
-		return ""
-	case 1:
-		return endpoints[0]
-	}
-	b, err := json.Marshal(endpoints)
-	if err != nil {
-		return ""
-	}
-	return string(b)
+	return strings.Join(endpoints, ",")
 }
 
 // endpointsText renders an endpoint set for the log: each
