@@ -3078,8 +3078,9 @@ sgx.allowed_files = [
   # and replace its public issuer documents under the
   # /publish mount and read the certificate the operator
   # places there, none of which is integrity-protected, by
-  # the area's design (see above).
-  "file:/publish/",
+  # the area's design (see above). The entry names the
+  # area's host directory, as the /qcnl entry names its.
+  "file:/config-publish/",
 {% if env.get('DIRECT') != '1' %}
   # The PCCS control channel: the node must be able to create
   # and replace the request file (and read the entrypoint's

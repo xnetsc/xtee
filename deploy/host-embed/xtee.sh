@@ -2880,7 +2880,7 @@ sgx.allowed_files = [
   # host program creates and replaces the public issuer
   # documents under the /publish mount and reads the
   # placed certificate there.
-  "file:/publish/",
+  "file:/config-publish/",
 {% if env.get('DIRECT') == '1' %}
   # In direct mode the LibOS applies these lists too: without
   # the entry below the host program can neither create its
