@@ -35063,8 +35063,8 @@ var NoblePQ = (() => {
 //     negotiation key) before using the session;
 //   - the session key is PBKDF2-HMAC-SHA256 over the combined
 //     shared secret (the ML-KEM shared secret followed by the
-//     X25519 shared secret), the session id as the salt, one
-//     iteration, and later traffic is
+//     X25519 shared secret), the session id as the salt,
+//     1,600,000 iterations, and later traffic is
 //     AES-256-GCM envelopes under that key, each bound to its
 //     sequence number, method and target. A request may instead
 //     declare the streaming envelope (internal/appgw stream.go):
@@ -35520,9 +35520,13 @@ function parseRedirectFragment(hash) {
 // /auth: the session key derivation
 // (internal/appgw.DeriveSessionKey): PBKDF2-HMAC-SHA256 over
 // the negotiated shared secret, the session id as the salt,
-// one iteration, 32 bytes out. The negotiated secret is never
-// itself the session key; this derivation is what makes it
-// one, bound to this session alone.
+// SESSION_KEY_ITERATIONS iterations, 32 bytes out. The count
+// is the derivation's deliberate cost (on the order of 500
+// milliseconds on the node) and is part of the derivation
+// itself: any other count produces a different key, and the
+// gateway opens nothing sealed under it. The negotiated
+// secret is never itself the session key; this derivation is
+// what makes it one, bound to this session alone.
 
 function hmacSha256(key, msg) {
   var blockSize = 64;
@@ -35539,14 +35543,32 @@ function hmacSha256(key, msg) {
   return NP.sha256(outer);
 }
 
+// SESSION_KEY_ITERATIONS mirrors SessionKeyIterations in
+// internal/appgw/session.go. It is a protocol constant, not a
+// tuning knob: the two sides of a session must run the same
+// count or they hold different keys.
+var SESSION_KEY_ITERATIONS = 1600000;
+
 function deriveSessionKey(sharedSecret, sessionId) {
-  // PBKDF2 with one iteration and a 32-byte output is a single
-  // block: HMAC(password, salt || INT32_BE(1)).
+  // PBKDF2-HMAC-SHA256 with a 32-byte output is a single
+  // block: the first round is HMAC(password, salt ||
+  // INT32_BE(1)), each following round is HMAC(password, the
+  // previous round's output), and the block is the XOR of all
+  // SESSION_KEY_ITERATIONS rounds. The loop runs at JavaScript
+  // speed here, so on this page the derivation takes seconds
+  // where the node takes its designed half second; the count
+  // is the same.
   var salt = utf8(sessionId);
   var msg = new Uint8Array(salt.length + 4);
   msg.set(salt);
   msg[salt.length + 3] = 1;
-  return hmacSha256(sharedSecret, msg);
+  var u = hmacSha256(sharedSecret, msg);
+  var out = new Uint8Array(u);
+  for (var i = 1; i < SESSION_KEY_ITERATIONS; i++) {
+    u = hmacSha256(sharedSecret, u);
+    for (var j = 0; j < out.length; j++) out[j] ^= u[j];
+  }
+  return out;
 }
 
 // ----------------------------------------------------------------
