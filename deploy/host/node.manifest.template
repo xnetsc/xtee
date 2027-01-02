@@ -206,12 +206,14 @@ fs.mounts = [
   # the issuer publish area carries only public artifacts
   # (the JWKS, the discovery and registration documents, the
   # CSR) and the one file the operator places back, the
-  # CA-issued certificate: it is a plain mount in every mode,
-  # backed by a directory inside the configuration cache
-  # area, so the operator can pick the outputs up and place
-  # the certificate on the host. The configuration cache
-  # beside it keeps the encrypted form above.
-  { path = "/config/oidc-publish", uri = "file:/config/oidc-publish" },
+  # CA-issued certificate: it is a plain mount in every mode
+  # at its own host area, a runtime-exchanged directory of
+  # the /qcnl class (the manifest check names it beside
+  # that channel), so the operator can pick the outputs up
+  # and place the certificate on the host. The
+  # configuration cache beside it keeps the encrypted
+  # form above.
+  { path = "/config/oidc-publish", uri = "file:/config-publish" },
 {{ resolv_conf_mount }}
 {% if env.get('DIRECT') != '1' %}
   { path = "/qcnl", uri = "file:/qcnl" },

@@ -74,6 +74,7 @@
 #   (/etc/xtee), STATE_DIR
 #   (/var/lib/xtee), APP_DIR (/app), DATA_DIR
 #   (/data), CA_DIR (/ca), CACHE_DIR (/config),
+#   PUBLISH_DIR (/config-publish),
 #   SIGN_KEY ($CONFIG_DIR/enclave-key.pem)
 #   GRAMINE_TAG (default: the asset pinned below),
 #   GRAMINE_RELEASE_REPO (xnetsc/xtee), GRAMINE_ASSET_BASE
@@ -105,6 +106,7 @@ APP_DIR=${APP_DIR:-/app}
 DATA_DIR=${DATA_DIR:-/data}
 CA_DIR=${CA_DIR:-/ca}
 CACHE_DIR=${CACHE_DIR:-/config}
+PUBLISH_DIR=${PUBLISH_DIR:-/config-publish}
 SIGN_KEY=${SIGN_KEY:-$CONFIG_DIR/enclave-key.pem}
 PATH_LINK=/usr/local/bin/xtee
 START_LINK=/usr/local/bin/xtee-start
@@ -2852,6 +2854,11 @@ fs.mounts = [
   { type = "encrypted", path = "/data", uri = "file:/data", key_name = "_sgx_mrenclave" },
   { type = "encrypted", path = "/config", uri = "file:/config", key_name = "_sgx_mrenclave" },
 {% endif %}
+  # the issuer publish area carries only public artifacts
+  # and the operator-placed certificate: a plain mount in
+  # every mode at its own host area, as in the node
+  # manifest.
+  { path = "/config/oidc-publish", uri = "file:/config-publish" },
 ]
 
 sgx.trusted_files = [
@@ -3105,7 +3112,13 @@ write_gen_trusted() {
 # directory entry in the node form are the standing exception
 # the check names in its verdict: the channel's files are
 # created and replaced at run time by design, so no per-file
-# list can name them at prepare time.
+# list can name them at prepare time. The issuer publish
+# area's directory mount is an exception of the same class:
+# its files (the JWKS, the discovery and registration
+# documents, the CSR, and the certificate the operator
+# places back) are created and replaced at run time by
+# design, and every one of them is public, so the area is
+# a plain mount at its own host path.
 #
 # Only the Python standard library is used, so the script runs in
 # the packaging image, which carries python3 for Gramine's own
@@ -3757,9 +3770,10 @@ def check_manifest(args):
     specific existing files, each covered by a mount naming
     that exact file or by an excepted directory mount (the
     payload directory, the enclave-produced data area, the
-    enclave-produced CA area, and the /qcnl control channel
-    the verdict names); no other host directory is mounted
-    whole."""
+    enclave-produced CA area, the /qcnl control channel and
+    the issuer publish area, the two runtime-exchanged
+    areas the verdict names); no other host directory is
+    mounted whole."""
     path = args.check_manifest
     try:
         with open(path) as f:
@@ -3843,6 +3857,9 @@ def check_manifest(args):
         elif inside == "/qcnl":
             permitted.append((inside, host,
                               "the /qcnl control channel"))
+        elif inside == "/config/oidc-publish":
+            permitted.append((inside, host,
+                              "the issuer publish area"))
     for inside, host, mtype in dir_mounts:
         if any(inside == p[0] and host == p[1] for p in permitted):
             continue
@@ -4262,6 +4279,7 @@ seed_prepared APP_DIR "$APP_DIR"
 seed_prepared DATA_DIR "$DATA_DIR"
 seed_prepared CA_DIR "$CA_DIR"
 seed_prepared CACHE_DIR "$CACHE_DIR"
+seed_prepared PUBLISH_DIR "$PUBLISH_DIR"
 seed_prepared SIGN_KEY "$SIGN_KEY"
 seed_prepared CA_BUNDLE /etc/ssl/certs/ca-certificates.crt
 seed_prepared ARCH_LIBDIR /lib/x86_64-linux-gnu
@@ -4276,11 +4294,11 @@ else
   say "the enclave signing key $SIGN_KEY already exists; leaving it untouched"
 fi
 
-mkdir -p "$STATE_DIR" "$DATA_DIR" "$CA_DIR" "$CACHE_DIR"
+mkdir -p "$STATE_DIR" "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$PUBLISH_DIR"
 if [ ! -e "$APP_DIR" ]; then
   mkdir -p "$APP_DIR"
 fi
-say "runtime directories ready: $STATE_DIR, $DATA_DIR, $CA_DIR, $CACHE_DIR, run location $APP_DIR"
+say "runtime directories ready: $STATE_DIR, $DATA_DIR, $CA_DIR, $CACHE_DIR, $PUBLISH_DIR, run location $APP_DIR"
 
 # ---------------------------------------------------------------------------
 # Self-check: name anything that is still missing, in the

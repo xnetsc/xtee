@@ -74,6 +74,7 @@
 #   (/etc/xtee), STATE_DIR
 #   (/var/lib/xtee), APP_DIR (/app), DATA_DIR
 #   (/data), CA_DIR (/ca), CACHE_DIR (/config),
+#   PUBLISH_DIR (/config-publish),
 #   SIGN_KEY ($CONFIG_DIR/enclave-key.pem)
 #   GRAMINE_TAG (default: the asset pinned below),
 #   GRAMINE_RELEASE_REPO (xnetsc/xtee), GRAMINE_ASSET_BASE
@@ -105,6 +106,7 @@ APP_DIR=${APP_DIR:-/app}
 DATA_DIR=${DATA_DIR:-/data}
 CA_DIR=${CA_DIR:-/ca}
 CACHE_DIR=${CACHE_DIR:-/config}
+PUBLISH_DIR=${PUBLISH_DIR:-/config-publish}
 SIGN_KEY=${SIGN_KEY:-$CONFIG_DIR/enclave-key.pem}
 PATH_LINK=/usr/local/bin/xtee
 START_LINK=/usr/local/bin/xtee-start
@@ -453,6 +455,7 @@ seed_prepared APP_DIR "$APP_DIR"
 seed_prepared DATA_DIR "$DATA_DIR"
 seed_prepared CA_DIR "$CA_DIR"
 seed_prepared CACHE_DIR "$CACHE_DIR"
+seed_prepared PUBLISH_DIR "$PUBLISH_DIR"
 seed_prepared SIGN_KEY "$SIGN_KEY"
 seed_prepared CA_BUNDLE /etc/ssl/certs/ca-certificates.crt
 seed_prepared ARCH_LIBDIR /lib/x86_64-linux-gnu
@@ -467,11 +470,11 @@ else
   say "the enclave signing key $SIGN_KEY already exists; leaving it untouched"
 fi
 
-mkdir -p "$STATE_DIR" "$DATA_DIR" "$CA_DIR" "$CACHE_DIR"
+mkdir -p "$STATE_DIR" "$DATA_DIR" "$CA_DIR" "$CACHE_DIR" "$PUBLISH_DIR"
 if [ ! -e "$APP_DIR" ]; then
   mkdir -p "$APP_DIR"
 fi
-say "runtime directories ready: $STATE_DIR, $DATA_DIR, $CA_DIR, $CACHE_DIR, run location $APP_DIR"
+say "runtime directories ready: $STATE_DIR, $DATA_DIR, $CA_DIR, $CACHE_DIR, $PUBLISH_DIR, run location $APP_DIR"
 
 # ---------------------------------------------------------------------------
 # Self-check: name anything that is still missing, in the

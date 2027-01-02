@@ -203,7 +203,13 @@
 # directory entry in the node form are the standing exception
 # the check names in its verdict: the channel's files are
 # created and replaced at run time by design, so no per-file
-# list can name them at prepare time.
+# list can name them at prepare time. The issuer publish
+# area's directory mount is an exception of the same class:
+# its files (the JWKS, the discovery and registration
+# documents, the CSR, and the certificate the operator
+# places back) are created and replaced at run time by
+# design, and every one of them is public, so the area is
+# a plain mount at its own host path.
 #
 # Only the Python standard library is used, so the script runs in
 # the packaging image, which carries python3 for Gramine's own
@@ -855,9 +861,10 @@ def check_manifest(args):
     specific existing files, each covered by a mount naming
     that exact file or by an excepted directory mount (the
     payload directory, the enclave-produced data area, the
-    enclave-produced CA area, and the /qcnl control channel
-    the verdict names); no other host directory is mounted
-    whole."""
+    enclave-produced CA area, the /qcnl control channel and
+    the issuer publish area, the two runtime-exchanged
+    areas the verdict names); no other host directory is
+    mounted whole."""
     path = args.check_manifest
     try:
         with open(path) as f:
@@ -941,6 +948,9 @@ def check_manifest(args):
         elif inside == "/qcnl":
             permitted.append((inside, host,
                               "the /qcnl control channel"))
+        elif inside == "/config/oidc-publish":
+            permitted.append((inside, host,
+                              "the issuer publish area"))
     for inside, host, mtype in dir_mounts:
         if any(inside == p[0] and host == p[1] for p in permitted):
             continue

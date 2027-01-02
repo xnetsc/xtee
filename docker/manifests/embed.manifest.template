@@ -158,9 +158,9 @@ fs.mounts = [
 {% endif %}
   # the issuer publish area carries only public artifacts
   # and the operator-placed certificate: a plain mount in
-  # every mode, backed by a directory inside the
-  # configuration cache area, as in the node manifest.
-  { path = "/config/oidc-publish", uri = "file:/config/oidc-publish" },
+  # every mode at its own host area, as in the node
+  # manifest.
+  { path = "/config/oidc-publish", uri = "file:/config-publish" },
 ]
 
 sgx.trusted_files = [
