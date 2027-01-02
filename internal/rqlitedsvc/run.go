@@ -493,15 +493,22 @@ func Run(ctx context.Context, argv []string) {
 	}
 	// In RA-TLS mode with no explicit join addresses, the
 	// contract node list drives how this node forms its
-	// cluster. The list carries addresses only: which entry is
-	// this node is never decided from it (self-recognition
-	// lives at the announcement layer, by node ID). A node with
-	// existing state rejoins through the whole list: state
-	// wins, as before. A fresh node facing a non-empty list
-	// runs the formation flow (runFormationFlow): it follows
-	// first, then determines the one bootstrapper by logic from
+	// cluster. A node with existing state rejoins through
+	// the whole list: state wins, as before. A fresh node
+	// facing a list that names other nodes runs the
+	// formation flow (runFormationFlow): it follows first,
+	// then determines the one bootstrapper by logic from
 	// the nodes that are actually alive, never from a list
-	// position.
+	// position. A fresh node facing a list that names no
+	// node other than itself has no peer to form with: the
+	// configuration itself settles that, so it falls
+	// through to the direct bootstrap below, the path an
+	// empty list takes. Within the flow and the
+	// announcement layer, which entry is this node is
+	// still never decided from the list (self-recognition
+	// lives at the announcement layer, by node ID); the
+	// branch here reads only whether the list names anyone
+	// else at all.
 	formed := false
 	if cfg.RATLSEnable && cfg.JoinAddrs == "" {
 		if list := ratlsBoot.Nodes(); len(list) > 0 {
@@ -509,6 +516,8 @@ func Run(ctx context.Context, argv []string) {
 			case len(nodes) > 0:
 				cfg.JoinAddrs = strings.Join(list, ",")
 				log.Printf("RA-TLS: using contract node list for join: %s (own node ID %s, own measurement %x)", cfg.JoinAddrs, cfg.NodeID, ratlsBoot.Identity().Measurement)
+			case !nodeListNamesPeers(list, cfg.RaftAdv):
+				log.Printf("RA-TLS: contract node list %v names no node other than this node (%s); no peer to form with, bootstrapping directly", list, cfg.RaftAdv)
 			default:
 				formed = runFormationFlow(mainCtx, cfg, clstrClient, str, httpServ, credStr, list)
 			}
@@ -995,6 +1004,24 @@ const (
 	formationJoinInterval          = 4 * time.Second
 )
 
+// nodeListNamesPeers reports whether the contract node list
+// names any node other than the one whose advertised Raft
+// address is ownAddr. The adopted configuration is the
+// authority on the peer set: a list whose every entry is
+// ownAddr names no peer at all, and a fresh node facing it
+// has nothing to form with. An entry spelled differently
+// from ownAddr is indistinguishable from a peer and counts
+// as one: the failure direction is the formation flow's
+// wait, never a wrong bootstrap.
+func nodeListNamesPeers(list []string, ownAddr string) bool {
+	for _, addr := range list {
+		if addr != ownAddr {
+			return true
+		}
+	}
+	return false
+}
+
 // runFormationFlow runs the follow-and-announce formation flow
 // for a fresh node facing a non-empty contract list, and
 // reports whether formation settled through it. One cycle is:
@@ -1058,11 +1085,11 @@ func runFormationFlow(ctx context.Context, cfg *Config, client *cluster.Client, 
 // followJoinCluster is the follow phase: it tries to join an
 // existing cluster through any of the given peer addresses
 // inside the formationFollowDeadline wall clock, measured
-// from the start of the phase. Each attempt's dial timeout is
-// capped at the time remaining, no attempt starts after the
-// deadline, and the retry sleep is truncated at the deadline,
-// so the phase ends at the deadline whether or not any
-// attempt is still outstanding. It reports whether the node
+// from the start of the phase. The phase runs in rounds
+// (followJoinRound): each round issues every address's join
+// at once, each dial capped at the time remaining, no round
+// starts after the deadline, and the retry sleep is
+// truncated at the deadline. It reports whether the node
 // joined; a peer with no leader yet (a fellow fresh node
 // still forming) refuses the join, so a fully fresh
 // deployment never produces a false success here.
@@ -1074,34 +1101,25 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 		if remaining <= 0 {
 			return false
 		}
-		// Bound this attempt by the time left in the follow
-		// window: the cluster client's connect timeout is the
-		// per-attempt dial timeout, so no attempt can run past
-		// the deadline by more than the joiner's own response
-		// window. The cap is the whole remaining window, not a
-		// share of it per address: one attempt walks the
-		// addresses inside that single bound.
+		// Bound this round's dials by the time left in the
+		// follow window: the cluster client's connect timeout
+		// is the per-dial timeout, so no dial can run past
+		// the deadline by more than the joiner's own
+		// response window. The cap is the whole remaining
+		// window, not a share of it per address: every
+		// address's dial runs inside that single bound, all
+		// of them at once.
 		attemptTimeout := cfg.ClusterConnectTimeout
 		if attemptTimeout <= 0 || attemptTimeout > remaining {
 			attemptTimeout = remaining
 		}
-		attemptClient := client
-		if wsClusterDialer != nil {
-			attemptClient = cluster.NewClient(wsClusterDialer, attemptTimeout)
-		}
-		joiner := cluster.NewJoiner(attemptClient, 1, formationFollowInterval)
-		joiner.SetExchangeTimeout(formationJoinExchangeTimeout)
-		joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
-		j, err := joiner.Do(ctx, addrs, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
-		if err == nil {
-			log.Printf("successfully joined cluster at peer address %s, peer measurement %s (own node ID %s, own measurement %x)", j, peerMeasurementText(j), cfg.NodeID, ratlsBoot.Identity().Measurement)
+		if followJoinRound(ctx, cfg, client, str, credStr, addrs, attemptTimeout) {
 			return true
 		}
 		if ctx.Err() != nil {
 			return false
 		}
-		log.Printf("RA-TLS formation: follow join attempt against %v failed: %s; retrying until the follow deadline (own node ID %s, own measurement %x)", addrs, err.Error(), cfg.NodeID, ratlsBoot.Identity().Measurement)
-		// Sleep between attempts, never past the deadline.
+		// Sleep between rounds, never past the deadline.
 		sleep := formationFollowInterval
 		if left := time.Until(deadline); left < sleep {
 			sleep = left
@@ -1115,6 +1133,52 @@ func followJoinCluster(ctx context.Context, cfg *Config, client *cluster.Client,
 		case <-time.After(sleep):
 		}
 	}
+}
+
+// followJoinRound is one follow round: a join issued against
+// every configured peer address concurrently, never one by
+// one (user ruling, 2027-01-02), so one slow or dead peer's
+// timeout cannot queue in front of the others. The first
+// success ends the round and cancels the attempts still
+// outstanding; the round otherwise ends when every address
+// has answered or hit its bound, and the per-address
+// failures are logged as one line. It reports whether the
+// node joined.
+func followJoinRound(ctx context.Context, cfg *Config, client *cluster.Client, str *store.Store,
+	credStr *auth.CredentialsStore, addrs []string, attemptTimeout time.Duration) bool {
+	roundCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type outcome struct {
+		addr string
+		err  error
+	}
+	outcomes := make(chan outcome, len(addrs))
+	for _, addr := range addrs {
+		go func(addr string) {
+			attemptClient := client
+			if wsClusterDialer != nil {
+				attemptClient = cluster.NewClient(wsClusterDialer, attemptTimeout)
+			}
+			joiner := cluster.NewJoiner(attemptClient, 1, formationFollowInterval)
+			joiner.SetExchangeTimeout(formationJoinExchangeTimeout)
+			joiner.SetCredentials(cluster.CredentialsFor(credStr, cfg.JoinAs))
+			j, err := joiner.Do(roundCtx, []string{addr}, str.ID(), cfg.RaftAdv, command.SuffrageNonVoterFromBool(cfg.RaftNonVoter))
+			if err == nil {
+				log.Printf("successfully joined cluster at peer address %s, peer measurement %s (own node ID %s, own measurement %x)", j, peerMeasurementText(j), cfg.NodeID, ratlsBoot.Identity().Measurement)
+			}
+			outcomes <- outcome{addr: addr, err: err}
+		}(addr)
+	}
+	var failures []string
+	for range addrs {
+		o := <-outcomes
+		if o.err == nil {
+			return true
+		}
+		failures = append(failures, fmt.Sprintf("%s: %s", o.addr, o.err))
+	}
+	log.Printf("RA-TLS formation: follow join attempts against %v failed: %s; retrying until the follow deadline (own node ID %s, own measurement %x)", addrs, strings.Join(failures, "; "), cfg.NodeID, ratlsBoot.Identity().Measurement)
+	return false
 }
 
 // joinClusterTarget joins this node to the cluster at one

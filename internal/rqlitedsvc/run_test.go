@@ -322,3 +322,35 @@ func TestCreateCluster_BothDownReformFromState(t *testing.T) {
 	pollFooCount(t, strA, 2, 15*time.Second)
 	pollFooCount(t, strB, 2, 15*time.Second)
 }
+
+// TestNodeListNamesPeers covers the fresh-node branch's one
+// determination: whether the contract node list names any
+// node other than this one. A list naming only this node's
+// own advertised address routes to the direct bootstrap; any
+// other entry, including a self entry spelled differently
+// from the advertised address, counts as a peer and routes
+// to the formation flow.
+func TestNodeListNamesPeers(t *testing.T) {
+	own := "node1:4002"
+	tests := []struct {
+		name string
+		list []string
+		want bool
+	}{
+		{"self only", []string{own}, false},
+		{"self repeated", []string{own, own}, false},
+		{"empty", nil, false},
+		{"self and peer", []string{own, "node2:4002"}, true},
+		{"peer and self", []string{"node2:4002", own}, true},
+		{"peers only, own absent", []string{"node2:4002", "node3:4002"}, true},
+		{"self spelled differently", []string{"node1:4003"}, true},
+		{"self by another name", []string{"othername:4002"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := nodeListNamesPeers(tt.list, own); got != tt.want {
+				t.Fatalf("nodeListNamesPeers(%v, %s) = %v, want %v", tt.list, own, got, tt.want)
+			}
+		})
+	}
+}

@@ -451,16 +451,28 @@ func (a *Announcer) handleConn(ctx context.Context, conn net.Conn) {
 // counted only when it names the address that was dialed.
 // Every dial's outcome is logged (see announceTo): a peer
 // that is not up yet simply takes no part in this round.
+// AnnounceOnce makes one announcement round: every
+// configured peer address is dialed concurrently, never
+// one by one (user ruling, 2027-01-02), so one slow or
+// dead peer's dial timeout cannot queue in front of the
+// others and stretch the round past its window. The
+// round ends when every dial has completed.
 func (a *Announcer) AnnounceOnce(ctx context.Context, addrs []string, timeout time.Duration) {
+	var wg sync.WaitGroup
 	for _, addr := range addrs {
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if addr == "" {
 			continue
 		}
-		a.announceTo(ctx, addr, timeout)
+		wg.Add(1)
+		go func(addr string) {
+			defer wg.Done()
+			a.announceTo(ctx, addr, timeout)
+		}(addr)
 	}
+	wg.Wait()
 }
 
 func (a *Announcer) announceTo(ctx context.Context, addr string, timeout time.Duration) {
