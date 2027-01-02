@@ -11,26 +11,30 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
-// This file is the dual-endpoint selection rule for contract
-// reads (user-ruled 2026-12-21): every contract read the
-// follower performs runs as one complete read unit through
-// dualRead, over the endpoint set the read's configuration
-// carries. With one endpoint configured the unit runs exactly
-// as it always has. With two or more, a read counts only when
-// two endpoints answer it with fully identical complete
-// results; the selection below is the whole rule, and every
-// step of it is logged through the package's standing log
-// channel, endpoints named by their index in the configured
-// set and their scheme://host, never a full address.
+// This file is the multi-endpoint selection rule for
+// contract reads (user-ruled 2026-12-21, restated by the
+// user 2027-01-02): every contract read the follower
+// performs runs as one complete read unit through dualRead,
+// over the endpoint set the read's configuration carries.
+// With one endpoint configured that endpoint governs and
+// the unit runs exactly as it always has. With two or more,
+// a read stands only when the two endpoints of a pair drawn
+// at random answer it with fully identical complete
+// results; a disagreement is an error, and when two
+// reachable endpoints cannot be assembled from the set the
+// read is an error too. The selection below is the whole
+// rule, and every step of it is logged through the package's
+// standing log channel, endpoints named by their index in
+// the configured set and their scheme://host, never a full
+// address.
 
 // stateVerdictError marks a read unit's error as a verdict
 // about the contract state delivered by an endpoint that
 // answered (for example: there is no contract code at the
 // address), as opposed to the endpoint not answering at all.
 // A verdict is a result for selection purposes: two endpoints
-// agreeing on the same verdict have answered identically, and
-// a verdict from the sole reachable endpoint stands under the
-// single-endpoint rule, exactly like a completed read.
+// agreeing on the same verdict have answered identically,
+// exactly like two identical completed reads.
 type stateVerdictError struct{ verdict error }
 
 func (e *stateVerdictError) Error() string { return e.verdict.Error() }
@@ -93,8 +97,53 @@ func dualAttemptOnce[T any](ctx context.Context, endpoints []string, idx int, co
 	return out
 }
 
-func dualNotRead(what, detail string) error {
-	return fmt.Errorf("dual contract read (%s): %s; the read counts as not read", what, detail)
+// dualDisagreementError is a multi-endpoint read whose drawn
+// pair answered with different complete results. A
+// disagreement is a data anomaly between endpoints the
+// configuration names as interchangeable: the read fails
+// with this error, and no other pair is drawn for the read.
+type dualDisagreementError struct {
+	what string
+	i, j int
+}
+
+func (e *dualDisagreementError) Error() string {
+	return fmt.Sprintf("dual contract read (%s): endpoints %d and %d answered with different results; the read fails", e.what, e.i, e.j)
+}
+
+// dualInsufficientError is a multi-endpoint read that could
+// not assemble two reachable endpoints from the configured
+// set: fewer than two endpoints answered. The read fails
+// with this error; no single endpoint's read is adopted in
+// a multi-endpoint configuration.
+type dualInsufficientError struct {
+	what       string
+	configured int
+	answered   int
+}
+
+func (e *dualInsufficientError) Error() string {
+	return fmt.Sprintf("dual contract read (%s): %d endpoints are configured but only %d answered; two reachable endpoints are required; the read fails", e.what, e.configured, e.answered)
+}
+
+// isDualDisagreement reports whether err is a disagreement
+// failure of the selection rule.
+func isDualDisagreement(err error) bool {
+	var de *dualDisagreementError
+	return errors.As(err, &de)
+}
+
+// isDualSelectionError reports whether err is one of the
+// selection rule's own failures (a disagreement, or too few
+// reachable endpoints), as opposed to a state verdict an
+// endpoint delivered or an ordinary single-endpoint outcome.
+func isDualSelectionError(err error) bool {
+	var de *dualDisagreementError
+	if errors.As(err, &de) {
+		return true
+	}
+	var ie *dualInsufficientError
+	return errors.As(err, &ie)
 }
 
 // dualRead runs read as one complete contract read over the
@@ -110,13 +159,13 @@ func dualNotRead(what, detail string) error {
 //     are drawn again from the remainder. The first pair that
 //     answers in full decides the read: identical complete
 //     results (or the same state verdict) stand; differing
-//     results are a data anomaly, the pair is discarded and
-//     the read counts as not read, with no third-endpoint
-//     arbitration and no further drawing. When reachability
-//     alone reduces the set to one surviving endpoint, that
-//     endpoint is authoritative and its completed read (or
-//     its verdict) is adopted under the single-endpoint rule.
-//     When no endpoint answers, the read counts as not read.
+//     results are a data anomaly and the read fails with a
+//     disagreement error, with no third-endpoint arbitration
+//     and no further drawing. When the remainder cannot
+//     field a pair (fewer than two endpoints have answered),
+//     the read fails with an insufficient-reachable error:
+//     no single endpoint's read is adopted in a
+//     multi-endpoint configuration.
 func dualRead[T any](ctx context.Context, what string, endpoints []string, contract common.Address, read func(context.Context, *EthRegistry, string) (T, error), opts dualOptions[T]) (T, error) {
 	var zero T
 	if len(endpoints) == 0 {
@@ -149,9 +198,7 @@ func dualRead[T any](ctx context.Context, what string, endpoints []string, contr
 			}
 		}
 	}
-	pendingIdx := -1
-	var pendingRes T
-	var pendingVerdict error
+	answeredOnce := make(map[int]bool, len(endpoints))
 	for len(alive) >= 2 {
 		a := rand.IntN(len(alive))
 		b := rand.IntN(len(alive) - 1)
@@ -164,6 +211,7 @@ func dualRead[T any](ctx context.Context, what string, endpoints []string, contr
 		oj := dualAttemptOnce(ctx, endpoints, j, contract, read)
 		switch {
 		case oi.answered && oj.answered:
+			answeredOnce[i], answeredOnce[j] = true, true
 			switch {
 			case oi.err == nil && oj.err == nil && equal(oi.res, oj.res):
 				log.Printf("RA-TLS: dual contract read (%s): endpoints %d and %d agree; the read stands", what, i, j)
@@ -172,44 +220,23 @@ func dualRead[T any](ctx context.Context, what string, endpoints []string, contr
 				log.Printf("RA-TLS: dual contract read (%s): endpoints %d and %d agree on a verdict about the contract state; it stands", what, i, j)
 				return zero, oi.verdict
 			default:
-				log.Printf("RA-TLS: dual contract read (%s): endpoints %d and %d answered with different results; the pair is discarded and the read counts as not read", what, i, j)
-				return zero, dualNotRead(what, fmt.Sprintf("endpoints %d and %d answered with different results", i, j))
+				log.Printf("RA-TLS: dual contract read (%s): endpoints %d and %d answered with different results; the read fails", what, i, j)
+				return zero, &dualDisagreementError{what: what, i: i, j: j}
 			}
 		case oi.answered || oj.answered:
-			ans, ansIdx, silIdx, silErr := oi, i, j, oj.err
+			ansIdx, silIdx, silErr := i, j, oj.err
 			if oj.answered {
-				ans, ansIdx, silIdx, silErr = oj, j, i, oi.err
+				ansIdx, silIdx, silErr = j, i, oi.err
 			}
+			answeredOnce[ansIdx] = true
 			log.Printf("RA-TLS: dual contract read (%s): endpoint %d (%s) did not answer (%v); it is dropped from this read's selection", what, silIdx, endpointText(endpoints[silIdx]), silErr)
 			drop(silIdx)
-			pendingIdx, pendingRes, pendingVerdict = ansIdx, ans.res, ans.verdict
 		default:
 			log.Printf("RA-TLS: dual contract read (%s): endpoints %d (%s) and %d (%s) did not answer (%v; %v); both are dropped from this read's selection", what, i, endpointText(endpoints[i]), j, endpointText(endpoints[j]), oi.err, oj.err)
-			if pendingIdx == i || pendingIdx == j {
-				pendingIdx, pendingVerdict = -1, nil
-			}
 			drop(i)
 			drop(j)
 		}
 	}
-	if len(alive) == 1 {
-		k := alive[0]
-		if pendingIdx == k {
-			log.Printf("RA-TLS: dual contract read (%s): endpoint %d (%s) is the only reachable endpoint left; its completed read is adopted under the single-endpoint rule", what, k, endpointText(endpoints[k]))
-			if pendingVerdict != nil {
-				return zero, pendingVerdict
-			}
-			return pendingRes, nil
-		}
-		o := dualAttemptOnce(ctx, endpoints, k, contract, read)
-		if o.err == nil {
-			log.Printf("RA-TLS: dual contract read (%s): endpoint %d (%s) is the only reachable endpoint left; its read is adopted under the single-endpoint rule", what, k, endpointText(endpoints[k]))
-			return o.res, nil
-		}
-		if o.verdict != nil {
-			return zero, o.verdict
-		}
-		return zero, dualNotRead(what, fmt.Sprintf("no endpoint answered (last failure: %v)", o.err))
-	}
-	return zero, dualNotRead(what, "no endpoint answered")
+	log.Printf("RA-TLS: dual contract read (%s): only %d of %d configured endpoints answered; two reachable endpoints are required; the read fails", what, len(answeredOnce), len(endpoints))
+	return zero, &dualInsufficientError{what: what, configured: len(endpoints), answered: len(answeredOnce)}
 }

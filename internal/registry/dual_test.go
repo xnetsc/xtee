@@ -2,20 +2,25 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 )
 
-// Tests for the dual-endpoint contract read rule (see dual.go):
-// the four ruled cases at the follower level (an agreeing pair
-// reads, a disagreeing pair does not, one unreachable endpoint
-// leaves the survivor authoritative, two unreachable endpoints
-// read nothing), the same rule on the serving reads, and the
-// endpoint value parsing it stands on.
+// Tests for the multi-endpoint contract read rule (see
+// dual.go): the ruled cases at the follower level (an agreeing
+// pair reads and stands; a disagreeing pair fails the read
+// with an error; one unreachable endpoint of two fails the
+// read with an error, no survivor is adopted; two unreachable
+// endpoints fail the read), the funnel's own cases (no
+// rotation after a disagreement, redraw while a pair can
+// still be assembled), the same rule on the serving reads,
+// and the endpoint value parsing it stands on.
 
 var dualAddr = common.HexToAddress("0x00000000000000000000000000000000000000d0")
 
@@ -62,14 +67,18 @@ func TestDualAgreeingPairReads(t *testing.T) {
 	}
 }
 
-func TestDualDisagreeingPairDoesNotRead(t *testing.T) {
+func TestDualDisagreeingPairErrors(t *testing.T) {
 	u1, _ := dualServer(t, dualContract())
 	other := dualContract()
 	other.db = [][32]byte{meas(0xd3)}
 	u2, _ := dualServer(t, other)
 	f := NewFollowingRegistry(encodeEndpoints([]string{u1, u2}), 31337, dualAddr)
-	if _, err := f.ensure(context.Background()); err == nil {
-		t.Fatal("ensure with a disagreeing pair succeeded; the read must count as not read")
+	_, err := f.ensure(context.Background())
+	if err == nil {
+		t.Fatal("ensure with a disagreeing pair succeeded; the read must fail")
+	}
+	if !isDualDisagreement(err) {
+		t.Fatalf("ensure error = %v; want the disagreement error", err)
 	}
 	if _, ok := f.Resolved(); ok {
 		t.Fatal("a configuration was adopted from a disagreeing pair")
@@ -79,26 +88,34 @@ func TestDualDisagreeingPairDoesNotRead(t *testing.T) {
 	}
 }
 
-func TestDualOneUnreachableSurvivorAuthoritative(t *testing.T) {
+func TestDualOneUnreachableErrors(t *testing.T) {
 	u1, _ := dualServer(t, dualContract())
 	f := NewFollowingRegistry(encodeEndpoints([]string{u1, deadEndpoint}), 31337, dualAddr)
-	ctx := context.Background()
-	if _, err := f.ensure(ctx); err != nil {
-		t.Fatalf("ensure with one unreachable endpoint: %v", err)
+	_, err := f.ensure(context.Background())
+	if err == nil {
+		t.Fatal("ensure with one unreachable endpoint of two succeeded; no survivor may be adopted")
 	}
-	nodes, err := f.NodeMeasurements(ctx)
-	if err != nil {
-		t.Fatalf("NodeMeasurements: %v", err)
+	var ie *dualInsufficientError
+	if !errors.As(err, &ie) {
+		t.Fatalf("ensure error = %v; want the insufficient-reachable error", err)
 	}
-	if !slices.Equal(nodes, [][32]byte{meas(0xd1), meas(0xd2)}) {
-		t.Fatalf("NodeMeasurements = %x, want the survivor's list", nodes)
+	if _, ok := f.Resolved(); ok {
+		t.Fatal("a configuration was adopted from a single reachable endpoint of two")
+	}
+	if f.LiveResolved() {
+		t.Fatal("LiveResolved is set after an insufficient-reachable read")
 	}
 }
 
-func TestDualBothUnreachableDoesNotRead(t *testing.T) {
+func TestDualBothUnreachableErrors(t *testing.T) {
 	f := NewFollowingRegistry(encodeEndpoints([]string{deadEndpoint, "http://127.0.0.1:2"}), 31337, dualAddr)
-	if _, err := f.ensure(context.Background()); err == nil {
+	_, err := f.ensure(context.Background())
+	if err == nil {
 		t.Fatal("ensure with no reachable endpoint succeeded")
+	}
+	var ie *dualInsufficientError
+	if !errors.As(err, &ie) {
+		t.Fatalf("ensure error = %v; want the insufficient-reachable error", err)
 	}
 	if _, ok := f.Resolved(); ok {
 		t.Fatal("a configuration was adopted with no reachable endpoint")
@@ -136,22 +153,19 @@ func TestDualServingReads(t *testing.T) {
 		t.Fatalf("LoginKey = %q, %v, %v; want ed25519, true, nil", keyType, found, err)
 	}
 	// One endpoint's login key registration disappears: the
-	// pair now disagrees, so the lookup fails rather than
-	// answering from either side.
+	// pair now disagrees, so the lookup fails with the
+	// disagreement error rather than answering from either
+	// side.
 	delete(c2.loginKeys, hash)
-	if _, _, _, err := f.LoginKey(ctx, hash); err == nil {
-		t.Fatal("LoginKey answered from a disagreeing pair")
+	if _, _, _, err := f.LoginKey(ctx, hash); !isDualDisagreement(err) {
+		t.Fatalf("LoginKey error = %v; want the disagreement error", err)
 	}
 	// The measurement lists diverge after adoption: the paired
-	// serving read does not stand, and the last complete
-	// adopted pair is served instead of either side's new list.
+	// serving read fails with the disagreement error rather
+	// than being answered from the last adopted pair.
 	c2.db = [][32]byte{meas(0xd9)}
-	nodes, pairs, err := f.ReadSnapshot(ctx)
-	if err != nil {
-		t.Fatalf("ReadSnapshot: %v", err)
-	}
-	if !slices.Equal(nodes, [][32]byte{meas(0xd1), meas(0xd2)}) || len(pairs) != 0 {
-		t.Fatalf("ReadSnapshot = %x, %v; want the adopted pair", nodes, pairs)
+	if _, _, err := f.ReadSnapshot(ctx); !isDualDisagreement(err) {
+		t.Fatalf("ReadSnapshot error = %v; want the disagreement error", err)
 	}
 }
 
@@ -176,6 +190,83 @@ func TestDualCandidateGate(t *testing.T) {
 	}
 	if cfg, ok := f.Resolved(); !ok || cfg.Version != 2 {
 		t.Fatalf("resolved = %+v (ok %v), want version 2", cfg, ok)
+	}
+}
+
+// stubEndpoints are endpoint values for direct dualRead
+// tests: dialling them performs no I/O, and the stub read
+// functions below never touch a chain.
+var stubEndpoints = []string{"http://e0", "http://e1", "http://e2"}
+
+func stubEqual(a, b string) bool { return a == b }
+
+func TestDualReadDisagreementNoRotation(t *testing.T) {
+	var calls atomic.Int32
+	_, err := dualRead[string](context.Background(), "stub", stubEndpoints, dualAddr,
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (string, error) {
+			calls.Add(1)
+			return endpoint, nil
+		},
+		dualOptions[string]{equal: stubEqual})
+	if !isDualDisagreement(err) {
+		t.Fatalf("dualRead error = %v; want the disagreement error", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("read calls = %d; want exactly one pair (2), no rotation after a disagreement", got)
+	}
+}
+
+func TestDualReadAllSilentInsufficient(t *testing.T) {
+	var calls atomic.Int32
+	_, err := dualRead[string](context.Background(), "stub", stubEndpoints, dualAddr,
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (string, error) {
+			calls.Add(1)
+			return "", errors.New("connection refused")
+		},
+		dualOptions[string]{equal: stubEqual})
+	var ie *dualInsufficientError
+	if !errors.As(err, &ie) {
+		t.Fatalf("dualRead error = %v; want the insufficient-reachable error", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("read calls = %d; want 2 (one pair, both dropped, no pair left to draw)", got)
+	}
+}
+
+func TestDualReadOneSilentOfTwoInsufficient(t *testing.T) {
+	var calls atomic.Int32
+	_, err := dualRead[string](context.Background(), "stub", stubEndpoints[:2], dualAddr,
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (string, error) {
+			calls.Add(1)
+			if endpoint == stubEndpoints[1] {
+				return "", errors.New("connection refused")
+			}
+			return "state", nil
+		},
+		dualOptions[string]{equal: stubEqual})
+	var ie *dualInsufficientError
+	if !errors.As(err, &ie) {
+		t.Fatalf("dualRead error = %v; want the insufficient-reachable error", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("read calls = %d; want 2", got)
+	}
+}
+
+func TestDualReadRedrawAssemblesPair(t *testing.T) {
+	res, err := dualRead[string](context.Background(), "stub", stubEndpoints, dualAddr,
+		func(ctx context.Context, reg *EthRegistry, endpoint string) (string, error) {
+			if endpoint == stubEndpoints[1] {
+				return "", errors.New("connection refused")
+			}
+			return "state", nil
+		},
+		dualOptions[string]{equal: stubEqual})
+	if err != nil {
+		t.Fatalf("dualRead: %v", err)
+	}
+	if res != "state" {
+		t.Fatalf("dualRead = %q; want the agreeing pair's result", res)
 	}
 }
 
