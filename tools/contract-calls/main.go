@@ -83,6 +83,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/rqlite/rqlite/v10/internal/ratls"
 	"github.com/rqlite/rqlite/v10/internal/registry"
 )
 
@@ -305,13 +306,70 @@ func parseNodeList(s string) ([]byte, error) {
 	return json.Marshal(list)
 }
 
+// issuerCertRecordValue composes the value of the
+// ratls.config.oidcIssuerCert entry from the operator's
+// inputs: the record's current value as the base (empty
+// for the empty set), the pair extracted from a CA-issued
+// bundle added or replaced under its certificate's
+// fingerprint, and the pairs named by the deletion list
+// removed by fingerprint. The entry's value is composed
+// whole on every write, as every setConfig value is: a
+// deletion lands by writing the set without the pair, and
+// deleting a fingerprint the record does not carry is
+// refused by name rather than silently standing. Only
+// certificate information is ever in the value (see
+// registry.ParseOIDCIssuerCert): the bundle itself is
+// placed on the nodes, never on the contract.
+func issuerCertRecordValue(recordBase, bundlePEM, deleteList string) ([]byte, error) {
+	set := make(map[[32]byte]ratls.IssuerCertPair)
+	if recordBase != "" {
+		parsed, err := registry.ParseOIDCIssuerCert([]byte(recordBase))
+		if err != nil {
+			return nil, fmt.Errorf("the OIDC issuer certificate record base does not parse: %w", err)
+		}
+		set = parsed
+	}
+	for _, name := range strings.Split(deleteList, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		raw, err := hex.DecodeString(name)
+		if err != nil || len(raw) != 32 {
+			return nil, fmt.Errorf("the OIDC issuer certificate deletion names %q, which is not a certificate fingerprint (a SHA-256 in hex)", name)
+		}
+		var fp [32]byte
+		copy(fp[:], raw)
+		if _, ok := set[fp]; !ok {
+			return nil, fmt.Errorf("the OIDC issuer certificate deletion names the fingerprint %s, which the record does not carry", name)
+		}
+		delete(set, fp)
+	}
+	if bundlePEM != "" {
+		certs, err := ratls.ParseCertificateBundle([]byte(bundlePEM))
+		if err != nil {
+			return nil, fmt.Errorf("the OIDC issuer certificate bundle does not parse: %w", err)
+		}
+		pair, err := ratls.IssuerCertInfoFromBundle(certs)
+		if err != nil {
+			return nil, fmt.Errorf("the OIDC issuer certificate bundle yields no information pair: %w", err)
+		}
+		set[pair.Cert.Fingerprint] = pair
+	}
+	value, err := registry.EncodeOIDCIssuerCert(set)
+	if err != nil {
+		return nil, fmt.Errorf("encode the OIDC issuer certificate record: %w", err)
+	}
+	return value, nil
+}
+
 // setupEntries assembles the configuration entries of the setup
 // setConfig call from the finalize inputs, in the order
 // contracts/scripts/admin.js writes them: rpc, chainId, nodes,
 // tcbPolicy, then ntpServers, collateralUrl, pccsUrl,
-// oidcSigningAlg, the OIDC issuer certificate bundle and the CA
-// bundle pair when supplied. An entry whose input is empty or
-// unset is skipped, never written empty.
+// oidcSigningAlg, the OIDC issuer certificate information set
+// and the CA bundle pair when supplied. An entry whose input
+// is empty or unset is skipped, never written empty.
 func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers, collateralURL, pccsURL, oidcSigningAlg, oidcIssuerCert, caBundleURL, caBundleHash string) ([]configEntry, error) {
 	var entries []configEntry
 	if rpc != "" {
@@ -370,16 +428,18 @@ func setupEntries(rpc string, chainID *big.Int, nodesList, tcbPolicy, ntpServers
 		entries = append(entries, configEntry{"ratls.config.oidcSigningAlg", []byte(alg)})
 	}
 	// The OIDC issuer certificate entry is optional in exactly
-	// the same way: it carries the certificate a CA issued for
-	// the cluster's signing key (the PEM bundle the operator
-	// read from the file named on the command line), and while
-	// no entry stands the nodes' identity certificates are
-	// self-signed under that key. A supplied bundle is
-	// validated here against the same parser the node
-	// validates with, so a malformed bundle is refused by this
-	// tool rather than by the node's configuration adoption;
-	// the entry's value is the file's bytes exactly as they
-	// stand.
+	// the same way: it carries the certificate information
+	// set for the cluster's signing key — pairs of a
+	// CA-issued certificate's information with its root's,
+	// keyed by certificate fingerprint — composed by
+	// issuerCertRecordValue from the operator's inputs, and
+	// while no pair stands in force the nodes' identity
+	// certificates are self-signed under that key. The value
+	// is validated here against the same parser the node
+	// validates with, so a malformed record is refused by
+	// this tool rather than by the node's configuration
+	// adoption. The certificate body is never in the entry:
+	// it is placed on the nodes, not on the contract.
 	if oidcIssuerCert != "" {
 		if _, err := registry.ParseOIDCIssuerCert([]byte(oidcIssuerCert)); err != nil {
 			return nil, err
@@ -573,7 +633,9 @@ func runCalls(args []string) error {
 	collateralURL := fs.String("collateral-url", "", "PCS base URL (ratls.config.collateralUrl); skipped when empty")
 	pccsURL := fs.String("pccs-url", "", "PCCS URL for quote generation (ratls.config.pccsUrl); skipped when empty")
 	oidcSigningAlg := fs.String("oidc-signing-alg", "", "OIDC issuer signing algorithm, a TLS-standard name (ratls.config.oidcSigningAlg); skipped when empty, and the issuer then creates its key under the default ecdsa_secp256r1_sha256")
-	oidcIssuerCert := fs.String("oidc-issuer-cert", "", "path to the PEM bundle a CA issued for the cluster's signing key (ratls.config.oidcIssuerCert): the issued certificate first, then the chain toward the root, the root last when included; skipped when empty, and the nodes' identity certificates then stay self-signed under the key")
+	oidcIssuerCert := fs.String("oidc-issuer-cert", "", "path to the PEM bundle a CA issued for the cluster's signing key: the pair extracted from it (the issued certificate's information with its root's, keyed by the certificate's fingerprint) is added to the ratls.config.oidcIssuerCert record set; only the information is recorded, never the bundle, whose place is on the nodes; composes over --oidc-issuer-certs-record with --oidc-issuer-cert-delete, and when none of the three is given no entry is written and the nodes' identity certificates stay self-signed under the key")
+	oidcIssuerCertsRecord := fs.String("oidc-issuer-certs-record", "", "path to a file carrying the current ratls.config.oidcIssuerCert record value, the base the --oidc-issuer-cert addition and the --oidc-issuer-cert-delete removals compose over; without it the composition starts from the empty set")
+	oidcIssuerCertDelete := fs.String("oidc-issuer-cert-delete", "", "comma-separated certificate fingerprints (the SHA-256 of a certificate's DER, in hex) whose pairs are removed from the ratls.config.oidcIssuerCert record set; a fingerprint the record does not carry is refused")
 	caBundleURL := fs.String("ca-bundle-url", "", "URL the contract CA bundle's standalone bytes are fetched from (ratls.config.caBundleUrl); a pair with --ca-bundle-hash, both or neither")
 	caBundleHash := fs.String("ca-bundle-hash", "", "SHA-256 of the contract CA bundle's bytes, in hex (ratls.config.caBundleHash); a pair with --ca-bundle-url, both or neither")
 	if err := fs.Parse(args); err != nil {
@@ -590,15 +652,30 @@ func runCalls(args []string) error {
 	if err != nil {
 		return err
 	}
-	var issuerCertPEM string
-	if *oidcIssuerCert != "" {
-		raw, err := os.ReadFile(*oidcIssuerCert)
-		if err != nil {
-			return fmt.Errorf("read the OIDC issuer certificate bundle: %w", err)
+	var issuerCertRecord string
+	if *oidcIssuerCert != "" || *oidcIssuerCertsRecord != "" || *oidcIssuerCertDelete != "" {
+		var recordBase, bundlePEM string
+		if *oidcIssuerCertsRecord != "" {
+			raw, err := os.ReadFile(*oidcIssuerCertsRecord)
+			if err != nil {
+				return fmt.Errorf("read the OIDC issuer certificate record: %w", err)
+			}
+			recordBase = string(raw)
 		}
-		issuerCertPEM = string(raw)
+		if *oidcIssuerCert != "" {
+			raw, err := os.ReadFile(*oidcIssuerCert)
+			if err != nil {
+				return fmt.Errorf("read the OIDC issuer certificate bundle: %w", err)
+			}
+			bundlePEM = string(raw)
+		}
+		value, err := issuerCertRecordValue(recordBase, bundlePEM, *oidcIssuerCertDelete)
+		if err != nil {
+			return err
+		}
+		issuerCertRecord = string(value)
 	}
-	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg, issuerCertPEM, *caBundleURL, *caBundleHash)
+	entries, err := setupEntries(*rpc, chain, *nodes, *tcbPolicy, *ntpServers, *collateralURL, *pccsURL, *oidcSigningAlg, issuerCertRecord, *caBundleURL, *caBundleHash)
 	if err != nil {
 		return err
 	}
