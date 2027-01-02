@@ -2373,13 +2373,31 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 	// that failed, and the adopted configuration stays in
 	// force. Nothing here ever re-checks a configuration that
 	// is already in force.
-	finish := func() {
+	finish := func() error {
 		if candidate == nil {
-			return
+			return nil
 		}
 		cand := candidate
 		candidate = nil
-		final, rej := f.validateCandidate(ctx, cand)
+		final, rej, verr := f.validateCandidate(ctx, cand)
+		if verr != nil {
+			// The validation read itself failed under the
+			// multi-endpoint selection: not a verdict on the
+			// candidate. A walk that already adopted a level
+			// settles on it; otherwise the resolution fails
+			// with the error.
+			if adopted {
+				version := uint64(0)
+				if f.resolved != nil {
+					version = f.resolved.Version
+				}
+				log.Printf("RA-TLS: configuration candidate validation failed: contract %s version %d: %v; the adopted configuration (version %d) stays in force",
+					cand.contract, cand.version, verr, version)
+				f.resolvedAt = time.Now()
+				return nil
+			}
+			return verr
+		}
 		if rej != nil {
 			version := uint64(0)
 			if f.resolved != nil {
@@ -2388,7 +2406,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			log.Printf("RA-TLS: configuration candidate rejected: contract %s version %d: %v; the adopted configuration (version %d) stays in force",
 				cand.contract, cand.version, rej, version)
 			f.resolvedAt = time.Now()
-			return
+			return nil
 		}
 		prev := uint64(0)
 		if f.resolved != nil {
@@ -2398,6 +2416,7 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 		adopted = true
 		log.Printf("RA-TLS: configuration candidate adopted: contract %s version %d; it replaces the adopted configuration (version %d)",
 			final.contract, final.version, prev)
+		return nil
 	}
 	hops := 0
 	type levelKey struct {
@@ -2418,7 +2437,9 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// holds a candidate): it settles on the adopted
 				// level, and the truncation is recorded — the
 				// chain continues past what was examined.
-				finish()
+				if err := finish(); err != nil {
+					return err
+				}
 				obs.trunc = true
 				return nil
 			}
@@ -2444,13 +2465,17 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// the cap means earlier reads succeeded and
 				// were adopted or are held as the candidate, so
 				// lvl is set.)
-				finish()
+				if err := finish(); err != nil {
+					return err
+				}
 				return nil
 			}
 			l, err := f.readLevelDual(ctx, endpoints, chainID, contract)
 			if err != nil {
 				if adopted || candidate != nil {
-					finish()
+					if ferr := finish(); ferr != nil {
+						return ferr
+					}
 					return nil
 				}
 				return err
@@ -2476,7 +2501,9 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// look like a clean resolution.
 				obs.rbSeen, obs.rbFloor, obs.rbOK = l.version, floor, true
 				if adopted || candidate != nil {
-					finish()
+					if err := finish(); err != nil {
+						return err
+					}
 					return nil
 				}
 				if f.active != nil {
@@ -2502,7 +2529,9 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 				// The declared endpoint value does not
 				// parse: settle on the level as read, as
 				// for an endpoint that cannot be dialled.
-				finish()
+				if err := finish(); err != nil {
+					return err
+				}
 				return nil
 			}
 			if len(declared) == 0 || encodeEndpoints(declared) == encodeEndpoints(endpoints) {
@@ -2515,8 +2544,10 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			// Settled: this is the active contract. A zero
 			// successor and a self-successor are the normal end
 			// of a chain, not a cycle.
+			if err := finish(); err != nil {
+				return err
+			}
 			obs.cleanSettle = true
-			finish()
 			return nil
 		}
 		if visited[levelKey{lvl.chainID, lvl.successor}] {
@@ -2544,7 +2575,9 @@ func (f *FollowingRegistry) walkLocked(ctx context.Context, saved *ResolvedConfi
 			}
 			cycle = append(cycle, lvl.successor)
 			obs.cycle = cycle
-			finish()
+			if err := finish(); err != nil {
+				return err
+			}
 			return nil
 		}
 		contract = lvl.successor
@@ -2591,7 +2624,11 @@ func (e *candidateRejection) Error() string {
 //     answer an HTTP request.
 //
 // A check that fails rejects the whole candidate: nothing is
-// adopted and nothing is partially adopted. On success the
+// adopted and nothing is partially adopted. A failure of a
+// validation read itself under the multi-endpoint selection
+// (the endpoints disagreed, or too few of them answered) is
+// not a check on the candidate: it is returned as an error
+// and fails the resolution that ran the validation. On success the
 // candidate is returned in its final form (re-read through its
 // declared endpoint when it declared one) with its entries
 // attached, so the adoption installs exactly the state that
@@ -2609,7 +2646,7 @@ func sameCandidateVerdict(a, b error) bool {
 	return oka && okb && ra.item == rb.item && ra.check == rb.check
 }
 
-func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelState) (*levelState, *candidateRejection) {
+func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelState) (*levelState, *candidateRejection, error) {
 	cand := lvl
 	// codeCheck names the code check in the entries read
 	// below: through the declared endpoints when the candidate
@@ -2619,7 +2656,7 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelSta
 	if lvl.declaredRPC != "" && lvl.declaredRPC != lvl.rpc {
 		declared, perr := parseEndpoints(lvl.declaredRPC)
 		if perr != nil {
-			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", perr}
+			return nil, &candidateRejection{"RPC endpoint", "dial the declared endpoint", perr}, nil
 		}
 		if encodeEndpoints(declared) != encodeEndpoints(lvl.endpoints) {
 			l2, err := dualRead(ctx, "contract level through the declared endpoints", declared, lvl.contract,
@@ -2637,9 +2674,12 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelSta
 			if err != nil {
 				var rej *candidateRejection
 				if errors.As(err, &rej) {
-					return nil, rej
+					return nil, rej, nil
 				}
-				return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}
+				if isDualSelectionError(err) {
+					return nil, nil, err
+				}
+				return nil, &candidateRejection{"contract", "the registry interface answers through the declared RPC endpoint", err}, nil
 			}
 			l2.endpoints = slices.Clone(declared)
 			l2.rpc = encodeEndpoints(declared)
@@ -2684,60 +2724,63 @@ func (f *FollowingRegistry) validateCandidate(ctx context.Context, lvl *levelSta
 	if err != nil {
 		var rej *candidateRejection
 		if errors.As(err, &rej) {
-			return nil, rej
+			return nil, rej, nil
 		}
-		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", err}
+		if isDualSelectionError(err) {
+			return nil, nil, err
+		}
+		return nil, &candidateRejection{"configuration entries", "the entries read are the candidate version's own", err}, nil
 	}
 	if items.readFailed() {
 		name, rerr := items.firstReadFailure()
-		return nil, &candidateRejection{name, "read the candidate's entry", rerr}
+		return nil, &candidateRejection{name, "read the candidate's entry", rerr}, nil
 	}
 	if len(items.nodesRaw) > 0 {
 		if err := checkNodeListAddresses(items.nodesRaw); err != nil {
-			return nil, &candidateRejection{"node list", "entry addresses well-formed", err}
+			return nil, &candidateRejection{"node list", "entry addresses well-formed", err}, nil
 		}
 	}
 	if items.ntpErr != nil {
-		return nil, &candidateRejection{"NTP server list", "shape", items.ntpErr}
+		return nil, &candidateRejection{"NTP server list", "shape", items.ntpErr}, nil
 	}
 	if items.tcbErr != nil {
-		return nil, &candidateRejection{"TCB policy", "shape", items.tcbErr}
+		return nil, &candidateRejection{"TCB policy", "shape", items.tcbErr}, nil
 	}
 	if items.collErr != nil {
-		return nil, &candidateRejection{"collateral URL", "shape", items.collErr}
+		return nil, &candidateRejection{"collateral URL", "shape", items.collErr}, nil
 	}
 	if items.pccsErr != nil {
-		return nil, &candidateRejection{"PCCS URL", "shape", items.pccsErr}
+		return nil, &candidateRejection{"PCCS URL", "shape", items.pccsErr}, nil
 	}
 	if items.oidcAlgErr != nil {
-		return nil, &candidateRejection{"OIDC signing algorithm", "shape", items.oidcAlgErr}
+		return nil, &candidateRejection{"OIDC signing algorithm", "shape", items.oidcAlgErr}, nil
 	}
 	if items.caURLErr != nil {
-		return nil, &candidateRejection{"CA bundle URL", "shape", items.caURLErr}
+		return nil, &candidateRejection{"CA bundle URL", "shape", items.caURLErr}, nil
 	}
 	if items.caHashErr != nil {
-		return nil, &candidateRejection{"CA bundle hash", "shape", items.caHashErr}
+		return nil, &candidateRejection{"CA bundle hash", "shape", items.caHashErr}, nil
 	}
 	if items.caURLSet != items.caHashSet {
-		return nil, &candidateRejection{"CA bundle", "the pair adopted whole", fmt.Errorf("the candidate carries only one of the CA bundle entries (URL present: %v, hash present: %v)", items.caURLSet, items.caHashSet)}
+		return nil, &candidateRejection{"CA bundle", "the pair adopted whole", fmt.Errorf("the candidate carries only one of the CA bundle entries (URL present: %v, hash present: %v)", items.caURLSet, items.caHashSet)}, nil
 	}
 	if items.ntpSet && len(items.ntp) > 0 {
 		if err := f.probeNTP(items.ntp); err != nil {
-			return nil, &candidateRejection{"NTP server list", "at least one server answers", err}
+			return nil, &candidateRejection{"NTP server list", "at least one server answers", err}, nil
 		}
 	}
 	if items.collSet {
 		if err := f.probeCollateral(ctx, items.coll); err != nil {
-			return nil, &candidateRejection{"collateral URL", "the endpoint answers", err}
+			return nil, &candidateRejection{"collateral URL", "the endpoint answers", err}, nil
 		}
 	}
 	if items.pccsSet {
 		if err := f.probePCCS(ctx, items.pccs); err != nil {
-			return nil, &candidateRejection{"PCCS URL", "the endpoint answers", err}
+			return nil, &candidateRejection{"PCCS URL", "the endpoint answers", err}, nil
 		}
 	}
 	cand.items = items
-	return cand, nil
+	return cand, nil, nil
 }
 
 // checkNodeListAddresses verifies the one property of a
@@ -2837,6 +2880,13 @@ func (f *FollowingRegistry) ReadSnapshot(ctx context.Context) ([][32]byte, map[[
 					return &pairResult{nodes: n, pairs: p}, nil
 				},
 				dualOptions[*pairResult]{equal: pairResultsEqual})
+			if err != nil && isDualDisagreement(err) {
+				// The endpoints disagree about the lists: a
+				// data anomaly between them, reported as an
+				// error rather than answered from the last
+				// adopted pair.
+				return nil, nil, err
+			}
 			if err == nil {
 				nodes, pairs = pr.nodes, pr.pairs
 			}
