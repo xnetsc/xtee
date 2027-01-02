@@ -306,6 +306,16 @@ type basisValue struct {
 	basis      ratls.KeyBasis
 	thumbprint string
 	pairs      map[[32]byte]ratls.IssuerCertPair
+	// expectKey is the cluster key the contract's record
+	// set names, keyed from an in-force pair when no
+	// signer stands on this node yet (the pre-key form):
+	// the verifier's expectation is keyed to it, so a
+	// node that has not yet received the cluster key can
+	// still verify a certified peer, join, and receive
+	// the key. It is nil when a signer stands (the
+	// expectation keys to the signer instead) and when
+	// the record set carries no pair in force.
+	expectKey crypto.PublicKey
 	// candidateFP is the fingerprint of the candidate
 	// certificate this basis presents tentatively (the
 	// alternation's overlap: the candidate stands in
@@ -568,7 +578,10 @@ func (b *Boot) OIDCIssuerCert(ctx context.Context) (map[[32]byte]ratls.IssuerCer
 // name and the basis is the un-certified state, exactly
 // the state the verifier's expectation judges from the
 // same record set. With no key source wired, or no key
-// standing yet, the basis is empty: the pre-key form.
+// standing yet, the basis is empty: the pre-key form;
+// the expectation is then keyed from the record set
+// itself (see the end of this function), so the
+// pre-key node can still verify a certified peer.
 func (b *Boot) computeBasis(ctx context.Context) {
 	var bv basisValue
 	if b.IssuerKeySource != nil {
@@ -641,6 +654,44 @@ func (b *Boot) computeBasis(ctx context.Context) {
 			}
 		}
 	}
+	if bv.basis.Signer == nil {
+		// The pre-key form: no cluster key stands on this
+		// node yet, so the expectation cannot key to a
+		// local signer. The contract's record set is the
+		// surface a pre-key node reads, and its pairs name
+		// the cluster key: key the expectation from a pair
+		// in force at the coordinated clock (the first, in
+		// fingerprint order), so this node can verify a
+		// certified peer, join, and receive the key it
+		// does not hold yet. With no pair in force the
+		// record names no key in force, and the
+		// expectation stands down.
+		set, present, err := b.OIDCIssuerCert(ctx)
+		if err != nil {
+			b.logSourceError("OIDC issuer certificate", err)
+		} else if present {
+			bv.pairs = set
+			now := b.now()
+			fps := make([][32]byte, 0, len(set))
+			for fp := range set {
+				fps = append(fps, fp)
+			}
+			slices.SortFunc(fps, func(a, b [32]byte) int { return slices.Compare(a[:], b[:]) })
+			for _, fp := range fps {
+				info := set[fp].Cert
+				if now.Before(info.NotBefore) || now.After(info.NotAfter) {
+					continue
+				}
+				pub, err := x509.ParsePKIXPublicKey(info.PublicKeyDER)
+				if err != nil {
+					b.logSourceError("OIDC issuer certificate", err)
+					continue
+				}
+				bv.expectKey = pub
+				break
+			}
+		}
+	}
 	b.basis.Store(&bv)
 }
 
@@ -680,16 +731,27 @@ func (b *Boot) noteServed(fp [32]byte) {
 // hold a different recorded certificate than this node's
 // placed one — during a renewal both pairs stand — so the
 // expectation carries the set, and the verifier reduces
-// it to the pairs in force). It reports no expectation
-// while no cluster key stands (the pre-key form: the
-// legacy rules judge), and an expectation keyed to the
-// cluster key from the moment one does.
+// it to the pairs in force). It reports an expectation
+// keyed to the cluster key from the moment one stands
+// on this node; before that (the pre-key form) it keys
+// the expectation to the key the contract's record set
+// names, when the set carries a pair in force, so a
+// joining node can verify the certified peers it must
+// join before it holds the key itself. Only with
+// neither does it report no expectation (the legacy
+// rules judge).
 func (b *Boot) certExpectation() (ratls.CertExpectation, bool) {
 	bv := b.basis.Load()
-	if bv == nil || bv.basis.Signer == nil {
+	if bv == nil {
 		return ratls.CertExpectation{}, false
 	}
-	return ratls.CertExpectation{PublicKey: bv.basis.Signer.Public(), Pairs: bv.pairs}, true
+	if bv.basis.Signer != nil {
+		return ratls.CertExpectation{PublicKey: bv.basis.Signer.Public(), Pairs: bv.pairs}, true
+	}
+	if bv.expectKey != nil {
+		return ratls.CertExpectation{PublicKey: bv.expectKey, Pairs: bv.pairs}, true
+	}
+	return ratls.CertExpectation{}, false
 }
 
 func envFallback(p *Params) error {

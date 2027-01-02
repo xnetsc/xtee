@@ -31,7 +31,14 @@ import (
 // the quote checks running in every state and both roles.
 
 var (
-	basisNow = time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	// basisNow is the matrix's standing moment. Every
+	// window in the file is stated relative to it, and
+	// the software authority's own certificates are
+	// minted relative to the real clock, so the moment
+	// is taken from the real clock at load: an absolute
+	// date would agree with the authority's windows
+	// only when the suite happened to run near it.
+	basisNow = time.Now().UTC()
 	basisMR  = [32]byte{7}
 )
 
