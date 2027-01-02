@@ -46,6 +46,18 @@ func TestOIDCKMSConfigFromEnv(t *testing.T) {
 		t.Fatalf("OIDCKMS = %+v", cfg.OIDCKMS)
 	}
 
+	// A deployment naming the publish directory through
+	// RATLS_HOST_PUBLISH_DIR gets that place, over the
+	// derivation beside the configuration cache.
+	setEnv(map[string]string{"RATLS_HOST_PUBLISH_DIR": "/publish"})
+	cfg, err = ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.OIDCKMS.PublishDir != "/publish" {
+		t.Fatalf("OIDCKMS.PublishDir = %q, want /publish", cfg.OIDCKMS.PublishDir)
+	}
+
 	setEnv(map[string]string{"RATLS_OIDC_ISSUER_URL": ""})
 	// An empty value cannot be forced through Setenv into
 	// absence for a variable already set in the parent

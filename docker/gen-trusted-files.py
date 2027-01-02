@@ -948,7 +948,7 @@ def check_manifest(args):
         elif inside == "/qcnl":
             permitted.append((inside, host,
                               "the /qcnl control channel"))
-        elif inside == "/config/oidc-publish":
+        elif inside == "/publish":
             permitted.append((inside, host,
                               "the issuer publish area"))
     for inside, host, mtype in dir_mounts:

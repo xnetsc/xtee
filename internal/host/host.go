@@ -234,14 +234,25 @@ func ConfigFromEnv() (*Config, error) {
 		return nil, err
 	}
 	if oidcCfg != nil {
-		// The publish directory is fixed beside the
-		// configuration cache, in the cache's own area, the
-		// area the configuration cache path already names;
-		// it is not separately configured.
-		if c.ConfigCachePath == "" {
-			return nil, fmt.Errorf("RATLS_HOST_CONFIG_CACHE is not set: the OIDC issuer's publish directory is fixed beside the configuration cache, in the area that path names; set it, or switch RATLS_OIDC_KMS off to run without the feature")
+		// The publish directory is the place the
+		// deployment names for it through
+		// RATLS_HOST_PUBLISH_DIR: the SGX forms name
+		// /publish, a plain mount of the /qcnl class,
+		// because the area is exchanged with the host
+		// at run time and everything in it is public,
+		// and a directory under the encrypted
+		// configuration area cannot be exchanged at
+		// all. Where the deployment names no place,
+		// the publish directory stands beside the
+		// configuration cache, in the area that path
+		// names.
+		if v := os.Getenv("RATLS_HOST_PUBLISH_DIR"); v != "" {
+			oidcCfg.PublishDir = v
+		} else if c.ConfigCachePath == "" {
+			return nil, fmt.Errorf("RATLS_HOST_CONFIG_CACHE is not set and RATLS_HOST_PUBLISH_DIR names no publish directory: the OIDC issuer's publish directory is the place RATLS_HOST_PUBLISH_DIR names, or beside the configuration cache when it names none; set one of them, or switch RATLS_OIDC_KMS off to run without the feature")
+		} else {
+			oidcCfg.PublishDir = filepath.Join(filepath.Dir(c.ConfigCachePath), oidckms.PublishDirName)
 		}
-		oidcCfg.PublishDir = filepath.Join(filepath.Dir(c.ConfigCachePath), oidckms.PublishDirName)
 	}
 	c.OIDCKMS = oidcCfg
 	if v := os.Getenv("RATLS_CHAIN_ID"); v != "" {

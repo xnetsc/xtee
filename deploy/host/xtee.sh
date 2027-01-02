@@ -2983,6 +2983,7 @@ loader.env.RATLS_HOST_PLUGIN_DEPS = "{{ plugin_deps }}"
 loader.env.RATLS_HOST_PLUGIN_MECHANISM = "{{ plugin_mechanism }}"
 loader.env.RATLS_HOST_DB_SOCKET = "/data/db/db.sock"
 loader.env.RATLS_HOST_CONFIG_CACHE = "/config/ratls-config.json"
+loader.env.RATLS_HOST_PUBLISH_DIR = "/publish"
 loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
 loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
 loader.env.RATLS_CHAIN_ID = "{{ chain_id }}"
@@ -3032,14 +3033,14 @@ fs.mounts = [
   # the issuer publish area carries only public artifacts
   # (the JWKS, the discovery and registration documents, the
   # CSR) and the one file the operator places back, the
-  # CA-issued certificate: it is a plain mount in every mode
-  # at its own host area, a runtime-exchanged directory of
-  # the /qcnl class (the manifest check names it beside
+  # CA-issued certificate: a plain mount in every mode at
+  # its own root-level path, a runtime-exchanged directory
+  # of the /qcnl class (the manifest check names it beside
   # that channel), so the operator can pick the outputs up
-  # and place the certificate on the host. The
-  # configuration cache beside it keeps the encrypted
-  # form above.
-  { path = "/config/oidc-publish", uri = "file:/config-publish" },
+  # and place the certificate on the host. It cannot sit
+  # under /config: the encrypted configuration mount
+  # cannot see a plain directory inside its own area.
+  { path = "/publish", uri = "file:/config-publish" },
 {{ resolv_conf_mount }}
 {% if env.get('DIRECT') != '1' %}
   { path = "/qcnl", uri = "file:/qcnl" },
@@ -4194,7 +4195,7 @@ def check_manifest(args):
         elif inside == "/qcnl":
             permitted.append((inside, host,
                               "the /qcnl control channel"))
-        elif inside == "/config/oidc-publish":
+        elif inside == "/publish":
             permitted.append((inside, host,
                               "the issuer publish area"))
     for inside, host, mtype in dir_mounts:

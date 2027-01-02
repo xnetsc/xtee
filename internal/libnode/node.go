@@ -433,18 +433,21 @@ func (n *node) assemble(d deployment) error {
 	// channel — the process environment under the first
 	// form's own names, RATLS_OIDC_KMS and
 	// RATLS_OIDC_ISSUER_URL, read by oidckms.ConfigFromEnv
-	// itself. Its publish directory is the fixed place
-	// inside the node's configuration cache area, as the
-	// first form's is inside its own cache area (the
-	// publish directory follows the cache configuration in
-	// both forms). Unconfigured, the suite is simply absent
-	// and the JWT entries answer so.
+	// itself. Its publish directory is the place the
+	// deployment names through RATLS_HOST_PUBLISH_DIR,
+	// as the first form's is, and the fixed place inside
+	// the node's configuration cache area where the
+	// deployment names none. Unconfigured, the suite is
+	// simply absent and the JWT entries answer so.
 	oc, err := oidckms.ConfigFromEnv()
 	if err != nil {
 		return err
 	}
 	if oc != nil {
 		oc.PublishDir = filepath.Join(d.cacheDir, oidckms.PublishDirName)
+		if v := os.Getenv("RATLS_HOST_PUBLISH_DIR"); v != "" {
+			oc.PublishDir = v
+		}
 		if err := n.setupOIDC(oc, dbClient); err != nil {
 			return err
 		}

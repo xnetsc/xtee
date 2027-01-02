@@ -2842,6 +2842,7 @@ loader.env.TMPDIR = "/data"
 # the host program and the framework, inside the enclave.
 loader.env.RATLS_REGISTRY_RPC = "{{ registry_rpc }}"
 loader.env.RATLS_CONTRACT_ADDR = "{{ contract_addr }}"
+loader.env.RATLS_HOST_PUBLISH_DIR = "/publish"
 
 fs.mounts = [
 {{ file_mounts }}
@@ -2856,9 +2857,9 @@ fs.mounts = [
 {% endif %}
   # the issuer publish area carries only public artifacts
   # and the operator-placed certificate: a plain mount in
-  # every mode at its own host area, as in the node
+  # every mode at its own root-level path, as in the node
   # manifest.
-  { path = "/config/oidc-publish", uri = "file:/config-publish" },
+  { path = "/publish", uri = "file:/config-publish" },
 ]
 
 sgx.trusted_files = [
@@ -3857,7 +3858,7 @@ def check_manifest(args):
         elif inside == "/qcnl":
             permitted.append((inside, host,
                               "the /qcnl control channel"))
-        elif inside == "/config/oidc-publish":
+        elif inside == "/publish":
             permitted.append((inside, host,
                               "the issuer publish area"))
     for inside, host, mtype in dir_mounts:
